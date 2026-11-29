@@ -204,6 +204,15 @@ jobs:
           scripts/ebpf_verifier_kernels.sh \
             target/bpfel-unknown-none/release/trapd-agent-exec \
             target/x86_64-unknown-linux-gnu/release/examples/ebpf_verifier_check
+      - name: Upload verifier inputs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebpf-verifier-inputs
+          path: |
+            target/bpfel-unknown-none/release/trapd-agent-exec
+            target/x86_64-unknown-linux-gnu/release/examples/ebpf_verifier_check
+          retention-days: 7
       - name: Native honeytoken inode and fallback acceptance
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
