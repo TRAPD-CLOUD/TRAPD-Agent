@@ -28,7 +28,7 @@ sha2               = "0.10"
 md-5               = "0.10"
 hex                = "0.4"
 walkdir            = "2"
-ed25519-dalek      = { version = "2", features = ["pkcs8", "pem"] }
+ed25519-dalek      = { version = "3", features = ["pkcs8", "pem"] }
 base64             = "0.22"
 # gzip request bodies (transport). Pure Rust (miniz_oxide): no C toolchain needed
 # for the Windows cross build, unlike zstd bindings.
