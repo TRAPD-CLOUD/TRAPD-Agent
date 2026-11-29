@@ -183,7 +183,7 @@ jobs:
   # the eBPF crate on every push/PR so such breakage is caught and blocking.
   ebpf:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -213,9 +213,14 @@ jobs:
         run: cargo xtask build-ebpf --release
       - name: Build agent for native kernel acceptance
         run: cargo build --release --manifest-path agent/Cargo.toml
-      # The runner kernel is recent; 5.15 LTS rejects constructs it accepts
-      # (issue #217). Boot 5.15 in QEMU and load every program there.
-      - name: Verifier check on kernel 5.15
+      # The runner kernel is recent; older distribution kernels reject
+      # constructs it accepts (issue #217). Boot each kernel of
+      # scripts/ebpf-verifier-kernels.txt in QEMU and load every program there.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/trapd-ebpf-kernels
+          key: ebpf-kernels-${{ hashFiles('scripts/ebpf-verifier-kernels.txt') }}
+      - name: Verifier check on distribution kernels
         run: |
           # Built static inside Debian bookworm, not on the runner: the
           # runner's glibc (ubuntu-26.04) contains AVX code in its static
