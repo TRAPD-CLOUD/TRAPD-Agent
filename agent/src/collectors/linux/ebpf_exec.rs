@@ -75,7 +75,10 @@ fn kernel_argv(raw: &RawExecEvent) -> Option<(String, Option<Truncation>)> {
         return None;
     }
     let len = (raw.args_len as usize).min(ARGS_BUF);
-    let (text, truncation) = join_cmdline(&raw.args[..len], raw.args_flags & ARGS_TRUNCATED != 0);
+    let truncated = raw.args_flags & ARGS_TRUNCATED != 0;
+    // The kernel caps every argument individually, so any argument (not only
+    // the last) may end inside a multibyte character.
+    let (text, truncation) = join_args(&raw.args[..len], truncated, truncated);
     (!text.is_empty()).then_some((text, truncation))
 }
 
@@ -195,6 +198,17 @@ pub(super) fn proc_cmdline(pid: u32) -> Result<(String, Option<Truncation>), Enr
 const CMDLINE_READ_BYTES: usize = 64 * 1024;
 
 fn join_cmdline(bytes: &[u8], overflowed: bool) -> (String, Option<Truncation>) {
+    join_args(bytes, overflowed, false)
+}
+
+/// Join NUL-separated arguments. With `overflowed`, the valid UTF-8 prefix of
+/// the final argument is kept; with `prefix_every_arg`, that applies to every
+/// argument (each was capped on its own).
+fn join_args(
+    bytes: &[u8],
+    overflowed: bool,
+    prefix_every_arg: bool,
+) -> (String, Option<Truncation>) {
     let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
     let last = parts.len().saturating_sub(1);
     let joined = parts
@@ -204,7 +218,9 @@ fn join_cmdline(bytes: &[u8], overflowed: bool) -> (String, Option<Truncation>) 
             Ok(s) => Some(s),
             // The read cap may split a multibyte character of the final
             // argument; keep its valid prefix instead of dropping it.
-            Err(e) if overflowed && i == last => std::str::from_utf8(&part[..e.valid_up_to()]).ok(),
+            Err(e) if overflowed && (prefix_every_arg || i == last) => {
+                std::str::from_utf8(&part[..e.valid_up_to()]).ok()
+            }
             Err(_) => None,
         })
         .filter(|s| !s.is_empty())
@@ -588,6 +604,20 @@ mod cmdline_tests {
         let (short, none) = super::join_cmdline(b"ls\0-l\0", false);
         assert_eq!(short, "ls -l");
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn kernel_argv_keeps_prefix_of_a_split_inner_argument() {
+        let mut args = b"python3\0-c\0".to_vec();
+        let mut script = vec![b'a'; 254];
+        script.extend_from_slice("\u{e9}".as_bytes());
+        script.pop(); // kernel cap cuts the two-byte character
+        args.extend_from_slice(&script);
+        args.push(0);
+        let raw = raw_with_args(&args, super::ARGS_PRESENT | super::ARGS_TRUNCATED);
+        let (text, truncation) = super::kernel_argv(&raw).expect("argv captured");
+        assert_eq!(text, format!("python3 -c {}", "a".repeat(254)));
+        assert!(truncation.is_some());
     }
 
     fn raw_with_args(args: &[u8], flags: u32) -> super::RawExecEvent {
