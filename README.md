@@ -41,7 +41,7 @@ findings, but no rule-based alerts.
 
 | | Linux | Windows |
 |---|---|---|
-| **Platform** | x86_64; eBPF telemetry needs kernel 5.8+, otherwise `/proc` polling | x86_64 |
+| **Platform** | x86_64, glibc 2.28+ (Ubuntu 22.04+, Debian 12+, RHEL/Alma/Rocky 8+, Amazon Linux 2023, SLES 15); eBPF telemetry needs kernel 5.8+, otherwise `/proc` polling | x86_64 |
 | **Package** | Signed install script, Debian package | MSI (SignPath-signed in release builds) |
 | **Service** | systemd unit, root, hardened, bounded capabilities | Windows service, LocalSystem |
 | **Main sources** | eBPF, `/proc`, auth logs, journal, inotify, AF_PACKET | ETW, Security/System/Application event logs, registry notifications |

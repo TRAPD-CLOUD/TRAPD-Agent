@@ -25,7 +25,7 @@ libc = "0.2"
 md-5 = "0.10"
 tokio = { version = "1", features = ["net", "sync", "rt", "macros", "time"] }
 base64 = "0.22"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 globset = "0.4"
 ipnet = { version = "2", features = ["serde"] }
 tracing = "0.1"

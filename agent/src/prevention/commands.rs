@@ -869,3 +869,71 @@ mod cross_lang_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ed25519_semantics_tests {
+    //! Pins the Ed25519 behaviour every signed channel (commands, config,
+    //! maintenance tokens, release manifests, binary integrity) relies on, so
+    //! an `ed25519-dalek` upgrade that changes it fails here.
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    fn arr<const N: usize>(s: &str) -> [u8; N] {
+        hex::decode(s).unwrap().try_into().unwrap()
+    }
+
+    // RFC 8032 section 7.1, TEST 1 (empty message).
+    const PK: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const SIG: &str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+    #[test]
+    fn rfc8032_vector_verifies_and_any_bit_flip_is_rejected() {
+        let key = VerifyingKey::from_bytes(&arr(PK)).unwrap();
+        let sig: [u8; 64] = arr(SIG);
+        assert!(key.verify_strict(b"", &Signature::from_bytes(&sig)).is_ok());
+        assert!(key
+            .verify_strict(b"x", &Signature::from_bytes(&sig))
+            .is_err());
+        for i in [0, 31, 32, 63] {
+            let mut bad = sig;
+            bad[i] ^= 1;
+            assert!(
+                key.verify_strict(b"", &Signature::from_bytes(&bad))
+                    .is_err(),
+                "flip at {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_canonical_s_is_rejected() {
+        // S + L (group order) is the same scalar mod L: a malleated signature.
+        const L: &str = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010";
+        let key = VerifyingKey::from_bytes(&arr(PK)).unwrap();
+        let mut sig: [u8; 64] = arr(SIG);
+        let l: [u8; 32] = arr(L);
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let v = u16::from(sig[32 + i]) + u16::from(l[i]) + carry;
+            sig[32 + i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(carry, 0);
+        assert!(key
+            .verify_strict(b"", &Signature::from_bytes(&sig))
+            .is_err());
+    }
+
+    #[test]
+    fn small_order_key_and_r_are_rejected() {
+        // Identity point: small order. With R = identity and S = 0 the plain
+        // equation holds for every message; verify_strict must still refuse.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let key = VerifyingKey::from_bytes(&identity).unwrap();
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&identity);
+        assert!(key
+            .verify_strict(b"any message", &Signature::from_bytes(&sig))
+            .is_err());
+    }
+}

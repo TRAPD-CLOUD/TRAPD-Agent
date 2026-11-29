@@ -55,8 +55,15 @@ jobs:
       - name: Install prebuilt bpf-linker
         run: cargo binstall --no-confirm --version 0.11.0 bpf-linker
 
-      - name: Build agent (release)
-        run: cargo build --release --manifest-path agent/Cargo.toml
+      # Built in the manylinux_2_28 image (glibc 2.28) instead of on the
+      # runner, so the binary starts on Ubuntu 22.04+, Debian 12+, RHEL 8+,
+      # Amazon Linux 2023 and SLES 15. v0.7.11 needed GLIBC_2.39.
+      - name: Build agent (release, glibc 2.28)
+        run: scripts/build-linux-portable.sh
+      - name: Check glibc floor and shared libraries
+        run: scripts/check-glibc-floor.sh target/portable/release/trapd-agent
+      - name: Smoke test on supported distributions
+        run: scripts/smoke-linux-distros.sh target/portable/release/trapd-agent
 
       - name: Build eBPF binary (release)
         run: cargo xtask build-ebpf --release
@@ -104,7 +111,7 @@ jobs:
 
       - name: Stage release assets
         run: |
-          cp target/release/trapd-agent trapd-agent-linux-x86_64
+          cp target/portable/release/trapd-agent trapd-agent-linux-x86_64
           # The eBPF crate redirects its target-dir to ../target (root) via
           # trapd-agent-ebpf/.cargo/config.toml, so the artifact lands here:
           cp target/bpfel-unknown-none/release/trapd-agent-exec trapd-agent-exec
