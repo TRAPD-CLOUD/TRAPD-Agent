@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Load every eBPF program through the verifier of older kernels.
 #
-# The CI runner's own kernel is recent and accepts constructs that 5.15 LTS
-# rejects (for example uninitialised stack reads, issue #217). This boots each
-# kernel listed below in QEMU (TCG, no KVM needed) inside an Ubuntu container
-# and runs `ebpf_verifier_check` against the object. Nothing is attached.
+# The CI runner's own kernel is recent and accepts constructs that older
+# distribution kernels reject (for example uninitialised stack reads on 5.15,
+# issue #217). This boots each kernel of scripts/ebpf-verifier-kernels.txt
+# (Debian or RPM package, pinned by sha256) in QEMU (TCG, no KVM needed) inside
+# an Ubuntu container and runs `ebpf_verifier_check` against the object.
+# Nothing is attached.
+#
+# A passing verifier does not prove the fixed struct offsets the programs read
+# (no CO-RE) are right for that kernel; it only proves the programs load.
 #
 # Usage: scripts/ebpf_verifier_kernels.sh <ebpf-object> <ebpf_verifier_check-binary>
 # The checker must be statically linked (RUSTFLAGS="-C target-feature=+crt-static"
@@ -20,24 +25,39 @@ if ! ldd "$checker" 2>&1 | grep -q 'statically linked'; then
     echo "::error::${checker} must be statically linked (see usage)" >&2
     exit 2
 fi
-# Ubuntu 22.04 GA kernel: the oldest 5.15 verifier our users run.
-# Override with a space-separated list in EBPF_TEST_KERNELS.
-read -ra KERNELS <<< "${EBPF_TEST_KERNELS:-linux-image-5.15.0-25-generic}"
+list="${EBPF_KERNEL_LIST:-$(dirname "$0")/ebpf-verifier-kernels.txt}"
+# Optional: only the labels in EBPF_TEST_KERNELS (space-separated).
+read -ra ONLY <<< "${EBPF_TEST_KERNELS:-}"
+cache="${EBPF_KERNEL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/trapd-ebpf-kernels}"
+mkdir -p "$cache"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/in"
+mkdir -p "$work/in/pkgs"
 cp "$obj" "$work/in/obj"
 cp "$checker" "$work/in/ebpf_verifier_check"
+
+labels=()
+while read -r label sha url; do
+    [[ -z "$label" || "$label" == \#* ]] && continue
+    if [ "${#ONLY[@]}" -gt 0 ] && [[ " ${ONLY[*]} " != *" $label "* ]]; then continue; fi
+    file="$cache/${url##*/}"
+    if ! echo "$sha  $file" | sha256sum -c --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$file.part" "$url"
+        echo "$sha  $file.part" | sha256sum -c --quiet || { echo "::error::sha256 mismatch for $url"; exit 2; }
+        mv "$file.part" "$file"
+    fi
+    ln "$file" "$work/in/pkgs/$label.${url##*.}" 2>/dev/null || cp "$file" "$work/in/pkgs/$label.${url##*.}"
+    labels+=("$label")
+done < "$list"
+[ "${#labels[@]}" -gt 0 ] || { echo "::error::no kernel selected"; exit 2; }
 
 cat > "$work/in/guest.sh" <<'GUEST'
 #!/bin/bash
 set -euo pipefail
-pkg="$1"
 apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends \
-    qemu-system-x86 busybox-static cpio >/dev/null
-cd /tmp && apt-get download -qq "$pkg" && dpkg -x /tmp/"$pkg"_*.deb /k
+    qemu-system-x86 busybox-static cpio rpm2cpio >/dev/null
 
 R=/tmp/root
 mkdir -p $R/{bin,proc,sys,dev}
@@ -56,21 +76,37 @@ poweroff -f
 INIT
 chmod +x $R/init
 (cd $R && find . | cpio -o -H newc 2>/dev/null) | gzip > /tmp/initrd.gz
-# `-cpu max`: expose every feature TCG emulates, not the minimal qemu64 set.
-timeout 1200 qemu-system-x86_64 -cpu max -m 1024 -nographic -no-reboot \
-    -kernel /k/boot/vmlinuz-* -initrd /tmp/initrd.gz \
-    -append "console=ttyS0 panic=-1 quiet loglevel=3" 2>&1 | tr -d '\r' | tee /tmp/console
-grep -q '^CHECK_EXIT 0$' /tmp/console
+
+status=0
+summary=()
+for pkg in /in/pkgs/*; do
+    label="$(basename "${pkg%.*}")"
+    k="/tmp/k-$label"; mkdir -p "$k"
+    case "$pkg" in
+        *.deb) dpkg-deb -x "$pkg" "$k" ;;
+        *.rpm) (cd "$k" && rpm2cpio "$pkg" | cpio -idm --quiet) ;;
+    esac
+    vmlinuz="$(find "$k" -type f -name 'vmlinuz*' ! -name '*.hmac' | head -n1)"
+    echo "::group::verifier on $label ($vmlinuz)"
+    # `-cpu max`: expose every feature TCG emulates, not the minimal qemu64 set.
+    timeout 1200 qemu-system-x86_64 -cpu max -m 1024 -nographic -no-reboot \
+        -kernel "$vmlinuz" -initrd /tmp/initrd.gz \
+        -append "console=ttyS0 panic=-1 quiet loglevel=3" 2>&1 | tr -d '\r' | tee /tmp/console || true
+    echo "::endgroup::"
+    result="$(grep -a -o 'loaded [0-9]*, failed [0-9]*' /tmp/console | tail -n1)"
+    if grep -aq '^CHECK_EXIT 0$' /tmp/console; then
+        summary+=("ok    $label: $result")
+    else
+        summary+=("FAIL  $label: ${result:-no result} ($(grep -a -o 'CHECK_EXIT [0-9]*' /tmp/console | tail -n1))")
+        grep -a '^FAIL ' /tmp/console | sed "s/^/::error::$label: /" | cut -c1-400 || true
+        status=1
+    fi
+    rm -rf "$k"
+done
+echo "== eBPF verifier summary =="
+printf '%s\n' "${summary[@]}"
+exit $status
 GUEST
 chmod +x "$work/in/guest.sh"
 
-status=0
-for pkg in "${KERNELS[@]}"; do
-    echo "::group::verifier on ${pkg}"
-    if ! docker run --rm -v "$work/in:/in:ro" ubuntu:22.04 /in/guest.sh "$pkg"; then
-        echo "::error::eBPF verifier rejected a program on ${pkg}"
-        status=1
-    fi
-    echo "::endgroup::"
-done
-exit $status
+docker run --rm -v "$work/in:/in:ro" ubuntu:22.04 /in/guest.sh

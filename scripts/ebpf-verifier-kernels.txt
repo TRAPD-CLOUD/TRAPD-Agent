@@ -1,0 +1,9 @@
+# Kernels whose verifier must accept every program of the eBPF object.
+# Format: <label> <sha256> <url>. Pinned by version and digest; the oldest
+# kernel of each supported release line is preferred (strictest verifier).
+el8-4.18.0-553        2a2a4847e574cf5b351b147a0c1c0ae244436d102d3da9a64e8fe1ddc03740c8 https://repo.almalinux.org/almalinux/8.10/BaseOS/x86_64/os/Packages/kernel-core-4.18.0-553.el8_10.x86_64.rpm
+el9-5.14.0-427        f28b7d495f07f5d3cc198f689cdb2e3ae1e02634185456fb6fe68877754afd2f https://vault.almalinux.org/9.4/BaseOS/x86_64/os/Packages/kernel-core-5.14.0-427.13.1.el9_4.x86_64.rpm
+debian12-6.1.0-9      e6bcc919e87e77b2f4cc51ca7195979312bbcfc9aaf122863805e716abbd6a97 https://snapshot.debian.org/archive/debian/20230610T000000Z/pool/main/l/linux/linux-image-6.1.0-9-amd64-unsigned_6.1.27-1_amd64.deb
+ubuntu2204-5.15.0-25  ad56f8c442a54d4f5ff2dff010d00321d53e32b543f3a92f3ba4e042d20a71da http://archive.ubuntu.com/ubuntu/pool/main/l/linux-signed/linux-image-5.15.0-25-generic_5.15.0-25.25_amd64.deb
+ubuntu2404-6.8.0-31   fd2ed023c84163e62c73d3b7b613a9b004bd31e335641c23d42bd249e489fbe6 http://archive.ubuntu.com/ubuntu/pool/main/l/linux-signed/linux-image-6.8.0-31-generic_6.8.0-31.31_amd64.deb
+al2023-6.1.112        fb68a361d26346ef1478c88bc5bcd4de77ea19c2ac5096cc9a6e8eea300ca6ad https://cdn.amazonlinux.com/al2023/blobstore/fb68a361d26346ef1478c88bc5bcd4de77ea19c2ac5096cc9a6e8eea300ca6ad/kernel-6.1.112-122.189.amzn2023.x86_64.rpm
