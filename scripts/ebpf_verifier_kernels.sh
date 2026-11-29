@@ -93,11 +93,14 @@ for pkg in /in/pkgs/*; do
         -kernel "$vmlinuz" -initrd /tmp/initrd.gz \
         -append "console=ttyS0 panic=-1 quiet loglevel=3" 2>&1 | tr -d '\r' | tee /tmp/console || true
     echo "::endgroup::"
-    result="$(grep -a -o 'loaded [0-9]*, failed [0-9]*' /tmp/console | tail -n1)"
+    # A guest that does not boot, or a checker that fails on the object,
+    # prints no summary line; that must not abort the loop (pipefail).
+    result="$(grep -a -o 'loaded [0-9]*, failed [0-9]*' /tmp/console | tail -n1 || true)"
+    exit_line="$(grep -a -o 'CHECK_EXIT [0-9]*' /tmp/console | tail -n1 || true)"
     if grep -aq '^CHECK_EXIT 0$' /tmp/console; then
         summary+=("ok    $label: $result")
     else
-        summary+=("FAIL  $label: ${result:-no result} ($(grep -a -o 'CHECK_EXIT [0-9]*' /tmp/console | tail -n1))")
+        summary+=("FAIL  $label: ${result:-no result} (${exit_line:-no CHECK_EXIT})")
         grep -a '^FAIL ' /tmp/console | sed "s/^/::error::$label: /" | cut -c1-400 || true
         status=1
     fi
