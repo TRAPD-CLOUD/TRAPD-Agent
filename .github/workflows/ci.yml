@@ -197,10 +197,13 @@ jobs:
       # (issue #217). Boot 5.15 in QEMU and load every program there.
       - name: Verifier check on kernel 5.15
         run: |
-          cargo build --release --manifest-path agent/Cargo.toml --example ebpf_verifier_check
+          # Static, so the guest runs none of the runner's shared libraries.
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release \
+            --target x86_64-unknown-linux-gnu \
+            --manifest-path agent/Cargo.toml --example ebpf_verifier_check
           scripts/ebpf_verifier_kernels.sh \
             target/bpfel-unknown-none/release/trapd-agent-exec \
-            target/release/examples/ebpf_verifier_check
+            target/x86_64-unknown-linux-gnu/release/examples/ebpf_verifier_check
       - name: Native honeytoken inode and fallback acceptance
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
