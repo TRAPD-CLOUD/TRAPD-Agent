@@ -90,12 +90,14 @@ python3 -I - "$(gh variable get TRAPD_HOSTED_RELEASE_PUBKEY -R TRAPD-CLOUD/TRAPD
 import base64, hashlib, json, sys
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 key = Ed25519PublicKey.from_public_bytes(base64.b64decode(sys.argv[1]))
-for line in open("release-statements.ndjson"):
-    entry = json.loads(line)
+def verified(entry):
     key.verify(base64.b64decode(entry["signature"]), entry["payload"].encode())
-    p = json.loads(entry["payload"])
+    return json.loads(entry["payload"])
+for line in open("release-statements.ndjson"):
+    p = verified(json.loads(line))
     print("signature ok:", p["os"], p["version"])
-p = json.loads(json.load(open("release-linux.json"))["payload"])
+# Digests come only from a payload whose signature was just checked.
+p = verified(json.load(open("release-linux.json")))
 def sha(path): return hashlib.sha256(open(path, "rb").read()).hexdigest()
 assert sha("trapd-agent-linux-x86_64") == p["sha256"], "binary digest mismatch"
 assert sha("trapd-agent-exec") == p["ebpf"]["sha256"], "eBPF digest mismatch"
@@ -114,24 +116,34 @@ Verification record:
 ## Rotating the release key
 
 The agent pins exactly one release key and a self-update replaces only the
-binary (and eBPF object), never `/etc/trapd-release/release_signing.pub`. A
-rotation therefore reaches a host only through a package install or upgrade
-(`.deb`, MSI or `install.sh`), which is run as root/SYSTEM by the operator.
+binary (and eBPF object), never the pinned key. **No installer rotates it
+either**: the MSI installs `release_signing.pub` with `NeverOverwrite`, the
+`.deb` and `install.sh` keep an existing `/etc/trapd-release/release_signing.pub`,
+and `install.sh` / `release-verification.sh` reject a supplied key that differs
+from the pin ("rotate trust out-of-band"). A package version is therefore no
+proof that a host has the new key.
 
 Planned rotation (for example yearly, or when a release owner leaves):
 
 1. Generate the new key as above, but do not replace the secret yet.
-2. Update `TRAPD_HOSTED_RELEASE_PUBKEY`, then build packages with the new key
-   pinned while CI still signs with the old key, and have every host install
-   that package. The release published by this step must still be signed with
-   the old key.
-3. Once all hosts report the new package, replace `RELEASE_SIGNING_KEY` and
+2. Replace the pinned key out-of-band on every host, as root/SYSTEM:
+   Linux `/etc/trapd-release/release_signing.pub` (mode 644, root:root),
+   Windows `C:\ProgramData\TRAPD\config\release_signing.pub`. Then restart
+   the agent service. Update `TRAPD_HOSTED_RELEASE_PUBKEY` so new installs pin
+   the new key. Releases published during this step are still signed with the
+   old key, so hosts that already rotated cannot self-update until step 3.
+3. Verify the installed key on every host, not the package version
+   (`sha256sum /etc/trapd-release/release_signing.pub`,
+   `Get-FileHash C:\ProgramData\TRAPD\config\release_signing.pub`) against
+   the SHA-256 of the new raw key.
+4. Once all hosts carry the new key, replace `RELEASE_SIGNING_KEY` and
    `TRAPD_RELEASE_SIGNING_PUBKEY` (backend) with the new values.
-4. Hosts that missed step 2 stop accepting self-updates; they keep running and
-   need a manual package upgrade.
+5. Hosts that missed step 2 stop accepting self-updates; they keep running and
+   need the key replaced by hand.
 
-Step 2 is not automated today: hosts accept only one key, so there is no
-overlap window. Supporting two pinned keys during rotation is a follow-up.
+There is no automated rotation path today: hosts accept only one key, so there
+is no overlap window. Supporting two pinned keys during rotation is a
+follow-up.
 
 ## Suspected key compromise
 
@@ -140,7 +152,7 @@ overlap window. Supporting two pinned keys during rotation is a follow-up.
    attacker with only the release key still needs a command-key signed
    directive, so pausing removes the fast path.
 2. Delete the `RELEASE_SIGNING_KEY` secret so CI cannot sign further releases.
-3. Generate a new key, rotate as above via package installs, and record the
+3. Generate a new key, rotate it out-of-band as above, and record the
    incident in `SECURITY.md` follow-up notes.
 4. If the command key may also be affected, treat it as a fleet incident: both
    keys together allow arbitrary code on every host.
