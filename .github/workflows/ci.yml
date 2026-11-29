@@ -163,7 +163,7 @@ jobs:
   # the eBPF crate on every push/PR so such breakage is caught and blocking.
   ebpf:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -193,6 +193,35 @@ jobs:
         run: cargo xtask build-ebpf --release
       - name: Build agent for native kernel acceptance
         run: cargo build --release --manifest-path agent/Cargo.toml
+      # The runner kernel is recent; 5.15 LTS rejects constructs it accepts
+      # (issue #217). Boot 5.15 in QEMU and load every program there.
+      - name: Verifier check on kernel 5.15
+        run: |
+          # Built static inside Debian bookworm, not on the runner: the
+          # runner's glibc (ubuntu-26.04) contains AVX code in its static
+          # startup (init_cpu_features), which QEMU 6.2 TCG cannot run
+          # (SIGILL / SIGSEGV in the guest). Bookworm's libc.a is baseline x86-64.
+          mkdir -p target/verifier-check "$HOME/.cargo/registry"
+          docker run --rm -u "$(id -u):$(id -g)" -e CARGO_HOME=/cargo \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -v "$HOME/.cargo/registry:/cargo/registry" \
+            -v "$PWD:/src:ro" -v "$PWD/target/verifier-check:/out" -w /src \
+            rust:1.98-bookworm \
+            cargo build --release --locked --target x86_64-unknown-linux-gnu \
+              --target-dir /out --manifest-path agent/Cargo.toml \
+              --example ebpf_verifier_check
+          scripts/ebpf_verifier_kernels.sh \
+            target/bpfel-unknown-none/release/trapd-agent-exec \
+            target/verifier-check/x86_64-unknown-linux-gnu/release/examples/ebpf_verifier_check
+      - name: Upload verifier inputs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebpf-verifier-inputs
+          path: |
+            target/bpfel-unknown-none/release/trapd-agent-exec
+            target/verifier-check/x86_64-unknown-linux-gnu/release/examples/ebpf_verifier_check
+          retention-days: 7
       - name: Native honeytoken inode and fallback acceptance
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
