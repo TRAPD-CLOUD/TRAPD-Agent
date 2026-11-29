@@ -130,6 +130,26 @@ jobs:
           name: trapd-agent-linux-x86_64
           path: target/release/trapd-agent
 
+  # The shipped Linux binary, built like release.yml does: glibc 2.28 floor,
+  # only glibc/libgcc as shared libraries, smoke-tested on every supported
+  # distribution.
+  linux-portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: target/portable
+          key: linux-portable-${{ hashFiles('Cargo.lock', 'scripts/build-linux-portable.sh') }}
+          restore-keys: linux-portable-
+      - name: Build agent (glibc 2.28)
+        run: scripts/build-linux-portable.sh
+      - name: Check glibc floor and shared libraries
+        run: scripts/check-glibc-floor.sh target/portable/release/trapd-agent
+      - name: Smoke test on supported distributions
+        run: scripts/smoke-linux-distros.sh target/portable/release/trapd-agent
+
   # Windows agent — cross-compiled from Linux with the mingw-w64 toolchain
   # (the same recipe the release workflow uses), so a change that breaks the
   # Windows build is caught on every push/PR, not at tag time.
