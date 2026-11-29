@@ -8,7 +8,9 @@
 #
 # Usage: scripts/ebpf_verifier_kernels.sh <ebpf-object> <ebpf_verifier_check-binary>
 # The checker must be statically linked (RUSTFLAGS="-C target-feature=+crt-static"
-# with an explicit --target): the guest then runs no library of the host.
+# with an explicit --target) against a baseline x86-64 libc: QEMU 6.2 TCG has no
+# AVX, so a libc.a built for newer CPUs dies in the guest. CI builds it in
+# rust:*-bookworm for that reason.
 # Needs docker. Exit code is non-zero when any kernel rejects any program.
 set -euo pipefail
 
@@ -54,8 +56,7 @@ poweroff -f
 INIT
 chmod +x $R/init
 (cd $R && find . | cpio -o -H newc 2>/dev/null) | gzip > /tmp/initrd.gz
-# `-cpu max`: the default qemu64 model lacks instructions the runner's
-# toolchain output may use (CI saw SIGILL with it).
+# `-cpu max`: expose every feature TCG emulates, not the minimal qemu64 set.
 timeout 1200 qemu-system-x86_64 -cpu max -m 1024 -nographic -no-reboot \
     -kernel /k/boot/vmlinuz-* -initrd /tmp/initrd.gz \
     -append "console=ttyS0 panic=-1 quiet loglevel=3" 2>&1 | tr -d '\r' | tee /tmp/console
