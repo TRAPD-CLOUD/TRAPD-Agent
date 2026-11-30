@@ -116,13 +116,51 @@ fn is_inbound_flow(data: &NetworkConnectionData) -> bool {
         return false;
     };
     let local = super::policy::canonical_ip(local);
-    let listeners = procfs::net::tcp()
-        .into_iter()
-        .flatten()
-        .chain(procfs::net::tcp6().into_iter().flatten())
-        .filter(|e| e.state == procfs::net::TcpState::Listen)
-        .map(|e| e.local_address);
-    listening_port_matches(listeners, local, data.src_port)
+    // A cached snapshot may predate a listener opened a moment ago; a miss is
+    // re-checked against a fresh read, so an inbound flow is never mistaken
+    // for an outbound one (which would kill the local server). Reads only
+    // happen once a policy rule already matched, never per flow.
+    listening_port_matches(listeners(false).iter().copied(), local, data.src_port)
+        || listening_port_matches(listeners(true).iter().copied(), local, data.src_port)
+}
+
+#[cfg(target_os = "linux")]
+type ListenerSnapshot = Option<(
+    std::time::Instant,
+    std::sync::Arc<Vec<std::net::SocketAddr>>,
+)>;
+
+/// How long one read of the listening sockets is reused. Listeners change
+/// rarely; re-parsing `/proc/net/tcp{,6}` per flow would make a connection
+/// burst quadratic in the prevention loop.
+#[cfg(target_os = "linux")]
+const LISTENER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+fn listeners(fresh: bool) -> std::sync::Arc<Vec<std::net::SocketAddr>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+    static CACHE: OnceLock<Mutex<ListenerSnapshot>> = OnceLock::new();
+    let mut slot = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = slot.as_ref().filter(|_| !fresh) {
+        if at.elapsed() < LISTENER_CACHE_TTL {
+            return Arc::clone(list);
+        }
+    }
+    let list: Arc<Vec<_>> = Arc::new(
+        procfs::net::tcp()
+            .into_iter()
+            .flatten()
+            .chain(procfs::net::tcp6().into_iter().flatten())
+            .filter(|e| e.state == procfs::net::TcpState::Listen)
+            .map(|e| e.local_address)
+            .collect(),
+    );
+    *slot = Some((Instant::now(), Arc::clone(&list)));
+    list
 }
 
 #[cfg(target_os = "linux")]
@@ -904,14 +942,17 @@ impl Engine {
         if addr.is_unspecified() || data.dst_port == 0 {
             return;
         }
+        // Port rules make `match_network` a superset of the address-only
+        // match, so no match here means no match either way: skip the
+        // direction lookup for the common no-policy case.
+        let Some(outbound_match) = self.policy.read().match_network(addr, data.dst_port) else {
+            return;
+        };
         let inbound = is_inbound_flow(data);
-        let m = {
-            let policy = self.policy.read();
-            if inbound {
-                policy.match_network_address(addr)
-            } else {
-                policy.match_network(addr, data.dst_port)
-            }
+        let m = if inbound {
+            self.policy.read().match_network_address(addr)
+        } else {
+            Some(outbound_match)
         };
         let Some(m) = m else { return };
         self.enforce_net_match(
