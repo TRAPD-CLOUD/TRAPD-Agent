@@ -15,6 +15,8 @@ pub mod process_dacl;
 // The policy plan is portable (and tested everywhere); applying it is Windows-only.
 #[cfg(any(target_os = "windows", test))]
 pub mod process_mitigation;
+#[cfg(unix)]
+pub mod signals;
 pub mod stop;
 pub mod stop_marker;
 // Windows: runtime integrity recheck + health watchdog (SCM recovery handles process death).

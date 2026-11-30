@@ -98,6 +98,9 @@ async fn main() -> Result<()> {
     // otherwise terminate the agent (default action).
     let (suspend, suspend_requests) = heartbeat::suspend::channel();
     heartbeat::suspend::install_sleep_signal(suspend);
+    // SIGHUP / SIGUSR1 would otherwise end the agent (and the guard) cleanly.
+    #[cfg(unix)]
+    selfprotect::signals::install_ignore_handlers();
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
