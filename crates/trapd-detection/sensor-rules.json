@@ -234,6 +234,15 @@
   "technique": "T1562.001"
  },
  {
+  "id": "selfprotect.binary_replaced_while_down",
+  "base": "medium",
+  "max": "high",
+  "mode": "alert",
+  "base_from_event": false,
+  "tactic": "TA0005 Defense Evasion",
+  "technique": "T1562.001"
+ },
+ {
   "id": "selfprotect.peer_binary_tampered",
   "base": "critical",
   "max": "critical",
