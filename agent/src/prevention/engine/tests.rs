@@ -1590,3 +1590,14 @@ fn process_creation_enforces_exec_rules_only_without_the_ebpf_tracer() {
         cfg!(windows)
     );
 }
+
+#[test]
+fn management_addresses_are_not_resolved_per_flow() {
+    let now = std::time::Instant::now();
+    assert!(super::management_refresh_due(None, now));
+    assert!(!super::management_refresh_due(Some(now), now));
+    assert!(super::management_refresh_due(
+        Some(now - super::MANAGEMENT_IPS_REFRESH),
+        now
+    ));
+}

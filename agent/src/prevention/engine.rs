@@ -103,6 +103,13 @@ fn parse_resolv_conf(text: &str) -> Vec<std::net::IpAddr> {
         .collect()
 }
 
+/// How often automatic-block exemptions re-resolve the management host.
+const MANAGEMENT_IPS_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn management_refresh_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= MANAGEMENT_IPS_REFRESH)
+}
+
 /// Whether the local endpoint of a reported TCP flow is a listening port, i.e.
 /// the connection was accepted (inbound) rather than initiated by the local
 /// process. The flow sensors report both as `established` with the peer as
@@ -303,9 +310,10 @@ pub struct Engine {
     /// eBPF exec tracer is delivering. Until then the Linux process poller's
     /// `ProcessCreate` drives exec enforcement (F78).
     exec_events_seen: std::sync::atomic::AtomicBool,
-    /// Last successfully resolved management backend addresses, so a DNS
-    /// outage cannot hide the backend from the automatic-block exemption.
-    management_ips: std::sync::Mutex<Vec<std::net::IpAddr>>,
+    /// Last known management addresses and when they were last resolved
+    /// (attempted), so a DNS outage cannot hide the backend from the
+    /// automatic-block exemption. Refreshed at most every [`MANAGEMENT_IPS_REFRESH`].
+    management_ips: std::sync::Mutex<(Vec<std::net::IpAddr>, Option<std::time::Instant>)>,
     /// Register of honeytokens deployed on this host (deploy/revoke lifecycle).
     honeytokens: Arc<HoneytokenStore>,
     /// Live agent config — read for the policy-driven honeytoken response level.
@@ -341,7 +349,7 @@ impl Engine {
             blocked: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             auto_blocks: std::sync::atomic::AtomicUsize::new(0),
             exec_events_seen: std::sync::atomic::AtomicBool::new(false),
-            management_ips: std::sync::Mutex::new(Vec::new()),
+            management_ips: std::sync::Mutex::new((Vec::new(), None)),
             honeytokens,
             cfg_handle,
             recorder: Arc::new(FlightRecorder::new(forensics::recorder::DEFAULT_CAPACITY)),
@@ -1000,6 +1008,34 @@ impl Engine {
         }
     }
 
+    /// The management backend's addresses, resolved at most once per
+    /// [`MANAGEMENT_IPS_REFRESH`] (successful or not), so a slow or failing
+    /// resolver cannot stall the serial prevention loop once per flow. A
+    /// failed refresh keeps the last known addresses.
+    async fn management_ips_cached(&self, host: &str) -> Vec<std::net::IpAddr> {
+        let now = std::time::Instant::now();
+        let (cached, last) = self
+            .management_ips
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        if !management_refresh_due(last, now) {
+            return cached;
+        }
+        if let Ok(mut c) = self.management_ips.lock() {
+            c.1 = Some(now);
+        }
+        match super::runtime::resolve_management_ips(host).await {
+            Ok(ips) => {
+                if let Ok(mut c) = self.management_ips.lock() {
+                    c.0.clone_from(&ips);
+                }
+                ips
+            }
+            Err(_) => cached,
+        }
+    }
+
     /// Why an automatic drop of `addr` is refused, if it is: never the host's
     /// own plumbing, the management backend, the configured resolvers or the
     /// operator's isolation allowlist (F1/F3).
@@ -1017,19 +1053,7 @@ impl Engine {
             return Some("isolation allowlist");
         }
         if let Some(host) = &self.cfg.management_host {
-            let mut known = match super::runtime::resolve_management_ips(host).await {
-                Ok(ips) => {
-                    if let Ok(mut cache) = self.management_ips.lock() {
-                        cache.clone_from(&ips);
-                    }
-                    ips
-                }
-                Err(_) => self
-                    .management_ips
-                    .lock()
-                    .map(|c| c.clone())
-                    .unwrap_or_default(),
-            };
+            let mut known = self.management_ips_cached(host).await;
             if known.is_empty() {
                 // The backend cannot be told apart from the target: fail closed.
                 return Some("management backend unresolved");
