@@ -52,7 +52,7 @@ fi
 # Shared bootstrap verifier. Embedded into standalone scripts by
 # deploy/embed-release-verifier.py; never fetch or execute a remote verifier.
 release_verifier() {
-    python3 - "$@" <<'TRAPD_VERIFY_PY'
+    python3 -I - "$@" <<'TRAPD_VERIFY_PY'
 import base64
 import hashlib
 import json
