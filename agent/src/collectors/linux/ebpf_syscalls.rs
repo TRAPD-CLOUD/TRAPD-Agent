@@ -698,6 +698,13 @@ fn cstr(buf: &[u8]) -> &str {
     std::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
+/// Metadata of a token file that may be armed by inode: the path itself must be
+/// a regular file with exactly one link (never followed through a symlink).
+fn armable_token_metadata(path: &str) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.file_type().is_file() && meta.nlink() == 1).then_some(meta)
+}
+
 pub(super) fn proc_username(uid: u32) -> String {
     crate::collectors::read_text_capped("/etc/passwd", 512 * 1024)
         .unwrap_or_default()
@@ -894,7 +901,11 @@ fn reconcile_honeytokens(
             // Arm the token's inode for the vfs_open content-read detector. The
             // token must exist on disk to learn its inode; a vanished token is
             // simply not armed here (and surfaces as a tamper signal elsewhere).
-            if let Ok(meta) = fs::metadata(&rec.path) {
+            // `symlink_metadata` + a regular, single-link file: a user who
+            // owns the token's directory could otherwise swap the token for a
+            // symlink (or hard link) and aim the Critical content-read alarm
+            // at any system file.
+            if let Some(meta) = armable_token_metadata(&rec.path) {
                 desired_inodes.insert(
                     super::honeytoken_layout::inode_key(meta.dev(), meta.ino()),
                     tid,
@@ -2099,5 +2110,27 @@ mod lifecycle_tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert_eq!(after, writes.load(std::sync::atomic::Ordering::SeqCst));
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod f26_tests {
+    use super::*;
+
+    #[test]
+    fn f26_symlinked_or_hardlinked_tokens_are_not_armed() {
+        let dir = std::env::temp_dir().join(format!("trapd-f26-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("id_rsa_backup");
+        fs::write(&token, b"bait").unwrap();
+        assert!(armable_token_metadata(token.to_str().unwrap()).is_some());
+        let link = dir.join("swapped");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        assert!(armable_token_metadata(link.to_str().unwrap()).is_none());
+        let hard = dir.join("hard");
+        fs::hard_link(&token, &hard).unwrap();
+        assert!(armable_token_metadata(token.to_str().unwrap()).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
