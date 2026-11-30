@@ -123,6 +123,7 @@ fn open_regular(path: &str) -> Option<std::fs::File> {
 /// SHA256 the executable at `path`, hex-encoded.  Returns `None` when hashing is
 /// disabled, the path is not an absolute regular file, it exceeds
 /// [`MAX_HASH_BYTES`], or the read fails.  Cached by opened-file identity and nanosecond change times.
+#[cfg(test)]
 pub fn hash_executable(path: &str) -> Option<String> {
     if !is_hashable_path(path) {
         return None;
