@@ -230,7 +230,10 @@ fn launched_by_scheduler(ancestors: &[ProcessAncestor]) -> bool {
         };
         let exe = exe.trim_end_matches(" (deleted)");
         if SCHEDULERS.contains(&exe) {
-            return true;
+            // A systemd/init image anywhere but PID 1 is a per-user manager
+            // (`systemd --user`) that any user controls (F99).
+            let is_manager = exe.ends_with("/systemd") || exe == "/sbin/init";
+            return !is_manager || ancestor.pid == 1;
         }
         let base = exe.rsplit('/').next().unwrap_or(exe);
         if !JOB_WRAPPERS.contains(&base) {
@@ -577,7 +580,10 @@ fn build_event(
         .session
         .as_ref()
         .is_some_and(|s| s.tty.is_none() && s.remote_addr.is_none());
+    // Only root's scheduled jobs: a per-user crontab or timer is under the
+    // control of whoever might be exfiltrating (F99).
     data.scheduled_sweep = allowlisted
+        && hit.uid == 0
         && matches!(
             hit.access_kind,
             AccessKind::Openat | AccessKind::Open | AccessKind::Openat2 | AccessKind::Mmap
@@ -1127,12 +1133,12 @@ mod tests {
             ),
             // systemd timer → restic
             lineage(pid, &[(1, "systemd", "/usr/lib/systemd/systemd")]),
-            // systemd --user → nice → borg
+            // systemd timer → nice → borg
             lineage(
                 pid,
                 &[
                     (90, "nice", "/usr/bin/nice"),
-                    (80, "systemd", "/usr/lib/systemd/systemd"),
+                    (1, "systemd", "/usr/lib/systemd/systemd"),
                 ],
             ),
         ] {
@@ -1141,6 +1147,39 @@ mod tests {
             assert!(d.allowlisted_accessor && d.scheduled_sweep);
             assert_eq!(d.confidence, SCHEDULED_SWEEPER_CONFIDENCE);
             assert_eq!(d.access_kind, "open");
+        }
+    }
+
+    /// F99: any user can schedule a sweeper through their own crontab or
+    /// `systemd --user`; neither may downgrade the read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_scheduled_sweeper_keeps_full_score() {
+        let (al, pid) = sweeper_allowlist();
+        let user_manager = lineage(
+            pid,
+            &[
+                (90, "nice", "/usr/bin/nice"),
+                (80, "systemd", "/usr/lib/systemd/systemd"),
+            ],
+        );
+        let (_, d) = verdict(&user_manager, pid, &al);
+        assert!(!d.scheduled_sweep);
+
+        let user_cron = lineage(
+            pid,
+            &[
+                (70, "sh", "/usr/bin/dash"),
+                (60, "cron", "/usr/sbin/cron"),
+                (1, "systemd", "/usr/lib/systemd/systemd"),
+            ],
+        );
+        let mut hit = sweeper_hit(pid, AccessKind::Openat);
+        hit.uid = 1000;
+        let ev = build_access_event("a", "h", &hit, &al, &user_cron).unwrap();
+        match ev.data {
+            EventData::HoneytokenAccess(d) => assert!(!d.scheduled_sweep),
+            _ => panic!("wrong payload"),
         }
     }
 
