@@ -257,6 +257,7 @@ mod tests {
                 container_id: None,
                 ld_preload: None,
                 exe_sha256: None,
+                suppressed_repeats: None,
                 loaded_libraries: Vec::new(),
                 env: Default::default(),
                 interpreter: None,

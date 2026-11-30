@@ -473,6 +473,11 @@ pub struct ExecEventData {
     /// (memfd, deleted, too large). Anchors IOC / reputation matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_sha256: Option<String>,
+    /// Identical execs (same exe, command line, parent pid and uid) the agent
+    /// aggregated under channel pressure since the previous event for the same
+    /// key. Absent when nothing was aggregated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_repeats: Option<u64>,
     // ── Telemetry-depth enrichment (P1) ──────────────────────────────────────
     /// Shared objects mapped into the process (the Linux "loaded module"
     /// inventory; the DLL-equivalent), from `/proc/<pid>/maps`.
