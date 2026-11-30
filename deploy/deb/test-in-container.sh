@@ -212,5 +212,24 @@ check "rejected script install leaves the old signature" test -f /etc/trapd/bina
 [[ "$(cat /etc/trapd/binary.sha256)" == "$before_baseline" ]] \
     && ok "rejected script install leaves baseline unchanged" || fail "rejected install changed baseline"
 
+echo "== migration from install.sh to the package"
+# Follow the preinst hint exactly (systemctl is stubbed), then install with no
+# terminal: an unmodified install.sh logrotate file must not cause a prompt.
+check "install.sh left its logrotate file" test -f /etc/logrotate.d/trapd
+cp /etc/logrotate.d/trapd /tmp/script-logrotate
+rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapd-update \
+      /etc/systemd/system/trapd-agent.service /etc/systemd/system/trapd-guard.service \
+      /etc/systemd/system/trapd-agent-update.service /etc/systemd/system/trapd-agent-update.path \
+      /etc/systemd/system/trapd-update.service /etc/systemd/system/trapd-update.timer
+PATH="$STUB:$PATH" dpkg -i "$V1" </dev/null >/tmp/migrate.log 2>&1 \
+    && ok "dpkg -i after the hint succeeds non-interactively" || { fail "migration dpkg -i"; cat /tmp/migrate.log; }
+check "packaged logrotate replaces the install.sh one" bash -c '! cmp -s /tmp/script-logrotate /etc/logrotate.d/trapd && grep -q copytruncate /etc/logrotate.d/trapd'
+PATH="$STUB:$PATH" dpkg -P trapd-agent >/dev/null 2>&1
+echo "# operator edit" > /etc/logrotate.d/trapd
+PATH="$STUB:$PATH" dpkg -i --force-confold "$V1" </dev/null >/tmp/migrate-edit.log 2>&1 \
+    && ok "install with an edited logrotate file and --force-confold" || { fail "edited logrotate install"; cat /tmp/migrate-edit.log; }
+check "operator-edited logrotate file is kept" grep -qx '# operator edit' /etc/logrotate.d/trapd
+PATH="$STUB:$PATH" dpkg -P trapd-agent >/dev/null 2>&1
+
 echo
 if [[ "$FAILS" -eq 0 ]]; then echo "CONTAINER TESTS PASSED"; else echo "CONTAINER TESTS FAILED: $FAILS"; exit 1; fi

@@ -22,9 +22,28 @@ Remove it first, then install this package again:
              /etc/systemd/system/trapd-update.service \\
              /etc/systemd/system/trapd-update.timer
   sudo systemctl daemon-reload
+An unmodified /etc/logrotate.d/trapd from install.sh is replaced automatically;
+an edited one is kept and dpkg asks about it (non-interactive: add
+--force-confold to keep it or --force-confnew to take the packaged one).
 The device credentials in /var/lib/trapd are kept and reused.
 MSG
         exit 1
+    fi
+    # install.sh writes /etc/logrotate.d/trapd, which this package ships as a
+    # conffile. dpkg treats an unowned existing file as locally modified and
+    # prompts, which aborts non-interactive installs. On a first install (no
+    # previous version in $2) drop the file only if it is byte-identical to a
+    # version install.sh ever wrote; anything else is an operator edit and is
+    # left for dpkg's conffile handling.
+    if [ -z "${2:-}" ] && [ -f /etc/logrotate.d/trapd ] && [ ! -L /etc/logrotate.d/trapd ]; then
+        sum="$(sha256sum /etc/logrotate.d/trapd | cut -d' ' -f1)"
+        case "$sum" in
+        7e6c6a3ca586c3b9278996740d65e28149f811ea0a76354bbc9e9c9f9fd9997f|\
+        a5a4eef786a99feadfd273e98c4282866bcb2f29d5603ebbb110703290d55239)
+            rm -f /etc/logrotate.d/trapd
+            echo "trapd-agent: replacing the unmodified install.sh /etc/logrotate.d/trapd with the packaged one." >&2
+            ;;
+        esac
     fi
     ;;
 upgrade)
