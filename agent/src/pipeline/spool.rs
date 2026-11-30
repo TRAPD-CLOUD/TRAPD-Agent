@@ -1279,6 +1279,57 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    secure_windows_spool_dir(path)?;
+    Ok(())
+}
+
+/// Owner SYSTEM, protected DACL (SYSTEM + Administrators only).
+#[cfg(windows)]
+const SPOOL_DIR_SDDL: &str = "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+#[cfg(windows)]
+const SPOOL_FILE_SDDL: &str = "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Take ownership of the spool directory and everything already in it, and
+/// replace their DACLs (finding F111). `create_dir_all` succeeds on a folder
+/// a standard user pre-created with an inheritable ACE for themselves; the
+/// journal, rewritten through a tmp file, would then inherit that ACE and the
+/// user could read and edit the whole telemetry queue. Owner and DACL are both
+/// replaced, so the previous owner keeps no implicit `WRITE_DAC`.
+///
+/// Skipped in a non-elevated console run (it could not apply and would lock
+/// the caller out). An elevated run refuses the directory if it cannot secure
+/// it, and the spool falls back to memory.
+#[cfg(windows)]
+fn secure_windows_spool_dir(path: &Path) -> std::io::Result<()> {
+    if !crate::winacl::is_elevated() {
+        return Ok(());
+    }
+    let refuse = |what: &Path, e: &dyn std::fmt::Display| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("cannot secure spool path {}: {e}", what.display()),
+        )
+    };
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(refuse(path, &"reparse point"));
+    }
+    crate::winacl::set_file_security(path, SPOOL_DIR_SDDL).map_err(|e| refuse(path, &e))?;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            // A planted link could redirect our writes; remove it.
+            std::fs::remove_file(entry.path()).map_err(|e| refuse(&entry.path(), &e))?;
+            continue;
+        }
+        let sddl = if entry.file_type()?.is_dir() {
+            SPOOL_DIR_SDDL
+        } else {
+            SPOOL_FILE_SDDL
+        };
+        crate::winacl::set_file_security(&entry.path(), sddl)
+            .map_err(|e| refuse(&entry.path(), &e))?;
+    }
     Ok(())
 }
 
