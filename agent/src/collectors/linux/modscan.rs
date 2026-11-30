@@ -49,6 +49,12 @@ const MAX_EVENTS_PER_SWEEP: usize = 100;
 const MAX_TRACKED_PROCS: usize = 16_384;
 const MAX_PATHS_PER_PROC: usize = 512;
 const MAX_DEDUP: usize = 8_192;
+/// Tracked-path bytes, overall and per uid: one user's mappings must not use
+/// up the budget every other process's loads are recorded against.
+const MAX_KNOWN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KNOWN_BYTES_PER_UID: usize = 2 * 1024 * 1024;
+/// Tracked process generations one uid may hold.
+const MAX_TRACKED_PROCS_PER_UID: usize = MAX_TRACKED_PROCS / 4;
 const DEDUP_TTL: Duration = Duration::from_secs(3600);
 
 /// Roots a distribution installs libraries to. A mapping from here is routine.
@@ -110,34 +116,46 @@ pub fn is_notable(path: &str) -> bool {
 
 #[derive(Default)]
 pub struct Tracker {
-    procs: HashMap<(i32, u64), HashSet<String>>,
+    procs: HashMap<(i32, u64), (u32, HashSet<String>)>,
     dedup: HashMap<(String, String), Instant>,
     cursor: usize,
     known_bytes: usize,
+    uid_bytes: HashMap<u32, usize>,
+    uid_procs: HashMap<u32, usize>,
 }
 
 impl Tracker {
     /// Diff one process. First sight records everything and reports the notable
     /// mappings; later sights report only mappings not seen before.
     fn observe(&mut self, pid: i32, snap: &Snapshot, now: Instant, out: &mut Vec<Load>) {
-        if self.procs.len() >= MAX_TRACKED_PROCS
-            && !self.procs.contains_key(&(pid, snap.start_time))
-        {
-            metrics().event_dropped(DropReason::RateLimitApplied);
-            return;
+        if !self.procs.contains_key(&(pid, snap.start_time)) {
+            let uid_procs = self.uid_procs.get(&snap.uid).copied().unwrap_or(0);
+            if self.procs.len() >= MAX_TRACKED_PROCS || uid_procs >= MAX_TRACKED_PROCS_PER_UID {
+                metrics().event_dropped(DropReason::RateLimitApplied);
+                return;
+            }
+            *self.uid_procs.entry(snap.uid).or_default() += 1;
         }
-        let known = self.procs.entry((pid, snap.start_time)).or_default();
+        let (uid, known) = self
+            .procs
+            .entry((pid, snap.start_time))
+            .or_insert_with(|| (snap.uid, HashSet::new()));
+        let uid = *uid;
         for path in exec_file_mappings(&snap.maps) {
             if path == snap.exe || known.contains(&path) {
                 continue;
             }
+            let cost = path.len() + 64;
+            let uid_bytes = self.uid_bytes.get(&uid).copied().unwrap_or(0);
             if known.len() >= MAX_PATHS_PER_PROC
-                || self.known_bytes.saturating_add(path.len() + 64) > 2 * 1024 * 1024
+                || self.known_bytes.saturating_add(cost) > MAX_KNOWN_BYTES
+                || uid_bytes.saturating_add(cost) > MAX_KNOWN_BYTES_PER_UID
             {
                 metrics().state_capacity_dropped(1);
                 break;
             }
-            self.known_bytes += path.len() + 64;
+            self.known_bytes += cost;
+            *self.uid_bytes.entry(uid).or_default() += cost;
             known.insert(path.clone());
             if !is_notable(&path) {
                 continue;
@@ -206,7 +224,8 @@ impl Tracker {
         // pids contains the enumerated host identities even on a partial maps sweep.
         let listed: HashSet<_> = pids.iter().copied().collect();
         let generations: HashMap<_, _> = live.iter().copied().collect();
-        self.procs.retain(|key, paths| {
+        let (uid_bytes, uid_procs) = (&mut self.uid_bytes, &mut self.uid_procs);
+        self.procs.retain(|key, (uid, paths)| {
             let keep = if visited == n {
                 live.contains(key)
             } else {
@@ -216,7 +235,20 @@ impl Tracker {
                         .is_none_or(|generation| *generation == key.1)
             };
             if !keep {
-                self.known_bytes -= paths.iter().map(|p| p.len() + 64).sum::<usize>();
+                let freed = paths.iter().map(|p| p.len() + 64).sum::<usize>();
+                self.known_bytes -= freed;
+                if let Some(b) = uid_bytes.get_mut(uid) {
+                    *b = b.saturating_sub(freed);
+                    if *b == 0 {
+                        uid_bytes.remove(uid);
+                    }
+                }
+                if let Some(n) = uid_procs.get_mut(uid) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        uid_procs.remove(uid);
+                    }
+                }
             }
             keep
         });
@@ -263,12 +295,16 @@ fn read_snapshot(pid: i32) -> Option<Snapshot> {
         .to_string_lossy()
         .into_owned();
     let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
-    let mut maps = String::new();
+    // Bytes, decoded lossily: library paths are process-chosen and may be
+    // invalid UTF-8, and the cap can split a multibyte character. A cut final
+    // line is dropped; the prefix is kept.
+    let mut raw = Vec::new();
     std::fs::File::open(format!("/proc/{pid}/maps"))
         .ok()?
         .take(MAX_MAPS_BYTES)
-        .read_to_string(&mut maps)
+        .read_to_end(&mut raw)
         .ok()?;
+    let maps = maps_text(raw, MAX_MAPS_BYTES);
     // Re-check the generation: if the pid was reused mid-read the maps belong
     // to a different process.
     if crate::telemetry::identity::process_start_time(pid)? != start_time {
@@ -282,13 +318,25 @@ fn read_snapshot(pid: i32) -> Option<Snapshot> {
     })
 }
 
+/// Lossy text of a maps read capped at `cap`; when the cap was hit the last
+/// (possibly cut) line is dropped and counted.
+fn maps_text(mut raw: Vec<u8>, cap: u64) -> String {
+    if raw.len() as u64 >= cap {
+        metrics().state_capacity_dropped(1);
+        match raw.iter().rposition(|b| *b == b'\n') {
+            Some(i) => raw.truncate(i + 1),
+            None => raw.clear(),
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 fn list_pids(own: i32) -> Vec<i32> {
     std::fs::read_dir("/proc")
         .map(|rd| {
             rd.flatten()
                 .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()))
                 .filter(|p| *p != own)
-                .take(MAX_TRACKED_PROCS)
                 .collect()
         })
         .unwrap_or_default()
@@ -366,6 +414,41 @@ mod tests {
             exe: "/usr/bin/app".into(),
             maps: maps.into(),
         }
+    }
+
+    #[test]
+    fn f85_non_utf8_paths_and_cut_lines_keep_the_snapshot() {
+        let mut raw = b"7f20-7f30 r-xp 00000000 08:01 3 /tmp/\xff/evil.so\n".to_vec();
+        raw.extend_from_slice(b"7f40-7f50 r-xp 00000000 08:01 4 /tmp/cut\xc3");
+        let cap = raw.len() as u64;
+        let text = maps_text(raw, cap);
+        let m = exec_file_mappings(&text);
+        assert_eq!(m.len(), 1);
+        assert!(m[0].starts_with("/tmp/") && m[0].ends_with("/evil.so"));
+    }
+
+    #[test]
+    fn f50_one_uid_cannot_use_up_the_tracked_path_budget() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        let long = "/tmp/".to_string() + &"a".repeat(3000);
+        // uid 1000 floods with many long paths across processes.
+        for pid in 0..2000 {
+            let maps: String = (0..4)
+                .map(|i| format!("7f00-7f10 r-xp 0 08:01 {i} {long}{pid}_{i}\n"))
+                .collect();
+            let mut s = snap(&maps, 1);
+            s.uid = 1000;
+            let mut out = Vec::new();
+            t.observe(pid + 10, &s, now, &mut out);
+        }
+        assert!(t.uid_bytes[&1000] <= MAX_KNOWN_BYTES_PER_UID);
+        // Another user's load is still recorded and reported.
+        let mut s = snap("7f20-7f30 r-xp 0 08:01 3 /tmp/evil.so\n", 1);
+        s.uid = 1001;
+        let mut out = Vec::new();
+        t.observe(99_999, &s, now, &mut out);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]
