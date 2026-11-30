@@ -7,7 +7,7 @@ use inotify::{EventMask, Inotify, WatchMask};
 use tokio::sync::mpsc::Sender;
 use tracing::{debug, warn};
 
-use crate::collectors::fs_heuristics::{self as heur, Coalescer, MassModification};
+use crate::collectors::fs_heuristics::{self as heur, CheckThrottle, Coalescer, MassModification};
 use crate::collectors::Collector;
 use crate::config::AgentConfig;
 use crate::schema::{
@@ -25,6 +25,15 @@ const BACKUP_PATHS: &[&str] = &["/backup", "/var/backup", "/var/backups"];
 
 /// Agent-owned config paths — any change is severity: critical.
 const AGENT_CONFIG_PATHS: &[&str] = &["/etc/trapd"];
+
+/// Entropy reads (up to 8 MiB each) per path and overall, as on Windows.
+const ENTROPY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const ENTROPY_CHECKS_PER_SEC: usize = 8;
+
+/// Shared world-writable scratch roots. Writes there carry no writer identity
+/// and any local user can make them, so they never feed the mass-modification
+/// (Critical) indicator.
+const SHARED_SCRATCH_PATHS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
 
 const WATCH_MASK: WatchMask = WatchMask::CREATE
     .union(WatchMask::DELETE)
@@ -141,6 +150,11 @@ fn run_sync(
             .map(|path| (*path).to_string()),
     );
 
+    // inotify reports only direct children, so every root is watched
+    // recursively (bounded per root, so one user-writable tree such as /tmp
+    // cannot use up the budget of the others) and new subdirectories are
+    // added as they appear.
+    let mut trees = WatchTrees::default();
     for path in &all_paths {
         // Skip optional watch roots that don't exist on this host (e.g. /var/www,
         // /backup on a minimal box) quietly — a missing root is not an error and
@@ -149,17 +163,12 @@ fn run_sync(
             debug!("FilesystemCollector: watch path {path} absent, skipping");
             continue;
         }
-        match inotify.watches().add(path, WATCH_MASK) {
-            Ok(wd) => {
-                wd_map.insert(wd, path.clone());
-            }
-            Err(e) => {
-                crate::telemetry::coverage::set_collector_failed(
-                    "FilesystemCollector/inotify-roots",
-                    true,
-                );
-                warn!("FilesystemCollector: cannot watch {path}: {e}");
-            }
+        if let Err(e) = trees.add_tree(&mut inotify, &mut wd_map, path) {
+            crate::telemetry::coverage::set_collector_failed(
+                "FilesystemCollector/inotify-roots",
+                true,
+            );
+            warn!("FilesystemCollector: cannot watch {path}: {e}");
         }
     }
 
@@ -171,6 +180,11 @@ fn run_sync(
 
     // Sliding window for mass-modification (ransomware) detection.
     let mut mod_window = MassModification::default();
+    let mut entropy_throttle = CheckThrottle::new(
+        ENTROPY_CHECK_INTERVAL,
+        ENTROPY_CHECKS_PER_SEC,
+        Instant::now(),
+    );
     let mut coalescer = Coalescer::default();
 
     let mut buf = [0u8; 4096];
@@ -201,6 +215,12 @@ fn run_sync(
                     .event_dropped(crate::telemetry::DropReason::KernelRingbufferFull);
                 continue;
             }
+            if event.mask.contains(EventMask::IGNORED) {
+                if let Some(gone) = wd_map.remove(&event.wd) {
+                    trees.forget(&gone);
+                }
+                continue;
+            }
             let dir = match wd_map.get(&event.wd) {
                 Some(d) => d,
                 None => continue,
@@ -210,6 +230,11 @@ fn run_sync(
                 None => dir.to_string(),
             };
             let mask = event.mask;
+            if mask.contains(EventMask::ISDIR)
+                && mask.intersects(EventMask::CREATE.union(EventMask::MOVED_TO))
+            {
+                let _ = trees.add_tree(&mut inotify, &mut wd_map, &path);
+            }
 
             // ── Agent-config tampering (severity: critical) ───────────────────
             if is_agent_config_path(&path) {
@@ -241,25 +266,41 @@ fn run_sync(
             }
 
             // ── Ransomware: Shannon entropy on MODIFY ─────────────────────────
+            // Only for ransomware roots, and throttled (once per path per 5 s,
+            // 8 reads/s overall) like the Windows planner: each check reads up
+            // to 8 MiB on this single inotify thread.
             if mask.contains(EventMask::MODIFY) {
-                if let Some(entropy) = heur::file_entropy(&path) {
-                    if entropy >= heur::ENTROPY_THRESHOLD
-                        && send(
-                            &tx,
-                            heur::high_entropy_event(&agent_id, &hostname, &path, entropy),
-                        )
-                    {
-                        return;
+                let now = Instant::now();
+                let user_data = is_ransom_path(&path) && !is_user_churn(&path);
+                if user_data
+                    && !heur::is_compressed_by_nature(&path)
+                    && entropy_throttle.allow(&path, now)
+                {
+                    if let Some(entropy) = heur::file_entropy(&path) {
+                        if entropy >= heur::ENTROPY_THRESHOLD
+                            && send(
+                                &tx,
+                                heur::high_entropy_event(&agent_id, &hostname, &path, entropy),
+                            )
+                        {
+                            return;
+                        }
                     }
                 }
 
-                // Distinct files modified inside the sliding window.
-                if let Some(rate) = mod_window.record(&path, Instant::now()) {
-                    if send(
-                        &tx,
-                        heur::high_write_rate_event(&agent_id, &hostname, rate as u64),
-                    ) {
-                        return;
+                // Distinct files modified inside the sliding window. Shared
+                // world-writable directories (/tmp) are excluded: any local
+                // user can write there, the event carries no writer, and a
+                // Critical mass-modification indicator can drive automated
+                // host isolation.
+                if user_data && !is_shared_scratch_path(&path) {
+                    if let Some(rate) = mod_window.record(&path, now) {
+                        if send(
+                            &tx,
+                            heur::high_write_rate_event(&agent_id, &hostname, rate as u64),
+                        ) {
+                            return;
+                        }
                     }
                 }
             }
@@ -379,6 +420,99 @@ fn is_security_critical_path(path: &str) -> bool {
         || path.starts_with("/usr/bin/")
         || path.starts_with("/usr/sbin/")
         || path.starts_with("/etc/trapd/")
+}
+
+/// Directory depth below a root that is still watched.
+const MAX_WATCH_DEPTH: usize = 8;
+/// Watches one root's tree may hold.
+const MAX_WATCHES_PER_ROOT: usize = 4096;
+
+/// Bounded recursive inotify watches, accounted per configured root.
+#[derive(Default)]
+struct WatchTrees {
+    /// Root path → watches it holds.
+    used: std::collections::HashMap<String, usize>,
+    roots: Vec<String>,
+}
+
+impl WatchTrees {
+    /// The configured root `path` belongs to (longest match).
+    fn root_of(&self, path: &str) -> Option<String> {
+        self.roots
+            .iter()
+            .filter(|r| under_root(path, r))
+            .max_by_key(|r| r.len())
+            .cloned()
+    }
+
+    /// A watch on `dir` disappeared: return its slot to the owning root.
+    fn forget(&mut self, dir: &str) {
+        if let Some(root) = self.root_of(dir) {
+            if let Some(n) = self.used.get_mut(&root) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Watch `dir` and every subdirectory below it (symlinks are not followed),
+    /// within the depth limit and the owning root's budget. A path that is not
+    /// under a known root becomes a new root.
+    fn add_tree(
+        &mut self,
+        inotify: &mut Inotify,
+        wd_map: &mut std::collections::HashMap<inotify::WatchDescriptor, String>,
+        dir: &str,
+    ) -> std::io::Result<()> {
+        let root = match self.root_of(dir) {
+            Some(r) => r,
+            None => {
+                let r = dir.trim_end_matches('/').to_string();
+                let r = if r.is_empty() { "/".to_string() } else { r };
+                self.roots.push(r.clone());
+                r
+            }
+        };
+        let base_depth = depth_below(&root, dir);
+        let mut stack = vec![(dir.to_string(), base_depth)];
+        let mut first = true;
+        while let Some((d, depth)) = stack.pop() {
+            let used = self.used.entry(root.clone()).or_default();
+            if *used >= MAX_WATCHES_PER_ROOT {
+                crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+                break;
+            }
+            match inotify.watches().add(&d, WATCH_MASK) {
+                Ok(wd) => {
+                    if wd_map.insert(wd, d.clone()).is_none() {
+                        *used += 1;
+                    }
+                }
+                Err(e) if first => return Err(e),
+                Err(_) => continue,
+            }
+            first = false;
+            if depth >= MAX_WATCH_DEPTH {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                // `file_type` does not follow symlinks.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push((entry.path().to_string_lossy().into_owned(), depth + 1));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Number of path components `path` lies below `root`.
+fn depth_below(root: &str, path: &str) -> usize {
+    path.strip_prefix(root)
+        .map(|rest| rest.split('/').filter(|s| !s.is_empty()).count())
+        .unwrap_or(0)
 }
 
 /// Returns `true` if the receiver was dropped (agent shutting down).
@@ -575,6 +709,40 @@ fn run_token_fim(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, ho
 
 // ── Path classification helpers ───────────────────────────────────────────────
 
+/// `path` equals `root` or lies below it (directory boundary aware).
+fn under_root(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn is_ransom_path(path: &str) -> bool {
+    RANSOM_WATCH_PATHS.iter().any(|r| under_root(path, r))
+}
+
+/// Caches, VCS and dependency trees inside user data: constant write churn that
+/// is not "user data being modified" (the Linux analogue of the Windows
+/// planner's `is_user_noise`). Builds and package managers would otherwise
+/// trip the mass-modification indicator now that home trees are watched
+/// recursively.
+fn is_user_churn(path: &str) -> bool {
+    [
+        "/.cache/",
+        "/.git/",
+        "/node_modules/",
+        "/__pycache__/",
+        "/.npm/",
+        "/.cargo/",
+        "/.rustup/",
+        "/.local/share/Trash/",
+    ]
+    .iter()
+    .any(|m| path.contains(m))
+}
+
+fn is_shared_scratch_path(path: &str) -> bool {
+    SHARED_SCRATCH_PATHS.iter().any(|r| under_root(path, r))
+}
+
 fn is_backup_path(path: &str) -> bool {
     BACKUP_PATHS.iter().any(|&p| path.starts_with(p))
 }
@@ -598,6 +766,57 @@ fn mask_to_action(mask: EventMask) -> Option<EventAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f89_watches_are_recursive_and_follow_new_directories() {
+        let root = std::env::temp_dir().join(format!("trapd-fs-f89-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("alice/docs")).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let mut inotify = Inotify::init().unwrap();
+        let mut wd_map = std::collections::HashMap::new();
+        let mut trees = WatchTrees::default();
+        trees.add_tree(&mut inotify, &mut wd_map, &root_s).unwrap();
+        assert_eq!(wd_map.len(), 3, "root, alice, alice/docs");
+        // A directory created later is added under the same root budget.
+        let newdir = root.join("alice/docs/new");
+        std::fs::create_dir(&newdir).unwrap();
+        trees
+            .add_tree(&mut inotify, &mut wd_map, &newdir.to_string_lossy())
+            .unwrap();
+        assert_eq!(wd_map.len(), 4);
+        assert_eq!(trees.roots.len(), 1);
+        assert_eq!(trees.used[&root_s], 4);
+        assert_eq!(depth_below(&root_s, &newdir.to_string_lossy()), 3);
+        trees.forget(&newdir.to_string_lossy());
+        assert_eq!(trees.used[&root_s], 3, "a removed watch frees its slot");
+        assert!(is_user_churn("/home/a/proj/node_modules/x/index.js"));
+        assert!(!is_user_churn("/home/a/Documents/report.docx"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f10_shared_scratch_never_feeds_mass_modification() {
+        assert!(is_shared_scratch_path("/tmp/a"));
+        assert!(is_shared_scratch_path("/tmp"));
+        assert!(!is_shared_scratch_path("/tmpfoo/a"));
+        assert!(!is_shared_scratch_path("/home/alice/doc.txt"));
+    }
+
+    #[test]
+    fn f80_entropy_only_for_ransom_roots_and_throttled() {
+        assert!(is_ransom_path("/home/alice/doc.txt"));
+        assert!(!is_ransom_path("/etc/passwd"));
+        assert!(!is_ransom_path("/homework/x"));
+        let t0 = Instant::now();
+        let mut th = CheckThrottle::new(ENTROPY_CHECK_INTERVAL, ENTROPY_CHECKS_PER_SEC, t0);
+        assert!(th.allow("/tmp/a", t0));
+        assert!(!th.allow("/tmp/a", t0), "same path within the interval");
+        let allowed = (0..100)
+            .filter(|i| th.allow(&format!("/tmp/f{i}"), t0))
+            .count();
+        assert_eq!(allowed, ENTROPY_CHECKS_PER_SEC - 1, "global reads/s cap");
+    }
 
     #[test]
     fn repetitive_generic_events_are_coalesced() {
