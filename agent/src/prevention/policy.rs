@@ -311,6 +311,16 @@ impl PolicyStore {
     /// Match a network destination.
     #[allow(dead_code)]
     pub fn match_network(&self, addr: IpAddr, port: u16) -> Option<Match> {
+        self.match_network_inner(addr, Some(port))
+    }
+
+    /// Match an address against `Ip`/`Cidr` rules only, ignoring `Port` rules
+    /// (for the remote peer of an inbound connection, whose port is its own).
+    pub fn match_network_address(&self, addr: IpAddr) -> Option<Match> {
+        self.match_network_inner(addr, None)
+    }
+
+    fn match_network_inner(&self, addr: IpAddr, port: Option<u16>) -> Option<Match> {
         // A dual-stack socket reports an IPv4 peer as `::ffff:a.b.c.d`; rules
         // are indexed in the same canonical form, so both spellings match.
         let addr = canonical_ip(addr);
@@ -340,13 +350,13 @@ impl PolicyStore {
             }
         }
         for (id, p, action) in &self.ports {
-            if *p == port {
+            if Some(*p) == port {
                 best = upgrade(
                     best,
                     Match {
                         rule_id: id.clone(),
                         action: *action,
-                        reason: format!("port match: {port}"),
+                        reason: format!("port match: {p}"),
                     },
                 );
             }
@@ -510,6 +520,28 @@ mod tests {
         assert_eq!(hit("100.65.0.1"), None);
         // A native IPv6 address is never folded onto IPv4.
         assert_eq!(hit("::203.0.113.7"), None);
+    }
+
+    #[test]
+    fn address_only_matching_ignores_port_rules() {
+        let store = PolicyStore::from_rules(vec![
+            IocRule::Port {
+                id: "port".into(),
+                value: 4444,
+                action: RuleAction::Block,
+            },
+            IocRule::Ip {
+                id: "ip".into(),
+                value: "203.0.113.7".parse().unwrap(),
+                action: RuleAction::Alert,
+            },
+        ])
+        .unwrap();
+        let other: IpAddr = "198.51.100.1".parse().unwrap();
+        assert_eq!(store.match_network(other, 4444).unwrap().rule_id, "port");
+        assert!(store.match_network_address(other).is_none());
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(store.match_network_address(ip).unwrap().rule_id, "ip");
     }
 
     #[test]
