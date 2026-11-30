@@ -201,11 +201,23 @@ const JOURNAL_MAX_LINE: usize = 64 * 1024;
 const JOURNAL_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const JOURNAL_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
+/// journald's native socket; it exists only while journald is running.
+const JOURNALD_SOCKET: &str = "/run/systemd/journal/socket";
+
+/// The journal is a usable source only when `journalctl` exists *and*
+/// journald is running. A host with the binary but without journald (e.g. a
+/// container or a non-systemd init) must keep the readable auth log instead
+/// of losing authentication telemetry to an empty journal.
 fn find_journalctl() -> Option<&'static str> {
-    JOURNALCTL_CANDIDATES
+    let bin = JOURNALCTL_CANDIDATES
         .iter()
         .copied()
-        .find(|p| std::path::Path::new(p).is_file())
+        .find(|p| std::path::Path::new(p).is_file());
+    usable_journal(bin, std::path::Path::new(JOURNALD_SOCKET).exists())
+}
+
+fn usable_journal(bin: Option<&'static str>, journald_running: bool) -> Option<&'static str> {
+    bin.filter(|_| journald_running)
 }
 
 /// Journal cursors look like `s=…;i=…;b=…;m=…;t=…;x=…`. They come from the
@@ -706,6 +718,17 @@ mod tests {
             AuthSource::Journal("/usr/bin/journalctl")
         );
         assert_eq!(select_source(false, None), AuthSource::Unavailable);
+    }
+
+    #[test]
+    fn journal_without_running_journald_falls_back_to_the_file() {
+        let bin = Some("/usr/bin/journalctl");
+        assert_eq!(usable_journal(bin, true), bin);
+        assert_eq!(usable_journal(bin, false), None);
+        assert_eq!(
+            select_source(true, usable_journal(bin, false)),
+            AuthSource::File
+        );
     }
 
     #[test]
