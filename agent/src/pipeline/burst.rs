@@ -271,9 +271,11 @@ fn overflow_beyond_capacity_is_counted_exactly_and_the_rest_is_delivered() {
         1_024,
         false,
     );
-    assert_eq!(out.dropped, extra, "{out:?}");
-    assert_eq!(out.sent, 1_024);
-    assert_eq!(out.spooled, 1_024);
+    // File opens are bulk telemetry: they never take the reserved slots.
+    let reserved = super::RESERVED_CRITICAL_SLOTS as u64;
+    assert_eq!(out.dropped, extra + reserved, "{out:?}");
+    assert_eq!(out.sent, 1_024 - reserved);
+    assert_eq!(out.spooled as u64, 1_024 - reserved);
 }
 
 // ---------------------------------------------------------------------------
