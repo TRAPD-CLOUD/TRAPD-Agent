@@ -278,10 +278,20 @@ fn read_tables<T: procfs::FromReadSI>(
     Ok((tables, truncated))
 }
 
+/// Most flows one family may hold after carrying unseen ones forward. A host
+/// whose table stays oversized must not grow `known_*` with every connection
+/// ever observed; past this cap unseen flows are reported closed instead.
+const MAX_CARRIED_FLOWS: usize = 16_384;
+
 /// On a partial table, flows not seen this poll may simply have been cut off:
-/// carry them forward instead of reporting them closed.
+/// carry them forward instead of reporting them closed, up to
+/// [`MAX_CARRIED_FLOWS`].
 fn carry_forward_unseen(prev: &HashMap<String, FlowInfo>, next: &mut HashMap<String, FlowInfo>) {
     for (key, flow) in prev {
+        if next.len() >= MAX_CARRIED_FLOWS {
+            crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+            break;
+        }
         next.entry(key.clone()).or_insert_with(|| flow.clone());
     }
 }
@@ -607,6 +617,20 @@ mod tests {
         let mut next = HashMap::new();
         carry_forward_unseen(&prev, &mut next);
         assert_eq!(next.len(), 1);
+    }
+
+    #[test]
+    fn carried_forward_flows_are_capped() {
+        let now = Instant::now();
+        let prev: HashMap<_, _> = (1..=20_000u16)
+            .map(|port| {
+                let f = flow("203.0.113.7", port, now);
+                (flow_key(&f), f)
+            })
+            .collect();
+        let mut next = HashMap::new();
+        carry_forward_unseen(&prev, &mut next);
+        assert_eq!(next.len(), MAX_CARRIED_FLOWS);
     }
 
     #[test]
