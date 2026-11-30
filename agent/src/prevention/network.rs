@@ -236,72 +236,137 @@ pub fn unblock_ip(backend: Backend, target: &str) -> Result<()> {
     }
 }
 
+/// Inbound and forwarded isolation (F7): the output hook alone leaves
+/// container/VM traffic (prerouting -> forward) and inbound packets unfiltered.
+const NFT_ISOLATE_IN: &str = "isolate_in";
+const NFT_ISOLATE_FWD: &str = "isolate_fwd";
+const IPT_ISOLATE: &str = "TRAPD_ISOLATE";
+const IPT_ISOLATE_IN: &str = "TRAPD_ISOLATE_IN";
+
+/// The nft isolation chains with their hooks.
+const NFT_ISOLATE_CHAINS: [(&str, &str); 3] = [
+    (NFT_ISOLATE, "output"),
+    (NFT_ISOLATE_IN, "input"),
+    (NFT_ISOLATE_FWD, "forward"),
+];
+
+/// One nft script that (re)creates every isolation chain and empties it. Run
+/// through `nft -f`, everything in a script is a single atomic transaction.
+fn nft_isolation_prelude() -> String {
+    let mut script = format!("add table {NFT_FAMILY} {NFT_TABLE}\n");
+    for (chain, hook) in NFT_ISOLATE_CHAINS {
+        script.push_str(&format!(
+            "add chain {NFT_FAMILY} {NFT_TABLE} {chain} {{ type filter hook {hook} priority -150 ; policy accept ; }}\n"
+        ));
+    }
+    for (chain, _) in NFT_ISOLATE_CHAINS {
+        script.push_str(&format!("flush chain {NFT_FAMILY} {NFT_TABLE} {chain}\n"));
+    }
+    script
+}
+
+fn nft_isolation_script(allowlist_ips: &[IpAddr]) -> String {
+    let mut script = nft_isolation_prelude();
+    let mut rule = |chain: &str, body: &str| {
+        script.push_str(&format!(
+            "add rule {NFT_FAMILY} {NFT_TABLE} {chain} {body}\n"
+        ));
+    };
+    rule(NFT_ISOLATE, "oif \"lo\" accept");
+    rule(NFT_ISOLATE_IN, "iif \"lo\" accept");
+    for ip in allowlist_ips {
+        // `IpAddr` display never contains nft syntax, so it is safe to splice.
+        let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+        rule(NFT_ISOLATE, &format!("{family} daddr {ip} accept"));
+        rule(NFT_ISOLATE_IN, &format!("{family} saddr {ip} accept"));
+        rule(NFT_ISOLATE_FWD, &format!("{family} saddr {ip} accept"));
+        rule(NFT_ISOLATE_FWD, &format!("{family} daddr {ip} accept"));
+    }
+    for (chain, _) in NFT_ISOLATE_CHAINS {
+        rule(chain, "counter drop");
+    }
+    script
+}
+
+/// iptables rule bodies per isolation chain (without `-A <chain>`).
+fn iptables_isolation_rules(
+    tool: &str,
+    allowlist_ips: &[IpAddr],
+) -> [(&'static str, Vec<Vec<String>>); 2] {
+    let ours = |ip: &&IpAddr| (tool == "iptables") == ip.is_ipv4();
+    let accept = |flag: &str, ip: &IpAddr| {
+        vec![
+            flag.to_string(),
+            ip.to_string(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ]
+    };
+    let drop = vec!["-j".to_string(), "DROP".to_string()];
+    let mut out = vec![vec!["-o".into(), "lo".into(), "-j".into(), "ACCEPT".into()]];
+    let mut inbound = vec![vec!["-i".into(), "lo".into(), "-j".into(), "ACCEPT".into()]];
+    for ip in allowlist_ips.iter().filter(ours) {
+        out.push(accept("-d", ip));
+        inbound.push(accept("-s", ip));
+        inbound.push(accept("-d", ip));
+    }
+    out.push(drop.clone());
+    inbound.push(drop);
+    [(IPT_ISOLATE, out), (IPT_ISOLATE_IN, inbound)]
+}
+
+/// Which built-in chains jump to which isolation chain.
+const IPT_ISOLATE_JUMPS: [(&str, &str); 3] = [
+    ("OUTPUT", IPT_ISOLATE),
+    ("INPUT", IPT_ISOLATE_IN),
+    ("FORWARD", IPT_ISOLATE_IN),
+];
+
+/// Replace the rules of a (possibly live) iptables chain without an open
+/// window (F55): the new rules are appended behind the old ones, which end in
+/// a DROP, and only then are the old rules removed from the top. At every
+/// moment the chain ends in a DROP.
+fn replace_iptables_chain(tool: &str, chain: &str, rules: &[Vec<String>]) -> Result<()> {
+    ensure_iptables_chain(tool, chain)?;
+    let listing = run_output(tool, &["-S", chain]);
+    anyhow::ensure!(listing.ok(), "cannot inspect firewall chain {chain}");
+    let old = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter(|l| l.starts_with("-A "))
+        .count();
+    for body in rules {
+        let mut args = vec!["-A", chain];
+        args.extend(body.iter().map(String::as_str));
+        run(tool, &args)?;
+    }
+    for _ in 0..old {
+        run(tool, &["-D", chain, "1"])?;
+    }
+    Ok(())
+}
+
 /// Apply full host isolation: deny everything except the management
-/// channel and an explicit allow-list (loopback is always included).
+/// channel and an explicit allow-list (loopback is always included), for
+/// locally generated, inbound and forwarded (container/VM) traffic.
+///
+/// Re-isolating an isolated host never opens a window: nft replaces all
+/// chains in one transaction, iptables appends before it removes.
 pub fn isolate(backend: Backend, allowlist_ips: &[IpAddr]) -> Result<()> {
     match backend {
         Backend::Nft => {
-            nft(&["flush", "chain", NFT_FAMILY, NFT_TABLE, NFT_ISOLATE])?;
-            nft(&[
-                "add",
-                "rule",
-                NFT_FAMILY,
-                NFT_TABLE,
-                NFT_ISOLATE,
-                "meta",
-                "oif",
-                "lo",
-                "accept",
-            ])?;
-            for ip in allowlist_ips {
-                let (family, addr) = match ip {
-                    IpAddr::V4(a) => ("ip", a.to_string()),
-                    IpAddr::V6(a) => ("ip6", a.to_string()),
-                };
-                nft(&[
-                    "add",
-                    "rule",
-                    NFT_FAMILY,
-                    NFT_TABLE,
-                    NFT_ISOLATE,
-                    family,
-                    "daddr",
-                    &addr,
-                    "accept",
-                ])?;
-            }
-            nft(&[
-                "add",
-                "rule",
-                NFT_FAMILY,
-                NFT_TABLE,
-                NFT_ISOLATE,
-                "counter",
-                "drop",
-            ])?;
+            nft_script(&nft_isolation_script(allowlist_ips))?;
             info!(allow = allowlist_ips.len(), "host isolated (nft)");
             Ok(())
         }
         Backend::Iptables => {
-            const ISOLATE_CHAIN: &str = "TRAPD_ISOLATE";
             for tool in ["iptables", "ip6tables"] {
-                ensure_iptables_chain(tool, ISOLATE_CHAIN)?;
-                run(tool, &["-F", ISOLATE_CHAIN])?;
-                run(tool, &["-A", ISOLATE_CHAIN, "-o", "lo", "-j", "ACCEPT"])?;
-                for ip in allowlist_ips {
-                    if matches!(
-                        (tool, ip),
-                        ("iptables", IpAddr::V4(_)) | ("ip6tables", IpAddr::V6(_))
-                    ) {
-                        run(
-                            tool,
-                            &["-A", ISOLATE_CHAIN, "-d", &ip.to_string(), "-j", "ACCEPT"],
-                        )?;
-                    }
+                for (chain, rules) in iptables_isolation_rules(tool, allowlist_ips) {
+                    replace_iptables_chain(tool, chain, &rules)?;
                 }
-                run(tool, &["-A", ISOLATE_CHAIN, "-j", "DROP"])?;
-                if !run_output(tool, &["-C", "OUTPUT", "-j", ISOLATE_CHAIN]).ok() {
-                    run(tool, &["-I", "OUTPUT", "1", "-j", ISOLATE_CHAIN])?;
+                for (parent, chain) in IPT_ISOLATE_JUMPS {
+                    if !run_output(tool, &["-C", parent, "-j", chain]).ok() {
+                        run(tool, &["-I", parent, "1", "-j", chain])?;
+                    }
                 }
             }
             info!(allow = allowlist_ips.len(), "host isolated (iptables)");
@@ -353,7 +418,7 @@ pub fn holds_isolation(backend: Backend) -> Result<bool> {
 pub fn deisolate(backend: Backend) -> Result<()> {
     match backend {
         Backend::Nft => {
-            nft(&["flush", "chain", NFT_FAMILY, NFT_TABLE, NFT_ISOLATE])?;
+            nft_script(&nft_isolation_prelude())?;
             info!("host isolation lifted (nft)");
             Ok(())
         }
@@ -364,11 +429,14 @@ pub fn deisolate(backend: Backend) -> Result<()> {
                 if let Err(e) = (|| -> Result<()> {
                     // Create an absent chain so repeated deisolation is safe;
                     // a missing executable/permission failure still fails closed.
-                    ensure_iptables_chain(tool, ISOLATE_CHAIN)?;
-                    while run_output(tool, &["-C", "OUTPUT", "-j", ISOLATE_CHAIN]).ok() {
-                        run(tool, &["-D", "OUTPUT", "-j", ISOLATE_CHAIN])?;
+                    for (parent, chain) in IPT_ISOLATE_JUMPS {
+                        ensure_iptables_chain(tool, chain)?;
+                        while run_output(tool, &["-C", parent, "-j", chain]).ok() {
+                            run(tool, &["-D", parent, "-j", chain])?;
+                        }
                     }
-                    run(tool, &["-F", ISOLATE_CHAIN])
+                    run(tool, &["-F", ISOLATE_CHAIN])?;
+                    run(tool, &["-F", IPT_ISOLATE_IN])
                 })() {
                     failures.push(format!("{tool}: {e:#}"));
                 }
@@ -412,6 +480,42 @@ fn parse_ip_or_cidr(s: &str) -> Result<NetTarget> {
 
 fn nft(args: &[&str]) -> Result<()> {
     run("nft", args)
+}
+
+/// Run an nft script atomically (`nft -f -`): all or nothing.
+fn nft_script(script: &str) -> Result<()> {
+    #[cfg(test)]
+    if let Some(ok) = tests::capture("nft", &["-f", "-", script]) {
+        return if ok {
+            Ok(())
+        } else {
+            Err(anyhow!("mock firewall failure"))
+        };
+    }
+    use std::io::Write;
+    debug!(%script, "nft -f -");
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn nft")?;
+    let written = child
+        .stdin
+        .take()
+        .context("nft stdin unavailable")?
+        .write_all(script.as_bytes());
+    let out = child.wait_with_output().context("nft did not finish")?;
+    written.context("cannot write the nft script")?;
+    if !out.status.success() {
+        bail!(
+            "nft -f exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn ensure_iptables_chain(tool: &str, chain: &str) -> Result<()> {
@@ -462,7 +566,7 @@ fn run_output(bin: &str, args: &[&str]) -> CapturedOutput {
     if let Some(status) = tests::capture(bin, args) {
         return CapturedOutput {
             status,
-            stdout: Vec::new(),
+            stdout: tests::listing(args),
         };
     }
     match Command::new(bin).args(args).output() {
@@ -500,6 +604,19 @@ pub(crate) mod tests {
         calls: Vec<(String, Vec<String>)>,
         fail_v6: bool,
         jumps: std::collections::HashSet<(String, String)>,
+        /// `-S <chain>` output the mock returns.
+        listing: String,
+    }
+    pub(super) fn listing(args: &[&str]) -> Vec<u8> {
+        if args.first() != Some(&"-S") {
+            return Vec::new();
+        }
+        FIREWALL.with(|f| {
+            f.borrow()
+                .as_ref()
+                .map(|f| f.listing.clone().into_bytes())
+                .unwrap_or_default()
+        })
     }
     thread_local! { static FIREWALL: RefCell<Option<Firewall>> = const { RefCell::new(None) }; }
     pub(super) fn capture(bin: &str, args: &[&str]) -> Option<bool> {
@@ -510,8 +627,11 @@ pub(crate) mod tests {
                 if f.fail_v6 && bin == "ip6tables" {
                     return false;
                 }
-                if args.get(1) == Some(&"OUTPUT") {
-                    let key = (bin.to_string(), args.last().unwrap().to_string());
+                if matches!(args.get(1), Some(&"OUTPUT" | &"INPUT" | &"FORWARD")) {
+                    let key = (
+                        bin.to_string(),
+                        format!("{} {}", args[1], args.last().unwrap()),
+                    );
                     match args.first().copied() {
                         Some("-C") => return f.jumps.contains(&key),
                         Some("-I") => {
@@ -599,5 +719,113 @@ pub(crate) mod tests {
             "ip6tables",
             &["-D", "TRAPD_BLOCK", "-d", "2001:db8::2", "-j", "DROP"]
         ));
+    }
+
+    fn recorded_calls() -> Vec<(String, Vec<String>)> {
+        FIREWALL.with(|f| f.borrow().as_ref().unwrap().calls.clone())
+    }
+
+    #[test]
+    fn nft_isolation_is_one_atomic_script_covering_all_hooks() {
+        setup(false);
+        isolate(
+            Backend::Nft,
+            &["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+        )
+        .unwrap();
+        let calls = recorded_calls();
+        assert_eq!(calls.len(), 1, "one nft transaction, no per-rule spawns");
+        let (bin, args) = &calls[0];
+        assert_eq!(bin, "nft");
+        assert_eq!(&args[..2], ["-f", "-"]);
+        let script = &args[2];
+        for hook in ["output", "input", "forward"] {
+            assert!(
+                script.contains(&format!("hook {hook} priority -150")),
+                "{hook}"
+            );
+        }
+        for rule in [
+            "isolate_allow oif \"lo\" accept",
+            "isolate_allow ip daddr 192.0.2.1 accept",
+            "isolate_in ip saddr 192.0.2.1 accept",
+            "isolate_fwd ip6 daddr 2001:db8::1 accept",
+            "isolate_fwd ip6 saddr 2001:db8::1 accept",
+            "isolate_in counter drop",
+            "isolate_fwd counter drop",
+        ] {
+            assert!(script.contains(rule), "{rule}");
+        }
+        // Flushes precede the rules inside the same transaction.
+        let flush = script.rfind("flush chain").unwrap();
+        assert!(flush < script.find("add rule").unwrap());
+        assert!(script.trim_end().ends_with("counter drop"));
+
+        setup(false);
+        deisolate(Backend::Nft).unwrap();
+        let calls = recorded_calls();
+        assert_eq!(calls.len(), 1);
+        let script = &calls[0].1[2];
+        for chain in ["isolate_allow", "isolate_in", "isolate_fwd"] {
+            assert!(script.contains(&format!("flush chain inet trapd {chain}")));
+        }
+        assert!(!script.contains("add rule"));
+    }
+
+    #[test]
+    fn iptables_reisolation_never_leaves_the_chain_without_a_drop() {
+        setup(false);
+        FIREWALL.with(|f| {
+            f.borrow_mut().as_mut().unwrap().listing =
+                "-N TRAPD_ISOLATE\n-A TRAPD_ISOLATE -o lo -j ACCEPT\n-A TRAPD_ISOLATE -j DROP\n"
+                    .into()
+        });
+        isolate(Backend::Iptables, &["192.0.2.1".parse().unwrap()]).unwrap();
+        let v4: Vec<Vec<String>> = recorded_calls()
+            .into_iter()
+            .filter(|(b, a)| {
+                b == "iptables" && a.get(1).map(String::as_str) == Some("TRAPD_ISOLATE")
+            })
+            .map(|(_, a)| a)
+            .collect();
+        assert!(!v4.iter().any(|a| a[0] == "-F"), "no flush of a live chain");
+        let new_drop = v4
+            .iter()
+            .position(|a| a[0] == "-A" && a[2..] == ["-j", "DROP"])
+            .unwrap();
+        let first_delete = v4.iter().position(|a| a[0] == "-D").unwrap();
+        assert!(
+            new_drop < first_delete,
+            "append the new DROP before deleting"
+        );
+        assert_eq!(v4.iter().filter(|a| a[0] == "-D").count(), 2);
+    }
+
+    #[test]
+    fn iptables_isolation_filters_inbound_and_forwarded_traffic() {
+        setup(false);
+        isolate(Backend::Iptables, &["192.0.2.1".parse().unwrap()]).unwrap();
+        for tool in ["iptables", "ip6tables"] {
+            assert!(called(
+                tool,
+                &["-I", "INPUT", "1", "-j", "TRAPD_ISOLATE_IN"]
+            ));
+            assert!(called(
+                tool,
+                &["-I", "FORWARD", "1", "-j", "TRAPD_ISOLATE_IN"]
+            ));
+            assert!(called(tool, &["-A", "TRAPD_ISOLATE_IN", "-j", "DROP"]));
+        }
+        assert!(called(
+            "iptables",
+            &["-A", "TRAPD_ISOLATE_IN", "-s", "192.0.2.1", "-j", "ACCEPT"]
+        ));
+        deisolate(Backend::Iptables).unwrap();
+        for tool in ["iptables", "ip6tables"] {
+            for parent in ["INPUT", "FORWARD"] {
+                assert!(called(tool, &["-D", parent, "-j", "TRAPD_ISOLATE_IN"]));
+            }
+            assert!(called(tool, &["-F", "TRAPD_ISOLATE_IN"]));
+        }
     }
 }
