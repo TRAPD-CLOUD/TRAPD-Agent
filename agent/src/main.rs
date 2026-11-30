@@ -345,8 +345,21 @@ async fn main() -> Result<()> {
     if spool.is_degraded() {
         warn!("spool has no durable backing — unacknowledged events will not survive a restart");
     }
+    let mut spool = spool;
+    let spool_tamper = spool.take_integrity_finding();
     let ring_buffer: Arc<Mutex<Spool>> = Arc::new(Mutex::new(spool));
     let (tx, mut rx) = create_pipeline();
+    // The journal was altered while the agent was down (see `spool_seal`).
+    if let Some(finding) = spool_tamper {
+        let _ = tx.try_send(schema::AgentEvent::new(
+            agent_id.clone(),
+            hostname.clone(),
+            schema::EventClass::Detection,
+            schema::EventAction::Detected,
+            schema::Severity::High,
+            schema::EventData::Detection(Box::new(finding)),
+        ));
+    }
     let mut handles = Vec::new();
 
     // A tamper alert a previous failed start could not deliver.

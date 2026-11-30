@@ -52,6 +52,7 @@ const TABLE: &[(&str, u32, bool)] = &[
     ("selfprotect.unclean_shutdown", 121, false),
     ("selfprotect.binary_tampered", 122, true),
     ("selfprotect.binary_modified", 123, true),
+    ("selfprotect.spool_tampered", 124, true),
 ];
 
 /// Resolved log identity of one rule.
