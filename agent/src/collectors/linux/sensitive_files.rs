@@ -316,6 +316,14 @@ pub struct Summary {
     pub suppressed: u64,
 }
 
+/// Rate-limit key for an opener. When the opener's image can no longer be
+/// resolved (it already exited), the key is one bucket per uid: `comm` is
+/// chosen by the caller (the basename of any symlink it execs), so keying on
+/// it would let one user mint unlimited keys and use up the global budget.
+fn limiter_key(exe: Option<String>, uid: u32) -> String {
+    exe.unwrap_or_else(|| format!("unresolved:uid:{uid}"))
+}
+
 impl ReadLimiter {
     pub fn new(now: Instant) -> Self {
         Self {
@@ -661,10 +669,12 @@ pub fn spawn(
                                 metrics().event_dropped(DropReason::InternalError);
                                 continue;
                             };
-                            let exe_hint = std::fs::read_link(format!("/proc/{}/exe", ev.pid))
-                                .ok()
-                                .map(|p| p.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| format!("comm:{}", cstr(&ev.comm)));
+                            let exe_hint = limiter_key(
+                                std::fs::read_link(format!("/proc/{}/exe", ev.pid))
+                                    .ok()
+                                    .map(|p| p.to_string_lossy().into_owned()),
+                                ev.uid,
+                            );
                             let suppressed_before = match limiter.check(&exe_hint, &armed.path, Instant::now()) {
                                 Verdict::Emit { suppressed_before } => suppressed_before,
                                 Verdict::Suppress => {
@@ -873,6 +883,33 @@ mod tests {
         assert!(!is_relevant_name("id_ed25519.pub", false));
         assert!(!is_relevant_name("hosts", false));
         assert!(is_relevant_name("anything", true));
+    }
+
+    #[test]
+    fn f56_unresolved_openers_share_one_key_per_uid() {
+        assert_eq!(limiter_key(None, 1000), limiter_key(None, 1000));
+        assert_ne!(limiter_key(None, 1000), limiter_key(None, 0));
+        assert_eq!(
+            limiter_key(Some("/usr/sbin/unix_chkpwd".into()), 7),
+            "/usr/sbin/unix_chkpwd"
+        );
+        // Distinct comms of exited openers can no longer exhaust the global
+        // budget: one uid gets KEY_BURST events, then is suppressed.
+        let t0 = Instant::now();
+        let mut l = ReadLimiter::new(t0);
+        let emitted = (0..GLOBAL_BURST)
+            .filter(|_| {
+                matches!(
+                    l.check(&limiter_key(None, 1000), "/etc/shadow", t0),
+                    Verdict::Emit { .. }
+                )
+            })
+            .count();
+        assert_eq!(emitted, KEY_BURST as usize);
+        assert!(matches!(
+            l.check("/usr/bin/sudo", "/etc/shadow", t0),
+            Verdict::Emit { .. }
+        ));
     }
 
     #[test]
