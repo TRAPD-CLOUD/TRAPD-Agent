@@ -94,13 +94,22 @@ fn size_delta(current: u64, previous: u64) -> i64 {
         as i64
 }
 
+/// Content changed. Files over [`MAX_FILE_BYTES`] carry no digest (empty on
+/// both sides), so for them a size or mtime change is the modification signal.
+fn is_modified(prev: &FileState, cur: &FileState) -> bool {
+    if prev.sha256 != cur.sha256 {
+        return true;
+    }
+    cur.sha256.is_empty() && (prev.size != cur.size || prev.mtime != cur.mtime)
+}
+
 /// Pure diff of two path→state maps.  Kept separate from I/O so it is trivially
 /// unit-testable.  Returns modifications, additions and removals.
 fn diff(known: &HashMap<String, FileState>, current: &HashMap<String, FileState>) -> Vec<Change> {
     let mut out = Vec::new();
     for (path, cur) in current {
         match known.get(path) {
-            Some(prev) if prev.sha256 != cur.sha256 => out.push(Change {
+            Some(prev) if is_modified(prev, cur) => out.push(Change {
                 path: path.clone(),
                 kind: ChangeKind::Modified,
                 expected: prev.sha256.clone(),
@@ -180,7 +189,7 @@ fn scan(roots: &[String]) -> (HashMap<String, FileState>, bool) {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             // Files over the cap are tracked by size/mtime only (sha left empty);
-            // a size/mtime change still surfaces as a modification.
+            // `is_modified` reports a size/mtime change of such a file.
             let sha256 = if size <= MAX_FILE_BYTES {
                 let Some(digest) = super::exehash::sha256_file(path) else {
                     complete = false;
@@ -392,6 +401,24 @@ impl Collector for FimCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f87_unhashed_large_file_change_is_reported() {
+        let st = |size, mtime| FileState {
+            sha256: String::new(),
+            size,
+            mtime,
+        };
+        let known: HashMap<_, _> = [("/boot/initrd".to_string(), st(40 << 20, 1))].into();
+        for cur in [st(41 << 20, 1), st(40 << 20, 2)] {
+            let current: HashMap<_, _> = [("/boot/initrd".to_string(), cur)].into();
+            let d = diff(&known, &current);
+            assert_eq!(d.len(), 1);
+            assert_eq!(d[0].kind, ChangeKind::Modified);
+        }
+        let same: HashMap<_, _> = [("/boot/initrd".to_string(), st(40 << 20, 1))].into();
+        assert!(diff(&known, &same).is_empty());
+    }
 
     #[test]
     fn corrupt_sizes_saturate_in_both_directions() {
