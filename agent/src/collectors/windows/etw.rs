@@ -1168,7 +1168,12 @@ impl DecodeState {
                                 .unwrap_or(&serde_json::Value::Null),
                         )
                     });
-                    if !self.amsi_seen.first_seen(key, now_ms) || !self.amsi_gate.allow(now_ms) {
+                    let flagged = amsi_flagged(&scan.data.fields);
+                    // F109: a flood of benign scans must not spend the budget
+                    // that malicious verdicts need; flagged scans skip the gate.
+                    if !self.amsi_seen.first_seen(key, now_ms)
+                        || !(flagged || self.amsi_gate.allow(now_ms))
+                    {
                         crate::telemetry::metrics::metrics()
                             .event_dropped(crate::telemetry::DropReason::RateLimitApplied);
                     } else {
@@ -1416,9 +1421,35 @@ pub(super) fn device_map() -> DeviceMap {
     map
 }
 
+/// Whether an AMSI scan record carries a malware or admin-block verdict
+/// (`AMSI_RESULT_BLOCKED_BY_ADMIN_START` = 0x4000 and above, as in `etw_map`).
+fn amsi_flagged(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fields
+        .get("scan_result")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|r| r >= 0x4000)
+}
+
 #[cfg(test)]
 mod native_tests {
     use super::*;
+
+    /// Regression (F109): flagged verdicts bypass the shared AMSI rate gate.
+    #[test]
+    fn amsi_flagged_reads_the_verdict_threshold() {
+        let mut fields = serde_json::Map::new();
+        assert!(!amsi_flagged(&fields));
+        for (result, flagged) in [
+            (0u32, false),
+            (1, false),
+            (0x3fff, false),
+            (0x4000, true),
+            (32768, true),
+        ] {
+            fields.insert("scan_result".into(), result.into());
+            assert_eq!(amsi_flagged(&fields), flagged, "{result}");
+        }
+    }
 
     #[test]
     fn batch_of_unrelated_records_decodes_to_nothing() {
