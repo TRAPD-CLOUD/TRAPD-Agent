@@ -47,6 +47,9 @@ pub fn init_tracing_file() {
 /// The guard service logs to its own file: two processes must not share one
 /// rotating log.
 pub fn init_tracing_file_named(name: &str) {
+    // Lock down a pre-planted data tree before opening a log file in it, so a
+    // log a standard user planted is deleted rather than adopted (F37/F41).
+    paths::secure_data_tree();
     let path = paths::log_dir().join(name);
     let _ = std::fs::create_dir_all(paths::log_dir());
     let file = RotatingFile::open(
