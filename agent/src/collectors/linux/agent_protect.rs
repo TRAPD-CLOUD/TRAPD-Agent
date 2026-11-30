@@ -255,10 +255,45 @@ pub(crate) fn map_change(mask: EventMask, scope: Scope) -> Option<&'static str> 
 
 /// True while the signed updater is mid-flight, i.e. replacing the binary,
 /// eBPF object and baseline is expected.
+///
+/// Mere existence is not enough (root could plant an empty file to silence
+/// every binary tamper alert): the journal must be a regular file, parse as a
+/// recovery journal and be younger than [`UPDATE_WINDOW`].
 fn update_in_progress(state_dir: &Path) -> bool {
-    crate::update::apply::StagingPaths::new(state_dir)
-        .recovery()
-        .exists()
+    let path = crate::update::apply::StagingPaths::new(state_dir).recovery();
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age < UPDATE_WINDOW);
+    fresh
+        && meta.is_file()
+        && crate::collectors::read_capped(&path, 1024 * 1024)
+            .is_ok_and(|bytes| is_recovery_journal(&bytes))
+}
+
+/// How long an update may legitimately keep its recovery journal current.
+const UPDATE_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// Shape check of `recovery.json` (`update::apply::Recovery`).
+fn is_recovery_journal(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| {
+        v.get("version")
+            .and_then(|x| x.as_str())
+            .is_some_and(|x| !x.is_empty())
+            && v.get("previous_version").is_some_and(|x| x.is_string())
+            && v.get("installed").is_some_and(|x| x.is_array())
+    })
+}
+
+/// A planned directory itself was removed or moved away. Directories whose
+/// rule names individual files (`/etc/trapd`, `/var/lib/trapd`) still count:
+/// replacing the whole directory replaces every protected file in it.
+fn is_dir_self_removal(mask: EventMask) -> bool {
+    mask.intersects(EventMask::DELETE_SELF.union(EventMask::MOVE_SELF))
 }
 
 /// Sliding one-minute budget so a loop rewriting a watched file cannot turn the
@@ -415,6 +450,7 @@ fn run_protect_sync(
             }
         };
 
+        let mut moved: Vec<inotify::WatchDescriptor> = Vec::new();
         for event in events {
             let mask = event.mask;
             if mask.contains(EventMask::Q_OVERFLOW) {
@@ -443,10 +479,18 @@ fn run_protect_sync(
                     }
                 }
                 // The watched directory itself was removed or moved.
-                None => match rule.all {
-                    Some(scope) => (dir.clone(), scope),
-                    None => continue,
-                },
+                None => {
+                    if mask.contains(EventMask::MOVE_SELF) {
+                        // The watch follows the moved inode; drop it so `arm`
+                        // re-watches whatever is now at the planned path.
+                        moved.push(event.wd.clone());
+                    }
+                    match rule.all {
+                        Some(scope) => (dir.clone(), scope),
+                        None if is_dir_self_removal(mask) => (dir.clone(), Scope::Always),
+                        None => continue,
+                    }
+                }
             };
             let Some(action) = map_change(mask, scope) else {
                 continue;
@@ -495,6 +539,13 @@ fn run_protect_sync(
                 apply_chattr_immutable(&path_str);
             }
         }
+        if !moved.is_empty() {
+            for wd in moved {
+                let _ = inotify.watches().remove(wd.clone());
+                wd_map.remove(&wd);
+            }
+            arm(&inotify, &plan, &mut wd_map);
+        }
     }
 }
 
@@ -527,6 +578,52 @@ fn apply_chattr_immutable(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f110_recovery_journal_must_be_real_and_fresh() {
+        assert!(!is_recovery_journal(b""));
+        assert!(!is_recovery_journal(b"{}"));
+        assert!(is_recovery_journal(
+            br#"{"version":"0.7.12","previous_version":"0.7.11","installed":[]}"#
+        ));
+        let dir = std::env::temp_dir().join(format!("trapd-ap-f110-{}", std::process::id()));
+        let rec = crate::update::apply::StagingPaths::new(&dir).recovery();
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        std::fs::write(&rec, b"").unwrap();
+        assert!(
+            !update_in_progress(&dir),
+            "an empty planted file is not an update"
+        );
+        std::fs::write(
+            &rec,
+            br#"{"version":"0.7.12","previous_version":"0.7.11","installed":[]}"#,
+        )
+        .unwrap();
+        assert!(update_in_progress(&dir));
+        let old = std::time::SystemTime::now() - UPDATE_WINDOW - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&rec)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(
+            !update_in_progress(&dir),
+            "a stale journal is not an update"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f104_directory_self_removal_is_tamper() {
+        assert!(is_dir_self_removal(EventMask::DELETE_SELF));
+        assert!(is_dir_self_removal(EventMask::MOVE_SELF));
+        assert!(!is_dir_self_removal(EventMask::ATTRIB));
+        assert_eq!(
+            map_change(EventMask::MOVE_SELF, Scope::Always),
+            Some("delete")
+        );
+    }
 
     fn layout() -> Layout {
         Layout {

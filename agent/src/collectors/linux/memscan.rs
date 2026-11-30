@@ -59,9 +59,18 @@ impl MapRegion {
     fn is_write(&self) -> bool {
         self.perms.contains('w')
     }
-    /// Anonymous: no backing path and not one of the kernel pseudo-regions.
+    /// Anonymous: no backing path, or a bracketed region that is still plain
+    /// process memory (`[heap]`, `[stack]`, `[stack:<tid>]`, named anonymous
+    /// `[anon:<name>]` / `[anon_shmem:<name>]`). Only the kernel pseudo-regions
+    /// `[vdso]`, `[vsyscall]`, `[vvar]` (and `[uprobes]`) are not anonymous.
     fn is_anon(&self) -> bool {
-        self.path.is_empty()
+        let p = self.path.as_str();
+        p.is_empty()
+            || p == "[heap]"
+            || p == "[stack]"
+            || p.starts_with("[stack:")
+            || p.starts_with("[anon:")
+            || p.starts_with("[anon_shmem:")
     }
     fn is_deleted(&self) -> bool {
         self.path.ends_with(" (deleted)")
@@ -69,6 +78,28 @@ impl MapRegion {
     fn is_memfd(&self) -> bool {
         self.path.starts_with("/memfd:")
     }
+}
+
+/// Bytes of `/proc/<pid>/maps` read per process.
+const MAX_MAPS_BYTES: usize = 2 * 1024 * 1024;
+/// Longest `LD_PRELOAD` value carried in a detection (the dedup key holds a
+/// digest, never the value).
+const MAX_PRELOAD_EVIDENCE: usize = 512;
+/// Dedup-set capacity.
+const SEEN_CAP: usize = 8192;
+
+/// Parse raw maps bytes. Each line is decoded lossily; when `truncated`, the
+/// last (possibly cut) line is dropped and the overflow is counted.
+pub fn parse_maps_bytes(bytes: &[u8], truncated: bool) -> Vec<MapRegion> {
+    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    if truncated {
+        lines.pop();
+        crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+    }
+    lines
+        .into_iter()
+        .filter_map(|l| parse_maps_line(&String::from_utf8_lossy(l)))
+        .collect()
 }
 
 /// Parse `/proc/<pid>/maps` content into regions. Malformed lines are skipped.
@@ -543,15 +574,22 @@ impl MemScanCollector {
             .unwrap_or_else(|_| comm.clone());
         // `comm` is attacker-controlled (prctl), so only the resolved image path
         // counts, and only from a root-owned non-writable system location.
-        let jit = is_trusted_jit_image(&exe, &fs_stat);
+        // The path is namespace-relative: a containerised process at
+        // `/usr/bin/python3` must not borrow the host file's trust, so the
+        // running inode has to be the very file that was checked.
+        let jit = is_trusted_jit_image(&exe, &fs_stat) && runs_image_at(pid, &exe);
         let mut out = Vec::new();
         #[cfg(feature = "yara")]
         let mut yara_scanned: Vec<String> = Vec::new();
 
-        if let Ok(maps) =
-            crate::collectors::read_text_capped(format!("/proc/{pid}/maps"), 2 * 1024 * 1024)
+        // Bytes, decoded per line lossily: mapped file and memfd names are
+        // process-chosen and may be invalid UTF-8; an oversized maps file still
+        // yields its readable prefix (the cut line is dropped) instead of
+        // skipping the whole process.
+        if let Ok((maps, overflowed)) =
+            crate::collectors::read_prefix(format!("/proc/{pid}/maps"), MAX_MAPS_BYTES)
         {
-            let regions = parse_maps(&maps);
+            let regions = parse_maps_bytes(&maps, overflowed);
             #[cfg(feature = "yara")]
             let mut suspicious: Vec<&MapRegion> = Vec::new();
             // Budget counts only findings not reported before, so already-seen
@@ -620,7 +658,10 @@ impl MemScanCollector {
         {
             if let Some(val) = ld_preload_from_environ(&environ) {
                 if is_suspicious_preload(&val) {
-                    let key = format!("{pid}:{start}:ld_preload:{val}");
+                    // Key on a digest and bound the evidence: the value is
+                    // process-controlled and may be up to the environ cap.
+                    let key = format!("{pid}:{start}:ld_preload:{}", preload_digest(&val));
+                    let val = crate::telemetry::limits::truncate_str(&val, MAX_PRELOAD_EVIDENCE).0;
                     out.push((key, Severity::High, DetectionData {
                             rule_id: "injection.ld_preload_runtime".into(),
                             title: "LD_PRELOAD injection from a non-standard path".into(),
@@ -650,17 +691,20 @@ impl MemScanCollector {
         let findings: Vec<_> = out
             .into_iter()
             .filter_map(|(key, severity, mut finding, anon_writable)| {
-                if self.seen.len() >= 8192 && !self.seen.contains(&key) {
+                if self.seen.len() >= SEEN_CAP && !self.seen.contains(&key) {
+                    // Never drop a new finding for capacity: evict the process
+                    // holding the most keys (the one flooding the set) instead.
                     crate::telemetry::metrics::metrics().state_capacity_dropped(1);
-                    return None;
+                    evict_largest_pid(&mut self.seen);
                 }
                 if !self.seen.insert(key) {
                     return None;
                 }
                 finding.evidence["process_start_time"] = serde_json::json!(start);
                 if let Some(path) = image {
-                    let hash =
-                        image_hash.get_or_insert_with(|| super::exehash::hash_executable(path));
+                    let hash = image_hash.get_or_insert_with(|| {
+                        super::exehash::hash_process_image(pid as u32, Some(start), 0)
+                    });
                     finding.correlation = Some(trapd_schema::CorrelationKeys {
                         pid: Some(pid),
                         exe: Some(path.to_string()),
@@ -684,7 +728,7 @@ impl MemScanCollector {
         // they never take the last capacity a positive hit needs.
         #[cfg(feature = "yara")]
         {
-            let room = 8192usize.saturating_sub(self.seen.len());
+            let room = SEEN_CAP.saturating_sub(self.seen.len());
             crate::telemetry::metrics::metrics()
                 .state_capacity_dropped(yara_scanned.len().saturating_sub(room) as u64);
             self.seen.extend(yara_scanned.into_iter().take(room));
@@ -692,6 +736,45 @@ impl MemScanCollector {
         findings
     }
 }
+
+/// Short stable digest of an `LD_PRELOAD` value for the dedup key.
+fn preload_digest(val: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(val.as_bytes())[..16])
+}
+
+/// Remove every key of the pid that holds the most entries in `seen`.
+fn evict_largest_pid(seen: &mut HashSet<String>) {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for k in seen.iter() {
+        *counts.entry(k.split(':').next().unwrap_or("")).or_default() += 1;
+    }
+    let Some(victim) = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(pid, _)| format!("{pid}:"))
+    else {
+        return;
+    };
+    seen.retain(|k| !k.starts_with(&victim));
+}
+
+/// Whether `/proc/<pid>/exe` (the running inode) is the file at `path` in the
+/// agent's mount namespace.
+fn runs_image_at(pid: i32, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (
+        std::fs::metadata(format!("/proc/{pid}/exe")),
+        std::fs::metadata(path),
+    ) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Upper bound on enumerated pids (the kernel's `PID_MAX_LIMIT`). The sweep
+/// itself is bounded by its time budget and rotating cursor.
+const MAX_ENUMERATED_PIDS: usize = 1 << 22;
 
 /// Enumerate numeric `/proc/<pid>` entries.
 fn live_pids() -> Vec<i32> {
@@ -703,7 +786,7 @@ fn live_pids() -> Vec<i32> {
                 .to_str()
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if pids.len() >= 4096 {
+                if pids.len() >= MAX_ENUMERATED_PIDS {
                     crate::telemetry::metrics::metrics().state_capacity_dropped(1);
                     break;
                 }
@@ -717,6 +800,57 @@ fn live_pids() -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f90_executable_heap_stack_and_named_anon_are_anonymous() {
+        for p in [
+            "[heap]",
+            "[stack]",
+            "[stack:123]",
+            "[anon:jit]",
+            "[anon_shmem:x]",
+        ] {
+            let r = parse_maps_line(&format!("1000-2000 rwxp 0 00:00 0 {p}")).unwrap();
+            assert_eq!(
+                classify_region(&r).map(|f| f.rule_id),
+                Some("memory.anon_exec"),
+                "{p}"
+            );
+        }
+        for p in ["[vdso]", "[vsyscall]", "[vvar]"] {
+            let r = parse_maps_line(&format!("1000-2000 r-xp 0 00:00 0 {p}")).unwrap();
+            assert!(classify_region(&r).is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn f84_maps_with_invalid_utf8_or_overflow_still_parse() {
+        let mut b = b"1000-2000 r-xp 0 00:00 0 /tmp/\xff/evil.so\n".to_vec();
+        b.extend_from_slice(b"3000-4000 rwxp 0 00:00 0 \n4000-5000 r-x");
+        let regions = parse_maps_bytes(&b, true);
+        assert_eq!(regions.len(), 2);
+        assert!(regions[0].path.starts_with("/tmp/"));
+        assert!(classify_region(&regions[1]).is_some());
+    }
+
+    #[test]
+    fn f27_f103_full_dedup_set_evicts_the_flooding_pid() {
+        let mut seen: HashSet<String> = (0..10).map(|i| format!("7:1:r:{i}")).collect();
+        seen.insert("8:1:r:0".into());
+        evict_largest_pid(&mut seen);
+        assert_eq!(seen.len(), 1);
+        assert!(seen.contains("8:1:r:0"));
+        let long = "/tmp/".to_string() + &"A".repeat(100_000);
+        assert_eq!(preload_digest(&long).len(), 32);
+    }
+
+    #[test]
+    fn f92_jit_trust_requires_the_running_inode() {
+        let me = std::process::id() as i32;
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        assert!(runs_image_at(me, exe.to_str().unwrap()));
+        assert!(!runs_image_at(me, "/usr/bin/env"));
+    }
 
     #[test]
     fn rejects_reversed_region_bounds() {

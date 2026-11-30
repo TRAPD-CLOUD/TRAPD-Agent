@@ -165,8 +165,11 @@ impl ProcessKey {
 pub fn process_start_time(pid: i32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        parse_start_time(&stat)
+        // Read bytes: `comm` is printed raw and may be any non-UTF-8 bytes
+        // (prctl(PR_SET_NAME), exec basename). Everything after the last ')'
+        // is ASCII, so only that tail is decoded.
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parse_start_time_bytes(&stat)
     }
     #[cfg(windows)]
     {
@@ -395,6 +398,13 @@ pub fn windows_process_image(pid: i32) -> Option<String> {
 }
 
 /// Extract field 22 (`starttime`) from a `/proc/<pid>/stat` line.
+/// [`parse_start_time`] over the raw bytes of `/proc/<pid>/stat`.
+pub fn parse_start_time_bytes(stat: &[u8]) -> Option<u64> {
+    let close = stat.iter().rposition(|b| *b == b')')?;
+    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
 pub fn parse_start_time(stat: &str) -> Option<u64> {
     // Fields: pid (comm) state ppid ... starttime is the 22nd overall, i.e. the
     // 20th after the closing paren of `comm`.
@@ -406,6 +416,17 @@ pub fn parse_start_time(stat: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f11_start_time_survives_non_utf8_comm() {
+        let mut stat = b"42 (".to_vec();
+        stat.extend_from_slice(&[0xff, 0xfe, b')', b')']);
+        stat.extend_from_slice(b" S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19");
+        assert!(std::str::from_utf8(&stat).is_err());
+        assert_eq!(parse_start_time_bytes(&stat), Some(777));
+        #[cfg(target_os = "linux")]
+        assert!(process_start_time(std::process::id() as i32).is_some());
+    }
 
     /// Builds the kernel's reply layout: header followed by UTF-16 data.
     fn reply(text: &str, base: usize, claimed_len: Option<u16>) -> Vec<u8> {

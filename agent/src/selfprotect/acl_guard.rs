@@ -264,9 +264,29 @@ impl Guard {
         Some(self.event(policy::registry_finding(&change, reasserted)))
     }
 
+    /// F107: the `LegacyAcls` marker turns off all DACL drift detection, and
+    /// any administrator can plant it. Report it as a finding (deduplicated by
+    /// the backend), not only as a log line, with the agent key's owner.
+    fn legacy_marker_finding(&self) -> AgentEvent {
+        let owner = snapshot(AGENT_KEY_PATH, false).ok().and_then(|s| s.owner);
+        let change = RegistryChange {
+            key: format!("HKLM\\{AGENT_KEY_PATH}"),
+            owner_changed: false,
+            owner,
+            changed_values: vec![policy::LEGACY_MARKER_VALUE.to_string()],
+            ..Default::default()
+        };
+        self.event(policy::registry_finding(&change, false))
+    }
+
     fn check_agent_key(&self) -> Option<AgentEvent> {
         if self.legacy {
             return None;
+        }
+        // Planted while the agent runs (it takes effect at the next start).
+        if legacy_mode() {
+            warn!("LegacyAcls marker appeared in the agent key");
+            return Some(self.legacy_marker_finding());
         }
         let now = match snapshot(AGENT_KEY_PATH, false) {
             Ok(s) => s,
@@ -355,6 +375,12 @@ pub async fn run(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, ho
         info!("legacy ACL mode (TRAPD_LEGACY_ACLS): DACL drift is not checked");
     }
     let guard = Arc::new(Guard::new(agent_id, hostname, legacy));
+    if legacy {
+        let finding = guard.legacy_marker_finding();
+        if tx.send(finding).await.is_err() {
+            return;
+        }
+    }
 
     let first = {
         let guard = Arc::clone(&guard);
@@ -380,6 +406,18 @@ pub async fn run(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, ho
         REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_SECURITY,
         move || {
             for event in g.check_keys() {
+                let _ = t.blocking_send(event);
+            }
+        },
+    );
+    // The agent key holds the LegacyAcls marker; watch it live (F107).
+    let (g, t) = (Arc::clone(&guard), tx.clone());
+    spawn_watcher(
+        "trapd-regwatch-agent",
+        AGENT_KEY_PATH,
+        REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_SECURITY,
+        move || {
+            if let Some(event) = g.check_agent_key() {
                 let _ = t.blocking_send(event);
             }
         },

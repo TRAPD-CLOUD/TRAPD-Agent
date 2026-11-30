@@ -47,6 +47,177 @@ use super::rtr as response_rtr;
 /// trigger an auto-response storm of the same action.
 const AUTO_RESPONSE_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Ceiling on automatic IoC firewall drops per agent run. Every flow a local
+/// process opens can reach `enforce_net_match`; past the cap a match is only
+/// audited, so policy matches cannot grow the ruleset without bound (F3).
+const MAX_AUTO_IOC_BLOCKS: usize = 256;
+
+/// Whether a DNS answer may drive a firewall drop. On Linux the only producer
+/// is the passive AF_PACKET capture, which accepts any datagram from port 53
+/// without tying it to a query this host sent, so a spoofed or attacker-served
+/// answer could pick the dropped addresses (F1). Those matches are audited as
+/// alerts until resolutions come from an authenticated source. Windows takes
+/// resolutions from the host's own DNS client (ETW).
+const DNS_ANSWERS_DRIVE_BLOCKS: bool = cfg!(windows);
+
+/// Addresses no automatic IoC drop may ever target, whatever the rule says:
+/// dropping them breaks the host itself rather than an attacker's reach.
+fn never_auto_block(addr: std::net::IpAddr) -> Option<&'static str> {
+    use std::net::IpAddr;
+    let addr = super::policy::canonical_ip(addr);
+    if addr.is_loopback() {
+        return Some("loopback");
+    }
+    if addr.is_unspecified() {
+        return Some("unspecified");
+    }
+    if addr.is_multicast() {
+        return Some("multicast");
+    }
+    match addr {
+        IpAddr::V4(v4) if v4.is_link_local() => Some("link-local"),
+        IpAddr::V4(v4) if v4.is_broadcast() => Some("broadcast"),
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => Some("link-local"),
+        _ => None,
+    }
+}
+
+/// Nameservers from `/etc/resolv.conf`.
+#[cfg(not(windows))]
+fn system_resolvers() -> Vec<std::net::IpAddr> {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|text| parse_resolv_conf(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn parse_resolv_conf(text: &str) -> Vec<std::net::IpAddr> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver")).then_some(())?;
+            // Drop an IPv6 zone suffix (`fe80::1%eth0`).
+            let addr = words.next()?.split('%').next()?;
+            addr.parse().ok()
+        })
+        .collect()
+}
+
+/// How often automatic-block exemptions re-resolve the management host.
+const MANAGEMENT_IPS_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn management_refresh_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= MANAGEMENT_IPS_REFRESH)
+}
+
+/// Whether the local endpoint of a reported TCP flow is a listening port, i.e.
+/// the connection was accepted (inbound) rather than initiated by the local
+/// process. The flow sensors report both as `established` with the peer as
+/// `dst` and the local server as `pid` (F4).
+#[cfg(target_os = "linux")]
+fn is_inbound_flow(data: &NetworkConnectionData) -> bool {
+    if !data.protocol.eq_ignore_ascii_case("tcp") {
+        return false;
+    }
+    let Ok(local) = data.src_addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let local = super::policy::canonical_ip(local);
+    // A cached snapshot may predate a listener opened a moment ago; a miss is
+    // re-checked against a fresh read, so an inbound flow is never mistaken
+    // for an outbound one (which would kill the local server). Reads only
+    // happen once a policy rule already matched, never per flow.
+    listening_port_matches(listeners(false).iter().copied(), local, data.src_port)
+        || listening_port_matches(listeners(true).iter().copied(), local, data.src_port)
+}
+
+#[cfg(target_os = "linux")]
+type ListenerSnapshot = Option<(
+    std::time::Instant,
+    std::sync::Arc<Vec<std::net::SocketAddr>>,
+)>;
+
+/// How long one read of the listening sockets is reused. Listeners change
+/// rarely; re-parsing `/proc/net/tcp{,6}` per flow would make a connection
+/// burst quadratic in the prevention loop.
+#[cfg(target_os = "linux")]
+const LISTENER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+fn listeners(fresh: bool) -> std::sync::Arc<Vec<std::net::SocketAddr>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+    static CACHE: OnceLock<Mutex<ListenerSnapshot>> = OnceLock::new();
+    let mut slot = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = slot.as_ref().filter(|_| !fresh) {
+        if at.elapsed() < LISTENER_CACHE_TTL {
+            return Arc::clone(list);
+        }
+    }
+    let list: Arc<Vec<_>> = Arc::new(
+        procfs::net::tcp()
+            .into_iter()
+            .flatten()
+            .chain(procfs::net::tcp6().into_iter().flatten())
+            .filter(|e| e.state == procfs::net::TcpState::Listen)
+            .map(|e| e.local_address)
+            .collect(),
+    );
+    *slot = Some((Instant::now(), Arc::clone(&list)));
+    list
+}
+
+#[cfg(target_os = "linux")]
+fn listening_port_matches(
+    listeners: impl Iterator<Item = std::net::SocketAddr>,
+    local: std::net::IpAddr,
+    port: u16,
+) -> bool {
+    listeners.into_iter().any(|l| {
+        let ip = super::policy::canonical_ip(l.ip());
+        l.port() == port && (ip.is_unspecified() || ip == local)
+    })
+}
+
+/// Windows flow rows carry no direction; inbound detection there is not
+/// implemented yet (see the F4 note in the security report).
+#[cfg(not(target_os = "linux"))]
+fn is_inbound_flow(_data: &NetworkConnectionData) -> bool {
+    false
+}
+
+/// Host isolation from a ransomware indicator needs an attributed writer. The
+/// host-wide write-rate / rename-burst counters carry no pid and count writes
+/// by any local user (e.g. into `/tmp`), so on their own they must not cut the
+/// host off the network (F14): such a decision degrades to `Alert`.
+fn clamp_unattributed_isolation(
+    category: &str,
+    targets: &Targets,
+    decision: response::Decision,
+) -> response::Decision {
+    let attributed = targets.pid.is_some() && targets.process_start_time.is_some();
+    if category == "ransomware" && decision.action == AutoAction::Isolate && !attributed {
+        return response::Decision {
+            action: AutoAction::Alert,
+            reason: format!(
+                "{}; isolation withheld: indicator has no attributed writer process",
+                decision.reason
+            ),
+        };
+    }
+    decision
+}
+
+/// Whether a `ProcessCreate` event runs exec-policy enforcement: never for the
+/// start-up baseline; on Linux only while no eBPF `ProcessExec` has been seen.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn creation_drives_exec_enforcement(action: &EventAction, exec_events_seen: bool) -> bool {
+    !matches!(action, EventAction::Snapshot) && (cfg!(windows) || !exec_events_seen)
+}
+
 /// Whether `pid` is a legitimate target for a PID-directed action.
 ///
 /// A signed PID-targeted command (`kill` / `freeze` / `thaw` / `collect-memory`)
@@ -132,6 +303,17 @@ pub struct Engine {
     cfg: EngineConfig,
     /// Set of currently-blocked IPs/CIDRs (string form for direct nft passthrough).
     blocked: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    /// Automatic (policy-match) IoC drops installed in this run, capped at
+    /// [`MAX_AUTO_IOC_BLOCKS`] (F3).
+    auto_blocks: std::sync::atomic::AtomicUsize,
+    /// Whether an exec-time (`ProcessExec`) event has been observed, i.e. the
+    /// eBPF exec tracer is delivering. Until then the Linux process poller's
+    /// `ProcessCreate` drives exec enforcement (F78).
+    exec_events_seen: std::sync::atomic::AtomicBool,
+    /// Last known management addresses and when they were last resolved
+    /// (attempted), so a DNS outage cannot hide the backend from the
+    /// automatic-block exemption. Refreshed at most every [`MANAGEMENT_IPS_REFRESH`].
+    management_ips: std::sync::Mutex<(Vec<std::net::IpAddr>, Option<std::time::Instant>)>,
     /// Register of honeytokens deployed on this host (deploy/revoke lifecycle).
     honeytokens: Arc<HoneytokenStore>,
     /// Live agent config — read for the policy-driven honeytoken response level.
@@ -165,6 +347,9 @@ impl Engine {
             audit,
             cfg,
             blocked: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            auto_blocks: std::sync::atomic::AtomicUsize::new(0),
+            exec_events_seen: std::sync::atomic::AtomicBool::new(false),
+            management_ips: std::sync::Mutex::new((Vec::new(), None)),
             honeytokens,
             cfg_handle,
             recorder: Arc::new(FlightRecorder::new(forensics::recorder::DEFAULT_CAPACITY)),
@@ -347,17 +532,26 @@ impl Engine {
                 }
                 match &event.data {
                     EventData::ProcessExec(exec) => {
+                        self.exec_events_seen
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         let _ = process::enforce_exec(exec, &self.policy, &self.audit);
                     }
                     // Windows has no exec-time kernel event; the process sensor
                     // (ETW, or the poller) reports creation. The Linux poller
-                    // also emits `ProcessCreate`, but there eBPF already
-                    // enforces `ProcessExec`, so only Windows acts on it.
+                    // also emits `ProcessCreate`; it is enforced there only
+                    // while no eBPF `ProcessExec` has ever been seen (kernel
+                    // < 5.8 or a failed eBPF load), so a host without the exec
+                    // tracer still enforces exec rules post-exec (F78), and one
+                    // with it does not act twice.
                     // The start-up baseline (`Snapshot`) describes processes that
                     // already ran; it must never trigger exec enforcement.
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     EventData::ProcessCreate(create)
-                        if !matches!(event.action, crate::schema::EventAction::Snapshot) =>
+                        if creation_drives_exec_enforcement(
+                            &event.action,
+                            self.exec_events_seen
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        ) =>
                     {
                         let exec = process::exec_from_create(create);
                         let _ = process::enforce_exec(&exec, &self.policy, &self.audit);
@@ -588,6 +782,7 @@ impl Engine {
             confidence,
             &targets,
         );
+        let decision = clamp_unattributed_isolation(category, &targets, decision);
         if matches!(decision.action, AutoAction::None) {
             return;
         }
@@ -650,8 +845,12 @@ impl Engine {
 
         if matches!(decision.action, AutoAction::Quarantine) {
             if let Some(path) = &targets.file_path {
-                quarantined = response::validated_quarantine_path(path)
-                    .is_some_and(|path| quarantine::quarantine(Path::new(&path)).is_ok());
+                // `validated_quarantine_path` resolves links, so it is only a
+                // deny check here: `quarantine` must see the reported, unresolved
+                // name, or its no-follow / pinned-parent defenses never see a
+                // symlink or junction the writer swapped in (F19).
+                quarantined = response::validated_quarantine_path(path).is_some()
+                    && quarantine::quarantine(Path::new(path)).is_ok();
                 actions.push(if quarantined {
                     "quarantine"
                 } else {
@@ -727,6 +926,10 @@ impl Engine {
     /// `Ip`/`Cidr`/`Port` rule with action `Block` installs a firewall drop for
     /// the destination and (best-effort) SIGKILLs the connecting process;
     /// `Alert` audits only. The network analogue of [`process::enforce_exec`].
+    ///
+    /// An accepted (inbound) connection is not the local process's doing: its
+    /// owner is never killed, and only `Ip`/`Cidr` rules on the remote peer
+    /// apply (the peer chooses its own source port) (F4).
     async fn enforce_network(&self, data: &NetworkConnectionData) {
         if !self.prevention_enabled() {
             return;
@@ -735,21 +938,38 @@ impl Engine {
         if data.state.eq_ignore_ascii_case("closed") {
             return;
         }
+        // Canonical form, so the drop is installed for the family the kernel
+        // actually routes (a dual-stack socket's IPv4 peer is `::ffff:a.b.c.d`).
         let addr = match data.dst_addr.parse::<std::net::IpAddr>() {
-            Ok(a) => a,
+            Ok(a) => super::policy::canonical_ip(a),
             Err(_) => return,
         };
-        let m = match self.policy.read().match_network(addr, data.dst_port) {
-            Some(m) => m,
-            None => return,
+        // Listening and unconnected sockets report `0.0.0.0:0` / `[::]:0`:
+        // there is no peer, so nothing to match (a bogon CIDR covering 0.0.0.0
+        // must not kill every listener).
+        if addr.is_unspecified() || data.dst_port == 0 {
+            return;
+        }
+        // Port rules make `match_network` a superset of the address-only
+        // match, so no match here means no match either way: skip the
+        // direction lookup for the common no-policy case.
+        let Some(outbound_match) = self.policy.read().match_network(addr, data.dst_port) else {
+            return;
         };
+        let inbound = is_inbound_flow(data);
+        let m = if inbound {
+            self.policy.read().match_network_address(addr)
+        } else {
+            Some(outbound_match)
+        };
+        let Some(m) = m else { return };
         self.enforce_net_match(
             addr,
             data.dst_port,
-            data.pid,
+            (!inbound).then_some(data.pid).flatten(),
             data.process_start_time,
             m,
-            "flow",
+            if inbound { "inbound_flow" } else { "flow" },
             None,
         )
         .await;
@@ -758,7 +978,8 @@ impl Engine {
     /// Inline IoC enforcement on a resolved DNS answer. A backend-pushed
     /// `Domain` block rule drops every resolved A/AAAA address so the
     /// follow-up connection cannot complete, even though the resolution itself
-    /// carries no originating PID.
+    /// carries no originating PID. Where answers are not authenticated
+    /// ([`DNS_ANSWERS_DRIVE_BLOCKS`]), a `Block` match is audited as an alert.
     async fn enforce_dns_resolution(&self, data: &DnsResolutionData) {
         if !self.prevention_enabled() {
             return;
@@ -767,12 +988,102 @@ impl Engine {
             Some(m) => m,
             None => return,
         };
+        let m = if DNS_ANSWERS_DRIVE_BLOCKS || !matches!(m.action, RuleAction::Block) {
+            m
+        } else {
+            Match {
+                action: RuleAction::Alert,
+                reason: format!(
+                    "{}; block not enforced: DNS answer is passively captured and unauthenticated",
+                    m.reason
+                ),
+                ..m
+            }
+        };
         for ip in &data.resolved_ips {
             if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
                 self.enforce_net_match(addr, 0, None, None, m.clone(), "dns", Some(&data.qname))
                     .await;
             }
         }
+    }
+
+    /// The management backend's addresses, resolved at most once per
+    /// [`MANAGEMENT_IPS_REFRESH`] (successful or not), so a slow or failing
+    /// resolver cannot stall the serial prevention loop once per flow. A
+    /// failed refresh keeps the last known addresses.
+    async fn management_ips_cached(&self, host: &str) -> Vec<std::net::IpAddr> {
+        let now = std::time::Instant::now();
+        let (cached, last) = self
+            .management_ips
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        if !management_refresh_due(last, now) {
+            return cached;
+        }
+        if let Ok(mut c) = self.management_ips.lock() {
+            c.1 = Some(now);
+        }
+        match super::runtime::resolve_management_ips(host).await {
+            Ok(ips) => {
+                if let Ok(mut c) = self.management_ips.lock() {
+                    c.0.clone_from(&ips);
+                }
+                ips
+            }
+            Err(_) => cached,
+        }
+    }
+
+    /// Why an automatic drop of `addr` is refused, if it is: never the host's
+    /// own plumbing, the management backend, the configured resolvers or the
+    /// operator's isolation allowlist (F1/F3).
+    async fn auto_block_exemption(&self, addr: std::net::IpAddr) -> Option<&'static str> {
+        if let Some(reason) = never_auto_block(addr) {
+            return Some(reason);
+        }
+        let allowlisted = self.cfg_handle.read().map_or(true, |c| {
+            c.isolation_allowlist_ips
+                .iter()
+                .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .any(|ip| super::policy::canonical_ip(ip) == addr)
+        });
+        if allowlisted {
+            return Some("isolation allowlist");
+        }
+        if let Some(host) = &self.cfg.management_host {
+            let mut known = self.management_ips_cached(host).await;
+            if known.is_empty() {
+                // The backend cannot be told apart from the target: fail closed.
+                return Some("management backend unresolved");
+            }
+            known
+                .iter_mut()
+                .for_each(|ip| *ip = super::policy::canonical_ip(*ip));
+            if known.contains(&addr) {
+                return Some("management backend");
+            }
+            #[cfg(windows)]
+            if let Ok(Some(dns)) =
+                super::runtime::management_dns_servers(host, self.cfg.net_backend).await
+            {
+                if dns
+                    .iter()
+                    .any(|ip| super::policy::canonical_ip(*ip) == addr)
+                {
+                    return Some("configured resolver");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        if system_resolvers()
+            .into_iter()
+            .any(|ip| super::policy::canonical_ip(ip) == addr)
+        {
+            return Some("configured resolver");
+        }
+        None
     }
 
     /// Shared network-enforcement core: install a deduplicated firewall drop for
@@ -793,25 +1104,44 @@ impl Engine {
         if !self.prevention_enabled() {
             return;
         }
+        let addr = super::policy::canonical_ip(addr);
         let block = matches!(m.action, RuleAction::Block);
 
         // Deduplicate firewall installs per destination so a chatty flow does
         // not spam `nft`/`iptables` with identical drop rules.
         let mut blocked_now = false;
+        let mut drop_refused: Option<&'static str> = None;
         if block {
             let key = addr.to_string();
-            let mut set = self.blocked.lock().await;
-            if set.contains(&key) {
+            if self.blocked.lock().await.contains(&key) {
                 blocked_now = true;
+            } else if let Some(reason) = self.auto_block_exemption(addr).await {
+                drop_refused = Some(reason);
             } else {
-                match network::block_ip(self.cfg.net_backend, &key) {
-                    Ok(handle) => {
-                        info!(%addr, rule = %m.rule_id, %handle, "network IoC blocked");
-                        set.insert(key);
-                        blocked_now = true;
+                let mut set = self.blocked.lock().await;
+                if set.contains(&key) {
+                    blocked_now = true;
+                } else if self.auto_blocks.load(std::sync::atomic::Ordering::Relaxed)
+                    >= MAX_AUTO_IOC_BLOCKS
+                {
+                    drop_refused = Some("automatic block limit reached");
+                } else {
+                    match network::block_ip(self.cfg.net_backend, &key) {
+                        Ok(handle) => {
+                            info!(%addr, rule = %m.rule_id, %handle, "network IoC blocked");
+                            set.insert(key);
+                            self.auto_blocks
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            blocked_now = true;
+                        }
+                        Err(e) => {
+                            warn!(%addr, rule = %m.rule_id, error = %e, "network block failed")
+                        }
                     }
-                    Err(e) => warn!(%addr, rule = %m.rule_id, error = %e, "network block failed"),
                 }
+            }
+            if let Some(reason) = drop_refused {
+                warn!(%addr, rule = %m.rule_id, reason, "automatic network block refused");
             }
         }
 
@@ -857,6 +1187,7 @@ impl Engine {
                 "rule_id": m.rule_id,
                 "action": if block { "block" } else { "alert" },
                 "blocked": blocked_now,
+                "block_refused": drop_refused,
                 "killed": killed,
                 "target_pid": pid,
                 "process_start_time": process_start_time,

@@ -190,30 +190,110 @@ impl FlowInfo {
     }
 }
 
+/// Bytes of *retained* table lines per family. ESTABLISHED-only TCP lines are
+/// about 150 bytes, so this keeps roughly 27,000 connections per family.
+const MAX_KEPT_TABLE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard bound on bytes scanned per table file (all states, incl. TIME_WAIT).
+const MAX_SCANNED_TABLE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// `/proc/net/tcp*` line filter: keep only ESTABLISHED (`st == 01`).
+fn tcp_established_line(line: &str) -> bool {
+    line.split_whitespace().nth(3) == Some("01")
+}
+
+fn any_line(_: &str) -> bool {
+    true
+}
+
+/// Stream a `/proc/net/*` table, keeping the header plus the lines `keep`
+/// accepts, within [`MAX_KEPT_TABLE_BYTES`]. Returns the filtered bytes and
+/// whether the table was truncated.
+///
+/// The previous implementation refused the whole file above 1 MiB, so a few
+/// thousand TIME_WAIT sockets (which a local or remote party can create)
+/// blinded all TCP connection telemetry and IP-IoC enforcement (finding F9).
+/// Non-matching states are now skipped while streaming, and an oversized
+/// table degrades to a partial view instead of none.
+fn read_filtered_table(
+    reader: impl std::io::Read,
+    keep: fn(&str) -> bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(reader.take(MAX_SCANNED_TABLE_BYTES));
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut header = true;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok((out, false));
+        }
+        if header || keep(&line) {
+            if out.len() + line.len() > MAX_KEPT_TABLE_BYTES {
+                return Ok((out, true));
+            }
+            out.extend_from_slice(line.as_bytes());
+            header = false;
+        }
+    }
+}
+
 /// A missing IPv6 table is normal on IPv4-only hosts. Other failures leave
 /// the previous observation intact so unreadable sockets never appear closed.
-fn read_family<T: procfs::FromReadSI>(path: &str) -> anyhow::Result<Option<T>> {
-    let bytes = match crate::collectors::read_capped(path, 1024 * 1024) {
-        Ok(bytes) => bytes,
+/// The flag reports a truncated (partial) table.
+fn read_family<T: procfs::FromReadSI>(
+    path: &str,
+    keep: fn(&str) -> bool,
+) -> anyhow::Result<Option<(T, bool)>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.ends_with('6') => {
             return Ok(None)
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(Some(T::from_read(
-        bytes.as_slice(),
-        procfs::current_system_info(),
-    )?))
+    let (bytes, truncated) = read_filtered_table(file, keep)?;
+    if truncated {
+        crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+    }
+    Ok(Some((
+        T::from_read(bytes.as_slice(), procfs::current_system_info())?,
+        truncated,
+    )))
 }
 
-fn read_tables<T: procfs::FromReadSI>(paths: [&str; 2]) -> anyhow::Result<Vec<T>> {
+/// Read both families. The flag is true if either table was truncated.
+fn read_tables<T: procfs::FromReadSI>(
+    paths: [&str; 2],
+    keep: fn(&str) -> bool,
+) -> anyhow::Result<(Vec<T>, bool)> {
     let mut tables = Vec::new();
+    let mut truncated = false;
     for path in paths {
-        if let Some(table) = read_family(path)? {
+        if let Some((table, cut)) = read_family(path, keep)? {
             tables.push(table);
+            truncated |= cut;
         }
     }
-    Ok(tables)
+    Ok((tables, truncated))
+}
+
+/// Most flows one family may hold after carrying unseen ones forward. A host
+/// whose table stays oversized must not grow `known_*` with every connection
+/// ever observed; past this cap unseen flows are reported closed instead.
+const MAX_CARRIED_FLOWS: usize = 16_384;
+
+/// On a partial table, flows not seen this poll may simply have been cut off:
+/// carry them forward instead of reporting them closed, up to
+/// [`MAX_CARRIED_FLOWS`].
+fn carry_forward_unseen(prev: &HashMap<String, FlowInfo>, next: &mut HashMap<String, FlowInfo>) {
+    for (key, flow) in prev {
+        if next.len() >= MAX_CARRIED_FLOWS {
+            crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+            break;
+        }
+        next.entry(key.clone()).or_insert_with(|| flow.clone());
+    }
 }
 
 #[async_trait]
@@ -241,31 +321,41 @@ impl Collector for NetworkCollector {
             ticker.tick().await;
 
             let (tcp_entries, udp_entries, inode_map, diag) = tokio::task::spawn_blocking(|| {
-                let tcp =
-                    read_tables::<procfs::net::TcpNetEntries>(["/proc/net/tcp", "/proc/net/tcp6"])
-                        .map(|tables| {
-                            tables
-                                .into_iter()
-                                .flat_map(|table| table.0)
-                                .filter(|entry| entry.state == TcpState::Established)
-                                .collect::<Vec<_>>()
-                        });
-                let udp =
-                    read_tables::<procfs::net::UdpNetEntries>(["/proc/net/udp", "/proc/net/udp6"])
-                        .map(|tables| {
-                            tables
-                                .into_iter()
-                                .flat_map(|table| table.0)
-                                .collect::<Vec<_>>()
-                        });
+                let tcp = read_tables::<procfs::net::TcpNetEntries>(
+                    ["/proc/net/tcp", "/proc/net/tcp6"],
+                    tcp_established_line,
+                )
+                .map(|(tables, truncated)| {
+                    let entries = tables
+                        .into_iter()
+                        .flat_map(|table| table.0)
+                        .filter(|entry| entry.state == TcpState::Established)
+                        .collect::<Vec<_>>();
+                    (entries, truncated)
+                });
+                let udp = read_tables::<procfs::net::UdpNetEntries>(
+                    ["/proc/net/udp", "/proc/net/udp6"],
+                    any_line,
+                )
+                .map(|(tables, truncated)| {
+                    let entries = tables
+                        .into_iter()
+                        .flat_map(|table| table.0)
+                        .collect::<Vec<_>>();
+                    (entries, truncated)
+                });
                 let wanted = tcp
                     .iter()
-                    .flatten()
+                    .flat_map(|(entries, _)| entries)
                     .map(|entry| entry.inode)
-                    .chain(udp.iter().flatten().map(|entry| entry.inode))
+                    .chain(
+                        udp.iter()
+                            .flat_map(|(entries, _)| entries)
+                            .map(|entry| entry.inode),
+                    )
                     .collect();
                 let inode_map = build_inode_pid_map(&wanted);
-                let diag = if tcp.as_ref().is_ok_and(|t| !t.is_empty()) {
+                let diag = if tcp.as_ref().is_ok_and(|(t, _)| !t.is_empty()) {
                     super::inet_diag::query_tcp()
                 } else {
                     HashMap::new()
@@ -275,7 +365,10 @@ impl Collector for NetworkCollector {
             .await?;
             tcp_coverage.set_failed(tcp_entries.is_err());
             udp_coverage.set_failed(udp_entries.is_err());
-            if let Ok(tcp_entries) = tcp_entries {
+            if let Ok((tcp_entries, tcp_truncated)) = tcp_entries {
+                if tcp_truncated {
+                    warn!("TCP table truncated; reporting a partial connection set");
+                }
                 let mut new_tcp: HashMap<String, FlowInfo> = HashMap::new();
                 for entry in &tcp_entries {
                     if entry.state != TcpState::Established {
@@ -303,6 +396,9 @@ impl Collector for NetworkCollector {
                     let key = flow_key(&flow);
                     new_tcp.insert(key, flow);
                 }
+                if tcp_truncated {
+                    carry_forward_unseen(&self.known_tcp, &mut new_tcp);
+                }
                 if reconcile(
                     &mut self.known_tcp,
                     new_tcp,
@@ -319,7 +415,10 @@ impl Collector for NetworkCollector {
             } else {
                 warn!("TCP table incomplete; retaining previous observations");
             }
-            if let Ok(udp_entries) = udp_entries {
+            if let Ok((udp_entries, udp_truncated)) = udp_entries {
+                if udp_truncated {
+                    warn!("UDP table truncated; reporting a partial socket set");
+                }
                 let mut new_udp: HashMap<String, FlowInfo> = HashMap::new();
                 for entry in &udp_entries {
                     let (pid, process_start_time, process) =
@@ -343,6 +442,9 @@ impl Collector for NetworkCollector {
                     };
                     let key = flow_key(&flow);
                     new_udp.insert(key, flow);
+                }
+                if udp_truncated {
+                    carry_forward_unseen(&self.known_udp, &mut new_udp);
                 }
                 if reconcile(
                     &mut self.known_udp,
@@ -458,6 +560,78 @@ async fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use procfs::FromReadSI;
+
+    const TCP_HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+    fn tcp_line(i: usize, st: &str) -> String {
+        format!(
+            "{i:4}: 0100007F:{:04X} 0100007F:0050 {st} 00000000:00000000 00:00000000 00000000  1000        0 {} 1 0000000000000000 20 4 30 10 -1                     \n",
+            1024 + (i % 60000),
+            10_000 + i
+        )
+    }
+
+    /// F9: a huge table full of TIME_WAIT sockets must not hide the
+    /// ESTABLISHED ones.
+    #[test]
+    fn tcp_table_skips_other_states_while_streaming() {
+        let mut table = String::from(TCP_HEADER);
+        for i in 0..50_000 {
+            table.push_str(&tcp_line(i, "06")); // TIME_WAIT
+        }
+        table.push_str(&tcp_line(7, "01"));
+        assert!(table.len() > 7 * 1024 * 1024);
+        let (bytes, truncated) =
+            read_filtered_table(table.as_bytes(), tcp_established_line).unwrap();
+        assert!(!truncated);
+        let parsed =
+            procfs::net::TcpNetEntries::from_read(bytes.as_slice(), procfs::current_system_info())
+                .unwrap();
+        assert_eq!(parsed.0.len(), 1);
+        assert_eq!(parsed.0[0].state, TcpState::Established);
+        assert_eq!(parsed.0[0].inode, 10_007);
+    }
+
+    #[test]
+    fn oversized_table_degrades_to_partial_not_none() {
+        let mut table = String::from(TCP_HEADER);
+        for i in 0..40_000 {
+            table.push_str(&tcp_line(i, "01"));
+        }
+        let (bytes, truncated) =
+            read_filtered_table(table.as_bytes(), tcp_established_line).unwrap();
+        assert!(truncated);
+        assert!(bytes.len() <= MAX_KEPT_TABLE_BYTES);
+        let parsed =
+            procfs::net::TcpNetEntries::from_read(bytes.as_slice(), procfs::current_system_info())
+                .unwrap();
+        assert!(parsed.0.len() > 20_000);
+    }
+
+    #[test]
+    fn partial_table_does_not_report_unseen_flows_closed() {
+        let mut prev = HashMap::new();
+        let old = flow("203.0.113.7", 443, Instant::now());
+        prev.insert(flow_key(&old), old);
+        let mut next = HashMap::new();
+        carry_forward_unseen(&prev, &mut next);
+        assert_eq!(next.len(), 1);
+    }
+
+    #[test]
+    fn carried_forward_flows_are_capped() {
+        let now = Instant::now();
+        let prev: HashMap<_, _> = (1..=20_000u16)
+            .map(|port| {
+                let f = flow("203.0.113.7", port, now);
+                (flow_key(&f), f)
+            })
+            .collect();
+        let mut next = HashMap::new();
+        carry_forward_unseen(&prev, &mut next);
+        assert_eq!(next.len(), MAX_CARRIED_FLOWS);
+    }
 
     #[test]
     fn flow_start_and_close_keep_the_observed_process_generation() {

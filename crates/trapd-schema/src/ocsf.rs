@@ -153,13 +153,20 @@ fn process(data: &Value, target: bool) -> Value {
             if let Some(hash) = data
                 .get("exe_sha256")
                 .and_then(Value::as_str)
-                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(normalize_sha256)
             {
                 p["file"]["hashes"] = json!([{"algorithm_id":3,"value":hash}]);
             }
         }
     }
     p
+}
+/// Accept a bare or `sha256:`-prefixed hex digest (the Windows collector emits
+/// the prefixed form) and return it lower-cased without the prefix.
+fn normalize_sha256(s: &str) -> Option<String> {
+    let hex = s.strip_prefix("sha256:").unwrap_or(s);
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 fn actor(data: &Value, parent: bool) -> Value {
     let mut a = json!({});
@@ -935,5 +942,22 @@ mod tests {
             dst["unmapped"]["trapd"]["data"]["enrichment_errors"]["cmdline"],
             "process_exited"
         );
+    }
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    use super::normalize_sha256;
+
+    #[test]
+    fn prefixed_windows_digest_is_accepted() {
+        let hex = "AB".repeat(32);
+        assert_eq!(
+            normalize_sha256(&format!("sha256:{hex}")),
+            Some("ab".repeat(32))
+        );
+        assert_eq!(normalize_sha256(&hex), Some("ab".repeat(32)));
+        assert_eq!(normalize_sha256("sha256:xyz"), None);
+        assert_eq!(normalize_sha256(&"a".repeat(63)), None);
     }
 }

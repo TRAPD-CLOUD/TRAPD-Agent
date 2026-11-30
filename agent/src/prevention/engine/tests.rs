@@ -1,4 +1,7 @@
-use super::{is_valid_target_pid, Engine, EngineConfig, ResponseLevel};
+use super::{
+    clamp_unattributed_isolation, creation_drives_exec_enforcement, is_valid_target_pid, Engine,
+    EngineConfig, ResponseLevel,
+};
 use crate::config::AgentConfig;
 use crate::deception::HoneytokenStore;
 use crate::prevention::audit::AuditEmitter;
@@ -1133,13 +1136,238 @@ async fn enforce_dns_resolution_blocks_resolved_ips() {
     };
     engine.enforce_dns_resolution(&answer).await;
 
-    let mut blocked = 0;
+    let (mut blocked, mut alerted) = (0, 0);
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev.action, EventAction::IpBlocked) {
-            blocked += 1;
+        match ev.action {
+            EventAction::IpBlocked => blocked += 1,
+            EventAction::Detected => {
+                let EventData::Prevention(p) = ev.data else {
+                    panic!("prevention audit")
+                };
+                assert!(p.reason.contains("block not enforced"), "{}", p.reason);
+                alerted += 1;
+            }
+            _ => {}
         }
     }
-    assert_eq!(blocked, 2, "both resolved IPs must be blocked");
+    if super::DNS_ANSWERS_DRIVE_BLOCKS {
+        assert_eq!(blocked, 2, "both resolved IPs must be blocked");
+    } else {
+        // Passively captured answers are unauthenticated (F1): audit only.
+        assert_eq!((blocked, alerted), (0, 2));
+    }
+}
+
+fn flow(
+    src: &str,
+    src_port: u16,
+    dst: &str,
+    dst_port: u16,
+) -> crate::schema::NetworkConnectionData {
+    crate::schema::NetworkConnectionData {
+        protocol: "tcp".into(),
+        src_addr: src.into(),
+        src_port,
+        dst_addr: dst.into(),
+        dst_port,
+        state: "established".into(),
+        pid: Some(424242),
+        process_start_time: Some(1),
+        process: Some("server".into()),
+        duration_ms: None,
+        bytes_sent: None,
+        bytes_recv: None,
+        packets_sent: None,
+        packets_recv: None,
+        rtt_us: None,
+    }
+}
+
+fn block_rules(engine: &Engine, rules: Vec<crate::prevention::policy::IocRule>) {
+    engine
+        .policy
+        .replace(PolicyStore::from_rules(rules).unwrap());
+}
+
+#[test]
+fn host_plumbing_is_never_an_automatic_block_target() {
+    for (addr, reason) in [
+        ("127.0.0.53", "loopback"),
+        ("::1", "loopback"),
+        ("::ffff:127.0.0.1", "loopback"),
+        ("0.0.0.0", "unspecified"),
+        ("169.254.169.254", "link-local"),
+        ("fe80::1", "link-local"),
+        ("255.255.255.255", "broadcast"),
+        ("224.0.0.251", "multicast"),
+    ] {
+        assert_eq!(
+            super::never_auto_block(addr.parse().unwrap()),
+            Some(reason),
+            "{addr}"
+        );
+    }
+    assert_eq!(
+        super::never_auto_block("203.0.113.7".parse().unwrap()),
+        None
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn resolv_conf_nameservers_are_parsed() {
+    let text = "# x\nnameserver 10.0.0.53\nsearch lan\nnameserver fe80::1%eth0\nnameserver bogus\n";
+    assert_eq!(
+        super::parse_resolv_conf(text),
+        vec![
+            "10.0.0.53".parse::<std::net::IpAddr>().unwrap(),
+            "fe80::1".parse().unwrap()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn automatic_blocks_never_target_the_management_backend_or_loopback() {
+    use crate::prevention::policy::{IocRule, RuleAction};
+    let (mut engine, mut rx) = test_engine();
+    engine.cfg.management_host = Some("203.0.113.7".into());
+    engine.cfg_handle.write().unwrap().isolation_allowlist_ips = vec!["198.51.100.5".into()];
+    block_rules(
+        &engine,
+        vec![IocRule::Port {
+            id: "port".into(),
+            value: 53,
+            action: RuleAction::Block,
+        }],
+    );
+    for (dst, reason) in [
+        ("203.0.113.7", "management backend"),
+        ("::ffff:203.0.113.7", "management backend"),
+        ("127.0.0.53", "loopback"),
+        ("198.51.100.5", "isolation allowlist"),
+    ] {
+        engine
+            .enforce_network(&flow("10.0.0.5", 40000, dst, 53))
+            .await;
+        let EventData::Prevention(p) = rx.try_recv().expect("audit").data else {
+            panic!("audit")
+        };
+        assert_eq!(p.details["block_refused"], reason, "{dst}");
+        assert_eq!(p.details["blocked"], false, "{dst}");
+    }
+}
+
+#[tokio::test]
+async fn unresolvable_management_backend_refuses_automatic_blocks() {
+    use crate::prevention::policy::{IocRule, RuleAction};
+    let (mut engine, mut rx) = test_engine();
+    engine.cfg.management_host = Some("backend.invalid".into());
+    block_rules(
+        &engine,
+        vec![IocRule::Ip {
+            id: "ip".into(),
+            value: "203.0.113.9".parse().unwrap(),
+            action: RuleAction::Block,
+        }],
+    );
+    engine
+        .enforce_network(&flow("10.0.0.5", 40000, "203.0.113.9", 443))
+        .await;
+    let EventData::Prevention(p) = rx.try_recv().expect("audit").data else {
+        panic!("audit")
+    };
+    assert_eq!(p.details["block_refused"], "management backend unresolved");
+}
+
+#[tokio::test]
+async fn listening_and_unconnected_sockets_are_never_matched() {
+    use crate::prevention::policy::{IocRule, RuleAction};
+    let (engine, mut rx) = test_engine();
+    block_rules(
+        &engine,
+        vec![IocRule::Cidr {
+            id: "bogons".into(),
+            value: "0.0.0.0/8".parse().unwrap(),
+            action: RuleAction::Block,
+        }],
+    );
+    engine
+        .enforce_network(&flow("0.0.0.0", 22, "0.0.0.0", 0))
+        .await;
+    engine.enforce_network(&flow("::", 22, "::", 0)).await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn listener_lookup_matches_wildcard_and_exact_binds() {
+    let l = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let local: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+    assert!(super::listening_port_matches(
+        [l("0.0.0.0:22")].into_iter(),
+        local,
+        22
+    ));
+    assert!(super::listening_port_matches(
+        [l("[::]:22")].into_iter(),
+        local,
+        22
+    ));
+    assert!(super::listening_port_matches(
+        [l("10.0.0.5:22")].into_iter(),
+        local,
+        22
+    ));
+    assert!(!super::listening_port_matches(
+        [l("127.0.0.1:22")].into_iter(),
+        local,
+        22
+    ));
+    assert!(!super::listening_port_matches(
+        [l("0.0.0.0:80")].into_iter(),
+        local,
+        22
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inbound_connections_never_kill_the_local_server() {
+    use crate::prevention::policy::{IocRule, RuleAction};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (engine, mut rx) = test_engine();
+    // The peer's chosen source port must not match a Port rule.
+    block_rules(
+        &engine,
+        vec![IocRule::Port {
+            id: "port".into(),
+            value: 4444,
+            action: RuleAction::Block,
+        }],
+    );
+    engine
+        .enforce_network(&flow("127.0.0.1", port, "203.0.113.7", 4444))
+        .await;
+    assert!(rx.try_recv().is_err(), "port rules do not apply inbound");
+    // An address rule still drops the remote peer, but never kills the owner.
+    block_rules(
+        &engine,
+        vec![IocRule::Ip {
+            id: "ip".into(),
+            value: "203.0.113.7".parse().unwrap(),
+            action: RuleAction::Block,
+        }],
+    );
+    engine
+        .enforce_network(&flow("127.0.0.1", port, "203.0.113.7", 4444))
+        .await;
+    let EventData::Prevention(p) = rx.try_recv().expect("audit").data else {
+        panic!("audit")
+    };
+    assert_eq!(p.details["source"], "inbound_flow");
+    assert!(p.details["target_pid"].is_null());
+    drop(listener);
 }
 
 #[test]
@@ -1304,4 +1532,72 @@ async fn command_without_a_durable_intent_never_runs() {
         child.0.try_wait().unwrap().is_none(),
         "the process must survive"
     );
+}
+
+#[test]
+fn unattributed_ransomware_indicator_never_isolates_the_host() {
+    let isolate = || response::Decision {
+        action: AutoAction::Isolate,
+        reason: "critical".into(),
+    };
+    let none = Targets {
+        pid: None,
+        process_start_time: None,
+        file_path: Some("/tmp/x".into()),
+    };
+    let clamped = clamp_unattributed_isolation("ransomware", &none, isolate());
+    assert_eq!(clamped.action, AutoAction::Alert);
+    assert!(clamped.reason.contains("isolation withheld"));
+    // A pid without its generation is not attribution either.
+    let pid_only = Targets {
+        pid: Some(4242),
+        ..none.clone()
+    };
+    assert_eq!(
+        clamp_unattributed_isolation("ransomware", &pid_only, isolate()).action,
+        AutoAction::Alert
+    );
+    let attributed = Targets {
+        pid: Some(4242),
+        process_start_time: Some(7),
+        file_path: None,
+    };
+    assert_eq!(
+        clamp_unattributed_isolation("ransomware", &attributed, isolate()).action,
+        AutoAction::Isolate
+    );
+    // Other categories keep their configured host-level response.
+    assert_eq!(
+        clamp_unattributed_isolation("lateral_movement", &none, isolate()).action,
+        AutoAction::Isolate
+    );
+}
+
+#[test]
+fn process_creation_enforces_exec_rules_only_without_the_ebpf_tracer() {
+    assert!(!creation_drives_exec_enforcement(
+        &EventAction::Snapshot,
+        false
+    ));
+    assert!(creation_drives_exec_enforcement(
+        &EventAction::Create,
+        false
+    ));
+    // With eBPF exec events flowing, Linux enforces at exec only; Windows has
+    // no exec event, so creation always enforces there.
+    assert_eq!(
+        creation_drives_exec_enforcement(&EventAction::Create, true),
+        cfg!(windows)
+    );
+}
+
+#[test]
+fn management_addresses_are_not_resolved_per_flow() {
+    let now = std::time::Instant::now();
+    assert!(super::management_refresh_due(None, now));
+    assert!(!super::management_refresh_due(Some(now), now));
+    assert!(super::management_refresh_due(
+        Some(now - super::MANAGEMENT_IPS_REFRESH),
+        now
+    ));
 }

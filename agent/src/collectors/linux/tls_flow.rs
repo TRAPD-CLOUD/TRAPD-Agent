@@ -22,7 +22,9 @@
 //! Resource bounds (every limit is a constant below): per-direction buffer
 //! [`MAX_STREAM_BYTES`], at most [`MAX_PENDING_SEGMENTS`] out-of-order segments
 //! per direction, at most [`MAX_FLOWS`] concurrent flows (worst case about
-//! 16 MiB), absolute flow lifetime [`FLOW_TTL`]. Only the first handshake
+//! 16 MiB), absolute flow lifetime [`FLOW_TTL`]. When the table is full a new
+//! hello evicts an incomplete flow older than [`INCOMPLETE_DEADLINE`], else
+//! releases the oldest completed flow early (without JA3S), else is refused. Only the first handshake
 //! message of each direction is ever buffered; once it is complete (or the
 //! stream proves not to be TLS) the buffers are freed.
 //!
@@ -30,7 +32,8 @@
 //! resource-driven shedding (never for merely malformed traffic, so a hostile
 //! peer cannot inflate the counters by sending garbage):
 //!   * handshake larger than the buffer cap  -> `EventTooLarge`
-//!   * flow table full, new flow refused     -> `RateLimitApplied`
+//!   * flow table full, new flow refused, or a stale incomplete flow
+//!     evicted for it                        -> `RateLimitApplied`
 //!   * ClientHello incomplete at TTL expiry  -> `EnrichmentTimeout`
 //!
 //! Known limit: a HelloRetryRequest (TLS 1.3) is recognised and yields no JA3S
@@ -52,6 +55,11 @@ pub(super) const MAX_PENDING_SEGMENTS: usize = 8;
 pub(super) const MAX_FLOWS: usize = 512;
 /// Absolute lifetime of a flow from its first ClientHello segment.
 pub(super) const FLOW_TTL: Duration = Duration::from_secs(10);
+/// An incomplete ClientHello older than this may be evicted when the table is
+/// full. Genuine multi-segment hellos complete within one RTT; without this a
+/// flood of never-completing fake hellos (about `MAX_FLOWS / FLOW_TTL` per
+/// second) kept every genuine handshake out for the whole TTL (finding F8).
+pub(super) const INCOMPLETE_DEADLINE: Duration = Duration::from_secs(1);
 /// Maximum plaintext TLS record body (RFC 8446 section 5.1).
 const MAX_RECORD_BODY: usize = 16 * 1024;
 
@@ -344,9 +352,9 @@ impl TlsTracker {
             if self.flows.len() >= MAX_FLOWS {
                 out.extend(self.sweep(now));
             }
-            if self.flows.len() >= MAX_FLOWS {
-                // Refuse the new flow instead of evicting live ones, so a flood
-                // of fake ClientHellos cannot flush genuine in-flight handshakes.
+            if self.flows.len() >= MAX_FLOWS && !self.make_room(now, &mut out) {
+                // Every slot holds a young incomplete hello: refuse the new
+                // flow rather than flush in-flight handshakes.
                 self.note_drop(DropReason::RateLimitApplied);
                 return out;
             }
@@ -451,6 +459,42 @@ impl TlsTracker {
             }
         }
         out.extend(flow.hello);
+    }
+
+    /// Free one slot in a full table. Preference order:
+    /// 1. the oldest incomplete flow past [`INCOMPLETE_DEADLINE`] (counted as
+    ///    `RateLimitApplied`; a real hello would have completed by now),
+    /// 2. the oldest completed flow still waiting for its ServerHello; its
+    ///    client event is released into `out` without JA3S, so nothing is lost.
+    ///
+    /// Young incomplete flows are never evicted. Returns false if no slot was
+    /// freed. O(MAX_FLOWS), and only reached for ClientHello-shaped segments
+    /// while the table is full.
+    fn make_room(&mut self, now: Instant, out: &mut Vec<TlsHandshakeData>) -> bool {
+        let stale = self
+            .flows
+            .iter()
+            .filter(|(_, f)| {
+                f.hello.is_none() && now.saturating_duration_since(f.created) >= INCOMPLETE_DEADLINE
+            })
+            .min_by_key(|(_, f)| f.created)
+            .map(|(k, _)| *k);
+        if let Some(key) = stale {
+            self.flows.remove(&key);
+            self.note_drop(DropReason::RateLimitApplied);
+            return true;
+        }
+        let completed = self
+            .flows
+            .iter()
+            .filter(|(_, f)| f.hello.is_some())
+            .min_by_key(|(_, f)| f.created)
+            .map(|(k, _)| *k);
+        if let Some(flow) = completed.and_then(|k| self.flows.remove(&k)) {
+            out.extend(flow.hello);
+            return true;
+        }
+        false
     }
 
     /// Expire flows older than [`FLOW_TTL`]. Complete ClientHellos are released
@@ -953,6 +997,73 @@ mod tests {
             t.dropped.get(&DropReason::EnrichmentTimeout),
             Some(&(MAX_FLOWS as u64))
         );
+    }
+
+    fn hello_seg(sport: u16, payload: &[u8]) -> TcpSegment<'_> {
+        TcpSegment {
+            sport,
+            dport: 443,
+            seq: 1,
+            flags: 0,
+            payload,
+        }
+    }
+
+    /// F8: a table full of never-completing fake hellos must not lock out
+    /// genuine handshakes for the whole TTL.
+    #[test]
+    fn stale_incomplete_flows_are_evicted_for_new_hellos() {
+        let mut t = TlsTracker::new();
+        let now = Instant::now();
+        let ch = records(&client_hello_msg("flood.example", 2000), 16000);
+        let fake = &ch[..300];
+        for i in 0..MAX_FLOWS {
+            t.on_tcp(
+                ip(CLIENT),
+                ip(SERVER),
+                &hello_seg(1024 + i as u16, fake),
+                now,
+            );
+        }
+        assert_eq!(t.flow_count(), MAX_FLOWS);
+        let genuine = records(&client_hello_msg("real.example", 0), 16000);
+        let later = now + INCOMPLETE_DEADLINE;
+        t.on_tcp(ip(CLIENT), ip(SERVER), &hello_seg(60000, &genuine), later);
+        assert_eq!(t.flow_count(), MAX_FLOWS);
+        assert_eq!(t.dropped.get(&DropReason::RateLimitApplied), Some(&1));
+        // The genuine hello completed and is released on FIN.
+        let fin = TcpSegment {
+            sport: 60000,
+            dport: 443,
+            seq: 1 + genuine.len() as u32,
+            flags: TCP_FIN,
+            payload: &[],
+        };
+        let out = t.on_tcp(ip(CLIENT), ip(SERVER), &fin, later);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sni.as_deref(), Some("real.example"));
+    }
+
+    #[test]
+    fn full_table_of_completed_flows_releases_oldest_early() {
+        let mut t = TlsTracker::new();
+        let now = Instant::now();
+        let done = records(&client_hello_msg("done.example", 0), 16000);
+        for i in 0..MAX_FLOWS {
+            assert!(t
+                .on_tcp(
+                    ip(CLIENT),
+                    ip(SERVER),
+                    &hello_seg(1024 + i as u16, &done),
+                    now
+                )
+                .is_empty());
+        }
+        let out = t.on_tcp(ip(CLIENT), ip(SERVER), &hello_seg(60000, &done), now);
+        assert_eq!(out.len(), 1, "oldest completed hello is released, not lost");
+        assert!(out[0].ja3s_hash.is_none());
+        assert_eq!(t.flow_count(), MAX_FLOWS);
+        assert!(t.dropped.is_empty());
     }
 
     #[test]

@@ -698,6 +698,25 @@ fn cstr(buf: &[u8]) -> &str {
     std::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
+/// Metadata of a token file that may be armed by inode: the path itself must be
+/// a regular file (never followed through a symlink). A file with several
+/// links is refused only when `fs.protected_hardlinks` is off: with it on (the
+/// default on every common distro) a user cannot hard-link a file they do not
+/// own into the token directory, and refusing multi-link tokens there would
+/// let anyone disarm a decoy with a single `ln`.
+fn armable_token_metadata(path: &str) -> Option<fs::Metadata> {
+    armable_with(path, protected_hardlinks())
+}
+
+fn armable_with(path: &str, hardlinks_protected: bool) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.file_type().is_file() && (meta.nlink() == 1 || hardlinks_protected)).then_some(meta)
+}
+
+fn protected_hardlinks() -> bool {
+    fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "1")
+}
+
 pub(super) fn proc_username(uid: u32) -> String {
     crate::collectors::read_text_capped("/etc/passwd", 512 * 1024)
         .unwrap_or_default()
@@ -894,7 +913,11 @@ fn reconcile_honeytokens(
             // Arm the token's inode for the vfs_open content-read detector. The
             // token must exist on disk to learn its inode; a vanished token is
             // simply not armed here (and surfaces as a tamper signal elsewhere).
-            if let Ok(meta) = fs::metadata(&rec.path) {
+            // `symlink_metadata` + a regular file (see `armable_token_metadata`
+            // for hard links): a user who owns the token's directory could
+            // otherwise swap the token for a symlink and aim the Critical
+            // content-read alarm at any system file.
+            if let Some(meta) = armable_token_metadata(&rec.path) {
                 desired_inodes.insert(
                     super::honeytoken_layout::inode_key(meta.dev(), meta.ino()),
                     tid,
@@ -2099,5 +2122,32 @@ mod lifecycle_tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert_eq!(after, writes.load(std::sync::atomic::Ordering::SeqCst));
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod f26_tests {
+    use super::*;
+
+    #[test]
+    fn f26_symlinked_tokens_are_never_armed_hardlinks_depend_on_kernel_guard() {
+        let dir = std::env::temp_dir().join(format!("trapd-f26-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("id_rsa_backup");
+        fs::write(&token, b"bait").unwrap();
+        assert!(armable_token_metadata(token.to_str().unwrap()).is_some());
+        let link = dir.join("swapped");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        assert!(armable_token_metadata(link.to_str().unwrap()).is_none());
+        assert!(armable_with(link.to_str().unwrap(), true).is_none());
+        let hard = dir.join("hard");
+        fs::hard_link(&token, &hard).unwrap();
+        let t = token.to_str().unwrap();
+        // Without the kernel guard a multi-link token may alias a foreign file.
+        assert!(armable_with(t, false).is_none());
+        // With it, a hard link cannot disarm the decoy.
+        assert!(armable_with(t, true).is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

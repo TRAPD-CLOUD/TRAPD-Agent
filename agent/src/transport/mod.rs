@@ -228,7 +228,7 @@ impl Transport {
         let sent_ocsf = self.ocsf_ok.load(Ordering::Relaxed);
         // OCSF adds standard projections alongside source evidence. Bound the
         // actual encoded body, and acknowledge only entries included in it.
-        let (batch, raw) = match encode_event_batch(
+        let (batch, raw, unconvertible) = match encode_event_batch(
             &batch,
             sent_ocsf,
             crate::telemetry::limits::MAX_BATCH_BYTES,
@@ -243,6 +243,25 @@ impl Transport {
                 return FlushOutcome::Failed;
             }
         };
+        if !unconvertible.is_empty() {
+            // One event the wire contract cannot carry must not hold back the
+            // rest of the batch on every retry (finding F30): remove it and
+            // count the loss.
+            warn!(
+                events = unconvertible.len(),
+                "Transport: event not representable on the wire — dropping it \
+                 (serialization_failed)"
+            );
+            if let Ok(mut buf) = self.lock_spool().await {
+                let removed = buf.ack(&unconvertible);
+                for _ in 0..removed {
+                    metrics().event_dropped(DropReason::SerializationFailed);
+                }
+            }
+        }
+        if batch.is_empty() {
+            return FlushOutcome::Failed;
+        }
         let n = batch.len();
         let seqs: Vec<u64> = batch.iter().map(|e| e.seq).collect();
         let (body, compressed) = encode_body(raw, self.gzip_ok.load(Ordering::Relaxed));
@@ -436,21 +455,36 @@ impl Transport {
     }
 }
 
+/// Selected entries, the encoded JSON array, and the sequence numbers of
+/// entries that cannot be encoded at all.
+type EncodedBatch = (Vec<crate::pipeline::SpoolEntry>, Vec<u8>, Vec<u64>);
+
 /// Encode the largest prefix that fits the wire limit after OCSF expansion.
+///
+/// An entry that fails serialization or the OCSF contract is skipped and its
+/// sequence number returned separately, so the caller drops it individually
+/// instead of failing (and endlessly retrying) the whole batch (F30).
 fn encode_event_batch(
     batch: &[crate::pipeline::SpoolEntry],
     ocsf: bool,
     limit: usize,
-) -> Result<(Vec<crate::pipeline::SpoolEntry>, Vec<u8>), trapd_schema::ocsf::ContractError> {
+) -> Result<EncodedBatch, trapd_schema::ocsf::ContractError> {
     use trapd_schema::ocsf::{to_ocsf, ContractError};
     let mut selected = Vec::new();
+    let mut unconvertible = Vec::new();
     let mut raw = vec![b'['];
     for entry in batch {
-        let legacy = serde_json::to_value(&entry.event)
-            .map_err(|_| ContractError("event serialization failed"))?;
-        let wire = if ocsf { to_ocsf(&legacy)? } else { legacy };
-        let encoded =
-            serde_json::to_vec(&wire).map_err(|_| ContractError("event serialization failed"))?;
+        let wire = serde_json::to_value(&entry.event).ok().and_then(|legacy| {
+            if ocsf {
+                to_ocsf(&legacy).ok()
+            } else {
+                Some(legacy)
+            }
+        });
+        let Some(encoded) = wire.and_then(|w| serde_json::to_vec(&w).ok()) else {
+            unconvertible.push(entry.seq);
+            continue;
+        };
         let comma = usize::from(!selected.is_empty());
         if raw.len() + comma + encoded.len() + 1 > limit {
             if selected.is_empty() {
@@ -465,8 +499,9 @@ fn encode_event_batch(
         selected.push(entry.clone());
     }
     raw.push(b']');
-    Ok((selected, raw))
+    Ok((selected, raw, unconvertible))
 }
+
 /// One bounded delivery of `events` outside the persistent queue, for the few
 /// cases where the process is about to exit and cannot wait for the transport
 /// loop (see `selfprotect::tamper_alert`). Always the legacy wire form and no
@@ -1169,7 +1204,7 @@ mod tests {
             success: false,
             ..Default::default()
         });
-        let (selected, raw) = encode_event_batch(&batch, true, usize::MAX).unwrap();
+        let (selected, raw, _) = encode_event_batch(&batch, true, usize::MAX).unwrap();
         assert_eq!(selected.len(), 3);
         let wire: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
         assert!(wire[1].get("src_endpoint").is_none());
@@ -1185,11 +1220,50 @@ mod tests {
             crate::schema::ocsf::validate(event).unwrap();
         }
     }
+    /// F30: an event the OCSF contract rejects is reported individually and
+    /// the rest of the batch is still encoded.
+    #[test]
+    fn unconvertible_event_does_not_fail_the_batch() {
+        let mut batch: Vec<_> = (1..=3).map(entry).collect();
+        batch[1].event.class = EventClass::Filesystem;
+        batch[1].event.action = crate::schema::EventAction::Open;
+        batch[1].event.data = EventData::FileOpen(crate::schema::FileOpenData {
+            pid: -1, // e.g. a forged syslog tag `x[-1]`
+            uid: 0,
+            gid: 0,
+            username: "u".into(),
+            comm: "c".into(),
+            path: "/tmp/x".into(),
+            flags: 0,
+            exe: None,
+            process_start_time: None,
+            sensitive_class: None,
+            suppressed_repeats: None,
+        });
+        let bad = serde_json::to_value(&batch[1].event).unwrap();
+        assert!(
+            trapd_schema::ocsf::to_ocsf(&bad).is_err(),
+            "fixture must violate the OCSF contract"
+        );
+        let (selected, raw, unconvertible) = encode_event_batch(&batch, true, usize::MAX).unwrap();
+        assert_eq!(unconvertible, vec![batch[1].seq]);
+        assert_eq!(
+            selected.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![batch[0].seq, batch[2].seq]
+        );
+        let wire: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(wire.len(), 2);
+        // The legacy form carries it unchanged.
+        let (selected, _, unconvertible) = encode_event_batch(&batch, false, usize::MAX).unwrap();
+        assert_eq!(selected.len(), 3);
+        assert!(unconvertible.is_empty());
+    }
+
     #[test]
     fn ocsf_expansion_respects_wire_limit_and_selected_handles() {
         let batch: Vec<_> = (1..=3).map(entry).collect();
-        let (_, one) = encode_event_batch(&batch[..1], true, usize::MAX).unwrap();
-        let (selected, raw) = encode_event_batch(&batch, true, one.len() + 1).unwrap();
+        let (_, one, _) = encode_event_batch(&batch[..1], true, usize::MAX).unwrap();
+        let (selected, raw, _) = encode_event_batch(&batch, true, one.len() + 1).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].seq, batch[0].seq);
         assert!(raw.len() <= one.len() + 1);

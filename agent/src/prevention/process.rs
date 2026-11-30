@@ -13,7 +13,9 @@
 //! via `bpf_send_signal(SIGKILL)`.  This userspace path is a defence-in-depth
 //! backup: it catches any rule that the kernel-side map didn't have indexed
 //! (e.g. SHA256 rules where the userspace hash hadn't been resolved to an
-//! inode yet) and is the only path on kernels < 5.3.
+//! inode yet). Where the eBPF exec tracer is not running (kernel < 5.8 or a
+//! failed eBPF load) the engine feeds the `/proc` poller's process creations
+//! through the same path; polling can miss short-lived processes.
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -158,10 +160,21 @@ fn fallback_digest(exe: &str) -> Option<String> {
     }
 }
 
+/// Canonical policy form of a collector digest: 64 lower-case hex characters.
+/// The Windows sensors report `sha256:<hex>`; the Linux exec path bare hex.
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let hex = match raw.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("sha256:") => &raw[7..],
+        _ => raw,
+    };
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
 /// View a Windows process-creation event as an exec event, so the policy engine
 /// has exactly one enforcement path on both platforms. `comm` is the image file
 /// name, the Windows analogue of the Linux process name.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub fn exec_from_create(create: &crate::schema::ProcessCreateData) -> ExecEventData {
     ExecEventData {
         pid: create.pid,
@@ -190,9 +203,8 @@ pub fn enforce_exec(
         // The collector's digest identifies the executable observed at exec;
         // reopening its path can race an exit, unlink or replacement.
         exec.exe_sha256
-            .as_ref()
-            .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-            .cloned()
+            .as_deref()
+            .and_then(normalize_sha256)
             .or_else(|| fallback_digest(&exec.exe))
     } else {
         None
@@ -283,6 +295,20 @@ mod tests {
         assert!(!crate::collectors::linux::process::is_kernel_thread(&stat));
         stat.flags |= 0x0020_0000;
         assert!(crate::collectors::linux::process::is_kernel_thread(&stat));
+    }
+
+    #[test]
+    fn collector_digest_formats_normalize_to_policy_hex() {
+        let hex = "AB".repeat(32);
+        let want = Some("ab".repeat(32));
+        // Windows sensors (image_hash::stream_sha256) emit the prefixed form.
+        assert_eq!(normalize_sha256(&format!("sha256:{hex}")), want);
+        assert_eq!(normalize_sha256(&format!("SHA256:{hex}")), want);
+        assert_eq!(normalize_sha256(&hex), want);
+        assert_eq!(normalize_sha256("sha256:abcd"), None);
+        assert_eq!(normalize_sha256(&format!("md5:{}", "ab".repeat(30))), None);
+        assert_eq!(normalize_sha256(&"g".repeat(64)), None);
+        assert_eq!(normalize_sha256("ü".repeat(40).as_str()), None);
     }
 
     #[test]
@@ -379,6 +405,33 @@ mod tests {
             crate::schema::EventData::Prevention(data) => {
                 assert_eq!(data.kind, "process_alert");
                 assert_eq!(data.rule_id.as_deref(), Some("hash-alert"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hash_policy_matches_the_prefixed_windows_collector_digest() {
+        let policy = PolicyHandle::new(
+            PolicyStore::from_rules(vec![IocRule::Sha256 {
+                id: "hash-alert".into(),
+                value: "cd".repeat(32),
+                action: RuleAction::Alert,
+            }])
+            .unwrap(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let audit = AuditEmitter::new(tx, "agent".into(), "host".into());
+        let create = crate::schema::ProcessCreateData {
+            pid: i32::MAX,
+            exe: "/nonexistent/trapd-digest-fixture".into(),
+            exe_sha256: Some(format!("sha256:{}", "CD".repeat(32))),
+            ..Default::default()
+        };
+        enforce_exec(&exec_from_create(&create), &policy, &audit);
+        match rx.try_recv().expect("prefixed digest must match").data {
+            crate::schema::EventData::Prevention(data) => {
+                assert_eq!(data.rule_id.as_deref(), Some("hash-alert"))
             }
             other => panic!("unexpected event: {other:?}"),
         }

@@ -340,6 +340,7 @@ pub fn init_state_dir() -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn init_state_dir() {
+    secure_data_tree();
     let dir = state_dir();
     if let Err(e) = std::fs::create_dir_all(dir) {
         warn!(dir = %dir.display(), error = %e, "could not create state dir");
@@ -448,6 +449,161 @@ fn harden_dir_perms(dir: &Path) {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn harden_dir_perms(_dir: &Path) {}
+
+// ── Windows data-tree takeover defence ───────────────────────────────────────
+//
+// `%ProgramData%` lets every standard user create folders. A user who creates
+// `%ProgramData%\TRAPD` (or `config`, `state`, `logs` below it) before the MSI
+// runs owns those folders and may keep explicit ACEs, planted files
+// (`agent.env`, trust anchors, `credentials.json`, `config_issued_at.json`,
+// maintenance markers, log files) and junctions. MSI `PermissionEx` only
+// replaces the folder DACL; `NeverOverwrite` keeps the planted files and the
+// owner stays the user. Before the SYSTEM service reads anything from the tree
+// it therefore (top-down, so the user loses write access before the children
+// are inspected):
+//
+// * removes reparse points (the link only, never its target),
+// * takes ownership of and re-locks every folder a non-admin owns,
+// * deletes every file a non-admin owns (locks it when it cannot be deleted).
+//
+// Only objects below `%ProgramData%\TRAPD` are touched, never an operator's
+// `TRAPD_*_DIR` override elsewhere. Covers F2, F15, F18, F36, F37, F39, F40, F41.
+
+/// Whether an `O:` owner from an SDDL string is SYSTEM or Administrators, the
+/// only principals that may own anything in the agent's data tree.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn data_owner_trusted(owner: Option<&str>) -> bool {
+    matches!(owner, Some("SY" | "BA" | "S-1-5-18" | "S-1-5-32-544"))
+}
+
+/// What the sanitiser does with one object in the data tree.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataTreeAction {
+    Keep,
+    /// A junction or symlink: remove the link itself.
+    RemoveLink,
+    /// A folder a non-admin owns: take ownership, reset the DACL, recurse.
+    Reclaim,
+    /// A file a non-admin owns: its content is untrusted.
+    DeleteFile,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn data_tree_action(
+    is_reparse: bool,
+    is_dir: bool,
+    owner: Option<&str>,
+) -> DataTreeAction {
+    if is_reparse {
+        DataTreeAction::RemoveLink
+    } else if data_owner_trusted(owner) {
+        DataTreeAction::Keep
+    } else if is_dir {
+        DataTreeAction::Reclaim
+    } else {
+        DataTreeAction::DeleteFile
+    }
+}
+
+#[cfg(windows)]
+static DATA_TREE_SECURED: std::sync::Once = std::sync::Once::new();
+
+/// Run the takeover defence once per process (SYSTEM only; a no-op otherwise).
+#[cfg(windows)]
+pub fn secure_data_tree() {
+    DATA_TREE_SECURED.call_once(|| {
+        if !crate::winacl::is_local_system() {
+            return;
+        }
+        // The whole tree below the root, which holds the default config, state
+        // and log folders. Never `state_dir()` & co. here: this runs before
+        // agent.env is loaded, and those are cached on first use.
+        let root = program_data().join("TRAPD");
+        let mut budget = 100_000usize;
+        if let Err(e) = secure_data_object(&root, 0, &mut budget) {
+            tracing::error!(path = %root.display(), error = %format!("{e:#}"), "could not secure agent data folder");
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn secure_data_tree() {}
+
+#[cfg(windows)]
+fn data_dir_sddl() -> String {
+    let dacl = if crate::selfprotect::acl_guard::legacy_mode() {
+        crate::selfprotect::acl_policy::DATA_DIR_LEGACY_SDDL
+    } else {
+        crate::selfprotect::acl_policy::DIR_SDDL
+    };
+    format!("O:SY{dacl}")
+}
+
+#[cfg(windows)]
+fn secure_data_object(path: &Path, depth: usize, budget: &mut usize) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    *budget = budget
+        .checked_sub(1)
+        .context("data tree too large to inspect")?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("stat"),
+    };
+    let is_reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let is_dir = meta.is_dir();
+    // A reparse point's own security descriptor is irrelevant (and reading it
+    // by name would follow the link): decide on the attribute alone.
+    let owner = if is_reparse {
+        None
+    } else {
+        let sddl = crate::winacl::get_file_security(path)?;
+        crate::selfprotect::acl_policy::owner_of(&sddl)
+    };
+    match data_tree_action(is_reparse, is_dir, owner.as_deref()) {
+        DataTreeAction::RemoveLink => {
+            tracing::warn!(path = %path.display(), "removing a reparse point from the agent data tree");
+            // RemoveDirectory / DeleteFile act on the link, not on its target.
+            if is_dir {
+                std::fs::remove_dir(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+            .context("remove reparse point")?;
+            return Ok(());
+        }
+        DataTreeAction::DeleteFile => {
+            tracing::warn!(path = %path.display(), owner = ?owner, "deleting a file a non-admin planted in the agent data tree");
+            if let Err(e) = std::fs::remove_file(path) {
+                // In use (e.g. a log opened earlier in this process): lock it
+                // to SYSTEM instead so its planter can neither read nor swap it.
+                tracing::warn!(path = %path.display(), error = %e, "cannot delete planted file; locking it");
+                crate::winacl::set_file_security(path, crate::winacl::QUARANTINE_FILE_SDDL)?;
+            }
+            return Ok(());
+        }
+        DataTreeAction::Reclaim => {
+            tracing::warn!(path = %path.display(), owner = ?owner, "reclaiming a folder a non-admin owns in the agent data tree");
+            crate::winacl::set_file_security(path, &data_dir_sddl())?;
+        }
+        DataTreeAction::Keep => {}
+    }
+    if !is_dir || depth >= 16 {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path).context("list")? {
+        let entry = entry?;
+        if *budget == 0 {
+            anyhow::bail!("data tree too large to inspect");
+        }
+        if let Err(e) = secure_data_object(&entry.path(), depth + 1, budget) {
+            tracing::error!(path = %entry.path().display(), error = %format!("{e:#}"), "could not secure agent data object");
+        }
+    }
+    Ok(())
+}
 
 /// How long a path counts as "written by this process" after `write_atomic`.
 #[cfg(not(windows))]
@@ -595,6 +751,38 @@ fn create_secure_tmp(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
     #[cfg(not(unix))]
     let _ = mode;
     options.open(path)
+}
+
+#[cfg(test)]
+mod data_tree_tests {
+    use super::*;
+
+    /// Regression (F2/F15/F18/F36/F37/F39/F40/F41): only SYSTEM or
+    /// Administrators may own objects in the Windows data tree; planted files
+    /// are deleted, planted folders reclaimed and links removed, never followed.
+    #[test]
+    fn planted_objects_are_never_kept() {
+        use DataTreeAction::*;
+        for owner in ["SY", "BA", "S-1-5-18", "S-1-5-32-544"] {
+            assert_eq!(data_tree_action(false, false, Some(owner)), Keep);
+            assert_eq!(data_tree_action(false, true, Some(owner)), Keep);
+            assert_eq!(data_tree_action(true, true, Some(owner)), RemoveLink);
+        }
+        let user = Some("S-1-5-21-1-2-3-1001");
+        assert_eq!(data_tree_action(false, false, user), DeleteFile);
+        assert_eq!(data_tree_action(false, true, user), Reclaim);
+        assert_eq!(data_tree_action(true, false, user), RemoveLink);
+        for odd in [
+            None,
+            Some(""),
+            Some("BU"),
+            Some("AU"),
+            Some("WD"),
+            Some("SYX"),
+        ] {
+            assert!(!data_owner_trusted(odd));
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -799,6 +987,8 @@ mod tests {
 /// verbs that must see the same identity and state dir (e.g. `maintenance`)
 /// call this before [`init_state_dir`].
 pub fn load_agent_env_file() {
+    // Before trusting anything in the config folder (F2, F15).
+    secure_data_tree();
     let path = config_dir().join("agent.env");
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return;

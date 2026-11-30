@@ -215,7 +215,8 @@ impl FileTail {
     }
 
     fn reconcile(&mut self) -> std::io::Result<()> {
-        let meta = match std::fs::metadata(&self.path) {
+        // symlink_metadata: a symlinked log path is not tailed (F38).
+        let meta = match std::fs::symlink_metadata(&self.path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Path gone (rotation in progress). Keep draining the open
@@ -443,10 +444,22 @@ fn file_ident(_path: &Path, meta: &Metadata) -> (u64, u64) {
 fn open_log_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    // Never follow a symlink (or reparse point) at the log path: log
+    // directories are often writable by the service account, which could
+    // otherwise point the privileged agent at /etc/shadow (F33/F38).
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        #[cfg(not(target_os = "linux"))]
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let f = options.open(path)?;
     if !f.metadata()?.is_file() {
@@ -476,7 +489,7 @@ fn hunt_inode(dir: Option<&Path>, ident: (u64, u64)) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     for ent in rd.flatten() {
         let path = ent.path();
-        if !path.is_file() {
+        if !ent.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -541,8 +554,8 @@ pub fn expand_paths(pattern: &str, exclude: &[String]) -> Vec<PathBuf> {
     out
 }
 
-/// Resolve `pattern` component by component. Files only; symlinks are
-/// followed as before.
+/// Resolve `pattern` component by component. Files only; a symlink as the
+/// final component is skipped (F38), directory symlinks are followed.
 fn component_expand(pattern: &str) -> Vec<PathBuf> {
     use std::path::Component;
     let comps: Vec<Component> = Path::new(pattern).components().collect();
@@ -564,7 +577,13 @@ fn component_expand(pattern: &str) -> Vec<PathBuf> {
     let mut remaining = MAX_GLOB_DIR_ENTRIES;
     for (i, comp) in comps.iter().enumerate().skip(first_glob) {
         let segment = comp.as_os_str().to_string_lossy();
-        let wanted = |p: &Path| if i == last { p.is_file() } else { p.is_dir() };
+        let wanted = |p: &Path| {
+            if i == last {
+                std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+            } else {
+                p.is_dir()
+            }
+        };
         let mut next = Vec::new();
         if is_glob(&segment) {
             let Ok(glob) = globset::GlobBuilder::new(&segment)
@@ -624,7 +643,7 @@ fn walk_expand(pattern: &str) -> Vec<PathBuf> {
     let (root, depth) = walk_root(pattern);
     walkdir::WalkDir::new(&root)
         .max_depth(depth)
-        .follow_links(true)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
         .take(MAX_GLOB_DIR_ENTRIES)
@@ -866,6 +885,27 @@ mod tests {
             lines.iter().map(|l| l.line.as_str()).collect::<Vec<_>>(),
             vec!["two"]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_log_path_is_never_read() {
+        // F33/F38: a service account plants a symlink in its log directory.
+        let dir = tmpdir();
+        let secret = dir.join("secret");
+        write(&secret, "root-only\n");
+        let path = dir.join("app.log");
+        std::os::unix::fs::symlink(&secret, &path).unwrap();
+        assert!(open_log_file(&path).is_err());
+        let src =
+            LogSourceConfig::file("app", &path.to_string_lossy(), "raw").read_from_beginning();
+        let mut tail = FileTail::new(&src, path.clone(), None);
+        assert!(tail.poll().unwrap_or_default().is_empty());
+        let pattern = dir.join("*.log");
+        assert!(component_expand(&pattern.to_string_lossy()).is_empty());
+        let pattern = dir.join("**/*.log");
+        assert!(walk_expand(&pattern.to_string_lossy()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

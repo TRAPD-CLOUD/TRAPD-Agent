@@ -231,6 +231,20 @@ fn parse_ipv4(data: &[u8]) -> Option<L3<'_>> {
     if ihl < 20 || data.len() < ihl {
         return None;
     }
+    // No reassembly: drop every fragment (non-zero offset or MF set). A
+    // non-first fragment would otherwise be parsed as if its data started
+    // with a UDP/TCP header, letting a local user forge "port 53" responses
+    // or ClientHellos inside an oversized datagram (security finding F23).
+    let frag = u16::from_be_bytes([data[6], data[7]]);
+    if frag & 0x3fff != 0 {
+        return None;
+    }
+    // Honour the total-length field so trailing link-layer padding is not
+    // parsed as L4 payload.
+    let total = u16::from_be_bytes([data[2], data[3]]) as usize;
+    if total < ihl || total > data.len() {
+        return None;
+    }
     let proto = data[9];
     let src = IpAddr::from([data[12], data[13], data[14], data[15]]);
     let dst = IpAddr::from([data[16], data[17], data[18], data[19]]);
@@ -238,7 +252,7 @@ fn parse_ipv4(data: &[u8]) -> Option<L3<'_>> {
         proto,
         src,
         dst,
-        payload: &data[ihl..],
+        payload: &data[ihl..total],
     })
 }
 
@@ -356,6 +370,11 @@ fn parse_dns_response(
     let mut resolved_ips = Vec::new();
     let mut cnames = Vec::new();
 
+    // Every answer occupies at least 11 bytes (1-byte root name + 10-byte
+    // fixed part); a larger count is malformed, not a reason to loop.
+    if usize::from(ancount) > msg.len().saturating_sub(pos) / 11 {
+        return None;
+    }
     for _ in 0..ancount {
         // Answer: name, type(2), class(2), ttl(4), rdlength(2), rdata.
         let (_aname, after) = read_name(msg, pos)?;
@@ -381,9 +400,11 @@ fn parse_dns_response(
                 resolved_ips.push(IpAddr::from(a).to_string());
             }
             5 => {
-                if let Some((cname, _)) = read_name(msg, pos) {
-                    cnames.push(cname);
-                }
+                // A malformed CNAME makes the whole message malformed (F24):
+                // continuing would let one packet repeat the bounded-but-
+                // expensive decode once per answer record.
+                let (cname, _) = read_name(msg, pos)?;
+                cnames.push(cname);
             }
             _ => {}
         }
@@ -408,8 +429,12 @@ fn parse_dns_response(
 
 /// Read a (possibly compressed) DNS name starting at `start`. Returns the name
 /// and the offset *after the name in the record stream* (i.e. past the first
-/// pointer, per RFC 1035). Bounded against pointer loops.
+/// pointer, per RFC 1035). Bounded against pointer loops and against names
+/// longer than the RFC 1035 limit of 255 octets (wire form), so a pointer
+/// loop over many short labels cannot cost more than one valid name (F24).
 fn read_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
+    const MAX_NAME_WIRE_LEN: usize = 255;
+    let mut wire_len = 1usize; // terminating root label
     let mut labels: Vec<String> = Vec::new();
     let mut pos = start;
     let mut jumped = false;
@@ -424,6 +449,10 @@ fn read_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
                 after = pos;
             }
             break;
+        }
+        if len & 0xC0 == 0x40 || len & 0xC0 == 0x80 {
+            // Reserved / extended label types (RFC 6891 §5) are malformed here.
+            return None;
         }
         if len & 0xC0 == 0xC0 {
             // Compression pointer (two bytes).
@@ -441,6 +470,10 @@ fn read_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
             continue;
         }
         // Plain label.
+        wire_len += len + 1;
+        if wire_len > MAX_NAME_WIRE_LEN {
+            return None;
+        }
         let s = pos + 1;
         let e = s + len;
         let label = msg.get(s..e)?;
@@ -804,6 +837,7 @@ mod tests {
         pkt.extend_from_slice(&53u16.to_be_bytes());
         pkt.extend_from_slice(&1000u16.to_be_bytes());
         pkt.extend_from_slice(&[0, 0, 0, 0]);
+        set_ipv4_total_len(&mut pkt);
         let l3 = parse_l3(&pkt).unwrap();
         assert_eq!(l3.proto, IPPROTO_UDP);
         assert_eq!(l3.src.to_string(), "10.0.0.1");
@@ -937,12 +971,124 @@ mod tests {
         pkt.extend_from_slice(&((dns.len() + 8) as u16).to_be_bytes());
         pkt.extend_from_slice(&0u16.to_be_bytes());
         pkt.extend_from_slice(&dns);
+        set_ipv4_total_len(&mut pkt);
         let events = parse_frame(&pkt, &mut TlsTracker::new(), Instant::now());
         assert_eq!(events.len(), 1);
         match &events[0] {
             CaptureEvent::Dns(d) => assert_eq!(d.qname, "example.com"),
             _ => panic!("expected DNS event"),
         }
+    }
+
+    fn set_ipv4_total_len(pkt: &mut [u8]) {
+        let len = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&len.to_be_bytes());
+    }
+
+    fn ipv4_udp_dns_frame() -> Vec<u8> {
+        let dns = sample_dns_response();
+        let mut pkt = vec![
+            0x45,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x40,
+            IPPROTO_UDP,
+            0,
+            0,
+            1,
+            1,
+            1,
+            1,
+            10,
+            0,
+            0,
+            5,
+        ];
+        pkt.extend_from_slice(&53u16.to_be_bytes());
+        pkt.extend_from_slice(&33333u16.to_be_bytes());
+        pkt.extend_from_slice(&((dns.len() + 8) as u16).to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&dns);
+        set_ipv4_total_len(&mut pkt);
+        pkt
+    }
+
+    /// F23: fragments must never be parsed as if they carried an L4 header.
+    #[test]
+    fn ipv4_fragments_are_dropped() {
+        let mut tracker = TlsTracker::new();
+        // Non-first fragment (offset 185 * 8 = 1480) whose data mimics UDP/53.
+        let mut pkt = ipv4_udp_dns_frame();
+        pkt[6..8].copy_from_slice(&185u16.to_be_bytes());
+        assert!(parse_frame(&pkt, &mut tracker, Instant::now()).is_empty());
+        // First fragment with MF set: incomplete datagram, also dropped.
+        let mut pkt = ipv4_udp_dns_frame();
+        pkt[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(parse_frame(&pkt, &mut tracker, Instant::now()).is_empty());
+        // DF alone is fine.
+        let mut pkt = ipv4_udp_dns_frame();
+        pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        assert_eq!(parse_frame(&pkt, &mut tracker, Instant::now()).len(), 1);
+    }
+
+    #[test]
+    fn ipv4_total_length_is_honoured() {
+        let mut pkt = ipv4_udp_dns_frame();
+        let real = pkt.len();
+        pkt.extend_from_slice(&[0xAA; 6]); // link-layer padding
+        let l3 = parse_l3(&pkt).unwrap();
+        assert_eq!(l3.payload.len(), real - 20);
+        // Total length beyond the captured bytes is malformed.
+        let too_long = (pkt.len() + 1) as u16;
+        pkt[2..4].copy_from_slice(&too_long.to_be_bytes());
+        assert!(parse_l3(&pkt).is_none());
+    }
+
+    /// F24: a pointer loop over many one-byte labels must stop at 255 octets.
+    #[test]
+    fn read_name_caps_decoded_length() {
+        // 200 one-byte labels "a", then a pointer back to offset 0.
+        let mut msg = Vec::new();
+        for _ in 0..200 {
+            msg.extend_from_slice(&[1, b'a']);
+        }
+        msg.extend_from_slice(&[0xC0, 0x00]);
+        assert!(read_name(&msg, 0).is_none());
+        // A legal name just under the limit still decodes.
+        let mut ok = Vec::new();
+        for _ in 0..127 {
+            ok.extend_from_slice(&[1, b'a']);
+        }
+        ok.push(0);
+        assert!(read_name(&ok, 0).is_some());
+    }
+
+    #[test]
+    fn read_name_rejects_reserved_label_types() {
+        assert!(read_name(&[0x41, b'a', 0], 0).is_none());
+        assert!(read_name(&[0x81, b'a', 0], 0).is_none());
+    }
+
+    #[test]
+    fn dns_malformed_cname_or_inflated_ancount_rejects_message() {
+        let client = "10.0.0.5".parse().unwrap();
+        let server = "1.1.1.1".parse().unwrap();
+        let mut msg = sample_dns_response();
+        msg[6..8].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(parse_dns_response(&msg, client, server, 1).is_none());
+
+        // Header + question "a." + one CNAME answer whose rdata is a self-loop.
+        let mut msg = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        msg.extend_from_slice(&[1, b'a', 0, 0, 5, 0, 1]);
+        msg.extend_from_slice(&[0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 0, 0, 2]);
+        let rdata_at = msg.len() as u8;
+        msg.extend_from_slice(&[0xC0, rdata_at]);
+        assert!(parse_dns_response(&msg, client, server, 1).is_none());
     }
 
     #[test]

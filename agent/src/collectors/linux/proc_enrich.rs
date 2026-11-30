@@ -108,6 +108,10 @@ const ENV_ALLOWLIST: &[&str] = &[
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
     "SSH_CONNECTION",
     "SSH_CLIENT",
     "SSH_TTY",
@@ -166,7 +170,33 @@ fn sanitize_env_value(key: &str, value: &str) -> String {
     if SECRET_MARKERS.iter().any(|m| upper.contains(m)) {
         return "***redacted***".to_string();
     }
-    truncate(value, MAX_ENV_VAL)
+    truncate(&redact_url_userinfo(value), MAX_ENV_VAL)
+}
+
+/// Replace the userinfo of every `scheme://user[:pass]@host` URL in `value`
+/// (proxy variables routinely embed credentials) with `***redacted***`.
+fn redact_url_userinfo(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        // The authority ends at the first '/', '?', '#', whitespace or ','.
+        let end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ',') || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***redacted***");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // ── Interpreter script content / obfuscation chains ─────────────────────────────
@@ -668,6 +698,23 @@ mod tests {
         );
         assert_eq!(sanitize_env_value("API_TOKEN", "xyz"), "***redacted***");
         assert_eq!(sanitize_env_value("PATH", "/usr/bin"), "/usr/bin");
+    }
+
+    #[test]
+    fn f83_proxy_credentials_are_redacted() {
+        assert_eq!(
+            sanitize_env_value("HTTPS_PROXY", "http://bob:hunter2@proxy:3128"),
+            "http://***redacted***@proxy:3128"
+        );
+        assert_eq!(
+            sanitize_env_value("http_proxy", "http://u@p:1/x,https://a:b@q:2"),
+            "http://***redacted***@p:1/x,https://***redacted***@q:2"
+        );
+        assert_eq!(
+            sanitize_env_value("NO_PROXY", "localhost,10.0.0.0/8"),
+            "localhost,10.0.0.0/8"
+        );
+        assert!(ENV_ALLOWLIST.contains(&"https_proxy"));
     }
 
     #[test]

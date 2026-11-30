@@ -30,7 +30,7 @@ use std::io::{self, BufRead};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::AgentEvent;
+use crate::schema::{AgentEvent, EventData};
 use crate::telemetry::limits::MAX_RECORD_BYTES;
 
 /// File header identifying the format and its version.
@@ -72,6 +72,84 @@ impl JournalRecord {
     }
 }
 
+/// Generates [`data_kind`] and [`decode_data_as`] over every [`EventData`]
+/// variant. The match in `data_kind` is exhaustive, so adding a variant to the
+/// schema without listing it here fails to compile.
+macro_rules! event_data_kinds {
+    ($($variant:ident),* $(,)?) => {
+        /// Stable name of the payload variant, persisted next to the event.
+        fn data_kind(data: &EventData) -> &'static str {
+            match data {
+                $(EventData::$variant(_) => stringify!($variant),)*
+            }
+        }
+
+        /// Decode `value` as exactly the named variant.
+        fn decode_data_as(kind: &str, value: serde_json::Value) -> Option<EventData> {
+            match kind {
+                $(stringify!($variant) => serde_json::from_value(value).ok().map(EventData::$variant),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+event_data_kinds!(
+    HoneytokenAccess,
+    ProcessCreate,
+    ProcessTerminate,
+    ProcessExec,
+    NetworkConnection,
+    SystemSnapshot,
+    UserLogon,
+    Log,
+    UserSession,
+    Filesystem,
+    Registry,
+    FileEvent,
+    FileOpen,
+    NetworkSocket,
+    Fork,
+    FileUnlink,
+    FileRename,
+    FileChmod,
+    FileChown,
+    Mmap,
+    Ptrace,
+    ModuleLoad,
+    Shm,
+    NsChange,
+    Dns,
+    DnsResolution,
+    TlsHandshake,
+    IntegrityViolation,
+    RansomwareIndicator,
+    AgentTamper,
+    WriteRateAnomaly,
+    KillAttempt,
+    PrivilegeChange,
+    Setuid,
+    MemfdCreate,
+    MemoryAnomaly,
+    Prevention,
+    Detection,
+    Device,
+    EbpfDrops,
+);
+
+/// On-disk form written by [`encode`]: the record plus `data_kind`, the
+/// payload variant. [`EventData`] is an untagged enum, so without the tag a
+/// replay decodes e.g. `MemfdCreate` as `ProcessTerminate` and silently drops
+/// its evidence fields (finding F102). Older builds ignore the extra field.
+#[derive(Serialize)]
+struct EncodedRecord<'a> {
+    v: u32,
+    seq: u64,
+    attempts: u32,
+    data_kind: &'static str,
+    event: &'a AgentEvent,
+}
+
 /// Outcome of parsing one line from the journal.
 #[derive(Debug)]
 pub enum RecordOutcome {
@@ -92,7 +170,13 @@ pub enum RecordOutcome {
 /// Serialize a record into its framed on-disk form, including the trailing
 /// newline.
 pub fn encode(record: &JournalRecord) -> Result<Vec<u8>, serde_json::Error> {
-    let payload = serde_json::to_vec(record)?;
+    let payload = serde_json::to_vec(&EncodedRecord {
+        v: record.v,
+        seq: record.seq,
+        attempts: record.attempts,
+        data_kind: data_kind(&record.event.data),
+        event: &record.event,
+    })?;
     let crc = crc32(&payload);
     let mut out = Vec::with_capacity(payload.len() + 24);
     out.extend_from_slice(format!("{crc:08x} {} ", payload.len()).as_bytes());
@@ -168,10 +252,35 @@ pub fn decode(line: &[u8], saw_newline: bool) -> RecordOutcome {
 
     match serde_json::from_slice::<JournalRecord>(payload) {
         Ok(rec) if rec.v > RECORD_VERSION => RecordOutcome::UnsupportedVersion(rec.v),
-        Ok(rec) => RecordOutcome::Valid(Box::new(rec)),
+        Ok(mut rec) => {
+            restore_tagged_data(payload, &mut rec);
+            RecordOutcome::Valid(Box::new(rec))
+        }
         // A payload that checksums correctly but will not parse means the
         // schema moved under us, not that the disk lied.
         Err(_) => RecordOutcome::Corrupt("payload is not a valid record"),
+    }
+}
+
+/// Re-decode `event.data` as the variant named by the record's `data_kind`.
+/// Records without the tag (written by older builds), with an unknown tag, or
+/// whose payload does not fit the named variant keep the untagged decode.
+fn restore_tagged_data(payload: &[u8], rec: &mut JournalRecord) {
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_slice(payload) else {
+        return;
+    };
+    let Some(serde_json::Value::String(kind)) = obj.remove("data_kind") else {
+        return;
+    };
+    let Some(data) = obj
+        .get_mut("event")
+        .and_then(|e| e.get_mut("data"))
+        .map(serde_json::Value::take)
+    else {
+        return;
+    };
+    if let Some(exact) = decode_data_as(&kind, data) {
+        rec.event.data = exact;
     }
 }
 
@@ -315,6 +424,52 @@ mod tests {
 
     fn record() -> JournalRecord {
         JournalRecord::new(1, event())
+    }
+
+    fn replay(rec: &JournalRecord) -> JournalRecord {
+        let line = encode(rec).unwrap();
+        match decode(&line[..line.len() - 1], true) {
+            RecordOutcome::Valid(back) => *back,
+            other => panic!("expected a valid record, got {other:?}"),
+        }
+    }
+
+    /// F102: payloads whose fields are a superset of an earlier untagged
+    /// variant must come back as the variant that was written.
+    #[test]
+    fn replay_preserves_the_payload_variant() {
+        let memfd = EventData::MemfdCreate(crate::schema::MemfdCreateData {
+            pid: 7,
+            comm: "dropper".into(),
+            name: "payload".into(),
+            flags: 1,
+        });
+        // Precondition: the untagged decode alone picks a weaker variant.
+        let untagged: EventData =
+            serde_json::from_value(serde_json::to_value(&memfd).unwrap()).unwrap();
+        assert_eq!(data_kind(&untagged), "ProcessTerminate");
+        let mut rec = record();
+        rec.event.data = memfd;
+        match replay(&rec).event.data {
+            EventData::MemfdCreate(m) => {
+                assert_eq!((m.pid, m.flags, m.comm.as_str()), (7, 1, "dropper"))
+            }
+            other => panic!("replayed as {}", data_kind(&other)),
+        }
+    }
+
+    #[test]
+    fn untagged_legacy_record_still_decodes() {
+        let rec = record();
+        let payload = serde_json::to_vec(&rec).unwrap(); // no data_kind
+        let mut line = format!("{:08x} {} ", crc32(&payload), payload.len()).into_bytes();
+        line.extend_from_slice(&payload);
+        match decode(&line, true) {
+            RecordOutcome::Valid(back) => {
+                assert_eq!(data_kind(&back.event.data), "SystemSnapshot")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     // ── CRC ─────────────────────────────────────────────────────────────────

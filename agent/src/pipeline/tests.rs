@@ -984,3 +984,72 @@ fn pipeline_and_consumer_batch_fit_the_large_record_payload_budget() {
         assert!(super::MAX_BATCH * crate::telemetry::limits::MAX_EVENT_BYTES <= 8 * 1024 * 1024);
     }
 }
+
+// ── F21 / F25: reserved channel capacity for security-critical events ───────
+
+fn bulk_open_event(sensitive: Option<&str>) -> AgentEvent {
+    AgentEvent::new(
+        "agent-test".to_string(),
+        "test-host".to_string(),
+        EventClass::Filesystem,
+        EventAction::Open,
+        Severity::Info,
+        EventData::FileOpen(crate::schema::FileOpenData {
+            pid: 42,
+            uid: 1000,
+            gid: 1000,
+            username: "u".to_string(),
+            comm: "flood".to_string(),
+            path: "/dev/null".to_string(),
+            flags: 1,
+            exe: None,
+            process_start_time: None,
+            sensitive_class: sensitive.map(str::to_string),
+            suppressed_repeats: None,
+        }),
+    )
+}
+
+#[test]
+fn bulk_flood_cannot_take_reserved_slots() {
+    let (tx, mut rx) = super::create_pipeline();
+    let mut accepted = 0;
+    for _ in 0..super::CHANNEL_CAPACITY * 4 {
+        if super::try_emit(&tx, bulk_open_event(None), "test_flood") {
+            accepted += 1;
+        }
+    }
+    assert_eq!(
+        accepted,
+        super::CHANNEL_CAPACITY - super::RESERVED_CRITICAL_SLOTS
+    );
+    // Security-critical events still find room while the flood continues.
+    for _ in 0..super::RESERVED_CRITICAL_SLOTS {
+        assert!(super::try_emit(
+            &tx,
+            exec_event_with_cmdline(8),
+            "test_exec"
+        ));
+        assert!(!super::try_emit(&tx, bulk_open_event(None), "test_flood"));
+    }
+    // Once really full, everything is shed (bounded, no extra queue).
+    assert!(!super::try_emit(
+        &tx,
+        exec_event_with_cmdline(8),
+        "test_exec"
+    ));
+    drop(tx);
+    let mut n = 0;
+    while rx.try_recv().is_ok() {
+        n += 1;
+    }
+    assert_eq!(n, super::CHANNEL_CAPACITY);
+}
+
+#[test]
+fn sensitive_reads_and_non_telemetry_are_not_bulk() {
+    assert!(super::is_bulk(&bulk_open_event(None)));
+    assert!(!super::is_bulk(&bulk_open_event(Some("shadow"))));
+    assert!(!super::is_bulk(&exec_event_with_cmdline(8)));
+    assert!(!super::is_bulk(&dummy_event()));
+}

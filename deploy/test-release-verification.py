@@ -89,7 +89,7 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
             signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(self.key), "-in", str(raw)])
             (self.assets / filename).write_text(json.dumps(dict(payload=payload, signature=base64.b64encode(signature).decode())))
 
-    def run_script(self, name):
+    def run_script(self, name, cwd=None):
         text = (HERE / name).read_text()
         # Redirect all deployment paths; bypass only the entrypoint root check.
         for prefix in ["/usr/local/bin", "/usr/lib/trapd-agent", "/usr/lib/systemd/system-sleep", "/etc", "/var/log", "/var/lib"]:
@@ -97,7 +97,7 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
         text = text.replace('if [[ $EUID -ne 0 ]]; then', 'if false; then')
         script = self.root / name
         script.write_text(text)
-        return subprocess.run(["bash", str(script)], env=self.env, capture_output=True, text=True, timeout=20)
+        return subprocess.run(["bash", str(script)], env=self.env, cwd=cwd, capture_output=True, text=True, timeout=20)
 
     def assert_untouched(self):
         self.assertEqual(self.agent.read_bytes(), self.old)
@@ -230,6 +230,18 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
         result = self.run_script("trapd-update.sh")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertTrue((self.root / "refreshed").exists())
+
+    def test_verifier_ignores_modules_planted_in_working_directory(self):
+        # F13/F34: `python3 -` would put the caller's cwd first on sys.path.
+        hostile = self.root / "hostile-cwd"
+        hostile.mkdir()
+        marker = self.root / "planted-ran"
+        for module in ["json", "base64", "hashlib", "subprocess", "pathlib", "re"]:
+            (hostile / (module + ".py")).write_text(f"open({str(marker)!r}, 'w').close()\nraise SystemExit(99)\n")
+        for name in ["install.sh", "trapd-update.sh"]:
+            result = self.run_script(name, cwd=hostile)
+            self.assertFalse(marker.exists(), name + ": planted module was imported")
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
     @unittest.skipUnless(os.environ.get("TRAPD_TEST_XTASK"), "set TRAPD_TEST_XTASK to the built Rust release signer")
     def test_rust_release_signer_output_is_accepted_by_bootstrap(self):

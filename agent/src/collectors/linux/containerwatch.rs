@@ -202,11 +202,17 @@ pub struct Watcher {
     out: VecDeque<Lifecycle>,
     last_reconcile: Instant,
     budget: VecDeque<Instant>,
+    /// Owner of the cgroup root (root in production). Directories owned by
+    /// anyone else are delegated to that user, who can mkdir/rmdir freely.
+    owner: u32,
 }
 
 impl Watcher {
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let owner = std::fs::metadata(&root)?.uid();
         let mut w = Self {
+            owner,
             root,
             inotify: Inotify::init()?,
             wds: HashMap::new(),
@@ -219,6 +225,19 @@ impl Watcher {
         let root = w.root.clone();
         w.walk(&root, 0, true);
         Ok(w)
+    }
+
+    /// Only cgroups created by the cgroup root's owner can be containers or
+    /// lead to them. Delegated subtrees (`user.slice`, or any directory owned
+    /// by another uid) are writable by unprivileged users, who could otherwise
+    /// forge container start/stop events and use up the watch budget.
+    fn is_trusted_dir(&self, p: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let rel = self.rel(p);
+        if rel.split('/').any(|seg| seg == "user.slice") {
+            return false;
+        }
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == self.owner)
     }
 
     fn rel(&self, p: &Path) -> String {
@@ -260,6 +279,9 @@ impl Watcher {
         };
         for entry in rd.flatten() {
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            if !self.is_trusted_dir(&entry.path()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -305,6 +327,14 @@ impl Watcher {
                 since: Instant::now(),
             },
         );
+    }
+
+    /// Cgroup path an active or pending container was found at.
+    fn tracked_rel(&self, id: &str) -> Option<String> {
+        self.active
+            .get(id)
+            .map(|a| a.rel.clone())
+            .or_else(|| self.pending.get(id).map(|p| p.rel.clone()))
     }
 
     fn stopped(&mut self, id: &str) {
@@ -400,6 +430,9 @@ impl Watcher {
                 let container = container_from_dir(&rel_parent, &name);
                 if mask.contains(EventMask::CREATE) {
                     let path = dir.join(&name);
+                    if !self.is_trusted_dir(&path) {
+                        continue;
+                    }
                     match container {
                         Some(c) => self.found(c, path, false),
                         None => {
@@ -410,8 +443,13 @@ impl Watcher {
                         }
                     }
                 } else if mask.contains(EventMask::DELETE) {
+                    // Only the directory the container was found at stops it;
+                    // a same-id directory elsewhere is not that container.
                     if let Some(c) = container {
-                        self.stopped(&c.id);
+                        let rel = self.rel(&dir.join(&name));
+                        if self.tracked_rel(&c.id).is_some_and(|r| r == rel) {
+                            self.stopped(&c.id);
+                        }
                     }
                 }
             }
@@ -675,6 +713,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(stop[0].container.runtime, "docker");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn f97_delegated_subtree_cannot_forge_or_stop_containers() {
+        let root = tmp("deleg");
+        let real = root.join(format!("system.slice/docker-{ID}.scope"));
+        std::fs::create_dir_all(&real).unwrap();
+        let user = root.join("user.slice/user-1000.slice/user@1000.service");
+        std::fs::create_dir_all(&user).unwrap();
+        let mut w = Watcher::new(root.clone()).unwrap();
+        assert!(w.step(Instant::now()).is_empty());
+        assert!(w.active.contains_key(ID));
+        let watches = w.watch_count();
+        // A forged scope with the real id inside the delegated subtree.
+        let forged = user.join(format!("docker-{ID}.scope"));
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::remove_dir(&forged).unwrap();
+        for _ in 0..10 {
+            assert!(w.step(Instant::now()).is_empty());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(w.active.contains_key(ID), "real container must stay active");
+        assert_eq!(w.watch_count(), watches, "delegated tree is not watched");
         let _ = std::fs::remove_dir_all(root);
     }
 

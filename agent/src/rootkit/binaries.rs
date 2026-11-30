@@ -278,6 +278,7 @@ fn dpkg_digests(wanted: &BTreeSet<PathBuf>) -> HashMap<PathBuf, String> {
     let Ok(entries) = std::fs::read_dir("/var/lib/dpkg/info") else {
         return out;
     };
+    let mut parents = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("md5sums") {
@@ -287,13 +288,27 @@ fn dpkg_digests(wanted: &BTreeSet<PathBuf>) -> HashMap<PathBuf, String> {
             continue;
         };
         for (file, digest) in parse_md5sums(&content) {
-            let file = PathBuf::from(file);
+            let file = canonical_db_path(Path::new(&file), &mut parents);
             if wanted.contains(&file) {
                 out.insert(file, digest);
             }
         }
     }
     out
+}
+
+/// Map a path as dpkg recorded it to the form the lookup key uses: the
+/// symlink-resolved parent joined with the file name. On usrmerged hosts
+/// packages still record `/bin/ls`, while the watched key is `/usr/bin/ls`
+/// (F53). The parent cache keeps this to one canonicalize per directory.
+fn canonical_db_path(file: &Path, parents: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
+        return file.to_path_buf();
+    };
+    let resolved = parents
+        .entry(parent.to_path_buf())
+        .or_insert_with(|| std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+    resolved.join(name)
 }
 
 /// Interpret `rpm --verify` output for one file.
@@ -745,6 +760,23 @@ pub fn observe_in(dirs: &[PathBuf], state_dir: &Path, persist: bool) -> (Vec<Fin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dpkg_bin_path_maps_to_usrmerged_canonical_key() {
+        let root = std::env::temp_dir().join(format!("trapd-usrmerge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::os::unix::fs::symlink("usr/bin", root.join("bin")).unwrap();
+        std::fs::write(root.join("usr/bin/ls"), b"x").unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let mut cache = HashMap::new();
+        assert_eq!(
+            canonical_db_path(&root.join("bin/ls"), &mut cache),
+            canonical_root.join("usr/bin/ls")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn record(sha: &str) -> BinaryRecord {
         BinaryRecord {

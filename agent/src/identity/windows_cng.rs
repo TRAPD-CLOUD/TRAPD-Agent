@@ -25,12 +25,13 @@ use sha2::{Digest, Sha256};
 use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Foundation::{NTE_BAD_KEYSET, NTE_NOT_SUPPORTED, NTE_NO_KEY};
 use windows_sys::Win32::Security::Cryptography::{
-    NCryptCreatePersistedKey, NCryptExportKey, NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey,
-    NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash, BCRYPT_ECCKEY_BLOB,
-    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
-    MS_KEY_STORAGE_PROVIDER, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_ALLOW_SIGNING_FLAG,
-    NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_KEY_HANDLE, NCRYPT_KEY_USAGE_PROPERTY,
-    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PROV_HANDLE, NCRYPT_SILENT_FLAG,
+    NCryptCreatePersistedKey, NCryptDeleteKey, NCryptExportKey, NCryptFinalizeKey,
+    NCryptFreeObject, NCryptGetProperty, NCryptOpenKey, NCryptOpenStorageProvider,
+    NCryptSetProperty, NCryptSignHash, BCRYPT_ECCKEY_BLOB, BCRYPT_ECCPUBLIC_BLOB,
+    BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, MS_KEY_STORAGE_PROVIDER,
+    MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_ALLOW_SIGNING_FLAG, NCRYPT_EXPORT_POLICY_PROPERTY,
+    NCRYPT_KEY_HANDLE, NCRYPT_KEY_USAGE_PROPERTY, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PROV_HANDLE,
+    NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
 };
 
 use super::select::{der_from_p1363, Backend, ProviderError};
@@ -155,6 +156,27 @@ impl CngKey {
             // the read-only probe can move on to the software provider (selection of a recorded provider
             // already rejects Unavailable, so this cannot downgrade a recorded TPM identity).
             classify("NCryptOpenKey", hr, true)?;
+            // F82/F121: the name is public and a standard user may be able to
+            // create a machine key of that name first. Adopt only a key that
+            // SYSTEM or Administrators own and that cannot be exported.
+            if let Err(reason) = Self::key_trusted(provider, key) {
+                tracing::error!(%reason, "refusing a pre-existing identity key the agent did not create");
+                if !create {
+                    // SAFETY: key is a live handle, freed exactly once.
+                    unsafe { NCryptFreeObject(key) };
+                    return Err(ProviderError::Failed(anyhow!(
+                        "untrusted identity key: {reason}"
+                    )));
+                }
+                // SAFETY: key is a live handle; NCryptDeleteKey frees it on success.
+                let hr = unsafe { NCryptDeleteKey(key, NCRYPT_SILENT_FLAG) };
+                if hr < 0 {
+                    // SAFETY: on failure the handle is still ours to free.
+                    unsafe { NCryptFreeObject(key) };
+                }
+                classify("NCryptDeleteKey", hr, false)?;
+                key = Self::create_key(provider, handles.prov, &name, flags)?;
+            }
         }
         handles.key = key;
         let spki = Self::export_spki(key).map_err(ProviderError::Failed)?;
@@ -163,6 +185,83 @@ impl CngKey {
             spki,
             provider,
         }))
+    }
+
+    /// Owner is SYSTEM or Administrators and (software provider) the export
+    /// policy is 0. `Err` carries the reason a key is refused.
+    fn key_trusted(provider: Provider, key: NCRYPT_KEY_HANDLE) -> Result<(), String> {
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorOwner, IsWellKnownSid, WinBuiltinAdministratorsSid,
+            WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+        };
+        let mut len = 0u32;
+        // SAFETY: size query with a null buffer; valid out-pointer.
+        let hr = unsafe {
+            NCryptGetProperty(
+                key,
+                NCRYPT_SECURITY_DESCR_PROPERTY,
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+                OWNER_SECURITY_INFORMATION | NCRYPT_SILENT_FLAG,
+            )
+        };
+        if hr < 0 || len == 0 || len > 64 * 1024 {
+            return Err(format!(
+                "cannot read key owner: HRESULT 0x{:08X}",
+                hr as u32
+            ));
+        }
+        // u64 storage keeps the descriptor suitably aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: the buffer holds at least `len` bytes.
+        let hr = unsafe {
+            NCryptGetProperty(
+                key,
+                NCRYPT_SECURITY_DESCR_PROPERTY,
+                buf.as_mut_ptr().cast(),
+                len,
+                &mut len,
+                OWNER_SECURITY_INFORMATION | NCRYPT_SILENT_FLAG,
+            )
+        };
+        if hr < 0 {
+            return Err(format!(
+                "cannot read key owner: HRESULT 0x{:08X}",
+                hr as u32
+            ));
+        }
+        let mut owner = std::ptr::null_mut();
+        let mut defaulted = 0;
+        // SAFETY: buf holds a self-relative descriptor returned by NCrypt.
+        let trusted = unsafe {
+            GetSecurityDescriptorOwner(buf.as_mut_ptr().cast(), &mut owner, &mut defaulted) != 0
+                && !owner.is_null()
+                && (IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0)
+        };
+        if !trusted {
+            return Err("key owner is neither SYSTEM nor Administrators".into());
+        }
+        if provider == Provider::Software {
+            let mut policy = u32::MAX;
+            let mut got = 0u32;
+            // SAFETY: 4-byte DWORD out-buffer.
+            let hr = unsafe {
+                NCryptGetProperty(
+                    key,
+                    NCRYPT_EXPORT_POLICY_PROPERTY,
+                    (&mut policy as *mut u32).cast(),
+                    4,
+                    &mut got,
+                    NCRYPT_SILENT_FLAG,
+                )
+            };
+            if hr < 0 || got != 4 || policy != 0 {
+                return Err(format!("key is exportable (policy {policy:#x})"));
+            }
+        }
+        Ok(())
     }
 
     fn create_key(

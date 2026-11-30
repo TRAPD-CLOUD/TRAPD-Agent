@@ -61,55 +61,138 @@ struct Baseline {
     files: BTreeMap<String, Fingerprint>,
 }
 
-fn scan(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Fingerprint>> {
+/// Fingerprint recorded for an entry the scan could not read. One unreadable
+/// file (a user can lock their own file in a world-writable root) must not
+/// abort the scan of every root (F98); the marker makes the state visible as
+/// a modification instead of a silent gap.
+fn unreadable(kind: std::io::ErrorKind) -> Fingerprint {
+    Fingerprint {
+        sha256: format!("unreadable:{kind:?}"),
+        size: 0,
+    }
+}
+
+/// Result of one periodic scan: the fingerprints, plus every path whose
+/// enumeration failed. Entries below such a path were not seen this time and
+/// must not be reported as deleted.
+struct ScanResult {
+    files: BTreeMap<String, Fingerprint>,
+    incomplete: Vec<String>,
+}
+
+/// Keep the prior baseline entries below every incompletely scanned path, so
+/// a directory that became unenumerable (e.g. its ACL now denies listing)
+/// does not turn its whole subtree into false deletions or drop it from the
+/// persisted baseline.
+fn carry_forward_incomplete(
+    baseline: &BTreeMap<String, Fingerprint>,
+    current: &mut BTreeMap<String, Fingerprint>,
+    incomplete: &[String],
+) {
+    for dir in incomplete {
+        let prefix = format!("{}\\", dir.trim_end_matches(['\\', '/']));
+        for (path, fp) in baseline.range(prefix.clone()..) {
+            if !path.starts_with(&prefix) {
+                break;
+            }
+            current.entry(path.clone()).or_insert_with(|| fp.clone());
+        }
+    }
+}
+
+fn scan(paths: Vec<PathBuf>) -> Result<ScanResult> {
     let mut out = BTreeMap::new();
+    let mut incomplete = Vec::new();
     let started = std::time::Instant::now();
     let mut total_bytes = 0u64;
+    let mut skipped = 0usize;
     for root in paths {
         for entry in walkdir::WalkDir::new(root).follow_links(false) {
-            let entry = entry?;
             if started.elapsed().as_secs() >= 10 {
                 bail!("Windows FIM scan exceeded time budget");
             }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    skipped += 1;
+                    if let Some(path) = e.path() {
+                        let kind = e.io_error().map_or(std::io::ErrorKind::Other, |e| e.kind());
+                        let path = path.to_string_lossy().into_owned();
+                        incomplete.push(path.clone());
+                        out.insert(path, unreadable(kind));
+                    }
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
             if out.len() >= MAX_FILES {
                 bail!("Windows FIM scan exceeds {MAX_FILES} files");
             }
-            let meta = entry.metadata()?;
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let mut file = std::fs::File::open(entry.path())?.take(MAX_FILE_BYTES + 1);
-            let mut sha = Sha256::new();
-            let mut buffer = [0u8; 65536];
-            let mut size = 0u64;
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
+            let fingerprint = match hash_file(entry.path(), started, &mut total_bytes)? {
+                Ok(Some(fingerprint)) => fingerprint,
+                Ok(None) => continue,
+                Err(e) => {
+                    skipped += 1;
+                    unreadable(e.kind())
                 }
-                size += count as u64;
-                total_bytes += count as u64;
-                if total_bytes > 128 * 1024 * 1024 || started.elapsed().as_secs() >= 10 {
-                    bail!("Windows FIM scan exceeded read budget");
-                }
-                if size > MAX_FILE_BYTES {
-                    bail!("file grew beyond Windows FIM size limit");
-                }
-                sha.update(&buffer[..count]);
-            }
-            out.insert(
-                entry.path().to_string_lossy().into_owned(),
-                Fingerprint {
-                    sha256: format!("sha256:{}", hex::encode(sha.finalize())),
-                    size,
-                },
-            );
+            };
+            out.insert(entry.path().to_string_lossy().into_owned(), fingerprint);
         }
     }
-    Ok(out)
+    if skipped > 0 {
+        tracing::warn!(skipped, "Windows FIM scan could not read some entries");
+    }
+    Ok(ScanResult {
+        files: out,
+        incomplete,
+    })
+}
+
+/// Outer error: scan budget exhausted (aborts the scan). Inner error: this
+/// file could not be read (recorded, the scan continues). `None`: too large.
+fn hash_file(
+    path: &std::path::Path,
+    started: std::time::Instant,
+    total_bytes: &mut u64,
+) -> Result<std::io::Result<Option<Fingerprint>>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return Ok(Err(e)),
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Ok(Ok(None));
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file.take(MAX_FILE_BYTES + 1),
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut sha = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut size = 0u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(e) => return Ok(Err(e)),
+        };
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        *total_bytes += count as u64;
+        if *total_bytes > 128 * 1024 * 1024 || started.elapsed().as_secs() >= 10 {
+            bail!("Windows FIM scan exceeded read budget");
+        }
+        if size > MAX_FILE_BYTES {
+            return Ok(Ok(None));
+        }
+        sha.update(&buffer[..count]);
+    }
+    Ok(Ok(Some(Fingerprint {
+        sha256: format!("sha256:{}", hex::encode(sha.finalize())),
+        size,
+    })))
 }
 
 fn event(
@@ -644,9 +727,10 @@ impl Collector for FilesystemCollector {
                         let roots = windows_paths(&cfg.fim_paths, &defaults.fim_paths);
                         let scanned_roots = roots.clone();
                         match tokio::task::spawn_blocking(move || scan(roots)).await? {
-                            Ok(current) => {
+                            Ok(ScanResult { files: mut current, incomplete }) => {
                                 // Changing the configured scope must not invent deletions.
                                 if !previous_scan_paths.is_empty() && previous_scan_paths != scanned_roots { baseline.clear(); }
+                                carry_forward_incomplete(&baseline, &mut current, &incomplete);
                                 for (path, after) in &current {
                                     let before = baseline.get(path);
                                     if before == Some(after) { continue; }
@@ -788,6 +872,32 @@ impl Collector for FilesystemCollector {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unenumerable_directory_keeps_its_baseline_subtree() {
+        let fp = |h: &str| Fingerprint {
+            sha256: h.into(),
+            size: 1,
+        };
+        let baseline: BTreeMap<String, Fingerprint> = [
+            (r"C:\a\locked\x.txt".to_string(), fp("1")),
+            (r"C:\a\locked\sub\y.txt".to_string(), fp("2")),
+            (r"C:\a\lockedness.txt".to_string(), fp("3")),
+            (r"C:\a\other.txt".to_string(), fp("4")),
+        ]
+        .into();
+        let mut current: BTreeMap<String, Fingerprint> = [(
+            r"C:\a\locked".to_string(),
+            unreadable(std::io::ErrorKind::PermissionDenied),
+        )]
+        .into();
+        carry_forward_incomplete(&baseline, &mut current, &[r"C:\a\locked".to_string()]);
+        assert!(current.contains_key(r"C:\a\locked\x.txt"));
+        assert!(current.contains_key(r"C:\a\locked\sub\y.txt"));
+        // A sibling sharing the name prefix, and other files, are not carried.
+        assert!(!current.contains_key(r"C:\a\lockedness.txt"));
+        assert!(!current.contains_key(r"C:\a\other.txt"));
+    }
 
     #[test]
     fn changed_hosts_replacement_is_an_integrity_violation() {

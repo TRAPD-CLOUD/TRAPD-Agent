@@ -38,6 +38,17 @@ pub use spool::{
 /// counted full-channel path.
 pub const CHANNEL_CAPACITY: usize = 64;
 
+/// Channel slots that bulk telemetry may never take (see [`is_bulk`]).
+///
+/// High-volume, attacker-inducible sources (ordinary file opens, passively
+/// captured DNS/TLS) shared the whole channel with exec, honeytoken,
+/// sensitive-read and tamper events, so a local open(2) loop or a forged
+/// packet flood could keep it full and get security-critical events dropped
+/// (findings F21, F25). Bulk events are now shed once fewer than this many
+/// slots are free, which keeps a reserved lane for everything else without a
+/// second queue or any unbounded buffering.
+pub const RESERVED_CRITICAL_SLOTS: usize = 16;
+
 /// A separate batch remains live while output and spool work completes.
 pub const MAX_BATCH: usize = 32;
 
@@ -76,6 +87,11 @@ pub fn create_pipeline() -> (mpsc::Sender<AgentEvent>, mpsc::Receiver<AgentEvent
 ///
 /// Accepted events are counted by the consumer, not here — see [`accepted`].
 pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent, source: &str) -> bool {
+    if is_bulk(&event) && tx.capacity() <= RESERVED_CRITICAL_SLOTS && !tx.is_closed() {
+        metrics().event_dropped(DropReason::UserspaceChannelFull);
+        warn_throttled(source, &event);
+        return false;
+    }
     match tx.try_send(event) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(ev)) => {
@@ -88,6 +104,19 @@ pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent, source: &str) 
             metrics().event_dropped(DropReason::InternalError);
             false
         }
+    }
+}
+
+/// High-volume telemetry that must not displace security-critical events:
+/// ordinary file opens (no sensitive-file match) and passively captured
+/// DNS/TLS metadata. Honeytoken hits, sensitive reads, exec, privilege and
+/// self-protection events are never bulk.
+pub fn is_bulk(event: &AgentEvent) -> bool {
+    use crate::schema::EventData;
+    match &event.data {
+        EventData::FileOpen(open) => open.sensitive_class.is_none(),
+        EventData::DnsResolution(_) | EventData::TlsHandshake(_) => true,
+        _ => false,
     }
 }
 

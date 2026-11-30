@@ -528,7 +528,7 @@ fn plant_missing(paths: &[PathBuf], state: &FsState) -> Vec<PathBuf> {
             continue;
         }
         if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+            if let Err(e) = create_dirs_without_reparse(parent) {
                 warn!(path = %path.display(), error = %e, "honeytoken: cannot create parent dir");
                 state.fail(path, format!("cannot create parent directory: {e}"));
                 continue;
@@ -1734,6 +1734,13 @@ fn plant_adaptive(config: &Arc<RwLock<AgentConfig>>, state: &FsState) {
         if resolved.path.symlink_metadata().is_ok() {
             continue; // already planted (or a real file is there — never overwrite)
         }
+        // F45: the placement may come from the user's own HKCU (redirected
+        // Documents). SYSTEM plants only inside the profile from HKLM
+        // ProfileList; junctions below it are refused at creation.
+        if !is_below(&resolved.path, Path::new(&user.profile_dir)) {
+            state.fail(&resolved.path, "decoy placement outside the user profile");
+            continue;
+        }
         let host = state.host.get().cloned().unwrap_or_default();
         let bait = match crate::deception::windows_bait::generate_kind(&cand.kind, &host) {
             Ok(b) => b,
@@ -1756,6 +1763,58 @@ fn plant_adaptive(config: &Arc<RwLock<AgentConfig>>, state: &FsState) {
     }
 }
 
+/// Create `dir` and its missing ancestors one component at a time, refusing
+/// any existing or racing reparse point (junction, symlink, mount point) and
+/// any non-directory on the way (F93, F112). SYSTEM must never follow a
+/// user's junction into a protected location. The decoy file itself is then
+/// created with `FILE_FLAG_OPEN_REPARSE_POINT` and `create_new`.
+fn create_dirs_without_reparse(dir: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let check = |current: &Path| -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(current)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "{} is a reparse point or not a directory",
+                current.display()
+            )));
+        }
+        Ok(())
+    };
+    let mut current = PathBuf::new();
+    for component in dir.components() {
+        current.push(component);
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        match check(&current) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e).context("create decoy parent directory"),
+                }
+                check(&current)?;
+            }
+            Err(e) => return Err(e).context("unsafe decoy parent directory"),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` lies below `root`, compared case-insensitively per component
+/// (Windows paths). Both are taken as given; no link is resolved.
+fn is_below(path: &Path, root: &Path) -> bool {
+    let lower = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let (path, root) = (lower(path), lower(root));
+    !root.is_empty() && path.len() > root.len() && path.starts_with(&root)
+}
+
 /// Create one adaptive decoy file: exclusive create, mark not-content-indexed,
 /// camouflage the timestamps, record ownership. Mirrors `plant_missing`'s
 /// safety (never overwrites; durable ownership record before returning Ok).
@@ -1765,7 +1824,7 @@ fn plant_adaptive_file(path: &Path, bait: &[u8], mimic_unix: i64) -> Result<()> 
     use std::os::windows::io::AsRawHandle;
     const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        create_dirs_without_reparse(parent)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1802,6 +1861,34 @@ fn plant_adaptive_file(path: &Path, bait: &[u8], mimic_unix: i64) -> Result<()> 
 #[cfg(test)]
 mod watcher_queue_tests {
     use super::*;
+
+    /// Regression (F45): adaptive decoys stay inside the HKLM profile path.
+    #[test]
+    fn adaptive_placement_must_stay_inside_the_profile() {
+        let root = Path::new(r"C:\Users\anna");
+        assert!(is_below(Path::new(r"C:\Users\Anna\Documents\x.txt"), root));
+        assert!(!is_below(Path::new(r"C:\Users\anna"), root));
+        assert!(!is_below(Path::new(r"C:\Users\annabel\x.txt"), root));
+        assert!(!is_below(Path::new(r"C:\Windows\System32\x.dll"), root));
+        assert!(!is_below(Path::new(r"C:\x.txt"), Path::new("")));
+    }
+
+    /// Regression (F93/F112): a junction on the way is refused, not followed.
+    #[test]
+    fn decoy_parents_refuse_reparse_points() {
+        let base = std::env::temp_dir().join(format!("trapd_ht_reparse_{}", std::process::id()));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = base.join("link");
+        let _ = std::os::windows::fs::symlink_dir(&target, &link);
+        if link.symlink_metadata().is_ok() {
+            assert!(create_dirs_without_reparse(&link.join("sub")).is_err());
+            assert!(!target.join("sub").exists());
+        }
+        create_dirs_without_reparse(&base.join("plain").join("sub")).unwrap();
+        assert!(base.join("plain").join("sub").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn unrelated_paths_never_fill_the_decoy_queue() {
