@@ -230,6 +230,9 @@ fn run_sync(
                 None => dir.to_string(),
             };
             let mask = event.mask;
+            if mask.contains(EventMask::ISDIR) && mask.contains(EventMask::MOVED_FROM) {
+                trees.remove_subtree(&mut inotify, &mut wd_map, &path);
+            }
             if mask.contains(EventMask::ISDIR)
                 && mask.intersects(EventMask::CREATE.union(EventMask::MOVED_TO))
             {
@@ -426,6 +429,9 @@ fn is_security_critical_path(path: &str) -> bool {
 const MAX_WATCH_DEPTH: usize = 8;
 /// Watches one root's tree may hold.
 const MAX_WATCHES_PER_ROOT: usize = 4096;
+/// Directory entries one `add_tree` call may enumerate. Bounds time and
+/// memory when a user fills one directory with huge numbers of children.
+const MAX_ENTRIES_SCANNED_PER_TREE: usize = 65_536;
 
 /// Bounded recursive inotify watches, accounted per configured root.
 #[derive(Default)]
@@ -454,6 +460,31 @@ impl WatchTrees {
         }
     }
 
+    /// `dir` left its place (moved away): drop the watches on it and on every
+    /// directory below it and return their slots. inotify keeps watches on
+    /// moved inodes without sending `IGNORED`, so without this the old paths
+    /// would stay mapped and keep consuming the root's budget. If `dir` moved
+    /// within a root, the matching `MOVED_TO` re-adds it at its new path.
+    fn remove_subtree(
+        &mut self,
+        inotify: &mut Inotify,
+        wd_map: &mut std::collections::HashMap<inotify::WatchDescriptor, String>,
+        dir: &str,
+    ) {
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let gone: Vec<_> = wd_map
+            .iter()
+            .filter(|(_, p)| p.as_str() == dir || p.starts_with(&prefix))
+            .map(|(wd, _)| wd.clone())
+            .collect();
+        for wd in gone {
+            if let Some(path) = wd_map.remove(&wd) {
+                let _ = inotify.watches().remove(wd);
+                self.forget(&path);
+            }
+        }
+    }
+
     /// Watch `dir` and every subdirectory below it (symlinks are not followed),
     /// within the depth limit and the owning root's budget. A path that is not
     /// under a known root becomes a new root.
@@ -475,7 +506,8 @@ impl WatchTrees {
         let base_depth = depth_below(&root, dir);
         let mut stack = vec![(dir.to_string(), base_depth)];
         let mut first = true;
-        while let Some((d, depth)) = stack.pop() {
+        let mut scanned = 0usize;
+        'walk: while let Some((d, depth)) = stack.pop() {
             let used = self.used.entry(root.clone()).or_default();
             if *used >= MAX_WATCHES_PER_ROOT {
                 crate::telemetry::metrics::metrics().state_capacity_dropped(1);
@@ -497,7 +529,20 @@ impl WatchTrees {
             let Ok(rd) = std::fs::read_dir(&d) else {
                 continue;
             };
+            // Pending work never exceeds the slots still free, and the total
+            // enumeration is capped, so one wide directory cannot stall the
+            // sensor or grow the stack without bound.
+            let free =
+                MAX_WATCHES_PER_ROOT.saturating_sub(self.used.get(&root).copied().unwrap_or(0));
             for entry in rd.flatten() {
+                scanned += 1;
+                if scanned > MAX_ENTRIES_SCANNED_PER_TREE {
+                    crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+                    break 'walk;
+                }
+                if stack.len() >= free {
+                    break;
+                }
                 // `file_type` does not follow symlinks.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     stack.push((entry.path().to_string_lossy().into_owned(), depth + 1));
@@ -790,8 +835,32 @@ mod tests {
         assert_eq!(depth_below(&root_s, &newdir.to_string_lossy()), 3);
         trees.forget(&newdir.to_string_lossy());
         assert_eq!(trees.used[&root_s], 3, "a removed watch frees its slot");
+        // Moving a subtree away retires its watches and frees their slots.
+        let alice = root.join("alice").to_string_lossy().into_owned();
+        let nd = newdir.to_string_lossy().into_owned();
+        wd_map.retain(|_, p| *p != nd);
+        trees.remove_subtree(&mut inotify, &mut wd_map, &alice);
+        assert_eq!(wd_map.len(), 1, "only the root stays watched");
+        assert_eq!(trees.used[&root_s], 1);
         assert!(is_user_churn("/home/a/proj/node_modules/x/index.js"));
         assert!(!is_user_churn("/home/a/Documents/report.docx"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wide_directory_enumeration_is_bounded() {
+        let root = std::env::temp_dir().join(format!("trapd-fs-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for i in 0..(MAX_WATCHES_PER_ROOT + 50) {
+            std::fs::create_dir_all(root.join(format!("d{i}"))).unwrap();
+        }
+        let root_s = root.to_string_lossy().into_owned();
+        let mut inotify = Inotify::init().unwrap();
+        let mut wd_map = std::collections::HashMap::new();
+        let mut trees = WatchTrees::default();
+        trees.add_tree(&mut inotify, &mut wd_map, &root_s).unwrap();
+        assert!(trees.used[&root_s] <= MAX_WATCHES_PER_ROOT);
+        assert!(wd_map.len() <= MAX_WATCHES_PER_ROOT);
         let _ = std::fs::remove_dir_all(&root);
     }
 
