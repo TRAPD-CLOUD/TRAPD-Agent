@@ -36,8 +36,8 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 static VERIFIED_GUARD_PID: AtomicU32 = AtomicU32::new(0);
 
 /// The guard's pid, if the channel has verified one and it has not exited.
-// Only the Windows handle watch consumes it so far.
-#[cfg_attr(not(windows), allow(dead_code))]
+// Consumed by the Windows handle watch and the Linux process-access check.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub fn verified_guard_pid() -> Option<u32> {
     match VERIFIED_GUARD_PID.load(Ordering::Relaxed) {
         0 => None,

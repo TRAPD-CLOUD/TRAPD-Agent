@@ -25,6 +25,29 @@ pub struct PtraceEvent {
 #[map]
 static PTRACE_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
+/// `request` value marking a `process_vm_writev(2)` call in [`PtraceEvent`].
+/// Outside the PTRACE_* range (largest is 0x4210), so userspace can tell the
+/// two apart on the shared ring. Must match `PROCESS_VM_WRITEV_REQUEST` in the
+/// agent's ebpf_syscalls collector.
+pub const PROCESS_VM_WRITEV_REQUEST: u32 = 0xFFFF_0001;
+
+/// Tracepoint: syscalls/sys_enter_process_vm_writev
+///
+///   offset 16 │ u64  arg0  pid (target)
+///
+/// Writes into another process's memory without ptrace; rare enough to report
+/// every call on the ptrace ring. Userspace keeps only those that target the
+/// agent's own processes.
+#[tracepoint]
+pub fn sys_enter_process_vm_writev(ctx: TracePointContext) -> u32 {
+    let target_pid: u64 = match unsafe { ctx.read_at(16) } {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    emit(PROCESS_VM_WRITEV_REQUEST, target_pid as u32);
+    0
+}
+
 /// Tracepoint: syscalls/sys_enter_ptrace
 ///
 ///   offset 16 │ u64  arg0  request  (PTRACE_* constant)
@@ -43,7 +66,12 @@ pub fn sys_enter_ptrace(ctx: TracePointContext) -> u32 {
 fn try_ptrace(ctx: &TracePointContext) -> Result<(), i64> {
     let request:    u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
     let target_pid: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    emit(request as u32, target_pid as u32);
+    Ok(())
+}
 
+#[inline(always)]
+fn emit(request: u32, target_pid: u32) {
     let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let uid_gid = bpf_get_current_uid_gid();
     let uid = (uid_gid & 0xFFFF_FFFF) as u32;
@@ -56,18 +84,17 @@ fn try_ptrace(ctx: &TracePointContext) -> Result<(), i64> {
         Some(e) => e,
         None => {
             crate::dropcount::record_drop(crate::dropcount::SLOT_PTRACE);
-            return Err(-1i64);
+            return;
         }
     };
     let ev = unsafe { entry.assume_init_mut() };
     ev.pid        = pid;
     ev.uid        = uid;
     ev.gid        = gid;
-    ev.request    = request as u32;
-    ev.target_pid = target_pid as u32;
+    ev.request    = request;
+    ev.target_pid = target_pid;
     ev._pad       = 0;
     ev.comm       = comm;
 
     entry.submit(0);
-    Ok(())
 }

@@ -53,6 +53,7 @@ const TABLE: &[(&str, u32, bool)] = &[
     ("selfprotect.binary_tampered", 122, true),
     ("selfprotect.binary_modified", 123, true),
     ("selfprotect.backend_changed", 124, true),
+    ("selfprotect.process_injection", 125, true),
 ];
 
 /// Resolved log identity of one rule.

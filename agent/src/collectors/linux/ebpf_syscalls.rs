@@ -25,6 +25,7 @@
 //! | sys_enter_fchownat    | syscalls/sys_enter_fchownat           | FileChown    |
 //! | sys_enter_mmap        | syscalls/sys_enter_mmap               | Mmap         |
 //! | sys_enter_ptrace      | syscalls/sys_enter_ptrace             | Ptrace       |
+//! | sys_enter_process_vm_writev | syscalls/sys_enter_process_vm_writev | Detection (only into the agent) |
 //! | module_load           | module/module_load                    | ModuleLoad   |
 //! | sys_enter_shmget      | syscalls/sys_enter_shmget             | Shm          |
 //! | sys_enter_shmat       | syscalls/sys_enter_shmat              | Shm          |
@@ -60,6 +61,7 @@
 //! (e.g. `open` is absent on arm64, `openat2` needs ≥ 5.6, `statx` needs ≥ 4.11),
 //! so a failed attach is logged and tolerated rather than aborting the collector.
 
+use crate::selfprotect::process_access as pa;
 use std::collections::{HashMap as StdHashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, RwLock};
@@ -717,6 +719,49 @@ fn protected_hardlinks() -> bool {
     fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "1")
 }
 
+/// Target pid of a writable `/proc/<pid>/mem` open, if `path` is one.
+fn proc_mem_write_target(path: &str, flags: u64) -> Option<u32> {
+    if !pa::writable(flags) {
+        return None;
+    }
+    pa::proc_mem_target(path)
+}
+
+/// The `selfprotect.process_injection` event when `target` is one of the
+/// agent's own processes (see [`pa`]); `None` otherwise or when rate-limited.
+#[allow(clippy::too_many_arguments)]
+fn process_access_event(
+    tracker: &mut pa::Tracker,
+    agent_id: &str,
+    hostname: &str,
+    actor_pid: u32,
+    actor_uid: u32,
+    actor_comm: &[u8; COMM_LEN],
+    target: Option<u32>,
+    technique: pa::Technique,
+) -> Option<AgentEvent> {
+    let protected = pa::protected_pids();
+    let target = pa::protected_target(target?, &protected)?;
+    let actor = pa::Actor {
+        pid: actor_pid,
+        uid: actor_uid,
+        comm: cstr(actor_comm).to_string(),
+    };
+    let data = tracker.check(
+        std::time::Instant::now(),
+        &actor,
+        target,
+        technique,
+        &protected,
+    )?;
+    warn!(
+        actor_pid, actor_uid, actor_comm = %actor.comm, target_pid = target,
+        technique = technique.as_str(),
+        "SELF-PROTECT: foreign process accessed agent process memory"
+    );
+    Some(pa::event(agent_id, hostname, data))
+}
+
 pub(super) fn proc_username(uid: u32) -> String {
     crate::collectors::read_text_capped("/etc/passwd", 512 * 1024)
         .unwrap_or_default()
@@ -1273,6 +1318,7 @@ impl Collector for EbpfSyscallCollector {
         }
         attach_tp_telemetry!("syscalls", "sys_enter_mmap");
         attach_tp_telemetry!("syscalls", "sys_enter_ptrace");
+        attach_tp_telemetry!("syscalls", "sys_enter_process_vm_writev");
         attach_tp_telemetry!("module", "module_load");
         attach_tp_telemetry!("syscalls", "sys_enter_shmget");
         attach_tp_telemetry!("syscalls", "sys_enter_shmat");
@@ -1484,6 +1530,7 @@ impl Collector for EbpfSyscallCollector {
         // Our own PID, used to drop the agent's self-generated file opens (see
         // the FILE_OPEN_EVENTS arm below) and break the events.ndjson loop.
         let agent_pid = std::process::id();
+        let mut process_access = crate::selfprotect::process_access::Tracker::default();
         let priv_tracker = Arc::new(std::sync::Mutex::new(privilege_change::Tracker::new()));
 
         // ── eBPF ring-buffer drop counters (issue #52) ──────────────────────
@@ -1544,6 +1591,14 @@ impl Collector for EbpfSyscallCollector {
                                        // mirrors the honeytoken `Allowlist` self-exclusion.
                                        if ev.pid == agent_pid {
                                            continue;
+                                       }
+                                       if let Some(event) = process_access_event(
+                                           &mut process_access, &agent_id, &hostname,
+                                           ev.pid, ev.uid, &ev.comm,
+                                           proc_mem_write_target(cstr(&ev.filename), ev.flags),
+                                           pa::Technique::ProcMemWrite,
+                                       ) {
+                                           if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
                                        }
                                        // A name observed below the directory listing: the
                                        // rootkit sweep looks it up directly, which is how
@@ -1801,6 +1856,18 @@ impl Collector for EbpfSyscallCollector {
                                        // self-exclusion for the agent AS tracer; an attacker
                                        // ptracing the agent (target_pid == us) still reports.
                                        if ev.pid == agent_pid { continue; }
+                                       if let Some(technique) = pa::classify_request(ev.request) {
+                                           if let Some(event) = process_access_event(
+                                               &mut process_access, &agent_id, &hostname,
+                                               ev.pid, ev.uid, &ev.comm,
+                                               Some(ev.target_pid), technique,
+                                           ) {
+                                               if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
+                                           }
+                                       }
+                                       // process_vm_writev shares the ring; it is only
+                                       // reported when it targets the agent (above).
+                                       if ev.request == pa::PROCESS_VM_WRITEV_REQUEST { continue; }
                                        let username = proc_username(ev.uid);
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
