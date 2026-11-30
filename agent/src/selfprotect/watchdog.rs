@@ -110,6 +110,14 @@ pub fn spawn_detached() {
     }
 }
 
+/// Pid of the watchdog this agent spawned, while it runs.
+pub fn pid() -> Option<u32> {
+    WATCHDOG
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(process::Child::id))
+}
+
 /// End the watchdog this agent spawned, before an orderly exit, so it does not
 /// restart an agent that was deliberately stopped. A no-op without one.
 pub fn stop() {
