@@ -845,13 +845,15 @@ pub fn escaped_value_name(units: &[u16]) -> String {
     }
 }
 
+/// Never truncated: registry value names are at most 16,383 UTF-16 units, so
+/// the escaped form stays bounded (~64 KiB) and two names that differ only
+/// in their tail keep distinct snapshot keys.
 fn hex_name(units: &[u16]) -> String {
-    let mut out = String::from(ESCAPED_NAME_PREFIX);
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(ESCAPED_NAME_PREFIX.len() + units.len() * 4);
+    out.push_str(ESCAPED_NAME_PREFIX);
     for unit in units {
-        if out.len() + 4 > 16383 {
-            break;
-        }
-        out.push_str(&format!("{unit:04x}"));
+        let _ = write!(out, "{unit:04x}");
     }
     out
 }
@@ -2295,6 +2297,18 @@ pub mod tests {
             truncate_value(&"y".repeat(MAX_VALUE_CHARS)),
             "y".repeat(MAX_VALUE_CHARS)
         );
+    }
+
+    /// Long escaped names that differ only at the end stay distinct.
+    #[test]
+    fn long_escaped_names_keep_their_tail() {
+        let mut a: Vec<u16> = std::iter::once(0xFFFD)
+            .chain(std::iter::repeat_n(b'x' as u16, 5000))
+            .collect();
+        let mut b = a.clone();
+        a.push(b'a' as u16);
+        b.push(b'b' as u16);
+        assert_ne!(escaped_value_name(&a), escaped_value_name(&b));
     }
 
     /// Regression (F52): distinct native names never share a snapshot key.
