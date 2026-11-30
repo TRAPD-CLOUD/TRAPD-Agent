@@ -68,6 +68,11 @@ grep -qE '^-rwxr-xr-x .* \./usr/lib/systemd/system-sleep/trapd-agent$' <<<"$LIST
 # install.sh writes the same hook inline (it ships no extra release asset).
 diff -q <(sed -n "/^cat > \"\$SLEEP_HOOK_FILE\" <<'HOOK'\$/,/^HOOK\$/p" "$HERE/../install.sh" | sed '1d;$d') "$HERE/../trapd-agent-sleep" >/dev/null \
     && ok "install.sh sleep hook matches deploy/trapd-agent-sleep" || fail "install.sh sleep hook drifted from deploy/trapd-agent-sleep"
+# preinst removes an install.sh logrotate file only if it matches a known hash;
+# the current install.sh content must be one of them or migration prompts again.
+LR_SUM="$(sed -n "/^cat > \"\$LOGROTATE_FILE\" <<'EOF'\$/,/^EOF\$/p" "$HERE/../install.sh" | sed '1d;$d' | sha256sum | cut -d' ' -f1)"
+grep -q "$LR_SUM" "$HERE/maintainer/preinst" && ok "preinst knows the current install.sh logrotate content" \
+    || fail "install.sh logrotate content ($LR_SUM) missing from preinst known hashes"
 ! grep -q "systemd/system/trapd-agent.service.d" <<<"$LIST" && ok "deception drop-in is not enabled by the package" || fail "package enables the deception drop-in"
 ! grep -qE ' \./.*(agent\.key|credentials|\.env|\.pem|\.key)$' <<<"$LIST" && ok "no key/credential/env file shipped" || fail "unexpected sensitive file in package"
 ! grep -qE '^[-d]......[sS]|^[-d].....[sS]' <<<"$LIST" && ok "no setuid/setgid entries" || fail "setuid entry"

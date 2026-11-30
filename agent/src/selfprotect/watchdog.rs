@@ -139,6 +139,8 @@ pub fn stop() {
 /// binary (up to [`MAX_RESTART_ATTEMPTS`] times) and exits.
 pub fn run_watchdog(monitored_pid: u32) -> ! {
     info!(monitored_pid, "Watchdog mode: monitoring agent process");
+    #[cfg(unix)]
+    super::signals::ignore_in_sync_process();
 
     let exe = std::env::current_exe().unwrap_or_else(|error| {
         warn!(%error, "Watchdog cannot resolve the executable to restart");

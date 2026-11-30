@@ -35,5 +35,6 @@ rationale: `agent/src/selfprotect/local_log.rs`.
 | 121 | `selfprotect.unclean_shutdown` | no |
 | 122 | `selfprotect.binary_tampered` | yes |
 | 123 | `selfprotect.binary_modified` | yes |
+| 124 | `selfprotect.backend_changed` | yes |
 | 125 | `selfprotect.process_injection` | yes |
 | 199 | any other `selfprotect.*` rule | no |

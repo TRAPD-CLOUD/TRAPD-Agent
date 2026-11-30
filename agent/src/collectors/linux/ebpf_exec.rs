@@ -582,6 +582,7 @@ impl Collector for EbpfExecCollector {
                         container_id: enrich.container_id.or(container_id),
                         ld_preload,
                         exe_sha256,
+                        suppressed_repeats: None,
                         loaded_libraries: enrich.loaded_libraries,
                         env: enrich.env,
                         interpreter: enrich.interpreter,

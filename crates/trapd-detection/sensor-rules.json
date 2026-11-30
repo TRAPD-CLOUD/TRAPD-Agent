@@ -225,9 +225,27 @@
   "technique": "T1055"
  },
  {
+  "id": "selfprotect.backend_changed",
+  "base": "high",
+  "max": "high",
+  "mode": "alert",
+  "base_from_event": false,
+  "tactic": "TA0005 Defense Evasion",
+  "technique": "T1562.006"
+ },
+ {
   "id": "selfprotect.binary_tampered",
   "base": "high",
   "max": "critical",
+  "mode": "alert",
+  "base_from_event": false,
+  "tactic": "TA0005 Defense Evasion",
+  "technique": "T1562.001"
+ },
+ {
+  "id": "selfprotect.binary_replaced_while_down",
+  "base": "medium",
+  "max": "high",
   "mode": "alert",
   "base_from_event": false,
   "tactic": "TA0005 Defense Evasion",

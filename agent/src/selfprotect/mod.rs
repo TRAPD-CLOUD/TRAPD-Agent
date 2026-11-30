@@ -1,6 +1,9 @@
 #[cfg(target_os = "linux")] // ptrace is a Linux concept; spawned from the Linux startup path only
 pub mod anti_ptrace;
 pub mod binary_integrity;
+// Binary rewritten while no agent ran (swap-and-restore); Unix file identity.
+#[cfg(unix)]
+pub mod binary_identity;
 // Hash-chained, signed local journal of security-relevant events (Phase 09, L5).
 pub mod journal;
 #[cfg(target_os = "linux")]
@@ -18,6 +21,8 @@ pub mod process_dacl;
 // The policy plan is portable (and tested everywhere); applying it is Windows-only.
 #[cfg(any(target_os = "windows", test))]
 pub mod process_mitigation;
+#[cfg(unix)]
+pub mod signals;
 pub mod stop;
 pub mod stop_marker;
 // Windows: runtime integrity recheck + health watchdog (SCM recovery handles process death).
@@ -30,6 +35,8 @@ pub mod watchdog;
 pub mod local_log;
 // Best-effort report of a binary-integrity failure before the fail-closed exit.
 pub mod tamper_alert;
+// Alert when the backend URL or pinned CA changed between two starts.
+pub mod backend_binding;
 // Windows: System-log read-back (service stop/config change, driver install,
 // unexpected shutdown) since the previous run. Classification is portable.
 #[cfg(any(target_os = "windows", test))]
