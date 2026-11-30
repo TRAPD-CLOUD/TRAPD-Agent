@@ -1001,16 +1001,23 @@ fn format_ipv6(addr: &[u8; 16]) -> String {
     Ipv6Addr::new(a, b, c, d, e, f, g, h).to_string()
 }
 
+/// Only IP families carry an address. Anything else (an accept(2) seen at
+/// sys_enter, before the kernel knows the peer, reports family 0) gets an
+/// empty address rather than a made-up one that consumers could mistake for
+/// a remote endpoint.
 fn format_addr(family: u16, addr: &[u8; 16]) -> String {
     match family {
         2 => format_ipv4(addr),
         10 => format_ipv6(addr),
-        _ => format!("unknown-family-{family}"),
+        _ => String::new(),
     }
 }
 
+/// Family label for socket events. accept(2) is recorded at sys_enter, so its
+/// family is 0 and stays "unknown": it may be a unix or an IP socket.
 fn family_str(family: u16) -> &'static str {
     match family {
+        1 => "unix",
         2 => "ipv4",
         10 => "ipv6",
         _ => "unknown",
@@ -2072,6 +2079,35 @@ impl Collector for EbpfSyscallCollector {
                            }
                        }
         }
+    }
+}
+
+#[cfg(test)]
+mod socket_label_tests {
+    use super::*;
+
+    #[test]
+    fn ip_families_format_their_address() {
+        let mut v4 = [0u8; 16];
+        v4[..4].copy_from_slice(&[203, 0, 113, 9]);
+        assert_eq!(format_addr(2, &v4), "203.0.113.9");
+        assert_eq!(family_str(2), "ipv4");
+        let mut v6 = [0u8; 16];
+        v6[15] = 1;
+        assert_eq!(format_addr(10, &v6), "::1");
+        assert_eq!(family_str(10), "ipv6");
+    }
+
+    #[test]
+    fn non_ip_families_carry_no_address() {
+        // Regression (Linux test VM 2026-11-30): accept(2) on unix sockets
+        // was reported as addr "unknown-family-0" and matched an "outbound
+        // connection" rule stage.
+        for family in [0u16, 1, 16, 17] {
+            assert_eq!(format_addr(family, &[0u8; 16]), "", "family {family}");
+        }
+        assert_eq!(family_str(0), "unknown");
+        assert_eq!(family_str(1), "unix");
     }
 }
 
