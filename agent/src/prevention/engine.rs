@@ -739,8 +739,10 @@ impl Engine {
         if data.state.eq_ignore_ascii_case("closed") {
             return;
         }
+        // Canonical form, so the drop is installed for the family the kernel
+        // actually routes (a dual-stack socket's IPv4 peer is `::ffff:a.b.c.d`).
         let addr = match data.dst_addr.parse::<std::net::IpAddr>() {
-            Ok(a) => a,
+            Ok(a) => super::policy::canonical_ip(a),
             Err(_) => return,
         };
         let m = match self.policy.read().match_network(addr, data.dst_port) {

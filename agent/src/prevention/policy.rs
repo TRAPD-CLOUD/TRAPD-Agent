@@ -194,8 +194,13 @@ impl PolicyStore {
                     .compile_matcher();
                 self.path_globs.push((id.clone(), g, *action));
             }
-            IocRule::Ip { id, value, action } => self.ips.push((id.clone(), *value, *action)),
-            IocRule::Cidr { id, value, action } => self.cidrs.push((id.clone(), *value, *action)),
+            IocRule::Ip { id, value, action } => {
+                self.ips.push((id.clone(), canonical_ip(*value), *action))
+            }
+            IocRule::Cidr { id, value, action } => {
+                self.cidrs
+                    .push((id.clone(), canonical_net(*value), *action))
+            }
             IocRule::Port { id, value, action } => self.ports.push((id.clone(), *value, *action)),
             IocRule::Domain { id, value, action } => {
                 index_exact(&mut self.domains, value.to_ascii_lowercase(), id, *action);
@@ -306,6 +311,9 @@ impl PolicyStore {
     /// Match a network destination.
     #[allow(dead_code)]
     pub fn match_network(&self, addr: IpAddr, port: u16) -> Option<Match> {
+        // A dual-stack socket reports an IPv4 peer as `::ffff:a.b.c.d`; rules
+        // are indexed in the same canonical form, so both spellings match.
+        let addr = canonical_ip(addr);
         let mut best: Option<Match> = None;
         for (id, ip, action) in &self.ips {
             if *ip == addr {
@@ -378,6 +386,27 @@ fn index_exact(
 }
 
 /// `Block` outranks `Alert`; otherwise keep the first match.
+/// Map an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to plain IPv4.
+pub fn canonical_ip(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Map a network inside `::ffff:0:0/96` to the equivalent IPv4 network.
+fn canonical_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.addr().to_ipv4_mapped() {
+            Some(v4) => ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96)
+                .map(|n| IpNet::V4(n.trunc()))
+                .unwrap_or(net),
+            None => net,
+        },
+        other => other,
+    }
+}
+
 fn upgrade(current: Option<Match>, new: Match) -> Option<Match> {
     match current {
         None => Some(new),
@@ -443,6 +472,45 @@ pub fn load_local_policy(path: &Path) -> Result<PolicyStore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_mapped_destinations_match_ipv4_rules_and_vice_versa() {
+        let store = PolicyStore::from_rules(vec![
+            IocRule::Ip {
+                id: "ip".into(),
+                value: "203.0.113.7".parse().unwrap(),
+                action: RuleAction::Block,
+            },
+            IocRule::Cidr {
+                id: "cidr".into(),
+                value: "198.51.100.0/24".parse().unwrap(),
+                action: RuleAction::Block,
+            },
+            IocRule::Ip {
+                id: "mapped-ip".into(),
+                value: "::ffff:192.0.2.9".parse().unwrap(),
+                action: RuleAction::Block,
+            },
+            IocRule::Cidr {
+                id: "mapped-cidr".into(),
+                value: "::ffff:100.64.0.0/112".parse().unwrap(),
+                action: RuleAction::Block,
+            },
+        ])
+        .unwrap();
+        let hit = |a: &str| {
+            store
+                .match_network(a.parse().unwrap(), 443)
+                .map(|m| m.rule_id)
+        };
+        assert_eq!(hit("::ffff:203.0.113.7").as_deref(), Some("ip"));
+        assert_eq!(hit("::ffff:198.51.100.20").as_deref(), Some("cidr"));
+        assert_eq!(hit("192.0.2.9").as_deref(), Some("mapped-ip"));
+        assert_eq!(hit("100.64.3.4").as_deref(), Some("mapped-cidr"));
+        assert_eq!(hit("100.65.0.1"), None);
+        // A native IPv6 address is never folded onto IPv4.
+        assert_eq!(hit("::203.0.113.7"), None);
+    }
 
     #[test]
     fn exact_rules_preserve_alert_actions_and_backend_ids() {
