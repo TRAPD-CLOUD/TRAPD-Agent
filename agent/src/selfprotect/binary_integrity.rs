@@ -413,7 +413,7 @@ fn verify_ed25519_signature(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn exe_path() -> Result<PathBuf> {
+pub(crate) fn exe_path() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_link("/proc/self/exe")

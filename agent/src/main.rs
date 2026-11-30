@@ -389,6 +389,26 @@ async fn main() -> Result<()> {
         ));
     }
 
+    // The executable rewritten while no agent ran (swapped and restored).
+    if let Ok(exe) = selfprotect::binary_integrity::exe_path() {
+        selfprotect::binary_identity::run(
+            paths::state_dir(),
+            &exe,
+            &selfprotect::binary_integrity::hash_store_path(),
+            |finding| {
+                tx.try_send(schema::AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    schema::EventClass::Detection,
+                    schema::EventAction::Detected,
+                    schema::Severity::Medium,
+                    schema::EventData::Detection(Box::new(finding)),
+                ))
+                .is_ok()
+            },
+        );
+    }
+
     // Platform posture (Secure Boot, lockdown, ...), measured boot and clock jumps.
     selfprotect::posture::spawn(tx.clone(), agent_id.clone(), hostname.clone());
 
