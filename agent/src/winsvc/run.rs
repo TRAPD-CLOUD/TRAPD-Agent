@@ -278,6 +278,7 @@ pub(super) async fn run_agent(
         .unwrap_or(false);
     let offline = env_truthy("TRAPD_OFFLINE") || !backend_configured;
 
+    let mut backend_change = None;
     let (backend_url, agent_id, tokens) = if offline {
         if !backend_configured {
             warn!(
@@ -322,6 +323,14 @@ pub(super) async fn run_agent(
                 }
             }
         };
+        backend_change = crate::selfprotect::backend_binding::check(
+            crate::paths::state_dir(),
+            crate::paths::config_dir(),
+            &backend_url,
+            &creds,
+            &hostname,
+        )
+        .await;
         let tokens = crate::identity::SessionTokens::bootstrap(&backend_url, &creds);
         crate::selfprotect::journal::upload::start(&tokens, &backend_url, &creds.agent_id);
         (backend_url, creds.agent_id.clone(), tokens)
@@ -380,6 +389,13 @@ pub(super) async fn run_agent(
             &hostname,
             &mut spool,
         );
+        if let Some(change) = backend_change.take() {
+            crate::selfprotect::backend_binding::commit(
+                crate::paths::state_dir(),
+                change,
+                &mut spool,
+            );
+        }
     }
     crate::selfprotect::guard::agent_link::attach(tx.clone(), agent_id.clone(), hostname.clone());
     tokio::spawn(crate::selfprotect::restart_forensics::run(

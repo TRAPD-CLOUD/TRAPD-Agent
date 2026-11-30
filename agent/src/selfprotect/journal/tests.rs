@@ -398,35 +398,36 @@ fn upload_responses_drive_ack_and_waiting() {
     let j = open(&dir, &key);
     j.append("a", json!({})).unwrap();
     j.append("b", json!({})).unwrap();
-    let mut fails = 3;
+    let mut st = upload::UploadState {
+        fails: 3,
+        ..Default::default()
+    };
 
     assert_eq!(
-        handle_response(&j, 200, &ack_body(&j), &mut fails),
+        handle_response(&j, 200, &ack_body(&j), &mut st),
         Next::Continue
     );
-    assert_eq!(fails, 0);
+    assert_eq!(st.fails, 0);
     assert!(!j.has_pending());
 
     j.append("c", json!({})).unwrap();
     // rejected chain: entries stay, long wait
     for status in [409u16, 422] {
         assert!(
-            matches!(handle_response(&j, status, b"{}", &mut fails), Next::Wait(d) if d.as_secs() >= 600)
+            matches!(handle_response(&j, status, b"{}", &mut st), Next::Wait(d) if d.as_secs() >= 600)
         );
         assert!(j.has_pending());
     }
-    assert_eq!(handle_response(&j, 401, b"{}", &mut fails), Next::Reauth);
+    assert_eq!(handle_response(&j, 401, b"{}", &mut st), Next::Reauth);
     assert!(
-        matches!(handle_response(&j, 403, br#"{"error":"identity_not_bound"}"#, &mut fails), Next::Wait(d) if d.as_secs() == 300)
+        matches!(handle_response(&j, 403, br#"{"error":"identity_not_bound"}"#, &mut st), Next::Wait(d) if d.as_secs() == 300)
     );
-    assert!(
-        matches!(handle_response(&j, 404, b"", &mut fails), Next::Wait(d) if d.as_secs() >= 3600)
-    );
+    assert!(matches!(handle_response(&j, 404, b"", &mut st), Next::Wait(d) if d.as_secs() >= 3600));
     assert!(matches!(
-        handle_response(&j, 500, b"", &mut fails),
+        handle_response(&j, 500, b"", &mut st),
         Next::Wait(_)
     ));
-    assert!(fails > 0);
+    assert!(st.fails > 0);
     assert!(j.has_pending(), "no failure ever drops entries");
 }
 
@@ -437,16 +438,19 @@ fn a_backend_ack_that_does_not_match_is_not_applied() {
     let key = Arc::new(TestKey::new());
     let j = open(&dir, &key);
     j.append("a", json!({})).unwrap();
-    let mut fails = 0;
+    let mut st = upload::UploadState {
+        fails: 0,
+        ..Default::default()
+    };
     let body = serde_json::to_vec(&json!({"status":"ok","last_seq":1,"last_hash":"0".repeat(64)}))
         .unwrap();
     assert!(matches!(
-        handle_response(&j, 200, &body, &mut fails),
+        handle_response(&j, 200, &body, &mut st),
         Next::Wait(_)
     ));
     assert!(j.has_pending());
     assert!(matches!(
-        handle_response(&j, 200, b"not json", &mut fails),
+        handle_response(&j, 200, b"not json", &mut st),
         Next::Wait(_)
     ));
 }
@@ -458,21 +462,24 @@ fn an_acknowledgement_without_fields_or_progress_backs_off_instead_of_looping() 
     let key = Arc::new(TestKey::new());
     let j = open(&dir, &key);
     j.append("a", json!({})).unwrap();
-    let mut fails = 0;
+    let mut st = upload::UploadState {
+        fails: 0,
+        ..Default::default()
+    };
 
     // `{}` is not "sequence 0": it is no acknowledgement at all.
     for body in [&b"{}"[..], br#"{"last_seq":1}"#, br#"{"last_hash":"00"}"#] {
         assert!(matches!(
-            handle_response(&j, 200, body, &mut fails),
+            handle_response(&j, 200, body, &mut st),
             Next::Wait(_)
         ));
     }
-    assert_eq!(fails, 3);
+    assert_eq!(st.fails, 3);
 
     // A well-formed acknowledgement that removes nothing must not be retried immediately either.
     let zero = format!(r#"{{"last_seq":0,"last_hash":"{GENESIS_HASH}"}}"#);
     assert!(matches!(
-        handle_response(&j, 200, zero.as_bytes(), &mut fails),
+        handle_response(&j, 200, zero.as_bytes(), &mut st),
         Next::Wait(_)
     ));
     assert!(j.has_pending());
@@ -524,4 +531,36 @@ fn overflow_state_survives_a_restart() {
     assert_eq!(closing.payload["reason"], "overflow_dropped");
     assert_eq!(closing.payload["dropped_events_incomplete"], true);
     assert_eq!(closing.payload["dropped_events"], 1);
+}
+
+#[test]
+fn a_permanently_rejected_chain_waits_keeps_entries_and_recovers_after_rebaseline() {
+    use upload::{handle_response, Next, UploadState};
+    let dir = Dir::new("rejectedstreak");
+    let key = Arc::new(TestKey::new());
+    let j = open(&dir, &key);
+    j.append("a", json!({})).unwrap();
+    j.append("b", json!({})).unwrap();
+    let mut st = UploadState::default();
+    let fork = br#"{"status":"fork","last_seq":14115,"last_hash":"00"}"#;
+
+    // The backend rejects the fork on every attempt: never a tight loop, never a
+    // growing transient-failure counter, never a dropped entry.
+    for attempt in 1..=5u32 {
+        assert!(
+            matches!(handle_response(&j, 409, fork, &mut st), Next::Wait(d) if d.as_secs() >= 600)
+        );
+        assert_eq!(st.rejected, attempt);
+        assert_eq!(st.fails, 0);
+        assert!(j.has_pending());
+    }
+
+    // An administrator approved a re-baseline: the backend now accepts the
+    // pending entries as the new anchor and acknowledges them.
+    assert_eq!(
+        handle_response(&j, 200, &ack_body(&j), &mut st),
+        Next::Continue
+    );
+    assert_eq!(st.rejected, 0, "the rejection streak ends on acceptance");
+    assert!(!j.has_pending());
 }

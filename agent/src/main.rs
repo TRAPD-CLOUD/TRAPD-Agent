@@ -98,6 +98,9 @@ async fn main() -> Result<()> {
     // otherwise terminate the agent (default action).
     let (suspend, suspend_requests) = heartbeat::suspend::channel();
     heartbeat::suspend::install_sleep_signal(suspend);
+    // SIGHUP / SIGUSR1 would otherwise end the agent (and the guard) cleanly.
+    #[cfg(unix)]
+    selfprotect::signals::install_ignore_handlers();
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -259,6 +262,7 @@ async fn main() -> Result<()> {
         .unwrap_or(false);
     let offline = env_truthy("TRAPD_OFFLINE") || !backend_configured;
 
+    let mut backend_change = None;
     let (backend_url, agent_id, tokens, project_id) = if offline {
         if !backend_configured {
             warn!(
@@ -295,6 +299,14 @@ async fn main() -> Result<()> {
                 result.context("Failed to obtain agent credentials")?
             }
         };
+        backend_change = selfprotect::backend_binding::check(
+            paths::state_dir(),
+            paths::config_dir(),
+            &backend_url,
+            &creds,
+            &hostname,
+        )
+        .await;
         let agent_id = creds.agent_id.clone();
         let tokens = identity::SessionTokens::bootstrap(&backend_url, &creds);
         selfprotect::journal::upload::start(&tokens, &backend_url, &creds.agent_id);
@@ -367,6 +379,9 @@ async fn main() -> Result<()> {
             &hostname,
             &mut spool,
         );
+        if let Some(change) = backend_change.take() {
+            selfprotect::backend_binding::commit(paths::state_dir(), change, &mut spool);
+        }
     }
 
     // What the guard (or this process, about the guard) recorded while no agent
@@ -397,6 +412,26 @@ async fn main() -> Result<()> {
             schema::Severity::Low,
             schema::EventData::Detection(Box::new(finding)),
         ));
+    }
+
+    // The executable rewritten while no agent ran (swapped and restored).
+    if let Ok(exe) = selfprotect::binary_integrity::exe_path() {
+        selfprotect::binary_identity::run(
+            paths::state_dir(),
+            &exe,
+            &selfprotect::binary_integrity::hash_store_path(),
+            |finding| {
+                tx.try_send(schema::AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    schema::EventClass::Detection,
+                    schema::EventAction::Detected,
+                    schema::Severity::Medium,
+                    schema::EventData::Detection(Box::new(finding)),
+                ))
+                .is_ok()
+            },
+        );
     }
 
     // Platform posture (Secure Boot, lockdown, ...), measured boot and clock jumps.

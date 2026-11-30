@@ -49,9 +49,12 @@ fn event(kind: Kind, i: u64) -> AgentEvent {
                 username: "alice".into(),
                 comm: "cc1plus".into(),
                 exe: "/usr/lib/gcc/x86_64-linux-gnu/13/cc1plus".into(),
-                cmdline: "/usr/lib/gcc/x86_64-linux-gnu/13/cc1plus -quiet -I include -I src \
-                          -D NDEBUG -O2 -std=gnu++20 -o /tmp/ccXXXXXX.s src/module.cpp"
-                    .into(),
+                // Distinct per event (one source file each), so the exec
+                // repeat gate does not fold the burst.
+                cmdline: format!(
+                    "/usr/lib/gcc/x86_64-linux-gnu/13/cc1plus -quiet -I include -I src \
+                     -D NDEBUG -O2 -std=gnu++20 -o /tmp/ccXXXXXX.s src/module{i}.cpp"
+                ),
                 cwd: "/home/alice/build".into(),
                 ..Default::default()
             })),
@@ -276,6 +279,57 @@ fn overflow_beyond_capacity_is_counted_exactly_and_the_rest_is_delivered() {
     assert_eq!(out.dropped, extra + reserved, "{out:?}");
     assert_eq!(out.sent, 1_024 - reserved);
     assert_eq!(out.spooled as u64, 1_024 - reserved);
+}
+
+/// Finding `exec-flood-drops`: `for i in $(seq 30000); do /bin/true; done`
+/// filled the channel with identical execs and the payload exec that followed
+/// was dropped. With the consumer fully stalled (worst case), the flood must be
+/// folded and a new exec, a different command line and a non-exec
+/// security event must all still get a slot.
+#[test]
+fn identical_exec_flood_does_not_crowd_out_a_new_exec() {
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(CHANNEL_CAPACITY);
+    let flood = |i: u64| {
+        let mut e = event(Kind::Process, i);
+        if let EventData::ProcessExec(x) = &mut e.data {
+            x.exe = "/bin/true-flood-test".into();
+            x.cmdline = "/bin/true-flood-test".into();
+            x.ppid = 4242;
+        }
+        e
+    };
+    let mut rejected = 0u64;
+    for i in 0..30_000 {
+        if !try_emit(&tx, flood(i), "burst") {
+            rejected += 1;
+        }
+    }
+    assert_eq!(rejected, 0, "identical execs must be folded, not dropped");
+    let occupied = tx.max_capacity() - tx.capacity();
+    assert!(
+        occupied <= CHANNEL_CAPACITY / 2 + super::exec_repeat::PASS_PER_WINDOW as usize,
+        "flood took {occupied} slots"
+    );
+
+    let mut payload = flood(0);
+    if let EventData::ProcessExec(x) = &mut payload.data {
+        x.exe = "/tmp/payload-flood-test".into();
+        x.cmdline = "/tmp/payload-flood-test --connect".into();
+    }
+    let payload_id = payload.event_id;
+    assert!(try_emit(&tx, payload, "burst"), "payload exec was dropped");
+    let file = event(Kind::File, 1);
+    let file_id = file.event_id;
+    // A bulk file open still respects the reserved slots and also fits.
+    assert!(try_emit(&tx, file, "burst"));
+
+    drop(tx);
+    let mut ids = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        ids.push(e.event_id);
+    }
+    assert!(ids.contains(&payload_id));
+    assert!(ids.contains(&file_id));
 }
 
 // ---------------------------------------------------------------------------

@@ -95,3 +95,24 @@ python3 deploy/test-release-verification.py
 The integration tests use temporary directories, real Ed25519 signatures and real
 OpenSSL verification. Downloads and service operations are isolated; they do not
 install software or change services on the test host.
+
+## Changing the backend
+
+The agent records the backend URL and the SHA-256 of `/etc/trapd/ca.crt` it
+last ran with (`/var/lib/trapd/backend_binding.json`). When either differs on
+the next start, it raises a High `selfprotect.backend_changed` finding, tries
+once to deliver it to the previous backend, queues it for the new one and
+writes it to the local security log (event id 124). Only `https://` URLs are
+accepted; the client refuses plain HTTP by design.
+
+For a planned migration:
+
+1. Announce the change; the finding on every host is expected and can be
+   closed as authorised.
+2. Update `TRAPD_BACKEND_URL` in `/etc/trapd/agent.env` (and `ca.crt` if the
+   new backend uses a different CA) while the old backend is still reachable,
+   so the previous backend receives the finding.
+3. Restart the agent (`systemctl restart trapd-agent`).
+
+An unannounced finding means someone with root redirected the agent's
+telemetry: treat it as a compromise of the host.
