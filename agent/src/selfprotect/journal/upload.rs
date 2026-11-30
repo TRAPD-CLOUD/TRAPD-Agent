@@ -37,6 +37,25 @@ struct AckBody {
     error: Option<String>,
 }
 
+/// Retry bookkeeping across responses.
+#[derive(Debug, Default)]
+pub struct UploadState {
+    /// Consecutive transient failures (drives the exponential backoff).
+    pub fails: u32,
+    /// Consecutive rejections of the chain (409/422 or a diverged ack). Only the
+    /// first of a streak is logged as an error: the condition is permanent until an
+    /// administrator approves a journal re-baseline, and the backend has already
+    /// recorded the finding.
+    pub rejected: u32,
+}
+
+impl UploadState {
+    fn note_rejected(&mut self) -> bool {
+        self.rejected = self.rejected.saturating_add(1);
+        self.rejected == 1
+    }
+}
+
 /// What the loop should do after one response.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Next {
@@ -49,7 +68,7 @@ pub enum Next {
 
 /// Interpret one backend response. Pure apart from `journal.ack`, so the whole
 /// state machine is testable without a server.
-pub fn handle_response(journal: &Journal, status: u16, body: &[u8], fails: &mut u32) -> Next {
+pub fn handle_response(journal: &Journal, status: u16, body: &[u8], st: &mut UploadState) -> Next {
     let parsed: Option<AckBody> = serde_json::from_slice(body).ok();
     match status {
         200..=299 => {
@@ -57,9 +76,9 @@ pub fn handle_response(journal: &Journal, status: u16, body: &[u8], fails: &mut 
                 .as_ref()
                 .and_then(|b| Some((b.last_seq?, b.last_hash.as_deref()?)))
             else {
-                *fails += 1;
+                st.fails += 1;
                 warn!("journal upload: success without a usable acknowledgement");
-                return Next::Wait(backoff(*fails));
+                return Next::Wait(backoff(st.fails));
             };
             let before = journal.first_pending_seq();
             match journal.ack(last_seq, last_hash) {
@@ -67,22 +86,33 @@ pub fn handle_response(journal: &Journal, status: u16, body: &[u8], fails: &mut 
                     if journal.has_pending() && journal.first_pending_seq() == before {
                         // Acknowledged, but nothing was removed: sending the same batch again
                         // immediately would loop without end and bypass the retry backoff.
-                        *fails += 1;
+                        st.fails += 1;
                         warn!(
                             backend_seq = last_seq,
                             "journal upload: acknowledgement made no progress"
                         );
-                        return Next::Wait(backoff(*fails));
+                        return Next::Wait(backoff(st.fails));
                     }
-                    *fails = 0;
+                    st.fails = 0;
+                    if st.rejected > 0 {
+                        info!(
+                            rejected_attempts = st.rejected,
+                            "tamper journal accepted again by the backend"
+                        );
+                        st.rejected = 0;
+                    }
                     Next::Continue
                 }
                 AckOutcome::Diverged(why) => {
-                    error!(
-                        why,
-                        backend_seq = last_seq,
-                        "journal diverged from the backend's record"
-                    );
+                    if st.note_rejected() {
+                        error!(
+                            why,
+                            backend_seq = last_seq,
+                            "journal diverged from the backend's record"
+                        );
+                    } else {
+                        debug!(why, attempts = st.rejected, "journal still diverged");
+                    }
                     Next::Wait(REJECTED_RETRY)
                 }
             }
@@ -94,17 +124,25 @@ pub fn handle_response(journal: &Journal, status: u16, body: &[u8], fails: &mut 
         }
         404 | 405 => Next::Wait(UNSUPPORTED_RETRY),
         409 | 422 => {
-            error!(
-                status,
-                "backend rejected the tamper journal (fork, regression or bad signature); entries are kept"
-            );
+            if st.note_rejected() {
+                error!(
+                    status,
+                    "backend rejected the tamper journal (fork, regression or bad signature); entries are kept and retried every 15 min until an administrator approves a journal re-baseline"
+                );
+            } else {
+                debug!(
+                    status,
+                    attempts = st.rejected,
+                    "tamper journal still rejected"
+                );
+            }
             Next::Wait(REJECTED_RETRY)
         }
         429 => Next::Wait(Duration::from_secs(30)),
         _ => {
-            *fails += 1;
+            st.fails += 1;
             warn!(status, "journal upload failed");
-            Next::Wait(backoff(*fails))
+            Next::Wait(backoff(st.fails))
         }
     }
 }
@@ -138,7 +176,7 @@ impl Uploader {
     }
 
     pub async fn run(self) {
-        let mut fails = 0u32;
+        let mut st = UploadState::default();
         let mut wait = SETTLE;
         // Failure backoff is a deadline of its own: a new journal entry may shorten an idle wait,
         // never a retry delay (429, unsupported route, rejected chain, unavailable backend).
@@ -153,7 +191,7 @@ impl Uploader {
             }
             wait = IDLE_RECHECK;
             while self.journal.has_pending() {
-                match self.send_once(&mut fails).await {
+                match self.send_once(&mut st).await {
                     Next::Continue => continue,
                     Next::Wait(d) => {
                         wait = d;
@@ -170,15 +208,15 @@ impl Uploader {
         }
     }
 
-    async fn send_once(&self, fails: &mut u32) -> Next {
+    async fn send_once(&self, st: &mut UploadState) -> Next {
         let entries = self.journal.pending(BATCH);
         if entries.is_empty() {
             return Next::Wait(IDLE_RECHECK);
         }
         let bearer = self.tokens.current().await;
         if bearer.is_empty() {
-            *fails += 1;
-            return Next::Wait(backoff(*fails));
+            st.fails += 1;
+            return Next::Wait(backoff(st.fails));
         }
         let resp = self
             .client
@@ -193,7 +231,7 @@ impl Uploader {
                 let body = crate::http::bounded_body(r, crate::http::CONTROL_REPLY_BYTES)
                     .await
                     .unwrap_or_default();
-                let next = handle_response(&self.journal, status, &body, fails);
+                let next = handle_response(&self.journal, status, &body, st);
                 if next == Next::Reauth {
                     self.tokens.report_unauthorized(&bearer).await;
                 } else if next == Next::Continue {
@@ -202,9 +240,9 @@ impl Uploader {
                 next
             }
             Err(e) => {
-                *fails += 1;
+                st.fails += 1;
                 warn!(error = %e, "journal upload request failed");
-                Next::Wait(backoff(*fails))
+                Next::Wait(backoff(st.fails))
             }
         }
     }
