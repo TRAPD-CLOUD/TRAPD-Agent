@@ -299,7 +299,8 @@ fn values_read(
                     RegCloseKey(key);
                     return if strict { Err(status) } else { Ok(out) };
                 }
-                break "<value too large>".to_string();
+                // The size is part of the text so a resize is still a change.
+                break format!("<value too large: {data_len} bytes>");
             };
             if index == MAX_VALUES {
                 RegCloseKey(key);
@@ -309,7 +310,7 @@ fn values_read(
                 RegCloseKey(key);
                 return Err(MORE_DATA);
             };
-            let name = String::from_utf16_lossy(native_name);
+            let name = crate::collectors::registry_watch::escaped_value_name(native_name);
             let rendered = crate::collectors::registry_watch::truncate_value(&rendered);
             let bytes = name.capacity() + rendered.capacity();
             if !value_fits(retained_bytes, bytes) {

@@ -814,10 +814,57 @@ fn name_wanted(names: &[&str], value: &str) -> bool {
     names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(value))
 }
 
+/// Cut a rendered value to [`MAX_VALUE_CHARS`]. A cut value ends in a marker
+/// with a digest of the full text, so a change past the cut point still
+/// changes the snapshot and the analyst sees that data was cut (F106).
 pub fn truncate_value(v: &str) -> String {
-    match v.char_indices().nth(MAX_VALUE_CHARS) {
-        Some((i, _)) => v[..i].to_string(),
-        None => v.to_string(),
+    use sha2::{Digest, Sha256};
+    if v.char_indices().nth(MAX_VALUE_CHARS).is_none() {
+        return v.to_string();
+    }
+    let digest = hex::encode(&Sha256::digest(v.as_bytes())[..16]);
+    let marker = format!("…[truncated sha256:{digest}]");
+    let keep = MAX_VALUE_CHARS - marker.chars().count();
+    let end = v.char_indices().nth(keep).map_or(v.len(), |(i, _)| i);
+    format!("{}{marker}", &v[..end])
+}
+
+/// Prefix of a value name that is not shown verbatim (see
+/// [`escaped_value_name`]). U+FFFD never survives in a verbatim name.
+const ESCAPED_NAME_PREFIX: &str = "\u{FFFD}utf16:";
+
+/// Lossless text form of a native registry value name (F52). A name that
+/// decodes cleanly and holds no U+FFFD is kept as is; any other name
+/// (unpaired surrogates, or a literal U+FFFD) becomes the prefix plus the hex
+/// of its UTF-16 units. Two different native names therefore never share a
+/// snapshot key.
+pub fn escaped_value_name(units: &[u16]) -> String {
+    match String::from_utf16(units) {
+        Ok(name) if !name.contains('\u{FFFD}') => name,
+        _ => hex_name(units),
+    }
+}
+
+fn hex_name(units: &[u16]) -> String {
+    let mut out = String::from(ESCAPED_NAME_PREFIX);
+    for unit in units {
+        if out.len() + 4 > 16383 {
+            break;
+        }
+        out.push_str(&format!("{unit:04x}"));
+    }
+    out
+}
+
+/// Snapshot key for a value name: the unnamed value is `(Default)`; a value
+/// really named `(Default)` is escaped so it cannot hide the unnamed one.
+fn snapshot_value_name(name: String) -> String {
+    if name.is_empty() {
+        "(Default)".to_string()
+    } else if name == "(Default)" {
+        hex_name(&name.encode_utf16().collect::<Vec<_>>())
+    } else {
+        name
     }
 }
 
@@ -943,11 +990,7 @@ pub fn snapshot_with_preferred_users(
                             snap.incomplete = true;
                             return false;
                         }
-                        let value_name = if name.is_empty() {
-                            "(Default)".to_string()
-                        } else {
-                            name
-                        };
+                        let value_name = snapshot_value_name(name);
                         let data = truncate_value(&data);
                         let size = shown.len()
                             + value_name.len()
@@ -2237,6 +2280,41 @@ pub mod tests {
         let long = "ä".repeat(MAX_VALUE_CHARS + 50);
         assert_eq!(truncate_value(&long).chars().count(), MAX_VALUE_CHARS);
         assert_eq!(truncate_value("short"), "short");
+    }
+
+    /// Regression (F106): a change past the cut point changes the stored value.
+    #[test]
+    fn truncated_values_still_differ_when_the_tail_differs() {
+        let a = format!("{}A", "x".repeat(MAX_VALUE_CHARS + 10));
+        let b = format!("{}B", "x".repeat(MAX_VALUE_CHARS + 10));
+        let (ta, tb) = (truncate_value(&a), truncate_value(&b));
+        assert_ne!(ta, tb);
+        assert!(ta.contains("[truncated sha256:"));
+        assert!(ta.chars().count() <= MAX_VALUE_CHARS);
+        assert_eq!(
+            truncate_value(&"y".repeat(MAX_VALUE_CHARS)),
+            "y".repeat(MAX_VALUE_CHARS)
+        );
+    }
+
+    /// Regression (F52): distinct native names never share a snapshot key.
+    #[test]
+    fn value_names_are_escaped_losslessly() {
+        let lone_a = [0x0061u16, 0xD800];
+        let lone_b = [0x0061u16, 0xDBFF];
+        let fffd: Vec<u16> = "a\u{FFFD}".encode_utf16().collect();
+        let names = [
+            escaped_value_name(&lone_a),
+            escaped_value_name(&lone_b),
+            escaped_value_name(&fffd),
+            escaped_value_name(&"a".encode_utf16().collect::<Vec<_>>()),
+        ];
+        let unique: BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        assert_eq!(names[3], "a");
+        assert_eq!(snapshot_value_name(String::new()), "(Default)");
+        assert_ne!(snapshot_value_name("(Default)".into()), "(Default)");
+        assert_eq!(snapshot_value_name("Run".into()), "Run");
     }
 
     #[test]
