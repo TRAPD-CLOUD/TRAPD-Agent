@@ -1024,10 +1024,11 @@ fn bulk_flood_cannot_take_reserved_slots() {
         super::CHANNEL_CAPACITY - super::RESERVED_CRITICAL_SLOTS
     );
     // Security-critical events still find room while the flood continues.
-    for _ in 0..super::RESERVED_CRITICAL_SLOTS {
+    // Distinct command lines, so the exec repeat gate does not fold them.
+    for i in 0..super::RESERVED_CRITICAL_SLOTS {
         assert!(super::try_emit(
             &tx,
-            exec_event_with_cmdline(8),
+            exec_event_with_cmdline(8 + i),
             "test_exec"
         ));
         assert!(!super::try_emit(&tx, bulk_open_event(None), "test_flood"));
@@ -1035,7 +1036,7 @@ fn bulk_flood_cannot_take_reserved_slots() {
     // Once really full, everything is shed (bounded, no extra queue).
     assert!(!super::try_emit(
         &tx,
-        exec_event_with_cmdline(8),
+        exec_event_with_cmdline(7),
         "test_exec"
     ));
     drop(tx);
