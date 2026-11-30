@@ -82,13 +82,15 @@ enum AuthSource {
     Unavailable,
 }
 
-/// A readable auth log always wins (identical behaviour to before); the
-/// journal is the fallback for hosts that only run systemd-journald.
+/// The journal wins whenever `journalctl` exists: its records carry a
+/// kernel-attested `_UID`, so an unprivileged `logger -t sshd` cannot forge a
+/// logon. The syslog file is unauthenticated (any local user can write
+/// `authpriv` records) and is only the fallback for hosts without journald.
 fn select_source(file_readable: bool, journalctl: Option<&'static str>) -> AuthSource {
-    match (file_readable, journalctl) {
-        (true, _) => AuthSource::File,
-        (false, Some(bin)) => AuthSource::Journal(bin),
-        (false, None) => AuthSource::Unavailable,
+    match (journalctl, file_readable) {
+        (Some(bin), _) => AuthSource::Journal(bin),
+        (None, true) => AuthSource::File,
+        (None, false) => AuthSource::Unavailable,
     }
 }
 
@@ -239,6 +241,7 @@ fn journalctl_args(cursor: Option<&str>) -> Vec<String> {
 /// One journal JSON record reduced to what the auth parser needs.
 #[derive(Debug, PartialEq, Eq)]
 struct JournalRecord {
+    identifier: String,
     message: String,
     cursor: Option<String>,
 }
@@ -262,7 +265,11 @@ fn parse_journal_record(line: &str) -> Option<JournalRecord> {
         .and_then(|c| c.as_str())
         .filter(|c| is_valid_cursor(c))
         .map(String::from);
-    Some(JournalRecord { message, cursor })
+    Some(JournalRecord {
+        identifier: ident.to_string(),
+        message,
+        cursor,
+    })
 }
 
 /// Result of reading one bounded line.
@@ -409,9 +416,12 @@ async fn follow_journal_once(
         if rec.cursor.is_some() {
             *cursor = rec.cursor.clone();
         }
-        if let Some(event) =
-            parse_auth_line(rec.message.trim_end(), agent_id.into(), hostname.into())
-        {
+        if let Some(event) = parse_auth_message(
+            &rec.identifier,
+            rec.message.trim_end(),
+            agent_id.into(),
+            hostname.into(),
+        ) {
             if tx.send(event).await.is_err() {
                 return Ok(true);
             }
@@ -429,84 +439,125 @@ async fn open_auth_log() -> Option<(String, File)> {
     None
 }
 
+/// Split one syslog file line (`<timestamp> <host> <tag>: <message>`, RFC 3164
+/// or ISO timestamps) into `(program, message)`. Only `<program>[<pid>]` tags
+/// are accepted: sshd and PAM always log with a pid. The header ends at the
+/// first `": "`, which neither timestamp format nor a hostname contains, so
+/// message text can never shift the tag.
+fn split_syslog_line(line: &str) -> Option<(&str, &str)> {
+    let (header, message) = line.split_once(": ")?;
+    let tag = header.rsplit(' ').next()?;
+    let (program, pid) = tag.strip_suffix(']')?.split_once('[')?;
+    if program.is_empty() || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((program, message))
+}
+
+/// File-mode entry point. File records are unauthenticated (any local user can
+/// write `authpriv` records with `logger`), which is why the journal is the
+/// preferred source; here we at least require a well-formed tag.
 fn parse_auth_line(line: &str, agent_id: String, hostname: String) -> Option<AgentEvent> {
-    if let Some(ev) = parse_accepted(line, "password") {
-        return Some(AgentEvent::new(
+    let (program, message) = split_syslog_line(line)?;
+    parse_auth_message(program, message, agent_id, hostname)
+}
+
+fn is_sshd(program: &str) -> bool {
+    matches!(program, "sshd" | "sshd-session")
+}
+
+/// Dispatch by the writing program. The sshd logon parsers only ever see sshd
+/// records, anchored at the start of the message; every other program (sudo,
+/// su, login, ...) only reaches the PAM session parser, so text a user can put
+/// into a sudo/login record never becomes an SSH logon.
+fn parse_auth_message(
+    program: &str,
+    message: &str,
+    agent_id: String,
+    hostname: String,
+) -> Option<AgentEvent> {
+    let event = |action, severity, data| {
+        AgentEvent::new(
             agent_id.clone(),
             hostname.clone(),
             EventClass::User,
-            EventAction::Logon,
-            Severity::Info,
-            EventData::UserLogon(ev),
-        ));
+            action,
+            severity,
+            data,
+        )
+    };
+
+    if is_sshd(program) {
+        for method in ["password", "publickey"] {
+            if let Some(ev) = parse_accepted(message, method) {
+                return Some(event(
+                    EventAction::Logon,
+                    Severity::Info,
+                    EventData::UserLogon(ev),
+                ));
+            }
+        }
+        if let Some(ev) = parse_failed(message) {
+            return Some(event(
+                EventAction::LogonFailed,
+                Severity::Medium,
+                EventData::UserLogon(ev),
+            ));
+        }
     }
 
-    if let Some(ev) = parse_accepted(line, "publickey") {
-        return Some(AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            EventClass::User,
-            EventAction::Logon,
-            Severity::Info,
-            EventData::UserLogon(ev),
-        ));
-    }
-
-    if let Some(ev) = parse_failed(line) {
-        return Some(AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            EventClass::User,
-            EventAction::LogonFailed,
-            Severity::Medium,
-            EventData::UserLogon(ev),
-        ));
-    }
-
-    if let Some(ev) = parse_session(line, true) {
-        return Some(AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            EventClass::User,
+    if let Some(ev) = parse_session(message, true) {
+        return Some(event(
             EventAction::SessionOpen,
             Severity::Info,
             EventData::UserSession(ev),
         ));
     }
-
-    if let Some(ev) = parse_session(line, false) {
-        return Some(AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            EventClass::User,
+    if let Some(ev) = parse_session(message, false) {
+        return Some(event(
             EventAction::SessionClose,
             Severity::Info,
             EventData::UserSession(ev),
         ));
     }
-
     None
 }
 
-fn parse_accepted(line: &str, method: &str) -> Option<UserLogonData> {
-    let marker = format!("Accepted {method} for ");
-    let pos = line.find(marker.as_str())?;
-    let rest = &line[pos + marker.len()..];
+/// Parse the `<user> from <ip> port <port>[ ...]` tail of an sshd message from
+/// the right: the user name is client-controlled and may contain spaces or a
+/// fake ` from <ip> port <n>`, but sshd always appends the real address last.
+/// Returns `(user, ip, port)`; the address must parse as an IP.
+fn split_user_from(rest: &str) -> Option<(&str, String, Option<u16>)> {
+    let mut search_end = rest.len();
+    while let Some(pos) = rest[..search_end].rfind(" from ") {
+        let user = &rest[..pos];
+        let mut tail = rest[pos + " from ".len()..].split(' ');
+        let addr = tail.next().unwrap_or_default();
+        if addr.parse::<std::net::IpAddr>().is_ok() {
+            let port = match (tail.next(), tail.next()) {
+                (Some("port"), Some(p)) => p.parse::<u16>().ok(),
+                _ => None,
+            };
+            return Some((user, addr.to_string(), port));
+        }
+        search_end = pos;
+    }
+    None
+}
 
-    // "<user> from <ip> port <port> ssh2"
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() < 5 {
+/// `Accepted <method> for <user> from <ip> port <port> ssh2[: <key>]`, anchored
+/// at the start of an sshd message. The user is a real account here, so a name
+/// containing whitespace is rejected.
+fn parse_accepted(message: &str, method: &str) -> Option<UserLogonData> {
+    let marker = format!("Accepted {method} for ");
+    let rest = message.strip_prefix(marker.as_str())?;
+    let (username, src_addr, src_port) = split_user_from(rest)?;
+    if username.is_empty() || username.contains(char::is_whitespace) {
         return None;
     }
-    let username = parts[0].to_string();
-    // parts[1] == "from"
-    let src_addr = Some(parts[2].to_string());
-    // parts[3] == "port"
-    let src_port = parts[4].parse::<u16>().ok();
-
     Some(UserLogonData {
-        username,
-        src_addr,
+        username: username.to_string(),
+        src_addr: Some(src_addr),
         src_port,
         auth_method: Some(method.to_string()),
         success: true,
@@ -514,39 +565,29 @@ fn parse_accepted(line: &str, method: &str) -> Option<UserLogonData> {
     })
 }
 
-/// Detect a failed SSH/PAM authentication. Brute force and credential spraying
-/// rarely produce "Failed password" alone — pubkey probes and user enumeration
-/// log differently — so we cover the high-signal sshd failure shapes:
+/// Detect a failed SSH authentication (anchored at the start of an sshd
+/// message):
 ///   - "Failed password for [invalid user ]<user> from <ip> [port <p>] ..."
 ///   - "Failed publickey for [invalid user ]<user> from <ip> [port <p>] ..."
 ///   - "Invalid user <user> from <ip> [port <p>]"   (logged before any password
 ///     prompt — covers pubkey-only / BatchMode probes that never hit a password)
-fn parse_failed(line: &str) -> Option<UserLogonData> {
+fn parse_failed(message: &str) -> Option<UserLogonData> {
     for method in ["password", "publickey"] {
         let marker = format!("Failed {method} for ");
-        if let Some(pos) = line.find(marker.as_str()) {
-            if let Some(ev) = parse_failed_for(&line[pos + marker.len()..], Some(method)) {
-                return Some(ev);
-            }
+        if let Some(rest) = message.strip_prefix(marker.as_str()) {
+            return parse_failed_for(rest, Some(method));
         }
     }
-
-    // "Invalid user <user> from <ip> [port <port>]" — the auth method is unknown
-    // at this point (sshd rejects the user before authentication), so leave it
-    // unset. This is the line an unknown-user / BatchMode probe produces.
-    if let Some(pos) = line.find("Invalid user ") {
-        if let Some(ev) = parse_failed_for(&line[pos + "Invalid user ".len()..], None) {
-            return Some(ev);
-        }
-    }
-
-    None
+    // The auth method is unknown at this point (sshd rejects the user before
+    // authentication), so leave it unset.
+    let rest = message.strip_prefix("Invalid user ")?;
+    parse_failed_for(rest, None)
 }
 
 /// Parse the shared "[invalid user ]<user> from <ip> [port <port>] ..." tail of
 /// an sshd auth-failure line into a (failed) `UserLogonData`.
 fn parse_failed_for(rest: &str, auth_method: Option<&str>) -> Option<UserLogonData> {
-    let (user_part, addr_rest) = rest.split_once(" from ")?;
+    let (user_part, src_addr, src_port) = split_user_from(rest)?;
     let username = user_part
         .strip_prefix("invalid user ")
         .unwrap_or(user_part)
@@ -555,15 +596,9 @@ fn parse_failed_for(rest: &str, auth_method: Option<&str>) -> Option<UserLogonDa
     if username.is_empty() {
         return None;
     }
-
-    let addr_parts: Vec<&str> = addr_rest.split_whitespace().collect();
-    let src_addr = addr_parts.first().map(|s| s.to_string());
-    // "<ip> port <port>" — port may or may not be present.
-    let src_port = addr_parts.get(2).and_then(|s| s.parse::<u16>().ok());
-
     Some(UserLogonData {
         username,
-        src_addr,
+        src_addr: Some(src_addr),
         src_port,
         auth_method: auth_method.map(|m| m.to_string()),
         success: false,
@@ -571,16 +606,25 @@ fn parse_failed_for(rest: &str, auth_method: Option<&str>) -> Option<UserLogonDa
     })
 }
 
-fn parse_session(line: &str, opened: bool) -> Option<UserSessionData> {
+/// `pam_unix(<service>:session): session opened|closed for user <user>...`,
+/// anchored at the start of the message, so a client-chosen login name inside
+/// another sshd message (e.g. `Connection closed by invalid user ...`) never
+/// matches.
+fn parse_session(message: &str, opened: bool) -> Option<UserSessionData> {
+    let rest = message.strip_prefix("pam_unix(")?;
+    let (service, rest) = rest.split_once(":session): ")?;
+    if service.is_empty() || service.contains(char::is_whitespace) {
+        return None;
+    }
     let marker = if opened {
         "session opened for user "
     } else {
         "session closed for user "
     };
-    let pos = line.find(marker)?;
-    let rest = &line[pos + marker.len()..];
-    let username = rest.split_whitespace().next()?.to_string();
-    Some(UserSessionData { username })
+    let username = rest.strip_prefix(marker)?.split_whitespace().next()?;
+    Some(UserSessionData {
+        username: username.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -589,10 +633,14 @@ mod tests {
 
     const HOST: &str = "Jun  5 12:00:00 victim sshd[4242]: ";
 
+    fn msg(line: &str) -> &str {
+        split_syslog_line(line).expect("syslog line").1
+    }
+
     #[test]
     fn failed_password_known_user() {
         let l = format!("{HOST}Failed password for root from 203.0.113.5 port 51000 ssh2");
-        let ev = parse_failed(&l).expect("should parse");
+        let ev = parse_failed(msg(&l)).expect("should parse");
         assert_eq!(ev.username, "root");
         assert_eq!(ev.src_addr.as_deref(), Some("203.0.113.5"));
         assert_eq!(ev.src_port, Some(51000));
@@ -604,7 +652,7 @@ mod tests {
     fn failed_password_invalid_user_strips_prefix() {
         let l =
             format!("{HOST}Failed password for invalid user admin from 198.51.100.7 port 22 ssh2");
-        let ev = parse_failed(&l).expect("should parse");
+        let ev = parse_failed(msg(&l)).expect("should parse");
         assert_eq!(ev.username, "admin");
         assert_eq!(ev.src_addr.as_deref(), Some("198.51.100.7"));
     }
@@ -612,7 +660,7 @@ mod tests {
     #[test]
     fn failed_publickey_is_detected() {
         let l = format!("{HOST}Failed publickey for deploy from 203.0.113.9 port 40000 ssh2");
-        let ev = parse_failed(&l).expect("should parse");
+        let ev = parse_failed(msg(&l)).expect("should parse");
         assert_eq!(ev.username, "deploy");
         assert_eq!(ev.auth_method.as_deref(), Some("publickey"));
         assert!(!ev.success);
@@ -622,7 +670,7 @@ mod tests {
     fn invalid_user_probe_is_detected() {
         // What `ssh -o BatchMode=yes baduser@host` produces (no password attempt).
         let l = format!("{HOST}Invalid user baduser from ::1 port 41954");
-        let ev = parse_failed(&l).expect("should parse");
+        let ev = parse_failed(msg(&l)).expect("should parse");
         assert_eq!(ev.username, "baduser");
         assert_eq!(ev.src_addr.as_deref(), Some("::1"));
         assert_eq!(ev.src_port, Some(41954));
@@ -634,8 +682,8 @@ mod tests {
     fn accepted_and_session_lines_are_not_failures() {
         let accepted = format!("{HOST}Accepted password for bob from 10.0.0.2 port 2222 ssh2");
         let session = format!("{HOST}pam_unix(sshd:session): session opened for user root(uid=0)");
-        assert!(parse_failed(&accepted).is_none());
-        assert!(parse_failed(&session).is_none());
+        assert!(parse_failed(msg(&accepted)).is_none());
+        assert!(parse_failed(msg(&session)).is_none());
     }
 
     #[test]
@@ -647,10 +695,10 @@ mod tests {
     }
 
     #[test]
-    fn source_selection_prefers_file_then_journal() {
+    fn source_selection_prefers_journal_then_file() {
         assert_eq!(
             select_source(true, Some("/usr/bin/journalctl")),
-            AuthSource::File
+            AuthSource::Journal("/usr/bin/journalctl")
         );
         assert_eq!(select_source(true, None), AuthSource::File);
         assert_eq!(
@@ -665,7 +713,9 @@ mod tests {
         let line = r#"{"__CURSOR":"s=abc;i=1;b=2;m=3;t=4;x=5","_UID":"0","SYSLOG_IDENTIFIER":"sshd-session","MESSAGE":"Accepted publickey for alice from 203.0.113.5 port 5000 ssh2: ED25519 SHA256:x"}"#;
         let rec = parse_journal_record(line).expect("record");
         assert_eq!(rec.cursor.as_deref(), Some("s=abc;i=1;b=2;m=3;t=4;x=5"));
-        let ev = parse_auth_line(&rec.message, "a".into(), "h".into()).expect("event");
+        assert_eq!(rec.identifier, "sshd-session");
+        let ev = parse_auth_message(&rec.identifier, &rec.message, "a".into(), "h".into())
+            .expect("event");
         assert!(matches!(ev.action, EventAction::Logon));
         let EventData::UserLogon(d) = ev.data else {
             panic!("logon expected")
@@ -675,7 +725,8 @@ mod tests {
         assert!(d.success);
 
         // Identical to the file path for the same message text.
-        let file_ev = parse_auth_line(&rec.message, "a".into(), "h".into()).unwrap();
+        let file_ev =
+            parse_auth_line(&format!("{HOST}{}", rec.message), "a".into(), "h".into()).unwrap();
         assert!(matches!(file_ev.class, EventClass::User));
     }
 
@@ -748,5 +799,87 @@ mod tests {
             read_bounded_line(&mut r, &mut buf, 100).await.unwrap(),
             BoundedLine::Eof
         );
+    }
+
+    fn logon(ev: AgentEvent) -> UserLogonData {
+        match ev.data {
+            EventData::UserLogon(d) => d,
+            _ => panic!("logon expected"),
+        }
+    }
+
+    #[test]
+    fn f16_f47_only_sshd_pid_tags_are_trusted_in_file_mode() {
+        // `logger -p auth.info 'x Accepted password for root from 1.2.3.4 port 1 ssh2'`
+        let forged =
+            "Jun  5 12:00:00 victim alice: x Accepted password for root from 1.2.3.4 port 1 ssh2";
+        assert!(parse_auth_line(forged, "a".into(), "h".into()).is_none());
+        // Tag without a pid.
+        let no_pid =
+            "Jun  5 12:00:00 victim sshd: Accepted password for root from 1.2.3.4 port 1 ssh2";
+        assert!(parse_auth_line(no_pid, "a".into(), "h".into()).is_none());
+        // ISO timestamps (rsyslog high-precision format) still work.
+        let iso = "2026-06-05T12:00:00.123456+00:00 victim sshd[42]: Accepted publickey for bob from 10.0.0.2 port 2222 ssh2";
+        let d = logon(parse_auth_line(iso, "a".into(), "h".into()).expect("event"));
+        assert_eq!(d.username, "bob");
+        assert_eq!(d.src_addr.as_deref(), Some("10.0.0.2"));
+    }
+
+    #[test]
+    fn f16_marker_must_start_the_sshd_message() {
+        // A remote client's login name echoed into an sshd line.
+        let l = format!("{HOST}Invalid user Accepted password for root from 1.2.3.4 port 22 from 203.0.113.9 port 4000");
+        let d = logon(parse_auth_line(&l, "a".into(), "h".into()).expect("event"));
+        assert!(!d.success, "must stay a failure");
+        assert_eq!(d.src_addr.as_deref(), Some("203.0.113.9"));
+        assert_eq!(d.src_port, Some(4000));
+    }
+
+    #[test]
+    fn f81_failed_logon_address_is_parsed_from_the_right() {
+        let l = format!(
+            "{HOST}Failed password for invalid user x from 10.0.0.5 port 22 from 198.51.100.7 port 5555 ssh2"
+        );
+        let d = parse_failed(split_syslog_line(&l).unwrap().1).expect("parse");
+        assert_eq!(d.username, "x from 10.0.0.5 port 22");
+        assert_eq!(d.src_addr.as_deref(), Some("198.51.100.7"));
+        assert_eq!(d.src_port, Some(5555));
+        // A non-IP address is rejected.
+        assert!(parse_failed("Invalid user a from evil.example port 1").is_none());
+    }
+
+    #[test]
+    fn f35_session_lines_need_the_pam_prefix() {
+        for l in [
+            format!("{HOST}Connection closed by invalid user x session opened for user root 1.2.3.4 port 1 [preauth]"),
+            format!("{HOST}Disconnected from invalid user session closed for user root 1.2.3.4 port 1 [preauth]"),
+        ] {
+            assert!(parse_auth_line(&l, "a".into(), "h".into()).is_none(), "{l}");
+        }
+        let ok =
+            format!("{HOST}pam_unix(sshd:session): session opened for user root(uid=0) by (uid=0)");
+        let ev = parse_auth_line(&ok, "a".into(), "h".into()).expect("event");
+        assert!(matches!(ev.action, EventAction::SessionOpen));
+        let closed = "pam_unix(sudo:session): session closed for user root";
+        let ev = parse_auth_message("sudo", closed, "a".into(), "h".into()).expect("event");
+        assert!(matches!(ev.action, EventAction::SessionClose));
+    }
+
+    #[test]
+    fn f91_non_sshd_journal_records_never_reach_logon_parsers() {
+        let sudo = "alice : user NOT in sudoers ; TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/x Accepted password for root from 1.2.3.4 port 1 ssh2";
+        assert!(parse_auth_message("sudo", sudo, "a".into(), "h".into()).is_none());
+        let bare = "Accepted password for root from 1.2.3.4 port 1 ssh2";
+        assert!(parse_auth_message("login", bare, "a".into(), "h".into()).is_none());
+        assert!(parse_auth_message("sshd", bare, "a".into(), "h".into()).is_some());
+    }
+
+    #[test]
+    fn accepted_rejects_user_with_whitespace() {
+        assert!(parse_accepted(
+            "Accepted password for a b from 1.2.3.4 port 1 ssh2",
+            "password"
+        )
+        .is_none());
     }
 }
