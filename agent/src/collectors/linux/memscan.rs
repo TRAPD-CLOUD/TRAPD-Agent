@@ -248,6 +248,9 @@ const JIT_RUNTIMES: &[&str] = &[
     "wine64",
     "gnome-shell",
     "gjs",
+    // `/usr/bin/gjs` is a symlink to `gjs-console` on Debian/Ubuntu, and
+    // `/proc/<pid>/exe` resolves it.
+    "gjs-console",
     "plasmashell",
     "kwin_x11",
     "kwin_wayland",
@@ -850,6 +853,29 @@ mod tests {
         let exe = std::fs::read_link("/proc/self/exe").unwrap();
         assert!(runs_image_at(me, exe.to_str().unwrap()));
         assert!(!runs_image_at(me, "/usr/bin/env"));
+    }
+
+    #[test]
+    fn gjs_console_is_a_jit_runtime_only_on_a_trusted_root_owned_path() {
+        // Ubuntu resolves `/usr/bin/gjs` to `gjs-console` in `/proc/<pid>/exe`.
+        assert!(is_jit_runtime("/usr/bin/gjs-console"));
+        assert!(!is_jit_runtime("/usr/bin/gjs-consolex"));
+        let root_ro = |_: &std::path::Path| Some((0, 0o755));
+        assert!(is_trusted_jit_image("/usr/bin/gjs-console", &root_ro));
+        // The name alone never earns trust: user-writable or non-system paths fail.
+        assert!(!is_trusted_jit_image("/tmp/gjs-console", &root_ro));
+        assert!(!is_trusted_jit_image("/home/u/gjs-console", &root_ro));
+        let user_owned = |_: &std::path::Path| Some((1000, 0o755));
+        assert!(!is_trusted_jit_image("/usr/bin/gjs-console", &user_owned));
+        let world_writable = |_: &std::path::Path| Some((0, 0o777));
+        assert!(!is_trusted_jit_image(
+            "/usr/bin/gjs-console",
+            &world_writable
+        ));
+        assert!(!is_trusted_jit_image(
+            "/usr/bin/gjs-console (deleted)",
+            &root_ro
+        ));
     }
 
     #[test]
