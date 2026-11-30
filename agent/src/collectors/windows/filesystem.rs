@@ -61,55 +61,104 @@ struct Baseline {
     files: BTreeMap<String, Fingerprint>,
 }
 
+/// Fingerprint recorded for an entry the scan could not read. One unreadable
+/// file (a user can lock their own file in a world-writable root) must not
+/// abort the scan of every root (F98); the marker makes the state visible as
+/// a modification instead of a silent gap.
+fn unreadable(kind: std::io::ErrorKind) -> Fingerprint {
+    Fingerprint {
+        sha256: format!("unreadable:{kind:?}"),
+        size: 0,
+    }
+}
+
 fn scan(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Fingerprint>> {
     let mut out = BTreeMap::new();
     let started = std::time::Instant::now();
     let mut total_bytes = 0u64;
+    let mut skipped = 0usize;
     for root in paths {
         for entry in walkdir::WalkDir::new(root).follow_links(false) {
-            let entry = entry?;
             if started.elapsed().as_secs() >= 10 {
                 bail!("Windows FIM scan exceeded time budget");
             }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    skipped += 1;
+                    if let Some(path) = e.path() {
+                        let kind = e.io_error().map_or(std::io::ErrorKind::Other, |e| e.kind());
+                        out.insert(path.to_string_lossy().into_owned(), unreadable(kind));
+                    }
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
             if out.len() >= MAX_FILES {
                 bail!("Windows FIM scan exceeds {MAX_FILES} files");
             }
-            let meta = entry.metadata()?;
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let mut file = std::fs::File::open(entry.path())?.take(MAX_FILE_BYTES + 1);
-            let mut sha = Sha256::new();
-            let mut buffer = [0u8; 65536];
-            let mut size = 0u64;
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
+            let fingerprint = match hash_file(entry.path(), started, &mut total_bytes)? {
+                Ok(Some(fingerprint)) => fingerprint,
+                Ok(None) => continue,
+                Err(e) => {
+                    skipped += 1;
+                    unreadable(e.kind())
                 }
-                size += count as u64;
-                total_bytes += count as u64;
-                if total_bytes > 128 * 1024 * 1024 || started.elapsed().as_secs() >= 10 {
-                    bail!("Windows FIM scan exceeded read budget");
-                }
-                if size > MAX_FILE_BYTES {
-                    bail!("file grew beyond Windows FIM size limit");
-                }
-                sha.update(&buffer[..count]);
-            }
-            out.insert(
-                entry.path().to_string_lossy().into_owned(),
-                Fingerprint {
-                    sha256: format!("sha256:{}", hex::encode(sha.finalize())),
-                    size,
-                },
-            );
+            };
+            out.insert(entry.path().to_string_lossy().into_owned(), fingerprint);
         }
     }
+    if skipped > 0 {
+        tracing::warn!(skipped, "Windows FIM scan could not read some entries");
+    }
     Ok(out)
+}
+
+/// Outer error: scan budget exhausted (aborts the scan). Inner error: this
+/// file could not be read (recorded, the scan continues). `None`: too large.
+fn hash_file(
+    path: &std::path::Path,
+    started: std::time::Instant,
+    total_bytes: &mut u64,
+) -> Result<std::io::Result<Option<Fingerprint>>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return Ok(Err(e)),
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Ok(Ok(None));
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file.take(MAX_FILE_BYTES + 1),
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut sha = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut size = 0u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(e) => return Ok(Err(e)),
+        };
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        *total_bytes += count as u64;
+        if *total_bytes > 128 * 1024 * 1024 || started.elapsed().as_secs() >= 10 {
+            bail!("Windows FIM scan exceeded read budget");
+        }
+        if size > MAX_FILE_BYTES {
+            return Ok(Ok(None));
+        }
+        sha.update(&buffer[..count]);
+    }
+    Ok(Ok(Some(Fingerprint {
+        sha256: format!("sha256:{}", hex::encode(sha.finalize())),
+        size,
+    })))
 }
 
 fn event(
