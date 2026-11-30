@@ -335,7 +335,8 @@ async fn main() -> Result<()> {
     // Start from the last verified config on disk (defaults on first run), so a
     // restart keeps the real configuration even though the signed-config channel
     // re-serves it with an already-accepted (and thus replay-rejected) issued_at.
-    let agent_config: Arc<RwLock<AgentConfig>> = Arc::new(RwLock::new(config::load_persisted()?));
+    let (persisted_config, config_cache_finding) = config::load_persisted_and_repair_cache()?;
+    let agent_config: Arc<RwLock<AgentConfig>> = Arc::new(RwLock::new(persisted_config));
     // Pins from the last verified signed config apply before the first connection.
     if let Ok(cfg) = agent_config.read() {
         selfprotect::network_guard::signed_pins::apply_signed_config(&cfg);
@@ -399,6 +400,18 @@ async fn main() -> Result<()> {
     // What the guard (or this process, about the guard) recorded while no agent
     // was shipping events; later ones are picked up by the link itself.
     selfprotect::guard::agent_link::attach(tx.clone(), agent_id.clone(), hostname.clone());
+
+    // agent_config.json diverged from the signed snapshot (already rewritten).
+    if let Some(finding) = config_cache_finding {
+        let _ = tx.try_send(schema::AgentEvent::new(
+            agent_id.clone(),
+            hostname.clone(),
+            schema::EventClass::Detection,
+            schema::EventAction::Detected,
+            schema::Severity::Low,
+            schema::EventData::Detection(Box::new(finding)),
+        ));
+    }
 
     // A start after a kill/crash/power loss is worth one low-severity signal.
     if let Some(finding) = heartbeat::lifecycle::unclean_shutdown_finding(

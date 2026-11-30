@@ -336,6 +336,7 @@ StateDirectoryMode=0700
 LogsDirectory=trapd
 LogsDirectoryMode=0700
 ConfigurationDirectory=trapd
+ConfigurationDirectoryMode=0700
 # Control channel to the guard (/run/trapd/guard.sock); see trapd-guard.service.
 RuntimeDirectory=trapd
 RuntimeDirectoryMode=0700
@@ -414,6 +415,7 @@ StateDirectoryMode=0700
 LogsDirectory=trapd
 LogsDirectoryMode=0700
 ConfigurationDirectory=trapd
+ConfigurationDirectoryMode=0700
 
 # ── Hardening ─────────────────────────────────────────────────────────────────
 # The guard reads /proc/<pid>, hashes the agent binary, writes a few small

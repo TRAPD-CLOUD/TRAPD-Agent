@@ -30,12 +30,13 @@ UnsetEnvironment=TRAPD_ENROLL_TOKEN
 # systemd creates and owns these with the right permissions on every start:
 #   StateDirectory         -> /var/lib/trapd   (0700)  device_id, credentials
 #   LogsDirectory          -> /var/log/trapd   (0700)  events.ndjson
-#   ConfigurationDirectory -> /etc/trapd       (0755)  agent.env, policy, certs
+#   ConfigurationDirectory -> /etc/trapd       (0700)  agent.env, policy, certs
 StateDirectory=trapd
 StateDirectoryMode=0700
 LogsDirectory=trapd
 LogsDirectoryMode=0700
 ConfigurationDirectory=trapd
+ConfigurationDirectoryMode=0700
 # Control channel to the guard (/run/trapd/guard.sock). Both units declare the
 # directory and keep it so neither one's stop removes the other's socket.
 RuntimeDirectory=trapd

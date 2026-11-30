@@ -36,5 +36,6 @@ rationale: `agent/src/selfprotect/local_log.rs`.
 | 122 | `selfprotect.binary_tampered` | yes |
 | 123 | `selfprotect.binary_modified` | yes |
 | 124 | `selfprotect.backend_changed` | yes |
+| 125 | `selfprotect.process_injection` | yes |
 | 126 | `selfprotect.spool_tampered` | yes |
 | 199 | any other `selfprotect.*` rule | no |

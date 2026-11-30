@@ -786,6 +786,132 @@ fn load_persisted_from(watermark_path: &Path, cache_path: &Path) -> Result<Agent
     }
 }
 
+/// How the `agent_config.json` cache disagreed with the authoritative
+/// watermark snapshot at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheDivergence {
+    /// Unreadable, oversized, not a regular file or not a valid config.
+    Corrupt,
+    /// A valid config, but not the one last accepted under signature.
+    Mismatch,
+}
+
+impl CacheDivergence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Corrupt => "corrupt",
+            Self::Mismatch => "mismatch",
+        }
+    }
+}
+
+/// [`load_persisted`] for the agent's own startup: additionally checks the
+/// `agent_config.json` cache against the authoritative watermark snapshot and
+/// rewrites it from that snapshot when it is missing, corrupt or different.
+/// A corrupt or different cache is something only a local writer to the
+/// (root-only) state directory causes, so it is returned as a low-severity
+/// self-protection finding for the caller to ship.
+pub fn load_persisted_and_repair_cache(
+) -> Result<(AgentConfig, Option<trapd_schema::DetectionData>)> {
+    let (cfg, divergence) =
+        load_and_repair_cache_from(&config_watermark_path(), &persisted_config_path())?;
+    Ok((cfg, divergence.map(|d| cache_divergence_finding(d.0, d.1))))
+}
+
+/// Returns the config plus, when the cache diverged, why and whether the
+/// rewrite succeeded. Without a snapshot this is exactly [`load_persisted_from`].
+fn load_and_repair_cache_from(
+    watermark_path: &Path,
+    cache_path: &Path,
+) -> Result<(AgentConfig, Option<(CacheDivergence, bool)>)> {
+    let snapshot =
+        match crate::paths::bounded_regular_bytes(watermark_path, MAX_CONFIG_BYTES as u64) {
+            Ok(bytes) => {
+                serde_json::from_slice::<IssuedAtRecord>(&bytes)
+                    .context("invalid config replay state at startup")?
+                    .config
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).context("cannot read config replay state at startup"),
+        };
+    let Some(cfg) = snapshot else {
+        return Ok((load_persisted_from(watermark_path, cache_path)?, None));
+    };
+    info!("Loaded last-known-good config from atomic replay state");
+
+    // (divergence, file must be rewritten)
+    let (divergence, rewrite) =
+        match crate::paths::bounded_regular_bytes(cache_path, MAX_CONFIG_BYTES as u64) {
+            Ok(bytes) => match serde_json::from_slice::<AgentConfig>(&bytes) {
+                // Compare normalized forms: fields added by an upgrade (serde
+                // defaults) must not count as a difference.
+                Ok(cached) => {
+                    let differs =
+                        serde_json::to_value(&cached).ok() != serde_json::to_value(&cfg).ok();
+                    (differs.then_some(CacheDivergence::Mismatch), differs)
+                }
+                Err(_) => (Some(CacheDivergence::Corrupt), true),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                info!("Config cache missing; rewriting it from the replay state");
+                (None, true)
+            }
+            Err(_) => (Some(CacheDivergence::Corrupt), true),
+        };
+    if !rewrite {
+        return Ok((cfg, None));
+    }
+    let repaired = match serde_json::to_vec(&cfg)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| crate::paths::write_atomic(cache_path, &b, 0o600))
+    {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(error = %e, "cannot rewrite config cache from the replay state");
+            false
+        }
+    };
+    if let Some(d) = divergence {
+        warn!(
+            divergence = d.as_str(),
+            repaired,
+            path = %cache_path.display(),
+            "Config cache does not match the last signed config; ignored it and rewrote it from the replay state"
+        );
+    }
+    Ok((cfg, divergence.map(|d| (d, repaired))))
+}
+
+fn cache_divergence_finding(d: CacheDivergence, repaired: bool) -> trapd_schema::DetectionData {
+    trapd_schema::DetectionData {
+        rule_id: "selfprotect.config_state_tampered".into(),
+        title: "Agent config cache was modified outside the agent".into(),
+        category: "defense_evasion".into(),
+        mitre_tactic: Some("TA0005 Defense Evasion".into()),
+        mitre_technique: Some("T1562".into()),
+        confidence: 50,
+        subject: "trapd-agent".into(),
+        detail: format!(
+            "agent_config.json was {} at startup; the agent used its last signed config instead{}",
+            match d {
+                CacheDivergence::Corrupt => "unreadable or invalid",
+                CacheDivergence::Mismatch => "different from the last signed config",
+            },
+            if repaired {
+                " and rewrote the file"
+            } else {
+                "; rewriting the file failed"
+            }
+        ),
+        evidence: serde_json::json!({
+            "file": "agent_config.json",
+            "divergence": d.as_str(),
+            "repaired": repaired,
+        }),
+        ..Default::default()
+    }
+}
+
 /// Persist the accepted config to disk (`0600`, atomic). Best-effort: a failure
 /// cannot lose the accepted policy: the watermark already contains its snapshot.
 fn persist_config(cfg: &AgentConfig) {
@@ -1650,6 +1776,80 @@ mod signed_config_tests {
         std::fs::remove_file(&w).unwrap();
         std::fs::write(&cache, b"broken").unwrap();
         assert!(load_persisted_from(&w, &cache).is_err());
+        cleanup(cache, w);
+    }
+
+    fn snapshot_with_poll(w: &Path, poll: u64) -> AgentConfig {
+        let cfg = AgentConfig {
+            poll_interval_secs: poll,
+            ..Default::default()
+        };
+        let mut store = IssuedAtStore::load(w).unwrap();
+        store.advance(Utc::now(), &cfg).unwrap();
+        cfg
+    }
+
+    fn cached(cache: &Path) -> AgentConfig {
+        serde_json::from_slice(&std::fs::read(cache).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn corrupt_config_cache_is_reported_and_rewritten_from_the_snapshot() {
+        let w = tmp("repair-corrupt-w.json");
+        let cache = tmp("repair-corrupt-cache.json");
+        snapshot_with_poll(&w, 321);
+        std::fs::write(&cache, b"{garbage").unwrap();
+        let (cfg, div) = load_and_repair_cache_from(&w, &cache).unwrap();
+        assert_eq!(cfg.poll_interval_secs, 321);
+        assert_eq!(div, Some((CacheDivergence::Corrupt, true)));
+        assert_eq!(cached(&cache).poll_interval_secs, 321, "file is repaired");
+        // The next start finds nothing to report.
+        assert_eq!(load_and_repair_cache_from(&w, &cache).unwrap().1, None);
+        cleanup(cache, w);
+    }
+
+    #[test]
+    fn different_config_cache_is_reported_and_rewritten() {
+        let w = tmp("repair-mismatch-w.json");
+        let cache = tmp("repair-mismatch-cache.json");
+        snapshot_with_poll(&w, 321);
+        std::fs::write(&cache, br#"{"poll_interval_secs":5}"#).unwrap();
+        let (cfg, div) = load_and_repair_cache_from(&w, &cache).unwrap();
+        assert_eq!(cfg.poll_interval_secs, 321, "the cache never wins");
+        assert_eq!(div, Some((CacheDivergence::Mismatch, true)));
+        assert_eq!(cached(&cache).poll_interval_secs, 321);
+        let finding = cache_divergence_finding(CacheDivergence::Mismatch, true);
+        assert_eq!(finding.rule_id, "selfprotect.config_state_tampered");
+        assert_eq!(finding.evidence["divergence"], "mismatch");
+        cleanup(cache, w);
+    }
+
+    #[test]
+    fn matching_or_missing_config_cache_is_not_a_finding() {
+        let w = tmp("repair-ok-w.json");
+        let cache = tmp("repair-ok-cache.json");
+        let cfg = snapshot_with_poll(&w, 321);
+        // Missing: silently recreated.
+        assert_eq!(load_and_repair_cache_from(&w, &cache).unwrap().1, None);
+        assert_eq!(cached(&cache).poll_interval_secs, 321);
+        // Equal content in another serialization (e.g. older field set) is fine.
+        std::fs::write(&cache, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(load_and_repair_cache_from(&w, &cache).unwrap().1, None);
+        cleanup(cache, w);
+    }
+
+    #[test]
+    fn cache_repair_without_snapshot_keeps_legacy_rules() {
+        let w = tmp("repair-legacy-w.json");
+        let cache = tmp("repair-legacy-cache.json");
+        // Fresh install: defaults, nothing written, nothing reported.
+        let (_, div) = load_and_repair_cache_from(&w, &cache).unwrap();
+        assert_eq!(div, None);
+        assert!(!cache.exists());
+        // Corrupt cache without a snapshot still refuses a policy reset.
+        std::fs::write(&w, br#"{"issued_at":"2020-01-01T00:00:00Z"}"#).unwrap();
+        std::fs::write(&cache, b"{garbage").unwrap();
+        assert!(load_and_repair_cache_from(&w, &cache).is_err());
         cleanup(cache, w);
     }
 
