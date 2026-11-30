@@ -12,6 +12,11 @@
 //! findings raised while the backend cannot be reached are delivered as soon
 //! as it can.
 //!
+//! Hosts-file entries for the backend that exist at the first scan while the
+//! backend answers over the pinned TLS channel form a persisted baseline
+//! ([`baseline`]) and are not reported; later or changed entries are. Reported
+//! fingerprints persist too, so an unchanged finding is not re-raised on restart.
+//!
 //! False positives: every finding that can be legitimate (admin firewall
 //! rules, corporate proxy, on-prem hosts entry) can be listed in the `allow`
 //! setting ([`settings`]); the whole guard can be switched off.
@@ -28,6 +33,7 @@
 #![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 #![allow(dead_code)]
 
+pub mod baseline;
 pub mod findings;
 pub mod linux_fw;
 pub mod matching;
@@ -53,7 +59,8 @@ use tracing::{info, warn};
 use trapd_schema::{AgentEvent, Severity};
 
 use crate::collectors::Collector;
-use findings::{Finding, Reported, SelectiveTracker};
+use baseline::GuardState;
+use findings::{Finding, SelectiveTracker};
 use matching::Targets;
 use settings::Settings;
 
@@ -148,7 +155,9 @@ impl Collector for NetworkGuard {
             warn!("network guard: WFP change subscription unavailable; relying on periodic scans");
         }
 
-        let mut reported = Reported::default();
+        let state_path = crate::paths::state_dir().join("network_guard_state.json");
+        let mut state = GuardState::load(&state_path);
+        let mut saved_state = state.clone();
         let mut selective = SelectiveTracker::default();
         let mut selective_reported = false;
         let mut observed_written = Vec::<String>::new();
@@ -166,6 +175,10 @@ impl Collector for NetworkGuard {
 
             let targets = collect_targets(&backend).await;
             let mut found = scan(&settings, &backend, &targets).await;
+            // A hosts entry present at first run is the self-hosted/sovereign
+            // setup, provided the backend answers over the pinned TLS client.
+            let tls_ok = state.hosts_baseline.is_none() && backend_reachable(&backend).await;
+            found = state.apply_hosts_baseline(found, tls_ok);
             for m in tls_pin::global().take_mismatches() {
                 found.push(Finding::PinMismatch(m));
             }
@@ -187,11 +200,19 @@ impl Collector for NetworkGuard {
                     selective_reported = false;
                 }
             }
-            let fresh = reported.fresh(found);
+            let fresh = state.fresh(found);
             for f in fresh {
                 warn!(rule = %f.detection().rule_id, subject = %f.detection().subject, "network guard finding");
                 if tx.send(f.to_event(&agent_id, &hostname)).await.is_err() {
                     return Ok(());
+                }
+            }
+            // Persist only after the events are in the pipeline (spooled), so
+            // a crash before sending re-raises rather than loses a finding.
+            if state != saved_state {
+                match state.save(&state_path) {
+                    Ok(()) => saved_state = state.clone(),
+                    Err(e) => warn!(error = %e, "network guard: could not persist state"),
                 }
             }
             persist_observed_pins(&mut observed_written);
