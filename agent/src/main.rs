@@ -262,6 +262,7 @@ async fn main() -> Result<()> {
         .unwrap_or(false);
     let offline = env_truthy("TRAPD_OFFLINE") || !backend_configured;
 
+    let mut backend_change = None;
     let (backend_url, agent_id, tokens, project_id) = if offline {
         if !backend_configured {
             warn!(
@@ -298,6 +299,14 @@ async fn main() -> Result<()> {
                 result.context("Failed to obtain agent credentials")?
             }
         };
+        backend_change = selfprotect::backend_binding::check(
+            paths::state_dir(),
+            paths::config_dir(),
+            &backend_url,
+            &creds,
+            &hostname,
+        )
+        .await;
         let agent_id = creds.agent_id.clone();
         let tokens = identity::SessionTokens::bootstrap(&backend_url, &creds);
         selfprotect::journal::upload::start(&tokens, &backend_url, &creds.agent_id);
@@ -369,6 +378,9 @@ async fn main() -> Result<()> {
             &hostname,
             &mut spool,
         );
+        if let Some(change) = backend_change.take() {
+            selfprotect::backend_binding::commit(paths::state_dir(), change, &mut spool);
+        }
     }
 
     // What the guard (or this process, about the guard) recorded while no agent
