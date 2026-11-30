@@ -172,6 +172,29 @@ fn cstr(buf: &[u8]) -> &str {
 /// Returns why the read failed rather than a bare `0`, because `0` is
 /// indistinguishable from "the kernel reported PPid 0" and would quietly
 /// reparent an orphan onto the swapper task.
+/// Absolute path outside the kernel's pseudo filesystems (`/dev/fd/N`,
+/// `/proc/self/fd/N` resolve in the reader's own fd table, not the caller's).
+fn is_plain_absolute(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("/dev/") && !path.starts_with("/proc/")
+}
+
+/// Whether the exec path string names the executed file in the agent's own
+/// mount namespace. Only then is a path lookup equivalent to the image (and,
+/// for `#!` scripts, the script itself rather than the interpreter).
+fn exec_path_names_image(pid: u32, path: &str) -> bool {
+    if !is_plain_absolute(path) {
+        return false;
+    }
+    match (
+        fs::read_link(format!("/proc/{pid}/ns/mnt")),
+        fs::read_link("/proc/self/ns/mnt"),
+    ) {
+        (Ok(theirs), Ok(ours)) => theirs == ours,
+        // Unknown namespace: do not trust the path.
+        _ => false,
+    }
+}
+
 fn proc_ppid(pid: u32) -> Result<u32, EnrichmentError> {
     let status = crate::collectors::read_text_capped(format!("/proc/{pid}/status"), 256 * 1024)
         .map_err(|e| EnrichmentError::from_io(&e))?;
@@ -422,7 +445,7 @@ impl Collector for EbpfExecCollector {
                 if pid == agent_pid {
                     continue;
                 } // self-exclusion
-                let exe = cstr(&raw.filename).to_string();
+                let mut exe = cstr(&raw.filename).to_string();
                 let comm = cstr(&raw.comm).to_string();
 
                 // The kernel's own answer to "this PID exists", recorded before
@@ -503,9 +526,35 @@ impl Collector for EbpfExecCollector {
                     .unwrap_or_default()
                 };
 
-                // Canonical image hash (cached, size-capped) — also feeds IOC
-                // hash-matching and the IOA process-tree lineage.
-                let exe_sha256 = super::exehash::hash_executable(&exe);
+                // Canonical image hash (cached, size-capped, budgeted per uid)
+                // — also feeds IOC hash-matching and the IOA process-tree
+                // lineage. `bprm->filename` is the string the caller passed to
+                // execve: relative, `/dev/fd/N` or namespace-relative paths do
+                // not name the executed file here, so those are resolved and
+                // hashed through `/proc/<pid>/exe`. Pre-exec LD_PRELOAD records
+                // (from sys_enter_execve) have no new image yet and keep the
+                // path, which `exehash` only opens when it is a regular file.
+                let pre_exec = raw.ld_preload_len > 0;
+                let via_proc = !pre_exec && !exec_path_names_image(pid, &exe);
+                if via_proc && !is_plain_absolute(&exe) {
+                    if let Ok(target) = fs::read_link(format!("/proc/{pid}/exe")) {
+                        exe = target.to_string_lossy().into_owned();
+                    }
+                }
+                let exe_sha256 = {
+                    let exe = exe.clone();
+                    let uid = raw.uid;
+                    tokio::task::spawn_blocking(move || {
+                        if via_proc {
+                            super::exehash::hash_process_image(pid, process_start_time, uid)
+                        } else {
+                            super::exehash::hash_path_for_uid(&exe, uid)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
 
                 metrics().enrichment_attempt(enrich_started.elapsed().as_millis() as u64);
 
@@ -581,6 +630,18 @@ fn perf_paranoid_hint() -> String {
 
 #[cfg(test)]
 mod cmdline_tests {
+
+    #[test]
+    fn f5_exec_path_trust() {
+        let me = std::process::id();
+        assert!(super::exec_path_names_image(me, "/usr/bin/true"));
+        assert!(!super::exec_path_names_image(me, "./evil"));
+        assert!(!super::exec_path_names_image(me, "evil"));
+        assert!(!super::exec_path_names_image(me, "/dev/fd/3"));
+        assert!(!super::exec_path_names_image(me, "/proc/self/fd/3"));
+        // A pid whose namespace cannot be read is never trusted.
+        assert!(!super::exec_path_names_image(u32::MAX, "/usr/bin/true"));
+    }
 
     #[test]
     fn oversized_cmdline_keeps_a_marked_prefix() {

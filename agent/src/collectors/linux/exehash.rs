@@ -10,7 +10,13 @@
 //! Bounds, so a busy host can never be stalled or grown without limit:
 //!   * only absolute, regular files are hashed (memfd / `(deleted)` → `None`);
 //!   * files larger than [`MAX_HASH_BYTES`] are skipped;
-//!   * the cache is keyed by path, inode, size and nanosecond change times and cleared wholesale at a cap.
+//!   * the cache is keyed by file identity `(dev, inode)` and validated against
+//!     size and nanosecond change times; it is cleared wholesale at a cap;
+//!   * cache misses of unprivileged uids share a per-uid byte budget
+//!     ([`UID_HASH_BUDGET`] per [`UID_HASH_WINDOW`]), so one user cannot keep
+//!     the exec path busy re-hashing large files;
+//!   * running processes are hashed through `/proc/<pid>/exe`, the image the
+//!     kernel actually executes, not a path string from the event.
 //!
 //! Disable entirely with `TRAPD_EXEC_HASH=off`.
 
@@ -24,10 +30,16 @@ use std::sync::{Mutex, OnceLock};
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 /// Cap on the cache before it is cleared wholesale.
 const CACHE_CAP: usize = 8_192;
+/// Bytes of cache-miss hashing one non-root uid may cause per window.
+const UID_HASH_BUDGET: u64 = 256 * 1024 * 1024;
+const UID_HASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+/// Cap on tracked uids before the budget table is reset.
+const UID_BUDGET_CAP: usize = 4_096;
 
 struct Cache {
     enabled: bool,
-    entries: HashMap<String, (FileStamp, String)>,
+    entries: HashMap<(u64, u64), (FileStamp, String)>,
+    budgets: HashMap<u32, (std::time::Instant, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,44 +77,129 @@ fn cache() -> &'static Mutex<Cache> {
         Mutex::new(Cache {
             enabled,
             entries: HashMap::new(),
+            budgets: HashMap::new(),
         })
     })
+}
+
+/// Charge `bytes` of hashing to `uid`. Root is never throttled (root can stop
+/// the agent anyway); every other uid gets [`UID_HASH_BUDGET`] per window.
+fn charge_uid(budgets: &mut HashMap<u32, (std::time::Instant, u64)>, uid: u32, bytes: u64) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let now = std::time::Instant::now();
+    if budgets.len() >= UID_BUDGET_CAP && !budgets.contains_key(&uid) {
+        budgets.retain(|_, (start, _)| now.duration_since(*start) < UID_HASH_WINDOW);
+        if budgets.len() >= UID_BUDGET_CAP {
+            return false;
+        }
+    }
+    let entry = budgets.entry(uid).or_insert((now, 0));
+    if now.duration_since(entry.0) >= UID_HASH_WINDOW {
+        *entry = (now, 0);
+    }
+    if entry.1.saturating_add(bytes) > UID_HASH_BUDGET {
+        return false;
+    }
+    entry.1 += bytes;
+    true
+}
+
+/// Refuse anything that is not a regular file before it is opened: opening a
+/// TTY, FIFO or device as root has side effects (controlling terminal,
+/// blocking, rewinding a tape).
+fn open_regular(path: &str) -> Option<std::fs::File> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .ok()
 }
 
 /// SHA256 the executable at `path`, hex-encoded.  Returns `None` when hashing is
 /// disabled, the path is not an absolute regular file, it exceeds
 /// [`MAX_HASH_BYTES`], or the read fails.  Cached by opened-file identity and nanosecond change times.
 pub fn hash_executable(path: &str) -> Option<String> {
-    hash_executable_inner(path, false)
+    if !is_hashable_path(path) {
+        return None;
+    }
+    hash_file(open_regular(path)?, false, None)
+}
+
+/// [`hash_executable`] with cache misses charged to `uid`'s hashing budget.
+/// Used for exec paths that come straight from an event (pre-exec records),
+/// where no running image exists to hash through `/proc/<pid>/exe`.
+pub fn hash_path_for_uid(path: &str, uid: u32) -> Option<String> {
+    if !is_hashable_path(path) {
+        return None;
+    }
+    hash_file(open_regular(path)?, false, Some(uid))
 }
 
 /// Prevention still evaluates configured hash rules when telemetry image
 /// hashing is disabled. It shares the same bounded reader and identity cache.
 pub(crate) fn hash_for_policy(path: &str) -> Option<String> {
-    hash_executable_inner(path, true)
-}
-
-fn hash_executable_inner(path: &str, for_policy: bool) -> Option<String> {
-    if path.is_empty() || !path.starts_with('/') || path.contains("(deleted)") {
+    if !is_hashable_path(path) {
         return None;
     }
-    let mut file = std::fs::OpenOptions::new()
+    hash_file(open_regular(path)?, true, None)
+}
+
+/// SHA256 of the image process `pid` is running, read through the
+/// `/proc/<pid>/exe` magic link. This is the file the kernel executes: it is
+/// correct for relative exec paths, `fexecve`/`/dev/fd/N`, memfd images and
+/// processes in other mount namespaces (containers), where a path string would
+/// resolve to a different (host) file. `expected_start` guards against PID
+/// reuse between the event and the open. Cache misses are charged to `uid`.
+pub fn hash_process_image(pid: u32, expected_start: Option<u64>, uid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(format!("/proc/{pid}/exe"))
         .ok()?;
+    if let Some(expected) = expected_start {
+        if crate::telemetry::identity::process_start_time(pid as i32) != Some(expected) {
+            return None;
+        }
+    }
+    hash_file(file, false, Some(uid))
+}
+
+fn is_hashable_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with('/')
+        && !path.contains("(deleted)")
+        && !path.starts_with("/dev/")
+        && !path.starts_with("/proc/")
+}
+
+fn hash_file(mut file: std::fs::File, for_policy: bool, uid: Option<u32>) -> Option<String> {
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_HASH_BYTES {
         return None;
     }
     let stamp = FileStamp::from_metadata(&meta);
-    let guard = cache().lock().ok()?;
+    let key = (stamp.dev, stamp.inode);
+    let mut guard = cache().lock().ok()?;
     if !for_policy && !guard.enabled {
         return None;
     }
-    if let Some((cached_stamp, hash)) = guard.entries.get(path) {
+    if let Some((cached_stamp, hash)) = guard.entries.get(&key) {
         if *cached_stamp == stamp {
             return Some(hash.clone());
+        }
+    }
+    if let Some(uid) = uid {
+        if !charge_uid(&mut guard.budgets, uid, meta.len()) {
+            crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+            return None;
         }
     }
     drop(guard);
@@ -131,9 +228,7 @@ fn hash_executable_inner(path: &str, for_policy: bool) -> Option<String> {
         if guard.entries.len() >= CACHE_CAP {
             guard.entries.clear();
         }
-        guard
-            .entries
-            .insert(path.to_string(), (stamp, hash.clone()));
+        guard.entries.insert(key, (stamp, hash.clone()));
     }
     Some(hash)
 }
@@ -144,7 +239,7 @@ fn hash_executable_inner(path: &str, for_policy: bool) -> Option<String> {
 pub fn sha256_file(path: &std::path::Path) -> Option<String> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
@@ -221,6 +316,49 @@ mod tests {
         assert!(hash_executable("memfd:payload").is_none());
         assert!(hash_executable("/tmp/x (deleted)").is_none());
         assert!(hash_executable("/nonexistent/trapd/xyz").is_none());
+    }
+
+    #[test]
+    fn f17_never_opens_ttys_or_devices() {
+        assert!(hash_executable("/dev/null").is_none());
+        assert!(hash_executable("/dev/tty").is_none());
+        assert!(hash_executable("/proc/self/exe").is_none());
+        // A FIFO is refused before open (an O_RDONLY open would block).
+        let path = format!("/tmp/trapd_exehash_fifo_{}", std::process::id());
+        let c = std::ffi::CString::new(path.clone()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(hash_executable(&path).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn f5_f108_hashes_the_running_image_through_proc() {
+        // The test binary itself may exceed MAX_HASH_BYTES; use a small child.
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let start = crate::telemetry::identity::process_start_time(pid as i32);
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        let via_proc = hash_process_image(pid, start, 0);
+        // A start time that does not match (PID reuse) is refused.
+        let reused = hash_process_image(pid, Some(start.unwrap() + 1), 0);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(via_proc.is_some(), "running image hashes");
+        assert_eq!(via_proc, sha256_file(&exe));
+        assert!(reused.is_none());
+    }
+
+    #[test]
+    fn f32_unprivileged_uid_budget_is_bounded() {
+        let mut b = HashMap::new();
+        assert!(charge_uid(&mut b, 1000, UID_HASH_BUDGET));
+        assert!(!charge_uid(&mut b, 1000, 1));
+        assert!(charge_uid(&mut b, 1001, 1), "budgets are per uid");
+        assert!(charge_uid(&mut b, 0, u64::MAX), "root is not throttled");
     }
 
     // Minimal temp-file helper to avoid pulling in a dev-dependency.

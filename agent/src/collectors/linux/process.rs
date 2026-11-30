@@ -322,7 +322,14 @@ fn collect_processes(
 
         let uid = status.ruid;
         let username = uid_map.get(&uid).cloned().unwrap_or_default();
-        let exe_sha256 = super::exehash::hash_executable(&exe);
+        // Hash the image the kernel runs (`/proc/<pid>/exe`), not the
+        // namespace-relative path string, which for a containerised process
+        // would name a different host file.
+        let exe_sha256 = if exe.is_empty() {
+            None
+        } else {
+            super::exehash::hash_process_image(stat.pid as u32, Some(stat.starttime), uid)
+        };
 
         let data = ProcessCreateData {
             pid: stat.pid,
