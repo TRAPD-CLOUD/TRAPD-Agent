@@ -284,6 +284,30 @@ pub fn parse_mountstats(body: &str) -> BTreeSet<String> {
 
 // ── Host collection ─────────────────────────────────────────────────────────
 
+/// Filesystems whose getattr is answered by a user daemon or a remote server.
+/// A stat there can hang forever and stall the whole sweep (F101), so their
+/// targets, and anything mounted beneath them, are never stat-ed.
+fn may_block_on_stat(fstype: &str) -> bool {
+    fstype == "fuse"
+        || fstype == "fuseblk"
+        || fstype.starts_with("fuse.")
+        || fstype.starts_with("nfs")
+        || matches!(
+            fstype,
+            "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "glusterfs" | "afs" | "lustre" | "virtiofs"
+        )
+}
+
+fn under_any(target: &str, roots: &[&str]) -> bool {
+    roots.iter().any(|root| {
+        target == *root
+            || (*root == "/")
+            || target
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 pub fn gather() -> MountViews {
     let mounts = super::read_text(Path::new("/proc/self/mounts"), 2 * 1024 * 1024)
         .map(|b| parse_mounts(&b))
@@ -293,8 +317,14 @@ pub fn gather() -> MountViews {
         .unwrap_or_default();
     let stats_body = super::read_text(Path::new("/proc/self/mountstats"), 2 * 1024 * 1024);
 
+    let blocking: Vec<&str> = mountinfo
+        .values()
+        .filter(|m| may_block_on_stat(&m.fstype))
+        .map(|m| m.target.as_str())
+        .collect();
     let file_mounts = mountinfo
         .values()
+        .filter(|m| !under_any(&m.target, &blocking))
         .filter(|m| std::fs::symlink_metadata(Path::new(&m.target)).is_ok_and(|md| md.is_file()))
         .cloned()
         .collect();
@@ -314,6 +344,20 @@ pub fn gather() -> MountViews {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_and_remote_filesystems_are_never_stat_ed() {
+        assert!(may_block_on_stat("fuse.sshfs"));
+        assert!(may_block_on_stat("fuse"));
+        assert!(may_block_on_stat("nfs4"));
+        assert!(!may_block_on_stat("ext4"));
+        assert!(!may_block_on_stat("tmpfs"));
+        let roots = ["/home/u/fuse"];
+        assert!(under_any("/home/u/fuse", &roots));
+        assert!(under_any("/home/u/fuse/inner", &roots));
+        assert!(!under_any("/home/u/fuser", &roots));
+        assert!(!under_any("/etc/hosts", &roots));
+    }
 
     const MOUNTS: &str = "\
 /dev/sda1 / ext4 rw,relatime 0 0
