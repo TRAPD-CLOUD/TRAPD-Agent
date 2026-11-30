@@ -346,7 +346,8 @@ pub(super) async fn run_agent(
         "TRAPD Agent started (windows)"
     );
 
-    let agent_config: Arc<RwLock<AgentConfig>> = Arc::new(RwLock::new(config::load_persisted()?));
+    let (persisted_config, config_cache_finding) = config::load_persisted_and_repair_cache()?;
+    let agent_config: Arc<RwLock<AgentConfig>> = Arc::new(RwLock::new(persisted_config));
     // Pins from the last verified signed config apply before the first connection.
     if let Ok(cfg) = agent_config.read() {
         crate::selfprotect::network_guard::signed_pins::apply_signed_config(&cfg);
@@ -358,6 +359,17 @@ pub(super) async fn run_agent(
     };
     let ring_buffer: Arc<Mutex<Spool>> = Arc::new(Mutex::new(spool));
     let (tx, mut rx) = create_pipeline();
+    // agent_config.json diverged from the signed snapshot (already rewritten).
+    if let Some(finding) = config_cache_finding {
+        let _ = tx.try_send(trapd_schema::AgentEvent::new(
+            agent_id.clone(),
+            hostname.clone(),
+            trapd_schema::EventClass::Detection,
+            trapd_schema::EventAction::Detected,
+            trapd_schema::Severity::Low,
+            trapd_schema::EventData::Detection(Box::new(finding)),
+        ));
+    }
     let mut handles = Vec::new();
     // Evidence the System log kept while the agent was not running, and a
     // tamper alert a previous failed start could not deliver.
