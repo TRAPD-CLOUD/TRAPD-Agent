@@ -27,6 +27,8 @@ pub mod watchdog;
 pub mod local_log;
 // Best-effort report of a binary-integrity failure before the fail-closed exit.
 pub mod tamper_alert;
+// Alert when the backend URL or pinned CA changed between two starts.
+pub mod backend_binding;
 // Windows: System-log read-back (service stop/config change, driver install,
 // unexpected shutdown) since the previous run. Classification is portable.
 #[cfg(any(target_os = "windows", test))]
