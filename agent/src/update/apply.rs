@@ -346,12 +346,19 @@ impl Installed {
                         .unwrap_or_default()
                         .to_string_lossy()
                 ));
-                std::fs::copy(prev, &temporary)
-                    .context("update: copy previous file for restore")?;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&temporary)?
-                    .sync_all()?;
+                {
+                    use std::io::Write;
+                    let mode = prev_mode(prev)?;
+                    let bytes =
+                        read_no_follow(prev).context("update: read previous file for restore")?;
+                    if hex::encode(Sha256::digest(&bytes)) != original {
+                        bail!("update: previous file changed during restore");
+                    }
+                    let mut file = create_fresh_temp(&temporary, mode)?;
+                    file.write_all(&bytes)
+                        .context("update: copy previous file for restore")?;
+                    file.sync_all()?;
+                }
                 #[cfg(not(unix))]
                 if self.target.exists() {
                     std::fs::remove_file(&self.target).context("update: remove failed file")?;
@@ -442,6 +449,68 @@ impl Recovery {
     }
 }
 
+/// Permission bits of the regular file at `path` (not following symlinks).
+fn prev_mode(path: &Path) -> Result<u32> {
+    let meta = std::fs::symlink_metadata(path).context("update: stat previous file")?;
+    if !meta.is_file() {
+        bail!("update: previous file is not a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    Ok(0)
+}
+
+fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut bytes = Vec::new();
+    options.open(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Create a fresh temporary file at `path` for writing, never through a
+/// pre-existing entry. Config directories are agent-writable, so a planted
+/// symlink at the temp name must not redirect root's write or chmod (F94/F22).
+/// `remove_file` unlinks a symlink itself; `create_new` (O_EXCL) plus
+/// O_NOFOLLOW then refuses anything re-planted in between.
+fn create_fresh_temp(path: &Path, mode: u32) -> Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("update: remove stale temporary file"),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .context("update: create temporary file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // fchmod on the descriptor: never follows a path.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .context("update: set temporary file mode")?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(file)
+}
+
 fn original_digest(path: &Path) -> Result<String> {
     crate::paths::bounded_regular_sha256(path, super::manifest::MAX_ARTIFACT_BYTES)
         .context("update: hash original file for recovery")
@@ -476,21 +545,12 @@ fn install_file(
             .and_then(|n| n.to_str())
             .unwrap_or("trapd-agent")
     ));
-    std::fs::write(&new, bytes).context("update: write new file")?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode))?;
+        use std::io::Write;
+        let mut file = create_fresh_temp(&new, mode)?;
+        file.write_all(bytes).context("update: write new file")?;
+        file.sync_all().context("update: sync new file")?;
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    // Windows requires write access for FlushFileBuffers (used by sync_all).
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&new)
-        .context("update: open new file for sync")?
-        .sync_all()
-        .context("update: sync new file")?;
 
     let installed = if target.exists() {
         Installed {
@@ -931,6 +991,33 @@ fn wait_for_healthy(paths: &StagingPaths, version: &str, timeout: Duration) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_install_file_never_writes_through_planted_symlink() {
+        // F94/F22: the agent can plant `.binary.sig.new` -> victim in /etc/trapd.
+        let env = setup(b"NEW", None);
+        let victim = env._root.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let temp = env._root.join(".binary.sig.new");
+        std::os::unix::fs::symlink(&victim, &temp).unwrap();
+        {
+            use std::io::Write;
+            let mut f = create_fresh_temp(&temp, 0o600).unwrap();
+            f.write_all(b"sig").unwrap();
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(!std::fs::symlink_metadata(&temp)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&temp).unwrap(), b"sig");
+        // A symlinked backup is never read for restore.
+        let prev = env._root.join("prev");
+        std::os::unix::fs::symlink(&victim, &prev).unwrap();
+        assert!(prev_mode(&prev).is_err());
+        assert!(read_no_follow(&prev).is_err());
+    }
 
     #[test]
     fn private_sddl_accepts_only_system_and_admins() {
