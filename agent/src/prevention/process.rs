@@ -13,7 +13,9 @@
 //! via `bpf_send_signal(SIGKILL)`.  This userspace path is a defence-in-depth
 //! backup: it catches any rule that the kernel-side map didn't have indexed
 //! (e.g. SHA256 rules where the userspace hash hadn't been resolved to an
-//! inode yet) and is the only path on kernels < 5.3.
+//! inode yet). Where the eBPF exec tracer is not running (kernel < 5.8 or a
+//! failed eBPF load) the engine feeds the `/proc` poller's process creations
+//! through the same path; polling can miss short-lived processes.
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -172,7 +174,7 @@ fn normalize_sha256(raw: &str) -> Option<String> {
 /// View a Windows process-creation event as an exec event, so the policy engine
 /// has exactly one enforcement path on both platforms. `comm` is the image file
 /// name, the Windows analogue of the Linux process name.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub fn exec_from_create(create: &crate::schema::ProcessCreateData) -> ExecEventData {
     ExecEventData {
         pid: create.pid,

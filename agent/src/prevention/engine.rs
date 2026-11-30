@@ -166,6 +166,13 @@ fn clamp_unattributed_isolation(
     decision
 }
 
+/// Whether a `ProcessCreate` event runs exec-policy enforcement: never for the
+/// start-up baseline; on Linux only while no eBPF `ProcessExec` has been seen.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn creation_drives_exec_enforcement(action: &EventAction, exec_events_seen: bool) -> bool {
+    !matches!(action, EventAction::Snapshot) && (cfg!(windows) || !exec_events_seen)
+}
+
 /// Whether `pid` is a legitimate target for a PID-directed action.
 ///
 /// A signed PID-targeted command (`kill` / `freeze` / `thaw` / `collect-memory`)
@@ -254,6 +261,10 @@ pub struct Engine {
     /// Automatic (policy-match) IoC drops installed in this run, capped at
     /// [`MAX_AUTO_IOC_BLOCKS`] (F3).
     auto_blocks: std::sync::atomic::AtomicUsize,
+    /// Whether an exec-time (`ProcessExec`) event has been observed, i.e. the
+    /// eBPF exec tracer is delivering. Until then the Linux process poller's
+    /// `ProcessCreate` drives exec enforcement (F78).
+    exec_events_seen: std::sync::atomic::AtomicBool,
     /// Last successfully resolved management backend addresses, so a DNS
     /// outage cannot hide the backend from the automatic-block exemption.
     management_ips: std::sync::Mutex<Vec<std::net::IpAddr>>,
@@ -291,6 +302,7 @@ impl Engine {
             cfg,
             blocked: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             auto_blocks: std::sync::atomic::AtomicUsize::new(0),
+            exec_events_seen: std::sync::atomic::AtomicBool::new(false),
             management_ips: std::sync::Mutex::new(Vec::new()),
             honeytokens,
             cfg_handle,
@@ -474,17 +486,26 @@ impl Engine {
                 }
                 match &event.data {
                     EventData::ProcessExec(exec) => {
+                        self.exec_events_seen
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         let _ = process::enforce_exec(exec, &self.policy, &self.audit);
                     }
                     // Windows has no exec-time kernel event; the process sensor
                     // (ETW, or the poller) reports creation. The Linux poller
-                    // also emits `ProcessCreate`, but there eBPF already
-                    // enforces `ProcessExec`, so only Windows acts on it.
+                    // also emits `ProcessCreate`; it is enforced there only
+                    // while no eBPF `ProcessExec` has ever been seen (kernel
+                    // < 5.8 or a failed eBPF load), so a host without the exec
+                    // tracer still enforces exec rules post-exec (F78), and one
+                    // with it does not act twice.
                     // The start-up baseline (`Snapshot`) describes processes that
                     // already ran; it must never trigger exec enforcement.
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     EventData::ProcessCreate(create)
-                        if !matches!(event.action, crate::schema::EventAction::Snapshot) =>
+                        if creation_drives_exec_enforcement(
+                            &event.action,
+                            self.exec_events_seen
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        ) =>
                     {
                         let exec = process::exec_from_create(create);
                         let _ = process::enforce_exec(&exec, &self.policy, &self.audit);

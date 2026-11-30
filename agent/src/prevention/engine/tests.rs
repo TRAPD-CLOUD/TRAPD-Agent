@@ -1,5 +1,6 @@
 use super::{
-    clamp_unattributed_isolation, is_valid_target_pid, Engine, EngineConfig, ResponseLevel,
+    clamp_unattributed_isolation, creation_drives_exec_enforcement, is_valid_target_pid, Engine,
+    EngineConfig, ResponseLevel,
 };
 use crate::config::AgentConfig;
 use crate::deception::HoneytokenStore;
@@ -1569,5 +1570,23 @@ fn unattributed_ransomware_indicator_never_isolates_the_host() {
     assert_eq!(
         clamp_unattributed_isolation("lateral_movement", &none, isolate()).action,
         AutoAction::Isolate
+    );
+}
+
+#[test]
+fn process_creation_enforces_exec_rules_only_without_the_ebpf_tracer() {
+    assert!(!creation_drives_exec_enforcement(
+        &EventAction::Snapshot,
+        false
+    ));
+    assert!(creation_drives_exec_enforcement(
+        &EventAction::Create,
+        false
+    ));
+    // With eBPF exec events flowing, Linux enforces at exec only; Windows has
+    // no exec event, so creation always enforces there.
+    assert_eq!(
+        creation_drives_exec_enforcement(&EventAction::Create, true),
+        cfg!(windows)
     );
 }
