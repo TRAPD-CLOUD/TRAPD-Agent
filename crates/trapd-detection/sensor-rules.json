@@ -135,6 +135,15 @@
   "technique": "T1562"
  },
  {
+  "id": "selfprotect.config_state_tampered",
+  "base": "low",
+  "max": "medium",
+  "mode": "signal",
+  "base_from_event": false,
+  "tactic": "TA0005 Defense Evasion",
+  "technique": "T1562"
+ },
+ {
   "id": "selfprotect.audit_policy_changed",
   "base": "medium",
   "max": "high",

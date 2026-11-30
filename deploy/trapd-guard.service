@@ -37,6 +37,7 @@ StateDirectoryMode=0700
 LogsDirectory=trapd
 LogsDirectoryMode=0700
 ConfigurationDirectory=trapd
+ConfigurationDirectoryMode=0700
 
 # ── Hardening ─────────────────────────────────────────────────────────────────
 # The guard reads /proc/<pid>, hashes the agent binary, writes a few small
