@@ -4,7 +4,7 @@ use aya_ebpf::{
         bpf_ktime_get_ns,
     },
     macros::{map, tracepoint},
-    maps::{HashMap, RingBuf},
+    maps::{LruHashMap, RingBuf},
     programs::TracePointContext,
 };
 
@@ -56,8 +56,12 @@ struct WriteWindow {
 // ── Maps ──────────────────────────────────────────────────────────────────────
 
 /// Per-PID rolling-window write accounting (start timestamp + count).
+///
+/// LRU so entries of exited processes are evicted: a plain hash map was never
+/// pruned and, once full, every new PID failed to insert and the detector went
+/// permanently blind (F43).
 #[map]
-static WRITE_WINDOWS: HashMap<u32, WriteWindow> = HashMap::with_max_entries(16_384, 0);
+static WRITE_WINDOWS: LruHashMap<u32, WriteWindow> = LruHashMap::with_max_entries(16_384, 0);
 
 /// Ring buffer to userspace: one entry per burst threshold crossing.
 #[map]
