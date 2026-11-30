@@ -1,4 +1,6 @@
-use super::{is_valid_target_pid, Engine, EngineConfig, ResponseLevel};
+use super::{
+    clamp_unattributed_isolation, is_valid_target_pid, Engine, EngineConfig, ResponseLevel,
+};
 use crate::config::AgentConfig;
 use crate::deception::HoneytokenStore;
 use crate::prevention::audit::AuditEmitter;
@@ -1303,5 +1305,44 @@ async fn command_without_a_durable_intent_never_runs() {
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "the process must survive"
+    );
+}
+
+#[test]
+fn unattributed_ransomware_indicator_never_isolates_the_host() {
+    let isolate = || response::Decision {
+        action: AutoAction::Isolate,
+        reason: "critical".into(),
+    };
+    let none = Targets {
+        pid: None,
+        process_start_time: None,
+        file_path: Some("/tmp/x".into()),
+    };
+    let clamped = clamp_unattributed_isolation("ransomware", &none, isolate());
+    assert_eq!(clamped.action, AutoAction::Alert);
+    assert!(clamped.reason.contains("isolation withheld"));
+    // A pid without its generation is not attribution either.
+    let pid_only = Targets {
+        pid: Some(4242),
+        ..none.clone()
+    };
+    assert_eq!(
+        clamp_unattributed_isolation("ransomware", &pid_only, isolate()).action,
+        AutoAction::Alert
+    );
+    let attributed = Targets {
+        pid: Some(4242),
+        process_start_time: Some(7),
+        file_path: None,
+    };
+    assert_eq!(
+        clamp_unattributed_isolation("ransomware", &attributed, isolate()).action,
+        AutoAction::Isolate
+    );
+    // Other categories keep their configured host-level response.
+    assert_eq!(
+        clamp_unattributed_isolation("lateral_movement", &none, isolate()).action,
+        AutoAction::Isolate
     );
 }

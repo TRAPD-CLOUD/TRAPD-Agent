@@ -47,6 +47,28 @@ use super::rtr as response_rtr;
 /// trigger an auto-response storm of the same action.
 const AUTO_RESPONSE_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Host isolation from a ransomware indicator needs an attributed writer. The
+/// host-wide write-rate / rename-burst counters carry no pid and count writes
+/// by any local user (e.g. into `/tmp`), so on their own they must not cut the
+/// host off the network (F14): such a decision degrades to `Alert`.
+fn clamp_unattributed_isolation(
+    category: &str,
+    targets: &Targets,
+    decision: response::Decision,
+) -> response::Decision {
+    let attributed = targets.pid.is_some() && targets.process_start_time.is_some();
+    if category == "ransomware" && decision.action == AutoAction::Isolate && !attributed {
+        return response::Decision {
+            action: AutoAction::Alert,
+            reason: format!(
+                "{}; isolation withheld: indicator has no attributed writer process",
+                decision.reason
+            ),
+        };
+    }
+    decision
+}
+
 /// Whether `pid` is a legitimate target for a PID-directed action.
 ///
 /// A signed PID-targeted command (`kill` / `freeze` / `thaw` / `collect-memory`)
@@ -588,6 +610,7 @@ impl Engine {
             confidence,
             &targets,
         );
+        let decision = clamp_unattributed_isolation(category, &targets, decision);
         if matches!(decision.action, AutoAction::None) {
             return;
         }
