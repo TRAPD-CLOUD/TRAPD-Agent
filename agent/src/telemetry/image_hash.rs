@@ -96,49 +96,109 @@ pub(crate) fn stream_sha256<R: Read>(reader: R, max: u64) -> std::io::Result<Opt
     Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize()))))
 }
 
-fn hash_uncached(path: &Path, max: u64, len: u64) -> HashOutcome {
-    if len > max {
-        return HashOutcome::TooLarge;
-    }
+/// Identity of an opened file, taken from its handle: size, modification and
+/// change time plus the file's own identity (volume + file index on Windows,
+/// device + inode on Unix). Path, size and mtime alone can be replayed by the
+/// file's owner (rewrite in place, restore the mtime).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    volume: u64,
+    file: u64,
+    changed: i64,
+}
+
+#[cfg(unix)]
+fn stamp_of(file: &std::fs::File) -> std::io::Result<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        volume: meta.dev(),
+        file: meta.ino(),
+        changed: meta.ctime().saturating_mul(1_000_000_000) + meta.ctime_nsec(),
+    })
+}
+
+#[cfg(windows)]
+fn stamp_of(file: &std::fs::File) -> std::io::Result<Stamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+    };
+    let meta = file.metadata()?;
+    let handle = file.as_raw_handle() as _;
+    // SAFETY: `handle` is a valid open file handle owned by `file` for the
+    // duration of both calls; the out-structs are plain data of the size given.
+    let (by_handle, basic) = unsafe {
+        let mut by_handle: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut by_handle) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        (by_handle, basic)
+    };
+    Ok(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        volume: u64::from(by_handle.dwVolumeSerialNumber),
+        file: (u64::from(by_handle.nFileIndexHigh) << 32) | u64::from(by_handle.nFileIndexLow),
+        changed: basic.ChangeTime,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stamp_of(file: &std::fs::File) -> std::io::Result<Stamp> {
+    let meta = file.metadata()?;
+    Ok(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        volume: 0,
+        file: 0,
+        changed: 0,
+    })
+}
+
+fn open_image(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
-        // A path can become a FIFO after the metadata lookup. Preserve
-        // ordinary executable symlinks while avoiding a blocking FIFO open.
+        // A path can be a FIFO or TTY. Preserve ordinary executable symlinks
+        // while avoiding a blocking FIFO open or acquiring a terminal.
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) => return HashOutcome::Unreadable(classify_io(&e)),
-    };
-    match file.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() <= max => {}
-        Ok(_) => return HashOutcome::TooLarge,
-        Err(e) => return HashOutcome::Unreadable(classify_io(&e)),
-    }
-    match stream_sha256(file, max) {
-        Ok(Some(h)) => HashOutcome::Hashed(h),
-        Ok(None) => HashOutcome::TooLarge,
-        Err(e) => HashOutcome::Unreadable(classify_io(&e)),
-    }
+    opts.open(path)
 }
 
-type CacheKey = (u64, Option<SystemTime>);
-
 #[derive(Default)]
-struct Cache(HashMap<PathBuf, (CacheKey, HashOutcome)>);
+struct Cache(HashMap<PathBuf, (Stamp, HashOutcome)>);
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
 
-/// Hash the image at `path`, cached per path + size + mtime. Blocking.
+/// Hash the image at `path`, cached per path and opened-file identity (file
+/// id, size, modification and change time). Blocking.
 ///
-/// `Unreadable` results are not cached: a transient lock must not hide the
-/// image for good. The lock is not held while hashing.
+/// The file is opened once; its identity, the cache lookup and the hash all
+/// refer to that handle, and a result is cached only when the identity is
+/// unchanged after hashing. `Unreadable` results are not cached: a transient
+/// lock must not hide the image for good. The lock is not held while hashing.
 pub fn hash_image(path: &Path) -> HashOutcome {
     hash_image_with(path, MAX_IMAGE_HASH_BYTES, cache())
 }
@@ -151,29 +211,51 @@ fn hash_image_with(path: &Path, max: u64, cache: &Mutex<Cache>) -> HashOutcome {
         Ok(m) => m,
         Err(e) => return HashOutcome::Unreadable(classify_io(&e)),
     };
+    // Refuse non-regular files before opening them.
     if !meta.is_file() {
         return HashOutcome::TooLarge;
     }
-    let key: CacheKey = (meta.len(), meta.modified().ok());
+    let file = match open_image(path) {
+        Ok(f) => f,
+        Err(e) => return HashOutcome::Unreadable(classify_io(&e)),
+    };
+    let stamp = match (file.metadata(), stamp_of(&file)) {
+        (Ok(m), Ok(stamp)) if m.is_file() => stamp,
+        (Ok(_), Ok(_)) => return HashOutcome::TooLarge,
+        (Err(e), _) | (_, Err(e)) => return HashOutcome::Unreadable(classify_io(&e)),
+    };
     // Without an mtime an in-place rewrite of equal length is undetectable.
-    let cacheable = key.1.is_some();
+    let cacheable = stamp.modified.is_some();
     if cacheable {
         if let Ok(guard) = cache.lock() {
             if let Some((k, outcome)) = guard.0.get(path) {
-                if *k == key {
+                if *k == stamp {
                     return outcome.clone();
                 }
             }
         }
     }
-    let outcome = hash_uncached(path, max, meta.len());
+    let outcome = if stamp.len > max {
+        HashOutcome::TooLarge
+    } else {
+        match stream_sha256(&file, max) {
+            Ok(Some(h)) => HashOutcome::Hashed(h),
+            Ok(None) => HashOutcome::TooLarge,
+            Err(e) => HashOutcome::Unreadable(classify_io(&e)),
+        }
+    };
+    // A file changed while it was read is not a trustworthy identity.
+    let unchanged = stamp_of(&file).is_ok_and(|after| after == stamp);
+    if !unchanged {
+        return outcome;
+    }
     if cacheable && !matches!(outcome, HashOutcome::Unreadable(_)) {
         if let Ok(mut guard) = cache.lock() {
             if guard.0.len() >= MAX_CACHE_ENTRIES && !guard.0.contains_key(path) {
                 super::metrics::metrics().state_capacity_dropped(guard.0.len() as u64);
                 guard.0.clear();
             }
-            guard.0.insert(path.to_path_buf(), (key, outcome.clone()));
+            guard.0.insert(path.to_path_buf(), (stamp, outcome.clone()));
         }
     }
     outcome
@@ -252,6 +334,28 @@ mod tests {
         let second = hash_image_with(&p, 64, &c);
         assert_ne!(second.digest(), Some(ABC));
         assert!(second.digest().is_some());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn f54_same_size_and_mtime_rewrite_is_rehashed() {
+        let c = Mutex::new(Cache::default());
+        let p = temp_file("replay", b"abc");
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        assert_eq!(hash_image_with(&p, 64, &c).digest(), Some(ABC));
+        // Same length, mtime restored: only the change time / file id differ.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        (&f).write_all(b"xyz").unwrap();
+        f.set_modified(mtime).unwrap();
+        drop(f);
+        let again = hash_image_with(&p, 64, &c);
+        assert!(again.digest().is_some());
+        assert_ne!(
+            again.digest(),
+            Some(ABC),
+            "replayed size+mtime must not hit the cache"
+        );
         std::fs::remove_file(&p).unwrap();
     }
 }
