@@ -20,7 +20,6 @@
 //! "silent" to "must know about and forge the seal", it is not a cryptographic
 //! guarantee.
 
-use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -151,7 +150,7 @@ pub(crate) fn write(journal: &Path, records: u64) -> std::io::Result<()> {
 fn sync_dir(journal: &Path) {
     #[cfg(unix)]
     if let Some(dir) = journal.parent() {
-        if let Ok(d) = File::open(dir) {
+        if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
     }

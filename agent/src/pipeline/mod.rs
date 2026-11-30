@@ -17,6 +17,7 @@ use crate::schema::AgentEvent;
 use crate::telemetry::{metrics::metrics, DropReason};
 
 pub mod backoff;
+pub mod exec_repeat;
 pub mod journal;
 #[cfg(any(windows, test))]
 pub mod process_merge;
@@ -84,10 +85,18 @@ pub fn create_pipeline() -> (mpsc::Sender<AgentEvent>, mpsc::Receiver<AgentEvent
 /// moves into the kernel where the agent can only count it in aggregate. Dropping
 /// here keeps the loss in userspace where it is attributable to a source.
 ///
-/// Returns `true` when the event was accepted.
+/// Returns `true` when the event was accepted (queued, or folded into a
+/// repeat count by [`exec_repeat`]).
 ///
 /// Accepted events are counted by the consumer, not here — see [`accepted`].
-pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent, source: &str) -> bool {
+pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, mut event: AgentEvent, source: &str) -> bool {
+    // Fold identical execs once half the channel is taken, so an exec loop of
+    // a benign binary cannot crowd out the events it is meant to hide.
+    let under_pressure = tx.capacity() <= tx.max_capacity() / 2;
+    if exec_repeat::check_global(&mut event, under_pressure) == exec_repeat::Verdict::Fold {
+        metrics().event_dropped(DropReason::RateLimitApplied);
+        return true;
+    }
     if is_bulk(&event) && tx.capacity() <= RESERVED_CRITICAL_SLOTS && !tx.is_closed() {
         metrics().event_dropped(DropReason::UserspaceChannelFull);
         warn_throttled(source, &event);
