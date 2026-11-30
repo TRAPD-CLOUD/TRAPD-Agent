@@ -65,6 +65,7 @@ use tracing::{info, warn};
 
 use super::backoff;
 use super::journal::{self, JournalRecord, LineRead, RecordOutcome};
+use super::spool_seal;
 use crate::schema::{AgentEvent, EventClass};
 use crate::telemetry::limits::{MAX_BATCH_BYTES, MAX_EVENT_BYTES, MAX_RECORD_BYTES};
 use crate::telemetry::metrics::ReserveState;
@@ -188,6 +189,11 @@ pub struct Spool {
     /// Signalled when a priority event is enqueued, so the transport flushes
     /// within milliseconds instead of waiting for its next tick.
     priority_wake: Arc<Notify>,
+    /// A clean-shutdown seal describes the journal as it is on disk; the next
+    /// append or rewrite must drop it first (see `spool_seal`).
+    sealed: bool,
+    /// Set at start-up when the journal no longer matched its seal.
+    integrity_finding: Option<trapd_schema::DetectionData>,
     /// Test-only instrumentation: records which OS thread `push()` executed
     /// on, so a test can assert the blocking journal write happened off the
     /// async executor thread (i.e. inside `spawn_blocking`).
@@ -226,6 +232,8 @@ impl Spool {
             appends_since_fsync: 0,
             fsyncs_total: 0,
             priority_wake: Arc::new(Notify::new()),
+            sealed: false,
+            integrity_finding: None,
             #[cfg(test)]
             last_push_thread: None,
             #[cfg(test)]
@@ -333,7 +341,30 @@ impl Spool {
             }
         }
 
+        // Measure before replay/compaction rewrites the file. Only a seal left
+        // by a clean shutdown makes a difference meaningful.
+        let seal = spool_seal::take(&path);
+        let observed = seal.as_ref().map(|_| spool_seal::measure(&path));
         let (replayed, legacy_layout) = spool.replay(&path);
+        match (seal, observed) {
+            (Some(seal), Some(Ok(observed))) => {
+                spool.integrity_finding =
+                    spool_seal::verify(&seal, observed.as_ref(), replayed as u64);
+                if spool.integrity_finding.is_some() {
+                    warn!(
+                        expected_bytes = seal.bytes,
+                        found_bytes = observed.as_ref().map(|o| o.bytes),
+                        expected_records = seal.records,
+                        recovered = replayed,
+                        "spool: journal changed while the agent was stopped — reporting tamper"
+                    );
+                }
+            }
+            (Some(_), Some(Err(e))) => {
+                warn!(error = %e, "spool: cannot measure journal against its seal");
+            }
+            _ => {}
+        }
         if spool.degraded {
             // A partial read cannot establish which records are safe to replace.
             spool.publish();
@@ -636,6 +667,7 @@ impl Spool {
         if self.file.is_none() {
             return;
         }
+        self.unseal();
         let mut result = self.write_journal(encoded);
         if let Err(e) = &result {
             if is_disk_full(e) && self.release_reserve() {
@@ -1137,6 +1169,7 @@ impl Spool {
         let Some(path) = self.file.as_ref().map(|f| f.path.clone()) else {
             return false;
         };
+        self.unseal();
 
         let tmp = path.with_extension(format!("journal.tmp.{}", std::process::id()));
         let result = (|| -> std::io::Result<()> {
@@ -1201,8 +1234,32 @@ impl Spool {
                 return;
             }
         }
-        self.compact();
+        if self.compact() {
+            if let Some(path) = self.file.as_ref().map(|f| f.path.clone()) {
+                match spool_seal::write(&path, self.mem.len() as u64) {
+                    Ok(()) => self.sealed = true,
+                    Err(e) => warn!(error = %e, "spool: cannot seal journal on shutdown"),
+                }
+            }
+        }
         self.publish();
+    }
+
+    /// Drop the clean-shutdown seal before the journal changes again, so a
+    /// later crash is judged by the torn-tail rules, never against the seal.
+    fn unseal(&mut self) {
+        if self.sealed {
+            if let Some(f) = &self.file {
+                spool_seal::discard(&f.path);
+            }
+            self.sealed = false;
+        }
+    }
+
+    /// The tamper finding from start-up, if the journal did not match the seal
+    /// the previous clean shutdown left. Returned once.
+    pub fn take_integrity_finding(&mut self) -> Option<trapd_schema::DetectionData> {
+        self.integrity_finding.take()
     }
 }
 
@@ -1448,7 +1505,7 @@ fn free_space_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
-fn open_private_write(path: &Path) -> std::io::Result<File> {
+pub(super) fn open_private_write(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     set_private_mode(&mut opts);
@@ -1898,5 +1955,170 @@ mod reserve_tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(free_space_bytes(&dir.join("x")).is_some_and(|b| b > 0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+    use crate::schema::{EventAction, EventData, Severity};
+
+    fn event() -> AgentEvent {
+        AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Exec,
+            Severity::Info,
+            EventData::ProcessExec(Box::default()),
+        )
+    }
+
+    fn journal() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("trapd_spool_seal_{}", uuid::Uuid::new_v4()))
+            .join("queue.journal")
+    }
+
+    /// A clean run with `n` pending events, ended by the shutdown checkpoint.
+    fn clean_run(path: &Path, n: usize) {
+        let mut spool = Spool::durable_at(path.to_path_buf(), 100);
+        for _ in 0..n {
+            spool.push(event()).unwrap();
+        }
+        spool.checkpoint();
+    }
+
+    fn state(spool: &mut Spool) -> Option<String> {
+        spool
+            .take_integrity_finding()
+            .map(|f| f.evidence["state"].as_str().unwrap().to_string())
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn untouched_journal_after_clean_shutdown_is_not_a_finding() {
+        let path = journal();
+        clean_run(&path, 3);
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        assert_eq!(spool.len(), 3);
+        assert!(spool.take_integrity_finding().is_none());
+        assert!(
+            !spool_seal::seal_path(&path).exists(),
+            "seal is consumed on start"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn truncation_while_stopped_is_reported_with_expected_and_found() {
+        // The field case: `truncate -s 777 queue.journal` with the agent down.
+        let path = journal();
+        clean_run(&path, 5);
+        let expected = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(expected / 2)
+            .unwrap();
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        let f = spool.take_integrity_finding().expect("tamper finding");
+        assert_eq!(f.rule_id, spool_seal::SPOOL_TAMPERED_RULE_ID);
+        assert_eq!(f.evidence["state"], "truncated");
+        assert_eq!(f.evidence["expected_bytes"], expected);
+        assert_eq!(f.evidence["found_bytes"], expected / 2);
+        assert_eq!(f.evidence["expected_records"], 5);
+        assert_eq!(f.evidence["recovered_records"], spool.len() as u64);
+        assert!(spool.take_integrity_finding().is_none(), "reported once");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn deleted_and_rewritten_journals_are_reported() {
+        let path = journal();
+        clean_run(&path, 2);
+        std::fs::remove_file(&path).unwrap();
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        assert_eq!(state(&mut spool).as_deref(), Some("deleted"));
+        drop(spool);
+        cleanup(&path);
+
+        let path = journal();
+        clean_run(&path, 2);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 2;
+        bytes[last] ^= 0x01;
+        std::fs::write(&path, bytes).unwrap();
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        assert_eq!(state(&mut spool).as_deref(), Some("modified"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn crash_with_torn_tail_and_no_seal_is_not_a_finding() {
+        // Unclean end: no checkpoint, so no seal; a torn last record is normal.
+        let path = journal();
+        {
+            let mut spool = Spool::durable_at(path.clone(), 100);
+            for _ in 0..3 {
+                spool.push(event()).unwrap();
+            }
+            spool.sync_journal().unwrap();
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 5)
+            .unwrap();
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        assert_eq!(spool.len(), 2);
+        assert!(spool.take_integrity_finding().is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn append_after_checkpoint_drops_the_seal_so_a_later_crash_is_not_a_finding() {
+        let path = journal();
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        spool.push(event()).unwrap();
+        spool.checkpoint();
+        assert!(spool_seal::seal_path(&path).exists());
+        // A producer still pushes after the checkpoint, then the process dies
+        // mid-append of a further record.
+        spool.push(event()).unwrap();
+        assert!(!spool_seal::seal_path(&path).exists());
+        spool.sync_journal().unwrap();
+        drop(spool);
+        let len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 5)
+            .unwrap();
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        assert!(spool.take_integrity_finding().is_none());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn restart_cycles_keep_verifying() {
+        let path = journal();
+        clean_run(&path, 1);
+        {
+            let mut spool = Spool::durable_at(path.clone(), 100);
+            assert!(spool.take_integrity_finding().is_none());
+            spool.checkpoint();
+        }
+        let mut spool = Spool::durable_at(path.clone(), 100);
+        assert!(spool.take_integrity_finding().is_none());
+        assert_eq!(spool.len(), 1);
+        cleanup(&path);
     }
 }

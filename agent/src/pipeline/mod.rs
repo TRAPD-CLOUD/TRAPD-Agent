@@ -24,6 +24,7 @@ pub mod process_merge;
 #[cfg(any(windows, test))]
 pub mod receipt;
 pub mod spool;
+mod spool_seal;
 
 // The env-override helpers are called from the Linux `main` only; the Windows
 // runtime builds its spool through `winsvc::run`.
