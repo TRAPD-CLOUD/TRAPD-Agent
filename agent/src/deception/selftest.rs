@@ -196,10 +196,14 @@ async fn execute_with(
     // Do not blame the sensor for a file that is simply gone.
     let present = {
         let rec = rec.clone();
-        tokio::task::spawn_blocking(move || match &rec.record {
-            Some(record) => verify_record(record).present,
-            // A config-planted decoy has no digest in a register: it must at least still be a file.
-            None => std::fs::symlink_metadata(&rec.path).is_ok_and(|m| m.file_type().is_file()),
+        tokio::task::spawn_blocking(move || {
+            // The privileged child opens the path by name: only ever a regular
+            // file, never a symlink the directory owner swapped in (F100).
+            is_regular_file(Path::new(&rec.path))
+                && match &rec.record {
+                    Some(record) => verify_record(record).present,
+                    None => true,
+                }
         })
         .await
         .map_err(|_| Failure::SpawnFailed)?
@@ -241,6 +245,10 @@ async fn execute_with(
         warn!(path = %rec.path, "honeytoken self-test: the sensor did not report the access");
         Err(Failure::SensorSilent)
     }
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
 /// The test child waits for one input byte, then opens the token and exits. It is
@@ -288,6 +296,21 @@ fn spawn_child(rec: &Target) -> Result<Child, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_token_is_not_a_self_test_target() {
+        let dir = std::env::temp_dir().join(format!("trapd-selftest-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        std::fs::write(&real, b"x").unwrap();
+        let link = dir.join("credentials");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_regular_file(&real));
+        assert!(!is_regular_file(&link));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     use std::sync::Arc;
     use tokio::sync::mpsc;
