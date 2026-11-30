@@ -650,8 +650,12 @@ impl Engine {
 
         if matches!(decision.action, AutoAction::Quarantine) {
             if let Some(path) = &targets.file_path {
-                quarantined = response::validated_quarantine_path(path)
-                    .is_some_and(|path| quarantine::quarantine(Path::new(&path)).is_ok());
+                // `validated_quarantine_path` resolves links, so it is only a
+                // deny check here: `quarantine` must see the reported, unresolved
+                // name, or its no-follow / pinned-parent defenses never see a
+                // symlink or junction the writer swapped in (F19).
+                quarantined = response::validated_quarantine_path(path).is_some()
+                    && quarantine::quarantine(Path::new(path)).is_ok();
                 actions.push(if quarantined {
                     "quarantine"
                 } else {
