@@ -72,8 +72,37 @@ fn unreadable(kind: std::io::ErrorKind) -> Fingerprint {
     }
 }
 
-fn scan(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Fingerprint>> {
+/// Result of one periodic scan: the fingerprints, plus every path whose
+/// enumeration failed. Entries below such a path were not seen this time and
+/// must not be reported as deleted.
+struct ScanResult {
+    files: BTreeMap<String, Fingerprint>,
+    incomplete: Vec<String>,
+}
+
+/// Keep the prior baseline entries below every incompletely scanned path, so
+/// a directory that became unenumerable (e.g. its ACL now denies listing)
+/// does not turn its whole subtree into false deletions or drop it from the
+/// persisted baseline.
+fn carry_forward_incomplete(
+    baseline: &BTreeMap<String, Fingerprint>,
+    current: &mut BTreeMap<String, Fingerprint>,
+    incomplete: &[String],
+) {
+    for dir in incomplete {
+        let prefix = format!("{}\\", dir.trim_end_matches(['\\', '/']));
+        for (path, fp) in baseline.range(prefix.clone()..) {
+            if !path.starts_with(&prefix) {
+                break;
+            }
+            current.entry(path.clone()).or_insert_with(|| fp.clone());
+        }
+    }
+}
+
+fn scan(paths: Vec<PathBuf>) -> Result<ScanResult> {
     let mut out = BTreeMap::new();
+    let mut incomplete = Vec::new();
     let started = std::time::Instant::now();
     let mut total_bytes = 0u64;
     let mut skipped = 0usize;
@@ -88,7 +117,9 @@ fn scan(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Fingerprint>> {
                     skipped += 1;
                     if let Some(path) = e.path() {
                         let kind = e.io_error().map_or(std::io::ErrorKind::Other, |e| e.kind());
-                        out.insert(path.to_string_lossy().into_owned(), unreadable(kind));
+                        let path = path.to_string_lossy().into_owned();
+                        incomplete.push(path.clone());
+                        out.insert(path, unreadable(kind));
                     }
                     continue;
                 }
@@ -113,7 +144,10 @@ fn scan(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Fingerprint>> {
     if skipped > 0 {
         tracing::warn!(skipped, "Windows FIM scan could not read some entries");
     }
-    Ok(out)
+    Ok(ScanResult {
+        files: out,
+        incomplete,
+    })
 }
 
 /// Outer error: scan budget exhausted (aborts the scan). Inner error: this
@@ -693,9 +727,10 @@ impl Collector for FilesystemCollector {
                         let roots = windows_paths(&cfg.fim_paths, &defaults.fim_paths);
                         let scanned_roots = roots.clone();
                         match tokio::task::spawn_blocking(move || scan(roots)).await? {
-                            Ok(current) => {
+                            Ok(ScanResult { files: mut current, incomplete }) => {
                                 // Changing the configured scope must not invent deletions.
                                 if !previous_scan_paths.is_empty() && previous_scan_paths != scanned_roots { baseline.clear(); }
+                                carry_forward_incomplete(&baseline, &mut current, &incomplete);
                                 for (path, after) in &current {
                                     let before = baseline.get(path);
                                     if before == Some(after) { continue; }
@@ -837,6 +872,32 @@ impl Collector for FilesystemCollector {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unenumerable_directory_keeps_its_baseline_subtree() {
+        let fp = |h: &str| Fingerprint {
+            sha256: h.into(),
+            size: 1,
+        };
+        let baseline: BTreeMap<String, Fingerprint> = [
+            (r"C:\a\locked\x.txt".to_string(), fp("1")),
+            (r"C:\a\locked\sub\y.txt".to_string(), fp("2")),
+            (r"C:\a\lockedness.txt".to_string(), fp("3")),
+            (r"C:\a\other.txt".to_string(), fp("4")),
+        ]
+        .into();
+        let mut current: BTreeMap<String, Fingerprint> = [(
+            r"C:\a\locked".to_string(),
+            unreadable(std::io::ErrorKind::PermissionDenied),
+        )]
+        .into();
+        carry_forward_incomplete(&baseline, &mut current, &[r"C:\a\locked".to_string()]);
+        assert!(current.contains_key(r"C:\a\locked\x.txt"));
+        assert!(current.contains_key(r"C:\a\locked\sub\y.txt"));
+        // A sibling sharing the name prefix, and other files, are not carried.
+        assert!(!current.contains_key(r"C:\a\lockedness.txt"));
+        assert!(!current.contains_key(r"C:\a\other.txt"));
+    }
 
     #[test]
     fn changed_hosts_replacement_is_an_integrity_violation() {
