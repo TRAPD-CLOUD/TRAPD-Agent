@@ -22,9 +22,9 @@ use anyhow::Context;
 use anyhow::Result;
 use tracing::{debug, info, warn};
 
-use crate::schema::ExecEventData;
+use crate::schema::{EventAction, ExecEventData, Severity};
 
-use super::audit::AuditEmitter;
+use super::audit::{AuditEmitter, AuditRecord};
 use super::policy::{Match, PolicyHandle, RuleAction};
 
 /// Kill the process an exec event describes. Where the event carries the
@@ -248,35 +248,36 @@ pub fn enforce_exec(
             } else {
                 warn!(pid = exec.pid, exe = %exec.exe, rule = %m.rule_id, "kill failed (process may already be gone)");
             }
-            audit.emit(
-                crate::schema::EventAction::ProcessBlocked,
-                if killed {
-                    crate::schema::Severity::High
-                } else {
-                    crate::schema::Severity::Medium
-                },
-                "process_block",
-                exec.pid.to_string(),
-                killed,
-                m.reason.clone(),
-                Some(m.rule_id.clone()),
-                None,
-                details,
+            audit.record(
+                AuditRecord::ok(
+                    EventAction::ProcessBlocked,
+                    if killed {
+                        Severity::High
+                    } else {
+                        Severity::Medium
+                    },
+                    "process_block",
+                    exec.pid.to_string(),
+                    m.reason.clone(),
+                )
+                .success(killed)
+                .rule_id(m.rule_id.clone())
+                .details(details),
             );
             Some(m.rule_id)
         }
         RuleAction::Alert => {
             debug!(pid = exec.pid, exe = %exec.exe, rule = %m.rule_id, "exec alert (no block)");
-            audit.emit(
-                crate::schema::EventAction::ProcessBlocked,
-                crate::schema::Severity::Medium,
-                "process_alert",
-                exec.pid.to_string(),
-                true,
-                m.reason.clone(),
-                Some(m.rule_id.clone()),
-                None,
-                details,
+            audit.record(
+                AuditRecord::ok(
+                    EventAction::ProcessBlocked,
+                    Severity::Medium,
+                    "process_alert",
+                    exec.pid.to_string(),
+                    m.reason.clone(),
+                )
+                .rule_id(m.rule_id.clone())
+                .details(details),
             );
             None
         }

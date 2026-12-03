@@ -72,6 +72,9 @@ impl AuditEmitter {
     /// Emit one prevention event.  Best-effort — if the pipeline is full or
     /// shut down the event is dropped and a warning is logged so we never
     /// stall the response path on telemetry backpressure.
+    ///
+    /// Positional form kept for callers outside `prevention/`; code inside it
+    /// builds an [`AuditRecord`] and calls [`AuditEmitter::record`].
     #[allow(clippy::too_many_arguments)]
     pub fn emit(
         &self,
@@ -85,6 +88,33 @@ impl AuditEmitter {
         command_id: Option<String>,
         details: Value,
     ) {
+        self.record(AuditRecord {
+            action,
+            severity,
+            kind: kind.into(),
+            target: target.into(),
+            success,
+            reason: reason.into(),
+            rule_id,
+            command_id,
+            details,
+        });
+    }
+
+    /// Emit one prevention event described by a typed record. Same delivery
+    /// semantics as [`AuditEmitter::emit`].
+    pub fn record(&self, record: AuditRecord) {
+        let AuditRecord {
+            action,
+            severity,
+            kind,
+            target,
+            success,
+            reason,
+            rule_id,
+            command_id,
+            details,
+        } = record;
         #[cfg(windows)]
         if self.user_notifications.as_ref().is_some_and(|config| {
             config
@@ -92,9 +122,8 @@ impl AuditEmitter {
                 .map(|c| c.user_response_notifications_enabled)
                 .unwrap_or(false)
         }) {
-            super::usernotify::notify(&action, kind, success, &details);
+            super::usernotify::notify(&action, &kind, success, &details);
         }
-        let reason = reason.into();
         if let Some(id) = command_id.as_deref() {
             let _ = RESULT_RECORD.try_with(|record| {
                 if let Some((outbox, expected)) = record {
@@ -117,8 +146,8 @@ impl AuditEmitter {
             action,
             severity,
             EventData::Prevention(PreventionEventData {
-                kind: kind.into(),
-                target: target.into(),
+                kind: kind.clone(),
+                target,
                 success,
                 reason,
                 rule_id,
@@ -132,5 +161,122 @@ impl AuditEmitter {
         } else if let Err(e) = self.tx.try_send(event) {
             warn!(kind, error = %e, "prevention audit event dropped");
         }
+    }
+
+    /// Audit a signed command that was refused before or instead of running:
+    /// `CommandRejected`, medium severity, unsuccessful, tied to `cmd_id`.
+    pub(super) fn command_rejected(
+        &self,
+        cmd_id: &str,
+        kind: &str,
+        target: impl Into<String>,
+        reason: impl Into<String>,
+        details: Value,
+    ) {
+        self.record(
+            AuditRecord::failed(
+                EventAction::CommandRejected,
+                Severity::Medium,
+                kind,
+                target,
+                reason,
+            )
+            .command_id(cmd_id)
+            .details(details),
+        );
+    }
+
+    /// Audit a signed command refused as a whole (expired, prevention off,
+    /// intent not persisted), before any handler ran.
+    pub(super) fn command_refused(&self, cmd_id: &str, reason: &str) {
+        self.command_rejected(cmd_id, "command_rejected", "<command>", reason, Value::Null);
+    }
+}
+
+/// One prevention audit event, field for field what the backend receives.
+/// Built with a constructor ([`AuditRecord::ok`] / [`AuditRecord::failed`]) and
+/// the optional-field setters, so no call site depends on argument order.
+#[derive(Debug)]
+pub struct AuditRecord {
+    action: EventAction,
+    severity: Severity,
+    kind: String,
+    target: String,
+    success: bool,
+    reason: String,
+    rule_id: Option<String>,
+    command_id: Option<String>,
+    details: Value,
+}
+
+impl AuditRecord {
+    fn new(
+        action: EventAction,
+        severity: Severity,
+        kind: &str,
+        target: impl Into<String>,
+        success: bool,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            action,
+            severity,
+            kind: kind.into(),
+            target: target.into(),
+            success,
+            reason: reason.into(),
+            rule_id: None,
+            command_id: None,
+            details: Value::Null,
+        }
+    }
+
+    /// A successful action.
+    pub fn ok(
+        action: EventAction,
+        severity: Severity,
+        kind: &str,
+        target: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::new(action, severity, kind, target, true, reason)
+    }
+
+    /// A refused or failed action.
+    pub fn failed(
+        action: EventAction,
+        severity: Severity,
+        kind: &str,
+        target: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::new(action, severity, kind, target, false, reason)
+    }
+
+    /// Override the outcome when it is only known after the action ran.
+    pub fn success(mut self, success: bool) -> Self {
+        self.success = success;
+        self
+    }
+
+    pub fn rule_id(mut self, rule_id: impl Into<String>) -> Self {
+        self.rule_id = Some(rule_id.into());
+        self
+    }
+
+    pub fn command_id(mut self, command_id: impl Into<String>) -> Self {
+        self.command_id = Some(command_id.into());
+        self
+    }
+
+    /// Set the command id when there may be none.
+    pub fn command_id_opt(mut self, command_id: Option<String>) -> Self {
+        self.command_id = command_id;
+        self
+    }
+
+    pub fn details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
     }
 }

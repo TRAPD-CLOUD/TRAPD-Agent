@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use super::{
-    audit::AuditEmitter,
+    audit::{AuditEmitter, AuditRecord},
     command_pubkey_path,
     command_puller::CommandPuller,
     commands::Verifier,
@@ -22,6 +22,40 @@ use super::{
     policy::{load_local_policy, PolicyHandle},
 };
 use crate::config::AgentConfig;
+
+/// Start the prevention subsystem for an online agent and log the outcome.
+/// Shared by the Linux entry point and the Windows service so both report the
+/// same way. A failed start leaves the agent in telemetry-only mode: `None`.
+pub async fn bootstrap(
+    backend_url: &str,
+    agent_id: &str,
+    tokens: Arc<crate::identity::SessionTokens>,
+    hostname: &str,
+    pipeline_tx: tokio::sync::mpsc::Sender<crate::schema::AgentEvent>,
+    cfg_handle: Arc<RwLock<AgentConfig>>,
+    reconcile_signal: Arc<tokio::sync::Notify>,
+) -> Option<tokio::sync::mpsc::Sender<crate::schema::AgentEvent>> {
+    match start(
+        backend_url,
+        agent_id,
+        tokens,
+        hostname,
+        pipeline_tx,
+        cfg_handle,
+        reconcile_signal,
+    )
+    .await
+    {
+        Ok(tx) => {
+            info!("Prevention subsystem started");
+            Some(tx)
+        }
+        Err(e) => {
+            warn!(error = %e, "prevention subsystem failed to start — continuing in telemetry-only mode");
+            None
+        }
+    }
+}
 
 /// Build / spawn the prevention subsystem.  Returns the sender used by the
 /// tee in the main consumer to forward events to the enforcement engine.
@@ -207,19 +241,19 @@ fn spawn_honeytoken_health(
                     }
                     _ => format!("honeytoken '{}' present and unchanged", rec.kind),
                 };
-                audit.emit(
-                    EventAction::HoneytokenHealth,
-                    severity,
-                    "honeytoken_health",
-                    rec.path.clone(),
-                    health.present && !health.modified,
-                    reason,
-                    None,
+                audit.record(
+                    AuditRecord::ok(
+                        EventAction::HoneytokenHealth,
+                        severity,
+                        "honeytoken_health",
+                        rec.path.clone(),
+                        reason,
+                    )
+                    .success(health.present && !health.modified)
                     // No command_id: health is autonomous telemetry, not a
                     // command result — leaving it out keeps the backend from
                     // mistaking it for the deploy command's completion.
-                    None,
-                    serde_json::json!({
+                    .details(serde_json::json!({
                         "id": rec.id,
                         "kind": rec.kind,
                         "present": health.present,
@@ -229,7 +263,7 @@ fn spawn_honeytoken_health(
                         "actual_sha256": health.actual_sha256,
                         // Is anything actually watching this token?
                         "detection": detection_mode(),
-                    }),
+                    })),
                 );
             }
         }

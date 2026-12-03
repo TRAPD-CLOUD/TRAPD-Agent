@@ -459,7 +459,7 @@ async fn main() -> Result<()> {
     // on-disk verification happen within ms instead of up to a full tick later.
     let reconcile_signal = Arc::new(tokio::sync::Notify::new());
     let prev_event_tx = if !offline {
-        match prevention::runtime::start(
+        prevention::runtime::bootstrap(
             &backend_url,
             &agent_id,
             Arc::clone(&tokens),
@@ -469,22 +469,8 @@ async fn main() -> Result<()> {
             Arc::clone(&reconcile_signal),
         )
         .await
-        {
-            Ok(tx) => {
-                info!("Prevention subsystem started");
-                Some(tx)
-            }
-            Err(e) => {
-                warn!(error = %e, "prevention subsystem failed to start — continuing in telemetry-only mode");
-                None
-            }
-        }
     } else {
-        if offline {
-            info!("Prevention subsystem disabled (offline mode)");
-        } else {
-            info!("Prevention subsystem disabled in config");
-        }
+        info!("Prevention subsystem disabled (offline mode)");
         None
     };
 
