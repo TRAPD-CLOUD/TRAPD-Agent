@@ -615,7 +615,7 @@ async fn main() -> Result<()> {
     // Publish the telemetry report the `diagnostics telemetry` command reads.
     // Runs in both modes: an offline agent still needs its queue and drop
     // counters to be inspectable.
-    tokio::spawn(telemetry::snapshot::publish_periodically(offline));
+    tokio::spawn(telemetry::snapshot::publish_periodically(offline, None));
 
     // Asset inventory reporter — runs in BOTH modes.  Online it POSTs to
     // `/api/v1/agents/{id}/inventory`; offline it writes <state>/inventory.json

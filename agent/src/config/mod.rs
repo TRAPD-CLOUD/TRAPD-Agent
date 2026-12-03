@@ -444,7 +444,7 @@ impl AgentConfig {
     /// Strict check of the TLS pin fields. A signed config that fails it is
     /// rejected as a whole (the agent keeps its last-known-good config).
     pub fn validate_tls_pins(&self) -> std::result::Result<(), String> {
-        use crate::selfprotect::network_guard::tls_pin::parse_canonical_pin;
+        use crate::http::tls_pin::parse_canonical_pin;
         for (name, list) in [
             ("backend_spki_pins", &self.backend_spki_pins),
             ("tls_inspection_ca_pins", &self.tls_inspection_ca_pins),

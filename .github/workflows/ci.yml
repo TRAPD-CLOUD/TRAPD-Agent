@@ -92,6 +92,10 @@ jobs:
       - run: cargo build --release --manifest-path agent/Cargo.toml
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Foundation modules (paths, winacl, http) must not depend on the rest of
+      # the agent: keeps the planned crate extraction possible (xtask/src/module_deps.rs).
+      - name: Module dependency check
+        run: cargo xtask module-deps
       - name: Quarantine restore with service capabilities
         run: bash agent/tests/native_linux_quarantine.sh
       # The optional YARA feature compiles a vendored libyara (needs libcrypto

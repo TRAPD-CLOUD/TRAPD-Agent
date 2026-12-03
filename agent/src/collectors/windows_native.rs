@@ -1,22 +1,12 @@
 //! Persisted native Windows records supplement live ETW without querying exited processes.
 use crate::schema::*;
 
-pub const SYSMON_CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
-/// Only event 5861 (permanent subscription registered) is collected from it.
-pub const WMI_CHANNEL: &str = "Microsoft-Windows-WMI-Activity/Operational";
-/// PowerShell script-block logging (event 4104). Evaluated on the host only:
-/// the record is never forwarded, since script text can hold credentials.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const POWERSHELL_CHANNEL: &str = "Microsoft-Windows-PowerShell/Operational";
-/// Fixed set queried by the event-log collector and reported in coverage.
-pub const EVENTLOG_CHANNELS: [&str; 6] = [
-    "Security",
-    "System",
-    "Application",
-    SYSMON_CHANNEL,
-    WMI_CHANNEL,
-    POWERSHELL_CHANNEL,
-];
+// The channel names live in `telemetry::coverage` (it reports their status), so
+// that `telemetry` does not depend on `collectors`.
+#[allow(unused_imports)]
+pub use crate::telemetry::coverage::{
+    EVENTLOG_CHANNELS, POWERSHELL_CHANNEL, SYSMON_CHANNEL, WMI_CHANNEL,
+};
 /// The one WMI-Activity event worth keeping; the rest of that channel is
 /// high-volume provider chatter and query text.
 #[cfg_attr(not(windows), allow(dead_code))]

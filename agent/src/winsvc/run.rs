@@ -681,7 +681,10 @@ pub(super) async fn run_agent(
     });
 
     handles.push(tokio::spawn(
-        crate::telemetry::snapshot::publish_periodically(offline),
+        crate::telemetry::snapshot::publish_periodically(
+            offline,
+            Some(crate::deception::activity::persist),
+        ),
     ));
 
     let inventory = crate::inventory::InventoryReporter::new(
