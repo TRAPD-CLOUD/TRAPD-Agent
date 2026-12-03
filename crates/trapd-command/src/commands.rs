@@ -470,7 +470,7 @@ impl NonceStore {
         // No command may execute before its nonce is durable. Stage changes so
         // a failed write does not consume the nonce and prevent a safe retry.
         let bytes = serde_json::to_vec(&records)?;
-        crate::paths::write_atomic(&self.path, &bytes, 0o600)?;
+        trapd_platform::paths::write_atomic(&self.path, &bytes, 0o600)?;
         self.seen = records.iter().map(|r| r.nonce).collect();
         self.records = records;
         Ok(true)
@@ -590,12 +590,20 @@ mod cross_lang_tests {
         assert!(verify_canonical(&key.verifying_key(), &envelope, &signature).is_err());
     }
 
+    /// Unique per call: tests run in parallel and the Windows clock ticks in
+    /// 100 ns steps, so a timestamp alone lets two tests share a nonce store
+    /// (one of them turns it into a directory on purpose).
     fn temp_path(suffix: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("trapd_xlang_{nanos}_{suffix}"))
+        std::env::temp_dir().join(format!(
+            "trapd_xlang_{}_{nanos}_{seq}_{suffix}",
+            std::process::id()
+        ))
     }
 
     fn verifier() -> (Verifier, std::path::PathBuf, std::path::PathBuf) {

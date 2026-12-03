@@ -1,0 +1,21 @@
+[package]
+name = "trapd-command"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+trapd-platform = { path = "../trapd-platform" }
+anyhow        = "1"
+base64        = "0.22"
+chrono        = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
+globset       = "0.4"
+ipnet         = { version = "2", features = ["serde"] }
+serde         = { version = "1", features = ["derive"] }
+serde_json    = "1"
+tracing       = "0.1"
+uuid          = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+hex = "0.4"

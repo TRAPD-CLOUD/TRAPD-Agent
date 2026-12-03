@@ -35,7 +35,14 @@ pub fn dword(path: &str, name: &str, view: u32) -> Option<u32> {
 }
 
 pub fn dword_in(hive: Hive, path: &str, name: &str, view: u32) -> Option<u32> {
-    crate::winacl::reg_dword(hive.key(), path, name, view)
+    use crate::winacl::RegRoot;
+    let root = match hive {
+        Hive::LocalMachine => RegRoot::LocalMachine,
+        #[cfg(test)]
+        Hive::CurrentUser => RegRoot::CurrentUser,
+        Hive::Users => RegRoot::Users,
+    };
+    crate::winacl::reg_dword(root, path, name, view)
 }
 
 pub fn string(path: &str, name: &str, view: u32) -> Option<String> {

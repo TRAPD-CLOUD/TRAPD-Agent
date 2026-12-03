@@ -11,19 +11,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use libfuzzer_sys::fuzz_target;
 
-mod paths {
-    pub fn write_atomic(_: &std::path::Path, _: &[u8], _: u32) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-#[allow(dead_code)]
-#[path = "../../agent/src/prevention/commands.rs"]
-mod commands;
-#[allow(dead_code)]
-#[path = "../../agent/src/prevention/policy.rs"]
-mod policy;
-
-use commands::{verify_canonical, SignedCommand};
+use trapd_command::commands::{verify_canonical, SignedCommand};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(batch) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {

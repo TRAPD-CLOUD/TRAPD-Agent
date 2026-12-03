@@ -5,8 +5,9 @@
 //! groups are expanded), prints the module graph with reference counts and
 //! the strongly connected components (cycles), and fails when one of the
 //! foundation modules in [`ALLOWED`] references a module outside its
-//! allowlist. Those modules are meant to become the `trapd-platform` crate,
-//! so they must not depend on anything above them.
+//! allowlist. They are meant to move into their own crates, so they must not
+//! depend on anything above them. (`paths` and `winacl` already did: they live
+//! in `crates/trapd-platform`, where the crate boundary enforces this.)
 //!
 //! Plain text scan, no parsing and no dependencies: `crate::x` inside a
 //! string literal would count too, which is fine for a guard rail.
@@ -19,11 +20,7 @@ use std::process::ExitCode;
 /// `config` is a known leftover: `http::tls_pin::signed_pins` loads the
 /// persisted signed config for the pin high-water logic (`config` also uses
 /// `http`, so that pair is still a cycle).
-const ALLOWED: &[(&str, &[&str])] = &[
-    ("winacl", &[]),
-    ("paths", &["winacl"]),
-    ("http", &["paths", "config"]),
-];
+const ALLOWED: &[(&str, &[&str])] = &[("http", &["config"])];
 
 type Graph = BTreeMap<String, BTreeMap<String, usize>>;
 

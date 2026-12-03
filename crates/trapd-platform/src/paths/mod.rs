@@ -119,13 +119,13 @@ pub fn pairing_file() -> PathBuf {
 }
 
 /// Shared by startup integrity checks and the cross-platform update helper.
-pub(crate) fn binary_baseline_line(hash_hex: &str) -> String {
+pub fn binary_baseline_line(hash_hex: &str) -> String {
     format!("sha256:{hash_hex}")
 }
 
 /// Open an untrusted on-disk file for bounded reading. Links, reparse points
 /// and special files are refused before any content is read.
-pub(crate) fn open_bounded_regular(path: &Path, max_bytes: u64) -> std::io::Result<std::fs::File> {
+pub fn open_bounded_regular(path: &Path, max_bytes: u64) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -163,7 +163,7 @@ pub(crate) fn open_bounded_regular(path: &Path, max_bytes: u64) -> std::io::Resu
 
 /// Read an untrusted on-disk file into memory, bounded by `max_bytes` (same
 /// link/special-file refusal as [`bounded_regular_sha256`]).
-pub(crate) fn bounded_regular_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+pub fn bounded_regular_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = open_bounded_regular(path, max_bytes)?;
     let mut out = Vec::new();
@@ -181,7 +181,7 @@ pub(crate) fn bounded_regular_bytes(path: &Path, max_bytes: u64) -> std::io::Res
 /// Hash an untrusted on-disk token with bounded memory and IO. Links and
 /// special files are refused before reading; a concurrent growth is bounded
 /// by the reader as well as the initial size check.
-pub(crate) fn bounded_regular_sha256(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+pub fn bounded_regular_sha256(path: &Path, max_bytes: u64) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let file = open_bounded_regular(path, max_bytes)?;
@@ -210,7 +210,7 @@ pub(crate) fn bounded_regular_sha256(path: &Path, max_bytes: u64) -> std::io::Re
 /// The inner function already returns hex, so callers must not hex-encode it
 /// again (that produced 128-char `exe_sha256` values on Windows).
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows ETW/honeytoken collectors
-pub(crate) fn bounded_regular_sha256_label(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+pub fn bounded_regular_sha256_label(path: &Path, max_bytes: u64) -> std::io::Result<String> {
     bounded_regular_sha256(path, max_bytes).map(|hex| format!("sha256:{hex}"))
 }
 
@@ -356,7 +356,7 @@ pub fn init_state_dir() {
 /// of subsequent pathname opens. A root-owned sticky directory allows an
 /// owned child (e.g. a private test/service directory below /tmp).
 #[cfg(target_os = "linux")]
-pub(crate) fn private_directory(path: &Path) -> Result<std::fs::File> {
+pub fn private_directory(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     let path = std::path::absolute(path)?;
     anyhow::ensure!(
@@ -413,7 +413,7 @@ pub(crate) fn private_directory(path: &Path) -> Result<std::fs::File> {
 /// `IN_ATTRIB` on every write, which the agent's own tamper watch reports as a
 /// critical `chmod` of its log (a self-inflicted feedback loop).
 #[cfg(target_os = "linux")]
-pub(crate) fn ensure_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+pub fn ensure_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if file.metadata()?.permissions().mode() & 0o7777 != mode {
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -437,9 +437,9 @@ pub(crate) fn ensure_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()
 /// (`TRAPD_LEGACY_ACLS=1`, marker value in `HKLM\SOFTWARE\TRAPD\Agent`).
 #[cfg(windows)]
 pub fn legacy_mode() -> bool {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_SUBKEY_WOW6464KEY};
+    use windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY;
     crate::winacl::reg_dword(
-        HKEY_LOCAL_MACHINE,
+        crate::winacl::RegRoot::LocalMachine,
         acl_sddl::LEGACY_MARKER_KEY,
         acl_sddl::LEGACY_MARKER_VALUE,
         RRF_SUBKEY_WOW6464KEY,
@@ -1016,7 +1016,7 @@ pub fn load_agent_env_file() {
 }
 
 /// `KEY=value` lines; blank lines and `#` comments skipped, surrounding quotes trimmed.
-pub(crate) fn parse_agent_env(contents: &str) -> Vec<(String, String)> {
+pub fn parse_agent_env(contents: &str) -> Vec<(String, String)> {
     contents
         .lines()
         .map(str::trim)

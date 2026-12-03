@@ -2219,7 +2219,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "trapd-command",
  "trapd-detection",
+ "trapd-platform",
  "trapd-schema",
  "uuid",
  "walkdir",
@@ -2228,6 +2230,24 @@ dependencies = [
  "windows-service",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "trapd-command"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chrono",
+ "ed25519-dalek",
+ "globset",
+ "hex",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "tracing",
+ "trapd-platform",
+ "uuid",
 ]
 
 [[package]]
@@ -2243,6 +2263,20 @@ dependencies = [
  "trapd-schema",
  "uuid",
  "yara",
+]
+
+[[package]]
+name = "trapd-platform"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "libc",
+ "nix",
+ "sha2 0.10.9",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
