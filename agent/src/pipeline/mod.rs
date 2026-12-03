@@ -78,6 +78,27 @@ pub fn create_pipeline() -> (mpsc::Sender<AgentEvent>, mpsc::Receiver<AgentEvent
     mpsc::channel(CHANNEL_CAPACITY)
 }
 
+/// Queue a start-up self-protection finding (spool tamper, unclean shutdown, ...)
+/// as a detection event. Shared by the Linux and Windows runtimes so both emit
+/// the same wire event. Best effort: the channel is empty at start-up, and a
+/// full one only means the finding is dropped, never that start-up blocks.
+pub fn emit_startup_finding(
+    tx: &mpsc::Sender<AgentEvent>,
+    agent_id: &str,
+    hostname: &str,
+    severity: trapd_schema::Severity,
+    finding: trapd_schema::DetectionData,
+) {
+    let _ = tx.try_send(AgentEvent::new(
+        agent_id.to_string(),
+        hostname.to_string(),
+        trapd_schema::EventClass::Detection,
+        trapd_schema::EventAction::Detected,
+        severity,
+        trapd_schema::EventData::Detection(Box::new(finding)),
+    ));
+}
+
 /// Send an event, dropping it *with attribution* if the channel is full.
 ///
 /// Used from ring-buffer consumers, where awaiting a full channel is the wrong
@@ -181,3 +202,43 @@ mod tests;
 
 #[cfg(test)]
 mod burst;
+
+#[cfg(test)]
+mod startup_finding_tests {
+    use super::*;
+
+    #[test]
+    fn startup_finding_is_queued_as_a_detection_with_the_given_severity() {
+        let (tx, mut rx) = create_pipeline();
+        let finding = crate::heartbeat::lifecycle::unclean_shutdown_finding(
+            crate::heartbeat::lifecycle::PreviousShutdown::Unclean,
+        )
+        .expect("unclean shutdown yields a finding");
+        emit_startup_finding(
+            &tx,
+            "agent-1",
+            "host-1",
+            trapd_schema::Severity::Low,
+            finding,
+        );
+        let event = rx.try_recv().expect("event queued");
+        assert_eq!(event.agent_id, "agent-1");
+        assert_eq!(event.hostname, "host-1");
+        assert!(matches!(event.class, trapd_schema::EventClass::Detection));
+        assert!(matches!(event.severity, trapd_schema::Severity::Low));
+        match event.data {
+            trapd_schema::EventData::Detection(d) => {
+                assert_eq!(d.rule_id, "selfprotect.unclean_shutdown")
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_finding_never_blocks_on_a_full_channel() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let f = || trapd_schema::DetectionData::default();
+        emit_startup_finding(&tx, "a", "h", trapd_schema::Severity::High, f());
+        emit_startup_finding(&tx, "a", "h", trapd_schema::Severity::High, f());
+    }
+}
