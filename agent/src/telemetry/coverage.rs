@@ -15,6 +15,23 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
+pub const SYSMON_CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
+/// Only event 5861 (permanent subscription registered) is collected from it.
+pub const WMI_CHANNEL: &str = "Microsoft-Windows-WMI-Activity/Operational";
+/// PowerShell script-block logging (event 4104). Evaluated on the host only:
+/// the record is never forwarded, since script text can hold credentials.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const POWERSHELL_CHANNEL: &str = "Microsoft-Windows-PowerShell/Operational";
+/// Fixed set queried by the event-log collector and reported in coverage.
+pub const EVENTLOG_CHANNELS: [&str; 6] = [
+    "Security",
+    "System",
+    "Application",
+    SYSMON_CHANNEL,
+    WMI_CHANNEL,
+    POWERSHELL_CHANNEL,
+];
+
 /// Maximum distinct rules counted between two heartbeats.
 const MAX_SHADOW_RULES: usize = 512;
 
@@ -123,7 +140,7 @@ pub struct Coverage {
 impl Coverage {
     #[cfg(any(windows, test))]
     pub fn disable_eventlog_channels(&mut self) {
-        for channel in crate::collectors::windows_native::EVENTLOG_CHANNELS {
+        for channel in EVENTLOG_CHANNELS {
             self.set_eventlog_active(channel, false);
         }
     }
@@ -418,7 +435,7 @@ mod tests {
     fn native_channel_status_recovers_independently_and_resets_on_disable() {
         let mut coverage = Coverage::default();
         coverage.disable_eventlog_channels();
-        for channel in crate::collectors::windows_native::EVENTLOG_CHANNELS {
+        for channel in EVENTLOG_CHANNELS {
             assert_eq!(coverage.eventlog_channels.get(channel), Some(&false));
             coverage.set_eventlog_active(channel, true);
         }

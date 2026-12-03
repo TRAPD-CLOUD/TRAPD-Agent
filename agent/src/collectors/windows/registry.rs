@@ -2,8 +2,7 @@
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegGetValueW,
     RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
-    RRF_RT_REG_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
 /// Which hive a read targets.
@@ -36,23 +35,7 @@ pub fn dword(path: &str, name: &str, view: u32) -> Option<u32> {
 }
 
 pub fn dword_in(hive: Hive, path: &str, name: &str, view: u32) -> Option<u32> {
-    let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    let mut value = 0u32;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: terminated strings; the out-buffer is a u32 and `size` its byte length.
-    let status = unsafe {
-        RegGetValueW(
-            hive.key(),
-            path.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD | view,
-            std::ptr::null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut size,
-        )
-    };
-    (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(value)
+    crate::winacl::reg_dword(hive.key(), path, name, view)
 }
 
 pub fn string(path: &str, name: &str, view: u32) -> Option<String> {

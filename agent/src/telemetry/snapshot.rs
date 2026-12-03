@@ -43,8 +43,9 @@ pub struct TelemetryReport {
 }
 
 /// Publish diagnostics on a single blocking worker at a time. A slow fsync
-/// or resume never queues extra snapshots.
-pub(crate) async fn publish_periodically(offline: bool) {
+/// or resume never queues extra snapshots. `before_snapshot` runs on that worker
+/// before each capture (Windows: persists the deception activity profile).
+pub(crate) async fn publish_periodically(offline: bool, before_snapshot: Option<fn()>) {
     let started = std::time::Instant::now();
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -52,8 +53,9 @@ pub(crate) async fn publish_periodically(offline: bool) {
     loop {
         ticker.tick().await;
         let result = tokio::task::spawn_blocking(move || {
-            #[cfg(windows)]
-            crate::deception::activity::persist();
+            if let Some(hook) = before_snapshot {
+                hook();
+            }
             TelemetryReport::capture(offline, started.elapsed().as_secs())
                 .write_atomic(&TelemetryReport::default_path())
         })

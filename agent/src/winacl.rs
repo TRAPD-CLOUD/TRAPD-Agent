@@ -72,6 +72,35 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// A `REG_DWORD` value below `hkey`. `flags` are extra `RRF_*` flags (for
+/// example `RRF_SUBKEY_WOW6464KEY`); `RRF_RT_REG_DWORD` is always set. `None`
+/// when the value is missing, has another type or cannot be read.
+pub fn reg_dword(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    path: &str,
+    name: &str,
+    flags: u32,
+) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD};
+    let path = wide_str(path);
+    let name = wide_str(name);
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: terminated strings; the out-buffer is a u32 and `size` its byte length.
+    let status = unsafe {
+        RegGetValueW(
+            hkey,
+            path.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD | flags,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(value)
+}
+
 /// Whether this process runs as `LocalSystem` (the service account). A console
 /// run by an administrator is not, and must not be locked out of its own process.
 pub fn is_local_system() -> bool {

@@ -27,6 +27,8 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use tracing::warn;
 
+pub mod acl_sddl;
+
 #[cfg(not(target_os = "windows"))]
 const DEFAULT_STATE_DIR: &str = "/var/lib/trapd";
 #[cfg(not(target_os = "windows"))]
@@ -431,14 +433,26 @@ pub(crate) fn ensure_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()
 /// under the hardened descriptor cannot change it (no WRITE_DAC), which is
 /// logged and harmless. A host installed with `TRAPD_LEGACY_ACLS=1` keeps the
 /// previous descriptor for the service too.
+/// Whether the MSI was installed with the legacy-ACL rollback switch
+/// (`TRAPD_LEGACY_ACLS=1`, marker value in `HKLM\SOFTWARE\TRAPD\Agent`).
+#[cfg(windows)]
+pub fn legacy_mode() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_SUBKEY_WOW6464KEY};
+    crate::winacl::reg_dword(
+        HKEY_LOCAL_MACHINE,
+        acl_sddl::LEGACY_MARKER_KEY,
+        acl_sddl::LEGACY_MARKER_VALUE,
+        RRF_SUBKEY_WOW6464KEY,
+    ) == Some(1)
+}
+
 #[cfg(windows)]
 fn harden_dir_perms(dir: &Path) {
     if !crate::winacl::is_elevated() {
         return;
     }
-    let sddl = if crate::winacl::is_local_system() && !crate::selfprotect::acl_guard::legacy_mode()
-    {
-        crate::selfprotect::acl_policy::DIR_SDDL
+    let sddl = if crate::winacl::is_local_system() && !legacy_mode() {
+        acl_sddl::DIR_SDDL
     } else {
         crate::winacl::PRIVATE_DIR_SDDL
     };
@@ -532,10 +546,10 @@ pub fn secure_data_tree() {}
 
 #[cfg(windows)]
 fn data_dir_sddl() -> String {
-    let dacl = if crate::selfprotect::acl_guard::legacy_mode() {
-        crate::selfprotect::acl_policy::DATA_DIR_LEGACY_SDDL
+    let dacl = if legacy_mode() {
+        acl_sddl::DATA_DIR_LEGACY_SDDL
     } else {
-        crate::selfprotect::acl_policy::DIR_SDDL
+        acl_sddl::DIR_SDDL
     };
     format!("O:SY{dacl}")
 }
@@ -560,7 +574,7 @@ fn secure_data_object(path: &Path, depth: usize, budget: &mut usize) -> Result<(
         None
     } else {
         let sddl = crate::winacl::get_file_security(path)?;
-        crate::selfprotect::acl_policy::owner_of(&sddl)
+        acl_sddl::owner_of(&sddl)
     };
     match data_tree_action(is_reparse, is_dir, owner.as_deref()) {
         DataTreeAction::RemoveLink => {
