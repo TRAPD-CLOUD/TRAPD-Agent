@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //!   cargo xtask build-ebpf [--release]
+//!   cargo xtask module-deps [agent/src]   (module graph + allowlist check)
 //!
 //! Requirements:
 //!   cargo binstall bpf-linker
@@ -10,6 +11,7 @@
 //! `trapd-agent-ebpf/rust-toolchain.toml` and installed automatically by
 //! rustup when the eBPF crate is built.
 
+mod module_deps;
 mod release;
 
 use std::{
@@ -27,6 +29,7 @@ fn main() -> ExitCode {
         }
         Some("sign-release") => sign_release(&args[2..]),
         Some("release-keygen") => release_keygen(),
+        Some("module-deps") => module_deps::run(&args[2..]),
         _ => usage(),
     }
 }
@@ -117,7 +120,7 @@ fn release_keygen() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage:\n  cargo xtask build-ebpf [--release]\n  \
+        "Usage:\n  cargo xtask build-ebpf [--release]\n  cargo xtask module-deps [agent/src]\n  \
          cargo xtask sign-release --version V --os O --arch A --tag T \\\n    \
            --asset-name N --file PATH [--ebpf-asset-name N --ebpf-file PATH]\n    \
            (key in $RELEASE_SIGNING_KEY)\n  \

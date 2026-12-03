@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use super::tls_pin::{PinPolicy, PinState};
+use super::{PinPolicy, PinState};
 use crate::config::AgentConfig;
 
 const FILE: &str = "tls_pins_high_water.json";
@@ -266,13 +266,13 @@ pub fn apply_persisted(state: &PinState) {
 
 /// Apply the pin fields of `cfg` to the process-wide pin state.
 pub fn apply_signed_config(cfg: &AgentConfig) {
-    super::tls_pin::global().apply_signed(&SignedPins::from_config(cfg), &high_water_path());
+    super::global().apply_signed(&SignedPins::from_config(cfg), &high_water_path());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selfprotect::network_guard::tls_pin::{decide, parse_pin, PinDecision};
+    use crate::http::tls_pin::{decide, parse_pin, PinDecision};
 
     const A: &str = "80DnfYEFSfic/R4K/U8B7OAJ9dZwj/hvQu4YmIIF0/c=";
     const B: &str = "tIQn31OoLmnaS0vIiY6tNIGq8Da+KtFNbK1NGmLN5D8=";

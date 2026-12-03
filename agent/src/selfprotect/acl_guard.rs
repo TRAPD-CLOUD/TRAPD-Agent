@@ -33,7 +33,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_NOTIFY, KEY_QUERY_VALUE, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-    REG_NOTIFY_CHANGE_SECURITY, RRF_SUBKEY_WOW6464KEY,
+    REG_NOTIFY_CHANGE_SECURITY,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
@@ -52,14 +52,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 const MAX_VALUES: u32 = 256;
 const MAX_VALUE_BYTES: usize = 64 * 1024;
 
-/// Whether the MSI was installed with the legacy-ACL rollback switch.
-pub fn legacy_mode() -> bool {
-    crate::collectors::windows::registry::dword(
-        policy::LEGACY_MARKER_KEY,
-        policy::LEGACY_MARKER_VALUE,
-        RRF_SUBKEY_WOW6464KEY,
-    ) == Some(1)
-}
+pub use crate::paths::legacy_mode;
 
 // ── Registry key snapshot ─────────────────────────────────────────────────────
 

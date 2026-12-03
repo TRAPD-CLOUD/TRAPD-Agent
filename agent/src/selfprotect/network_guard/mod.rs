@@ -38,9 +38,7 @@ pub mod findings;
 pub mod linux_fw;
 pub mod matching;
 pub mod redirect;
-pub mod settings;
-pub mod signed_pins;
-pub mod tls_pin;
+pub use crate::http::tls_pin::{self, settings, signed_pins};
 #[cfg(windows)]
 mod windows_net;
 #[cfg(windows)]

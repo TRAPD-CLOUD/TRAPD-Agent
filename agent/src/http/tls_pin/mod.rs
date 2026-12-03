@@ -36,6 +36,9 @@ use rustls::pki_types::{
 use rustls::{DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
 
+pub mod settings;
+pub mod signed_pins;
+
 pub type Pin = [u8; 32];
 
 const MAX_OBSERVED: usize = 64;
@@ -128,10 +131,6 @@ pub fn parse_canonical_pin(s: &str) -> Result<Pin, String> {
     Ok(pin)
 }
 
-pub fn parse_pins(list: &[String]) -> Result<HashSet<Pin>, String> {
-    list.iter().map(|s| parse_pin(s)).collect()
-}
-
 // --- policy ---------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,10 +218,10 @@ pub struct PinState {
     /// start. They can only add to what the signed config delivers.
     local: PinPolicy,
     /// Set when the signed pins were cleared without an explicit disable.
-    pub(super) pins_removed: Mutex<Option<super::signed_pins::RemovalNotice>>,
+    pins_removed: Mutex<Option<signed_pins::RemovalNotice>>,
     /// Last signed pin set adopted in this process, kept independently of the
     /// high-water file so a failed write cannot enable a later implicit downgrade.
-    pub(super) signed_memory: Mutex<Option<super::signed_pins::HighWater>>,
+    signed_memory: Mutex<Option<signed_pins::HighWater>>,
     observed: Mutex<BTreeSet<String>>,
     mismatches: Mutex<HashMap<(String, Vec<String>), MismatchSlot>>,
 }
@@ -236,7 +235,7 @@ impl PinState {
         })
     }
 
-    pub(super) fn local_policy(&self) -> &PinPolicy {
+    fn local_policy(&self) -> &PinPolicy {
         &self.local
     }
 
@@ -315,7 +314,7 @@ impl PinState {
 /// document (or one with an unknown field) may well have contained pins, and silently running
 /// report-only would switch the protection off for the life of the process. Reject every backend
 /// certificate instead; the error is loud and the events stay queued until the file is fixed.
-fn policy_from_settings(loaded: Result<super::settings::Settings, String>) -> PinPolicy {
+fn policy_from_settings(loaded: Result<settings::Settings, String>) -> PinPolicy {
     match loaded {
         Ok(settings) => {
             let (policy, err) =
@@ -338,12 +337,12 @@ fn policy_from_settings(loaded: Result<super::settings::Settings, String>) -> Pi
     }
 }
 
-/// Process-wide state, initialised from [`super::settings::Settings`] on first
+/// Process-wide state, initialised from [`settings::Settings`] on first
 /// use. An unparseable pin configuration is logged and enforced (fail closed).
 pub fn global() -> &'static Arc<PinState> {
     static STATE: OnceLock<Arc<PinState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        let policy = policy_from_settings(super::settings::Settings::load());
+        let policy = policy_from_settings(settings::Settings::load());
         if policy.enforce {
             tracing::info!(
                 pins = policy.pins.len(),
@@ -358,7 +357,7 @@ pub fn global() -> &'static Arc<PinState> {
         // whichever code path makes it: binary-integrity failure reports and standalone CLI
         // commands open backend connections long before (or without) the normal start-up path
         // that applies the config.
-        super::signed_pins::apply_persisted(&state);
+        signed_pins::apply_persisted(&state);
         state
     })
 }

@@ -1,6 +1,6 @@
 //! Shared HTTP client construction for **all** backend communication.
 //!
-//! Previously only [`crate::transport`] built a TLS-pinned / mTLS client while
+//! Previously only `transport` built a TLS-pinned / mTLS client while
 //! enrollment, heartbeat and config-pull each used a bare
 //! `reqwest::Client::new()`.  That inconsistency meant a backend fronted by a
 //! private CA would reject enrollment (bare client → unknown issuer) even
@@ -28,6 +28,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod tls_pin;
+
 use anyhow::{anyhow, Context, Result};
 use reqwest::ClientBuilder;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -35,7 +37,7 @@ use rustls::RootCertStore;
 use tracing::{info, warn};
 
 use crate::paths;
-use crate::selfprotect::network_guard::tls_pin::{self, PinningVerifier};
+use tls_pin::PinningVerifier;
 
 const USER_AGENT: &str = concat!("trapd-agent/", env!("CARGO_PKG_VERSION"));
 
@@ -108,7 +110,7 @@ fn system_roots_opt_in() -> bool {
 ///   - **mandatory** CA certificate pinning (`<config>/ca.crt`), unless the
 ///     operator opts into the system trust store via `TRAPD_TLS_ALLOW_SYSTEM_ROOTS`
 ///   - optional SPKI pinning / observation of the presented chain
-///     ([`crate::selfprotect::network_guard::tls_pin`])
+///     ([`tls_pin`])
 ///   - optional mTLS client identity (`<config>/agent.{crt,key}`)
 ///   - bounded total + connect timeouts
 ///   - a stable `User-Agent` carrying the agent version
