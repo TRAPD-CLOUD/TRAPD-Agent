@@ -5,3 +5,13 @@
 members  = ["agent", "crates/trapd-schema", "crates/trapd-detection", "xtask"]
 exclude = ["fuzz"]
 resolver = "2"
+
+# CI-oriented dev/test profile. Full debuginfo made the Windows test build
+# (PDBs) the slowest compile step of every CI run; line tables keep panic
+# backtraces and file:line output in tests. Does not touch [profile.release],
+# so the shipped binary is unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

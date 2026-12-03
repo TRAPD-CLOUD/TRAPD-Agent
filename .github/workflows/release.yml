@@ -12,40 +12,69 @@ permissions:
   actions: read
 
 jobs:
+  # Release builds skip the clippy/test steps and rely on CI instead. This job
+  # fails unless ci.yml finished successfully for the exact commit the tag
+  # points at (ci.yml includes the Windows MSVC build and tests through
+  # windows-package.yml). A run for another SHA never counts.
+  ci-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require a successful CI run for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          runs="$(gh api --paginate "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
+            --jq '.workflow_runs[] | select(.head_sha == env.SHA) | "\(.id) \(.status) \(.conclusion // "-") \(.event)"')"
+          echo "CI runs for ${SHA}:"
+          echo "${runs:-<none>}"
+          if printf '%s\n' "${runs}" | awk '$2 == "completed" && $3 == "success" { found = 1 } END { exit !found }'; then
+            echo "CI is green for ${SHA}."
+          else
+            echo "::error::No successful CI run for commit ${SHA}. Wait for or (re-)run the CI workflow on exactly this commit (a cancelled or failed run does not count), then re-push the tag."
+            exit 1
+          fi
+
   windows-msi:
+    needs: ci-gate
     uses: ./.github/workflows/windows-package.yml
+    with:
+      skip_code_checks: true
     # Passes SIGNPATH_API_TOKEN (optional) to the called workflow.
     secrets: inherit
 
-  release:
-    needs: windows-msi
+  # The Linux build and the SBOM/audit run in parallel with the Windows job
+  # instead of after it (they need nothing from it), so the release is no longer
+  # the sum of both. Neither job holds a secret and both get a read-only token.
+  #
+  # No build cache is used on purpose. A tag-triggered run cannot restore a
+  # cache written by another tag, and restoring one from main would let a
+  # cache entry flow into the signed release binary. The release is built from
+  # source, the pinned image and the pinned toolchain only.
+  linux-build:
+    needs: ci-gate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify tag matches agent version
-        # The signed release statement carries the version the agent compares
-        # against its own, so a tag that disagrees with Cargo.toml would produce
-        # a release that is mis-ordered (or never offered) by the update logic.
-        run: |
-          crate_version="$(grep -m1 '^version' agent/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
-          if [ "v${crate_version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match agent/Cargo.toml version v${crate_version}"
-            exit 1
-          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
       # The eBPF crate pins its own nightly via trapd-agent-ebpf/rust-toolchain.toml.
       # Trigger rustup to install it (with the rust-src component) up front so the
-      # download cost is paid before the build step and so rust-cache picks it up.
+      # download cost is paid before the build step.
       - name: Install pinned nightly toolchain + rust-src (eBPF build)
         working-directory: trapd-agent-ebpf
         run: |
           rustup show active-toolchain
           rustc --version
-
-      - uses: Swatinem/rust-cache@v2
 
       # Use the upstream release binary. Building bpf-linker via `cargo
       # install` requires a matching host LLVM/llvm-config and is explicitly
@@ -68,10 +97,43 @@ jobs:
       - name: Build eBPF binary (release)
         run: cargo xtask build-ebpf --release
 
-      - name: Install SBOM + audit tooling
+      - name: Stage Linux release assets
         run: |
-          cargo install cargo-cyclonedx --locked
-          cargo install cargo-audit --locked
+          mkdir linux-release
+          cp target/portable/release/trapd-agent linux-release/trapd-agent-linux-x86_64
+          # The eBPF crate redirects its target-dir to ../target (root) via
+          # trapd-agent-ebpf/.cargo/config.toml, so the artifact lands here:
+          cp target/bpfel-unknown-none/release/trapd-agent-exec linux-release/trapd-agent-exec
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trapd-linux-release
+          path: |
+            linux-release/trapd-agent-linux-x86_64
+            linux-release/trapd-agent-exec
+          retention-days: 1
+          if-no-files-found: error
+
+  sbom-audit:
+    needs: ci-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # cargo metadata on the eBPF crate needs its pinned toolchain.
+      - name: Install pinned nightly toolchain (eBPF crate metadata)
+        working-directory: trapd-agent-ebpf
+        run: rustup show active-toolchain
+
+      # Prebuilt, checksum-verified binaries at pinned versions (compiling both
+      # with `cargo install` took ~4 minutes per release).
+      - name: Install SBOM + audit tooling (prebuilt)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx@0.5.10,cargo-audit@0.22.2
 
       - name: Generate SBOM (CycloneDX) for agent + eBPF crate
         run: |
@@ -88,6 +150,14 @@ jobs:
           mv "$(find . -path ./target -prune -o -name 'trapd-agent-ebpf.cdx.json' -print | head -n1)" \
              sbom-trapd-agent-ebpf.cdx.json
           ls -l sbom-trapd-agent.cdx.json sbom-trapd-agent-ebpf.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trapd-sbom
+          path: |
+            sbom-trapd-agent.cdx.json
+            sbom-trapd-agent-ebpf.cdx.json
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Dependency vulnerability scan (cargo audit)
         # Non-blocking: a freshly disclosed CVE should not silently block a
@@ -97,6 +167,42 @@ jobs:
         run: |
           cargo audit --file Cargo.lock
           cargo audit --file trapd-agent-ebpf/Cargo.lock
+
+  # Assembles, checksums, signs and publishes. The only job that holds the
+  # signing key and the publish token; it compiles nothing except the xtask
+  # signer.
+  release:
+    needs: [windows-msi, linux-build, sbom-audit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches agent version
+        # The signed release statement carries the version the agent compares
+        # against its own, so a tag that disagrees with Cargo.toml would produce
+        # a release that is mis-ordered (or never offered) by the update logic.
+        run: |
+          crate_version="$(grep -m1 '^version' agent/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          if [ "v${crate_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match agent/Cargo.toml version v${crate_version}"
+            exit 1
+          fi
+
+      # Needed for `cargo run -p xtask -- sign-release` below.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: trapd-linux-release
+          path: .
+      - name: Download SBOMs
+        uses: actions/download-artifact@v4
+        with:
+          name: trapd-sbom
+          path: .
+      - name: Restore executable bit
+        run: chmod 0755 trapd-agent-linux-x86_64
 
       - name: Download verified native Windows assets
         uses: actions/download-artifact@v4
@@ -111,10 +217,6 @@ jobs:
 
       - name: Stage release assets
         run: |
-          cp target/portable/release/trapd-agent trapd-agent-linux-x86_64
-          # The eBPF crate redirects its target-dir to ../target (root) via
-          # trapd-agent-ebpf/.cargo/config.toml, so the artifact lands here:
-          cp target/bpfel-unknown-none/release/trapd-agent-exec trapd-agent-exec
           # Published as its own release asset (not generated inline by
           # install.sh) so trapd-update's self-refresh step can fetch and
           # verify the current version of itself on every run — see the
