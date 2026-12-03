@@ -8,15 +8,15 @@ for unit in deploy/trapd-agent.service deploy/install.sh; do
         grep '^CapabilityBoundingSet=.*CAP_DAC_READ_SEARCH' "$unit" | grep -qw "$capability"
     done
 done
-binary=$(cargo test --offline -p trapd-agent --no-run --message-format=json | python3 -c '
+binary=$(cargo test --offline -p trapd-response --no-run --message-format=json | python3 -c '
 import json,sys
 for line in sys.stdin:
     message=json.loads(line)
-    if message.get("reason")=="compiler-artifact" and message.get("profile",{}).get("test") and message.get("target",{}).get("name")=="trapd-agent" and message.get("executable"):
+    if message.get("reason")=="compiler-artifact" and message.get("profile",{}).get("test") and message.get("target",{}).get("name")=="trapd_response" and message.get("executable"):
         print(message["executable"])
 ')
 [[ -x "$binary" ]]
 # No DAC override, no full root capability set; CHOWN/FOWNER must be sufficient.
 docker run --rm --network none --cap-drop ALL --cap-add CHOWN --cap-add FOWNER \
     -v "$binary:/test:ro" ubuntu:24.04 /test \
-    prevention::linuxpin::tests::ownership_roundtrip_under_service_capabilities --exact --ignored --nocapture
+    linuxpin::tests::ownership_roundtrip_under_service_capabilities --exact --ignored --nocapture

@@ -24,9 +24,7 @@ use std::fs;
 use std::io::Read;
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-#[cfg(any(test, not(target_os = "linux")))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(not(target_os = "linux"))]
 use anyhow::anyhow;
@@ -39,11 +37,17 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-#[cfg(not(target_os = "linux"))]
-use super::{quarantine_dir, quarantine_index};
+/// Directory holding quarantined file payloads.
+pub fn quarantine_dir() -> PathBuf {
+    trapd_platform::paths::state_dir().join("quarantine")
+}
+/// Quarantine index — JSON list of `QuarantineRecord`s.
+pub fn quarantine_index() -> PathBuf {
+    quarantine_dir().join("index.json")
+}
 
 #[cfg(target_os = "linux")]
-use super::linuxpin as linux;
+use crate::linuxpin as linux;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineRecord {
@@ -121,14 +125,14 @@ pub fn quarantine(path: &Path) -> Result<QuarantineRecord> {
     let text = path.to_str().context("quarantine target is not Unicode")?;
     #[cfg(windows)]
     {
-        let mut source = super::winquarantine::Source::pin(path)?;
-        let validated = super::response::validated_quarantine_path(text)
+        let mut source = crate::winquarantine::Source::pin(path)?;
+        let validated = crate::response::validated_quarantine_path(text)
             .context("quarantine target is protected or invalid")?;
         quarantine_inner(Path::new(&validated), Some(&mut source))
     }
     #[cfg(not(windows))]
     {
-        let validated = super::response::validated_quarantine_path(text)
+        let validated = crate::response::validated_quarantine_path(text)
             .context("quarantine target is protected or invalid")?;
         #[cfg(target_os = "linux")]
         {
@@ -147,7 +151,7 @@ pub fn quarantine(path: &Path) -> Result<QuarantineRecord> {
 #[cfg(not(target_os = "linux"))]
 fn quarantine_inner(
     path: &Path,
-    #[cfg(windows)] native: Option<&mut super::winquarantine::Source>,
+    #[cfg(windows)] native: Option<&mut crate::winquarantine::Source>,
 ) -> Result<QuarantineRecord> {
     if !path.exists() {
         bail!("quarantine target does not exist: {}", path.display());
@@ -170,8 +174,11 @@ fn quarantine_inner(
     fs::create_dir_all(quarantine_dir()).context("create quarantine dir")?;
     let _ = set_mode(&quarantine_dir(), 0o700);
     #[cfg(windows)]
-    crate::winacl::set_file_security(&quarantine_dir(), "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-        .context("restrict quarantine directory owner and DACL")?;
+    trapd_platform::winacl::set_file_security(
+        &quarantine_dir(),
+        "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+    )
+    .context("restrict quarantine directory owner and DACL")?;
 
     let id = Uuid::new_v4();
     #[cfg(windows)]
@@ -352,7 +359,7 @@ fn move_into_quarantine(src: &Path, dst: &Path, original_security: &Option<Strin
             move_or_copy(dst, src).context("undo failed quarantine movement")?;
         }
         if let Some(sddl) = original_security {
-            crate::winacl::set_file_security(src, sddl)
+            trapd_platform::winacl::set_file_security(src, sddl)
                 .context("restore original security after failed quarantine movement")?;
         }
         return Err(error);
@@ -425,8 +432,11 @@ fn lock_down(stored: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        crate::winacl::set_file_security(stored, crate::winacl::QUARANTINE_FILE_SDDL)
-            .context("assign SYSTEM ownership and restrict quarantined payload")?;
+        trapd_platform::winacl::set_file_security(
+            stored,
+            trapd_platform::winacl::QUARANTINE_FILE_SDDL,
+        )
+        .context("assign SYSTEM ownership and restrict quarantined payload")?;
     }
     Ok(())
 }
@@ -449,7 +459,7 @@ fn unlock(stored: &Path) {
 fn capture_security(path: &Path) -> Result<Option<String>> {
     #[cfg(windows)]
     {
-        crate::winacl::get_file_security(path)
+        trapd_platform::winacl::get_file_security(path)
             .map(Some)
             .context("capture original owner and DACL before quarantine")
     }
@@ -464,7 +474,7 @@ fn capture_security(path: &Path) -> Result<Option<String>> {
 fn restore_attributes(original: &Path, record: &QuarantineRecord) -> Result<()> {
     match &record.security_descriptor {
         Some(sddl) => {
-            crate::winacl::set_file_security(original, sddl)
+            trapd_platform::winacl::set_file_security(original, sddl)
                 .context("restore original owner and DACL")?;
         }
         None => warn!(
@@ -658,11 +668,11 @@ mod windows_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("payload.exe");
         std::fs::write(&victim, b"payload").unwrap();
-        let original = crate::winacl::get_file_security(&victim).unwrap();
+        let original = trapd_platform::winacl::get_file_security(&victim).unwrap();
         let target = dir.join("missing-parent/payload.bin");
         assert!(move_into_quarantine(&victim, &target, &Some(original.clone())).is_err());
         assert!(victim.exists());
-        let after = crate::winacl::get_file_security(&victim).unwrap();
+        let after = trapd_platform::winacl::get_file_security(&victim).unwrap();
         assert_eq!(after.split("D:").next(), original.split("D:").next());
         assert_eq!(after.split('(').count(), original.split('(').count());
         std::fs::remove_dir_all(dir).unwrap();
@@ -688,7 +698,7 @@ mod windows_tests {
             PathBuf::from(p)
         };
         std::fs::write(zone(&victim), b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
-        let before = crate::winacl::get_file_security(&victim).unwrap();
+        let before = trapd_platform::winacl::get_file_security(&victim).unwrap();
         let retained = fs::OpenOptions::new()
             .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -713,8 +723,11 @@ mod windows_tests {
             },
             0
         );
-        assert_ne!(crate::winacl::get_file_security(&victim).unwrap(), before);
-        crate::winacl::set_file_security(&victim, &before).unwrap();
+        assert_ne!(
+            trapd_platform::winacl::get_file_security(&victim).unwrap(),
+            before
+        );
+        trapd_platform::winacl::set_file_security(&victim, &before).unwrap();
 
         let record = quarantine(&victim).expect("quarantine");
         // A pre-existing handle delays directory-entry removal. Delete-pending
@@ -731,7 +744,7 @@ mod windows_tests {
             std::fs::read(zone(stored)).unwrap(),
             b"[ZoneTransfer]\r\nZoneId=3\r\n"
         );
-        let locked = crate::winacl::get_file_security(stored).unwrap();
+        let locked = trapd_platform::winacl::get_file_security(stored).unwrap();
         assert!(
             locked.starts_with("O:SY"),
             "quarantine owner must be SYSTEM: {locked}"
@@ -752,10 +765,13 @@ mod windows_tests {
             .open(stored)
             .unwrap();
         assert_ne!(
-            super::super::winquarantine::file_identity(&retained).unwrap(),
-            super::super::winquarantine::file_identity(&stored_handle).unwrap()
+            crate::winquarantine::file_identity(&retained).unwrap(),
+            crate::winquarantine::file_identity(&stored_handle).unwrap()
         );
-        assert_eq!(crate::winacl::get_file_security(stored).unwrap(), locked);
+        assert_eq!(
+            trapd_platform::winacl::get_file_security(stored).unwrap(),
+            locked
+        );
         drop(stored_handle);
         drop(retained);
         assert!(
@@ -770,7 +786,7 @@ mod windows_tests {
             std::fs::read(zone(&victim)).unwrap(),
             b"[ZoneTransfer]\r\nZoneId=3\r\n"
         );
-        let after = crate::winacl::get_file_security(&victim).unwrap();
+        let after = trapd_platform::winacl::get_file_security(&victim).unwrap();
         assert_eq!(
             after.split("D:").next(),
             before.split("D:").next(),

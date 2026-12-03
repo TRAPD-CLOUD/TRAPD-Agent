@@ -21,7 +21,7 @@ pub struct IsolationState {
 }
 
 pub fn path() -> PathBuf {
-    crate::paths::state_dir().join("isolation.json")
+    trapd_platform::paths::state_dir().join("isolation.json")
 }
 
 pub fn load(path: &Path) -> Result<Option<IsolationState>> {

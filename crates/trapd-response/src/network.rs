@@ -17,7 +17,7 @@
 //! All shell-outs are quoted via `std::process::Command::arg()` to avoid
 //! injection: input is parsed by `ipnet::IpNet` / `IpAddr` first.
 //!
-//! The Windows backend builds explicit block rules only (see [`super::firewall`]):
+//! The Windows backend builds explicit block rules only (see [`crate::firewall`]):
 //! it never rewrites the firewall profile defaults, so a GPO-managed policy is
 //! neither overridden nor left in a half-restored state if the agent dies.
 
@@ -47,7 +47,7 @@ pub enum Backend {
 
 #[cfg(windows)]
 pub fn detect_backend() -> Backend {
-    if super::winfirewall::Firewall::open().is_ok() {
+    if crate::winfirewall::Firewall::open().is_ok() {
         Backend::WindowsFirewall
     } else {
         Backend::None
@@ -106,7 +106,7 @@ pub fn ensure_chains(backend: Backend) -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Backend::WindowsFirewall => super::winfirewall::ensure_enforcing(),
+        Backend::WindowsFirewall => crate::winfirewall::ensure_enforcing(),
         Backend::None => {
             bail!("no firewall backend available (need nft, iptables or Windows Firewall)")
         }
@@ -145,7 +145,7 @@ pub fn block_ip(backend: Backend, target: &str) -> Result<String> {
             Ok(format!("{opt}:{target}"))
         }
         #[cfg(windows)]
-        Backend::WindowsFirewall => super::winfirewall::block(&parsed.as_net()),
+        Backend::WindowsFirewall => crate::winfirewall::block(&parsed.as_net()),
         Backend::None => bail!("no firewall backend"),
     }
 }
@@ -160,7 +160,7 @@ pub fn block_ip_with_ttl(
 ) -> Result<String> {
     #[cfg(windows)]
     if matches!(backend, Backend::WindowsFirewall) {
-        return super::winfirewall::block_with_ttl(
+        return crate::winfirewall::block_with_ttl(
             &parse_ip_or_cidr(target)?.as_net(),
             ttl,
             command_id,
@@ -172,8 +172,8 @@ pub fn block_ip_with_ttl(
 }
 
 #[cfg(windows)]
-pub(super) fn canonical_windows_target(target: &str) -> Result<String> {
-    Ok(super::firewall::remote_for(
+pub fn canonical_windows_target(target: &str) -> Result<String> {
+    Ok(crate::firewall::remote_for(
         &parse_ip_or_cidr(target)?.as_net().trunc(),
     ))
 }
@@ -233,7 +233,7 @@ pub fn unblock_ip(backend: Backend, target: &str) -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Backend::WindowsFirewall => super::winfirewall::unblock(&parsed.as_net()),
+        Backend::WindowsFirewall => crate::winfirewall::unblock(&parsed.as_net()),
         Backend::None => bail!("no firewall backend"),
     }
 }
@@ -375,7 +375,7 @@ pub fn isolate(backend: Backend, allowlist_ips: &[IpAddr]) -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Backend::WindowsFirewall => super::winfirewall::isolate(allowlist_ips),
+        Backend::WindowsFirewall => crate::winfirewall::isolate(allowlist_ips),
         Backend::None => bail!("no firewall backend"),
     }
 }
@@ -450,7 +450,7 @@ pub fn deisolate(backend: Backend) -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Backend::WindowsFirewall => super::winfirewall::deisolate(),
+        Backend::WindowsFirewall => crate::winfirewall::deisolate(),
         Backend::None => bail!("no firewall backend"),
     }
 }
@@ -486,8 +486,8 @@ fn nft(args: &[&str]) -> Result<()> {
 
 /// Run an nft script atomically (`nft -f -`): all or nothing.
 fn nft_script(script: &str) -> Result<()> {
-    #[cfg(test)]
-    if let Some(ok) = tests::capture("nft", &["-f", "-", script]) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ok) = test_support::capture("nft", &["-f", "-", script]) {
         return if ok {
             Ok(())
         } else {
@@ -528,8 +528,8 @@ fn ensure_iptables_chain(tool: &str, chain: &str) -> Result<()> {
 }
 
 fn run(bin: &str, args: &[&str]) -> Result<()> {
-    #[cfg(test)]
-    if let Some(ok) = tests::capture(bin, args) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ok) = test_support::capture(bin, args) {
         return if ok {
             Ok(())
         } else {
@@ -564,11 +564,11 @@ impl CapturedOutput {
 }
 
 fn run_output(bin: &str, args: &[&str]) -> CapturedOutput {
-    #[cfg(test)]
-    if let Some(status) = tests::capture(bin, args) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(status) = test_support::capture(bin, args) {
         return CapturedOutput {
             status,
-            stdout: tests::listing(args),
+            stdout: test_support::listing(args),
         };
     }
     match Command::new(bin).args(args).output() {
@@ -583,24 +583,14 @@ fn run_output(bin: &str, args: &[&str]) -> CapturedOutput {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+/// Mock firewall binaries for tests: records every `nft`/`iptables` call instead
+/// of spawning it. Compiled for this crate's tests and, through the
+/// `test-support` feature, for the agent's dev-dependency so its engine tests
+/// can assert on the same calls. Never enabled in a release build.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use std::cell::RefCell;
 
-    #[test]
-    fn a_drop_rule_is_recognised_in_both_firewall_listings() {
-        assert!(lists_a_drop_rule(
-            b"table inet trapd {\n chain isolate {\n oif \"lo\" accept\n counter packets 0 bytes 0 drop\n }\n}"
-        ));
-        assert!(lists_a_drop_rule(
-            b"-N TRAPD_ISOLATE\n-A TRAPD_ISOLATE -j DROP\n"
-        ));
-        assert!(!lists_a_drop_rule(
-            b"table inet trapd {\n chain isolate {\n }\n}"
-        ));
-        assert!(!lists_a_drop_rule(b"-N TRAPD_ISOLATE\n"));
-    }
     #[derive(Default)]
     struct Firewall {
         calls: Vec<(String, Vec<String>)>,
@@ -609,7 +599,7 @@ pub(crate) mod tests {
         /// `-S <chain>` output the mock returns.
         listing: String,
     }
-    pub(super) fn listing(args: &[&str]) -> Vec<u8> {
+    pub fn listing(args: &[&str]) -> Vec<u8> {
         if args.first() != Some(&"-S") {
             return Vec::new();
         }
@@ -621,7 +611,7 @@ pub(crate) mod tests {
         })
     }
     thread_local! { static FIREWALL: RefCell<Option<Firewall>> = const { RefCell::new(None) }; }
-    pub(super) fn capture(bin: &str, args: &[&str]) -> Option<bool> {
+    pub fn capture(bin: &str, args: &[&str]) -> Option<bool> {
         FIREWALL.with(|state| {
             state.borrow_mut().as_mut().map(|f| {
                 f.calls
@@ -649,7 +639,7 @@ pub(crate) mod tests {
             })
         })
     }
-    pub(crate) fn setup(fail_v6: bool) {
+    pub fn setup(fail_v6: bool) {
         FIREWALL.with(|f| {
             *f.borrow_mut() = Some(Firewall {
                 fail_v6,
@@ -657,7 +647,7 @@ pub(crate) mod tests {
             })
         });
     }
-    pub(crate) fn called(bin: &str, args: &[&str]) -> bool {
+    pub fn called(bin: &str, args: &[&str]) -> bool {
         FIREWALL.with(|f| {
             f.borrow()
                 .as_ref()
@@ -667,8 +657,35 @@ pub(crate) mod tests {
                 .any(|(b, a)| b == bin && a == args)
         })
     }
-    pub(crate) fn no_calls() -> bool {
+    pub fn recorded_calls() -> Vec<(String, Vec<String>)> {
+        FIREWALL.with(|f| f.borrow().as_ref().unwrap().calls.clone())
+    }
+    /// Set the `-S <chain>` output the mock returns.
+    pub fn set_listing(listing: &str) {
+        FIREWALL.with(|f| f.borrow_mut().as_mut().unwrap().listing = listing.into());
+    }
+    pub fn no_calls() -> bool {
         FIREWALL.with(|f| f.borrow().as_ref().unwrap().calls.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{called, recorded_calls, set_listing, setup};
+    use super::*;
+
+    #[test]
+    fn a_drop_rule_is_recognised_in_both_firewall_listings() {
+        assert!(lists_a_drop_rule(
+            b"table inet trapd {\n chain isolate {\n oif \"lo\" accept\n counter packets 0 bytes 0 drop\n }\n}"
+        ));
+        assert!(lists_a_drop_rule(
+            b"-N TRAPD_ISOLATE\n-A TRAPD_ISOLATE -j DROP\n"
+        ));
+        assert!(!lists_a_drop_rule(
+            b"table inet trapd {\n chain isolate {\n }\n}"
+        ));
+        assert!(!lists_a_drop_rule(b"-N TRAPD_ISOLATE\n"));
     }
     #[test]
     fn iptables_isolates_both_families_and_preserves_allowlists() {
@@ -723,10 +740,6 @@ pub(crate) mod tests {
         ));
     }
 
-    fn recorded_calls() -> Vec<(String, Vec<String>)> {
-        FIREWALL.with(|f| f.borrow().as_ref().unwrap().calls.clone())
-    }
-
     #[test]
     fn nft_isolation_is_one_atomic_script_covering_all_hooks() {
         setup(false);
@@ -777,11 +790,9 @@ pub(crate) mod tests {
     #[test]
     fn iptables_reisolation_never_leaves_the_chain_without_a_drop() {
         setup(false);
-        FIREWALL.with(|f| {
-            f.borrow_mut().as_mut().unwrap().listing =
-                "-N TRAPD_ISOLATE\n-A TRAPD_ISOLATE -o lo -j ACCEPT\n-A TRAPD_ISOLATE -j DROP\n"
-                    .into()
-        });
+        set_listing(
+            "-N TRAPD_ISOLATE\n-A TRAPD_ISOLATE -o lo -j ACCEPT\n-A TRAPD_ISOLATE -j DROP\n",
+        );
         isolate(Backend::Iptables, &["192.0.2.1".parse().unwrap()]).unwrap();
         let v4: Vec<Vec<String>> = recorded_calls()
             .into_iter()

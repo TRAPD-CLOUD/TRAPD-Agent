@@ -1,0 +1,65 @@
+[package]
+name = "trapd-response"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[features]
+# Exposes the mock firewall of `network::test_support` to the agent's tests.
+# Enable it only from a dev-dependency.
+test-support = []
+
+[dependencies]
+trapd-platform = { path = "../trapd-platform" }
+trapd-schema   = { path = "../trapd-schema" }
+anyhow     = "1"
+base64     = "0.22"
+chrono     = { version = "0.4", features = ["serde"] }
+hex        = "0.4"
+ipnet      = { version = "2", features = ["serde"] }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2       = "0.10"
+tokio      = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
+tracing    = "0.1"
+uuid       = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+procfs = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_IO",
+    "Wdk",
+    "Wdk_System",
+    "Wdk_System_Threading",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.29", default-features = false, features = ["user"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+sysinfo = "0.30"

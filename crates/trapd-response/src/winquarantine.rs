@@ -222,7 +222,7 @@ impl Source {
         // Query the retained handle, never a separately resolved pathname.
         require_link_count(&file, 1)?;
         let snapshot = stream_snapshot(&file)?;
-        super::quarantine::checked_windows_copy_size(
+        crate::quarantine::checked_windows_copy_size(
             std::iter::once(metadata.len()).chain(snapshot.iter().map(|stream| stream.size)),
         )?;
         let identity = file_identity(&file)?;
@@ -284,7 +284,10 @@ impl Source {
             .context("create fresh quarantine object")?;
         let mut deletion_pending = false;
         let result = (|| -> Result<()> {
-            crate::winacl::set_file_security(destination, crate::winacl::QUARANTINE_FILE_SDDL)?;
+            trapd_platform::winacl::set_file_security(
+                destination,
+                trapd_platform::winacl::QUARANTINE_FILE_SDDL,
+            )?;
             copy_stream(&self.file, &output, self.size)?;
             for (stream, input) in &self.streams {
                 let output = OpenOptions::new()
@@ -383,7 +386,7 @@ mod tests {
         std::fs::write(&original, b"must remain unchanged on refusal").unwrap();
         std::fs::hard_link(&original, &alias).unwrap();
         let identity = file_identity(&File::open(&original).unwrap()).unwrap();
-        let security = crate::winacl::get_file_security(&original).unwrap();
+        let security = trapd_platform::winacl::get_file_security(&original).unwrap();
         for path in [&original, &alias] {
             let result = Source::pin(path);
             let error = match result {
@@ -405,7 +408,10 @@ mod tests {
                 b"must remain unchanged on refusal"
             );
             assert_eq!(file_identity(&File::open(path).unwrap()).unwrap(), identity);
-            assert_eq!(crate::winacl::get_file_security(path).unwrap(), security);
+            assert_eq!(
+                trapd_platform::winacl::get_file_security(path).unwrap(),
+                security
+            );
         }
     }
 
@@ -604,12 +610,12 @@ mod tests {
             .unwrap();
         let source = Source::pin(&path).unwrap();
         source.copy_to(&destination).unwrap();
-        let before = crate::winacl::get_file_security(&destination).unwrap();
+        let before = trapd_platform::winacl::get_file_security(&destination).unwrap();
         // Windows may reject descriptor operations on DELETE_PENDING files.
         // Clear that state for this test while retaining both source and copy,
         // so success must come from the original granted ACL handle itself.
         source.mark_deleted(false).unwrap();
-        let original_before = crate::winacl::get_file_security(&path).unwrap();
+        let original_before = trapd_platform::winacl::get_file_security(&path).unwrap();
         // Grant everyone access through the previously granted source handle.
         // This must still affect only the old source object, not its fresh copy.
         let status = unsafe {
@@ -625,12 +631,12 @@ mod tests {
         };
         assert_eq!(status, 0, "old granted WRITE_DAC handle remains usable");
         assert_ne!(
-            crate::winacl::get_file_security(&path).unwrap(),
+            trapd_platform::winacl::get_file_security(&path).unwrap(),
             original_before,
             "the retained handle must positively change the original DACL"
         );
         assert_eq!(
-            crate::winacl::get_file_security(&destination).unwrap(),
+            trapd_platform::winacl::get_file_security(&destination).unwrap(),
             before
         );
         source.mark_deleted(true).unwrap();
@@ -646,24 +652,27 @@ mod tests {
         let root = std::env::temp_dir().join(format!("trapd-copy-{}", uuid::Uuid::new_v4()));
         let stored = root.join("stored");
         std::fs::create_dir_all(&stored).unwrap();
-        crate::winacl::set_file_security(&stored, "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-            .unwrap();
+        trapd_platform::winacl::set_file_security(
+            &stored,
+            "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        )
+        .unwrap();
         let path = root.join("payload");
         let destination = stored.join("payload.bin");
         std::fs::write(&path, b"payload").unwrap();
-        let original_security = crate::winacl::get_file_security(&path).unwrap();
+        let original_security = trapd_platform::winacl::get_file_security(&path).unwrap();
         let source = Source::pin(&path).unwrap();
         source.copy_to(&destination).unwrap();
-        let security = crate::winacl::get_file_security(&destination).unwrap();
+        let security = trapd_platform::winacl::get_file_security(&destination).unwrap();
         assert!(
             security.starts_with("O:SY"),
             "private copy must be owned by SYSTEM: {security}"
         );
-        assert!(crate::winacl::sddl_is_protected(&security));
+        assert!(trapd_platform::winacl::sddl_is_protected(&security));
         source.cancel(&destination).unwrap();
         assert!(!destination.exists());
         assert_eq!(
-            crate::winacl::get_file_security(&path).unwrap(),
+            trapd_platform::winacl::get_file_security(&path).unwrap(),
             original_security
         );
         source.copy_to(&destination).unwrap();

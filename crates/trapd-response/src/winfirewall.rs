@@ -26,7 +26,7 @@ use windows::{
     },
 };
 
-use super::firewall::{self, Direction};
+use crate::firewall::{self, Direction};
 
 // Serialize paired rule mutations and rollback across the engine/command/TTL
 // paths. COM's individual Add calls do not make a two-rule operation atomic.
@@ -422,7 +422,7 @@ pub(super) fn ensure_enforcing() -> Result<()> {
 /// Read the configured DNS servers on active interfaces, using the same native
 /// IPHelper API and bounded, aligned storage as Windows interface inventory.
 /// This is not a lookup and never changes adapter or resolver configuration.
-pub(super) fn management_dns_servers() -> Result<Vec<IpAddr>> {
+pub fn management_dns_servers() -> Result<Vec<IpAddr>> {
     use windows_sys::Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS},
         NetworkManagement::IpHelper::{
@@ -654,7 +654,7 @@ pub(super) fn deisolate() -> Result<()> {
 
 /// Explicit uninstall only: remove the owned group even when the firewall is
 /// disabled. Report every failure so MSI cannot remove the binary on failure.
-pub(crate) fn cleanup() -> Result<()> {
+pub fn cleanup() -> Result<()> {
     let _guard = mutation_guard()?;
     let fw = Firewall::open()?;
     let mut errors = Vec::new();
@@ -673,7 +673,7 @@ pub(crate) fn cleanup() -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct ExpiredBlock {
+pub struct ExpiredBlock {
     pub target: String,
     pub command_id: String,
 }
@@ -723,7 +723,7 @@ pub(super) fn expire_blocks(now: u64) -> Result<Vec<ExpiredBlock>> {
     Ok(expired)
 }
 
-pub(crate) fn expire_due_blocks() -> Result<Vec<ExpiredBlock>> {
+pub fn expire_due_blocks() -> Result<Vec<ExpiredBlock>> {
     expire_blocks(unix_now()?)
 }
 

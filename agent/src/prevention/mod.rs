@@ -15,36 +15,27 @@
 //! See `engine.rs` for the orchestration loop.
 
 // `commands` (signed-envelope verification) and `policy` (IoC rule model) are
-// platform-neutral: the signed-config channel reuses them on every OS. The
-// enforcement modules below act on Linux primitives (signals, iptables,
-// chattr, LSM) and are compiled for Linux only.
+// platform-neutral: the signed-config channel reuses them on every OS.
 pub use trapd_command::{commands, policy};
 
 pub mod audit;
 pub mod command_puller;
 pub mod engine;
-pub mod firewall;
-pub mod isolation_state;
-#[cfg(target_os = "linux")]
-mod linuxpin;
 pub mod lsm_loader;
-pub mod network;
 pub mod process;
-pub mod quarantine;
-pub mod response;
 pub mod result_outbox;
 pub mod result_reporter;
 pub mod rtr;
 pub mod runtime;
 pub mod software;
 pub mod usernotify;
+
+// OS response primitives (process control, quarantine, firewall backends,
+// isolation state, pure auto-response decisions) live in `trapd-response`.
+// They are re-exported so call sites keep their `prevention::<module>` paths.
+pub use trapd_response::{firewall, isolation_state, network, quarantine, response};
 #[cfg(windows)]
-pub mod winfirewall;
-pub mod winguard;
-#[cfg(windows)]
-pub mod winproc;
-#[cfg(windows)]
-mod winquarantine;
+pub use trapd_response::{winfirewall, winproc};
 
 use std::path::PathBuf;
 
@@ -54,14 +45,7 @@ use std::path::PathBuf;
 // resolve to /var/lib/trapd and /etc/trapd; in a non-root test run they follow
 // the overrides, so quarantine and the command verifier work there too.
 
-/// Directory holding quarantined file payloads.
-pub fn quarantine_dir() -> PathBuf {
-    crate::paths::state_dir().join("quarantine")
-}
-/// Quarantine index — JSON list of `QuarantineRecord`s.
-pub fn quarantine_index() -> PathBuf {
-    quarantine_dir().join("index.json")
-}
+pub use trapd_response::quarantine::quarantine_dir;
 /// Replay-protection store — JSON list of accepted command-nonces.
 /// Durable outbox of command results awaiting backend acknowledgement.
 pub fn command_result_outbox() -> PathBuf {

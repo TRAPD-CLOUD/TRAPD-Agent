@@ -1,7 +1,7 @@
 //! Linux response file transactions. All untrusted names are resolved without
 //! symlinks, then accessed relative to retained directory descriptors. Originals
 //! are held in private staging until the index commits; no chmod touches them.
-use super::quarantine::{QuarantineIndex, QuarantineRecord};
+use crate::quarantine::{QuarantineIndex, QuarantineRecord};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -332,11 +332,15 @@ fn load_index(path: &Path) -> Result<QuarantineIndex> {
     }
 }
 fn save_index(path: &Path, index: &QuarantineIndex) -> Result<()> {
-    crate::paths::write_atomic(path, &serde_json::to_vec_pretty(index)?, 0o600)?;
+    trapd_platform::paths::write_atomic(path, &serde_json::to_vec_pretty(index)?, 0o600)?;
     Ok(())
 }
 pub(super) fn quarantine(path: &Path) -> Result<QuarantineRecord> {
-    quarantine_at(path, &super::quarantine_dir(), &super::quarantine_index())
+    quarantine_at(
+        path,
+        &crate::quarantine::quarantine_dir(),
+        &crate::quarantine::quarantine_index(),
+    )
 }
 fn quarantine_at(path: &Path, vault: &Path, index: &Path) -> Result<QuarantineRecord> {
     quarantine_with_commit(path, vault, index, save_index)
@@ -393,7 +397,7 @@ fn quarantine_with_commit(
     Ok(record)
 }
 pub(super) fn restore(id: &Uuid) -> Result<QuarantineRecord> {
-    restore_at(id, &super::quarantine_index())
+    restore_at(id, &crate::quarantine::quarantine_index())
 }
 fn restore_at(id: &Uuid, index: &Path) -> Result<QuarantineRecord> {
     let _guard = TRANSACTION.lock().unwrap_or_else(|p| p.into_inner());

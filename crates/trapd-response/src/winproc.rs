@@ -6,7 +6,7 @@
 //!   is opened, its creation FILETIME compared, and only then acted on —
 //!   so a response aimed at a process that already exited can never hit the
 //!   unrelated process that inherited its PID.
-//! * Core system processes are refused ([`super::winguard`]). The decision is
+//! * Core system processes are refused ([`crate::winguard`]). The decision is
 //!   taken on the *opened handle's* image path, not on the PID or a name from an
 //!   event, so it cannot be raced by the process swapping identity.
 //! * If the image path cannot be established the action is refused (fail
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 
-use super::winguard;
+use crate::winguard;
 
 /// Owned process handle, closed on drop.
 struct Process(HANDLE);
@@ -360,13 +360,13 @@ pub fn dump_memory(pid: i32, cap: u64, expected_start: Option<u64>) -> Result<Me
     let candidates = committed_regions(&p)
         .into_iter()
         .map(|r| {
-            let region = super::super::collectors::win_mem_rules::WinRegion {
+            let region = crate::winmem::WinRegion {
                 base: r.base as u64,
                 size: r.size as u64,
                 kind: r.kind,
                 protect: r.protect,
             };
-            super::rtr::MemRegion {
+            crate::rtr::MemRegion {
                 start: r.base as u64,
                 end: (r.base + r.size) as u64,
                 anon_exec: r.kind == MEM_PRIVATE && region.is_executable(),
@@ -374,7 +374,7 @@ pub fn dump_memory(pid: i32, cap: u64, expected_start: Option<u64>) -> Result<Me
         })
         .collect();
 
-    let regions = super::rtr::order_regions(candidates, cap);
+    let regions = crate::rtr::order_regions(candidates, cap);
     let mut bytes = Vec::new();
     let mut read_regions = 0;
     for (start, end) in &regions {
@@ -394,7 +394,7 @@ pub fn dump_memory(pid: i32, cap: u64, expected_start: Option<u64>) -> Result<Me
 /// An executable, non-image region of a process plus whether it starts with a
 /// PE image — everything the injection rules need.
 pub struct InspectedRegion {
-    pub region: super::super::collectors::win_mem_rules::WinRegion,
+    pub region: crate::winmem::WinRegion,
     pub header_is_pe: bool,
 }
 
@@ -404,7 +404,7 @@ pub struct InspectedRegion {
 /// whole process table; unlike [`dump_memory`] it is read-only inspection, so
 /// it is not subject to the destructive-action guard.
 pub fn inspect_unbacked_executable(pid: i32, max_regions: usize) -> Result<Vec<InspectedRegion>> {
-    use super::super::collectors::win_mem_rules::{looks_like_pe, WinRegion};
+    use crate::winmem::{looks_like_pe, WinRegion};
     use windows_sys::Win32::System::Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
     let p = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
@@ -542,7 +542,7 @@ mod tests {
     }
 
     fn start_of(child: &Child) -> u64 {
-        crate::telemetry::identity::process_start_time(child.id() as i32)
+        trapd_platform::procstart::process_start_time(child.id() as i32)
             .expect("creation time of a live child")
     }
 
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn image_name_is_the_file_name_of_the_running_image() {
         let pid = std::process::id() as i32;
-        let start = crate::telemetry::identity::process_start_time(pid).unwrap();
+        let start = trapd_platform::procstart::process_start_time(pid).unwrap();
         assert!(image_name_observed(pid, None).is_none());
         assert!(image_name_observed(pid, Some(0)).is_none());
         assert!(image_name_observed(pid, Some(start + 1)).is_none());

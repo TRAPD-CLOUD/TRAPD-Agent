@@ -2222,6 +2222,7 @@ dependencies = [
  "trapd-command",
  "trapd-detection",
  "trapd-platform",
+ "trapd-response",
  "trapd-schema",
  "uuid",
  "walkdir",
@@ -2276,6 +2277,31 @@ dependencies = [
  "sha2 0.10.9",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "trapd-response"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chrono",
+ "hex",
+ "ipnet",
+ "libc",
+ "nix",
+ "procfs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tokio",
+ "tracing",
+ "trapd-platform",
+ "trapd-schema",
+ "uuid",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

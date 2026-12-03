@@ -8,7 +8,7 @@
 //! emitted and shipped but never enforced. This module closes that gap.
 //!
 //! It is split into a **pure decision layer** (this file) and the
-//! side-effecting executor (on the prevention [`super::engine::Engine`]). The
+//! side-effecting executor (on the prevention `Engine`). The
 //! risky part — "should we really kill this process?" — is a pure function with
 //! no I/O, so it is exhaustively unit-tested without touching a single PID.
 //!
@@ -17,7 +17,7 @@
 //! allowlist, so a single false positive cannot silently kill a legitimate
 //! process. Actions degrade gracefully when no concrete target is known.
 
-use crate::schema::Severity;
+use trapd_schema::Severity;
 
 /// What the engine should do about a detection, escalating in blast radius.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,9 +241,9 @@ pub fn validated_quarantine_path(p: &str) -> Option<String> {
         let normalized = normalized_windows_path(resolved)?;
         let protected_dirs = [
             std::path::PathBuf::from(std::env::var("SystemRoot").ok()?),
-            crate::paths::state_dir().to_path_buf(),
-            crate::paths::config_dir().to_path_buf(),
-            crate::paths::log_dir().to_path_buf(),
+            trapd_platform::paths::state_dir().to_path_buf(),
+            trapd_platform::paths::config_dir().to_path_buf(),
+            trapd_platform::paths::log_dir().to_path_buf(),
             std::env::current_exe().ok()?.parent()?.to_path_buf(),
         ];
         for directory in protected_dirs {
@@ -265,9 +265,9 @@ pub fn validated_quarantine_path(p: &str) -> Option<String> {
             return None;
         }
         let protected_dirs = [
-            crate::paths::state_dir().to_path_buf(),
-            crate::paths::config_dir().to_path_buf(),
-            crate::paths::log_dir().to_path_buf(),
+            trapd_platform::paths::state_dir().to_path_buf(),
+            trapd_platform::paths::config_dir().to_path_buf(),
+            trapd_platform::paths::log_dir().to_path_buf(),
         ];
         for directory in protected_dirs {
             let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
@@ -523,8 +523,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn operator_quarantine_refuses_a_protected_file_and_leaves_it_in_place() {
-        let error =
-            super::super::quarantine::quarantine(std::path::Path::new("/etc/passwd")).unwrap_err();
+        let error = crate::quarantine::quarantine(std::path::Path::new("/etc/passwd")).unwrap_err();
         assert!(format!("{error:#}").contains("protected"));
         assert!(std::path::Path::new("/etc/passwd").exists());
     }
