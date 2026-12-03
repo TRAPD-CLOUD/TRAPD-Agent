@@ -357,18 +357,29 @@ pub(super) async fn run_agent(
     } else {
         Spool::durable(pipeline::spool_max_from_env())
     };
+    let mut spool = spool;
+    let spool_tamper = spool.take_integrity_finding();
     let ring_buffer: Arc<Mutex<Spool>> = Arc::new(Mutex::new(spool));
     let (tx, mut rx) = create_pipeline();
+    // The journal was altered while the agent was down (see `spool_seal`).
+    if let Some(finding) = spool_tamper {
+        pipeline::emit_startup_finding(
+            &tx,
+            &agent_id,
+            &hostname,
+            trapd_schema::Severity::High,
+            finding,
+        );
+    }
     // agent_config.json diverged from the signed snapshot (already rewritten).
     if let Some(finding) = config_cache_finding {
-        let _ = tx.try_send(trapd_schema::AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            trapd_schema::EventClass::Detection,
-            trapd_schema::EventAction::Detected,
+        pipeline::emit_startup_finding(
+            &tx,
+            &agent_id,
+            &hostname,
             trapd_schema::Severity::Low,
-            trapd_schema::EventData::Detection(Box::new(finding)),
-        ));
+            finding,
+        );
     }
     let mut handles = Vec::new();
     // Evidence the System log kept while the agent was not running, and a
@@ -398,6 +409,20 @@ pub(super) async fn run_agent(
         }
     }
     crate::selfprotect::guard::agent_link::attach(tx.clone(), agent_id.clone(), hostname.clone());
+    // A start after a kill/crash/power loss is worth one low-severity signal.
+    // An SCM stop, a host shutdown/preshutdown and an update restart all end in
+    // an orderly stop (`mark_clean_shutdown`) and so never reach this.
+    if let Some(finding) = crate::heartbeat::lifecycle::unclean_shutdown_finding(
+        crate::heartbeat::lifecycle::begin_process().previous_shutdown(),
+    ) {
+        pipeline::emit_startup_finding(
+            &tx,
+            &agent_id,
+            &hostname,
+            trapd_schema::Severity::Low,
+            finding,
+        );
+    }
     tokio::spawn(crate::selfprotect::restart_forensics::run(
         tx.clone(),
         agent_id.clone(),
