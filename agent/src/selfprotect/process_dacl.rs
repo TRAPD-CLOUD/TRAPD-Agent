@@ -24,11 +24,14 @@
 //! - Failure is logged and never fatal: hardening must not stop telemetry.
 
 /// `PROCESS_ALL_ACCESS` on Windows Vista and later.
+#[cfg(test)]
 pub const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
 /// `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL`.
+#[cfg(test)]
 pub const ADMIN_PROCESS_RIGHTS: u32 = 0x0000_1000 | 0x0010_0000 | 0x0002_0000;
 
 /// `SYNCHRONIZE` only: what the process owner keeps through `OWNER RIGHTS`.
+#[cfg(test)]
 pub const OWNER_PROCESS_RIGHTS: u32 = 0x0010_0000;
 
 /// Protected DACL: `SYSTEM` full access, `Administrators` read-only subset,

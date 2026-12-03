@@ -23,6 +23,10 @@
 //!   * stored in the agent's state directory (SYSTEM/Administrators only) and
 //!     removed on uninstall.
 
+// Windows has no caller yet for the write/bootstrap/host-name feeds (`record_write`, `bootstrap`,
+// `current_hostnames` and what only they reach); the store keeps the full wire/data model.
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 

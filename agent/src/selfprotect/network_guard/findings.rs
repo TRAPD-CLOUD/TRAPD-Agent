@@ -1,8 +1,6 @@
 //! Findings of the network guard, their stable fingerprints and the events
 //! built from them. Pure, so the event shape is unit tested.
 
-use std::collections::HashSet;
-
 use trapd_schema::{AgentEvent, DetectionData, EventAction, EventClass, EventData, Severity};
 
 use super::matching::{FilterInfo, Reason};
@@ -213,22 +211,6 @@ impl Finding {
     }
 }
 
-/// Reports each fingerprint once until it disappears from the scan, so a
-/// persistent filter is one finding, and a removed-then-re-added one is two.
-#[derive(Default)]
-pub struct Reported(HashSet<String>);
-
-impl Reported {
-    pub fn fresh(&mut self, current: Vec<Finding>) -> Vec<Finding> {
-        let now: HashSet<String> = current.iter().map(Finding::fingerprint).collect();
-        self.0.retain(|k| now.contains(k));
-        current
-            .into_iter()
-            .filter(|f| self.0.insert(f.fingerprint()))
-            .collect()
-    }
-}
-
 /// Backend counts as selectively unreachable after this many consecutive scans
 /// in which it failed while the probe answered.
 pub const SELECTIVE_AFTER: u32 = 3;
@@ -296,16 +278,6 @@ mod tests {
         let d = silenced(&long).detection();
         assert_eq!(d.subject.len(), 200);
         assert_eq!(d.evidence["filter_name"].as_str().unwrap().len(), 200);
-    }
-
-    #[test]
-    fn reported_dedupes_and_rearms_after_clear() {
-        let mut r = Reported::default();
-        assert_eq!(r.fresh(vec![silenced("a"), silenced("b")]).len(), 2);
-        assert_eq!(r.fresh(vec![silenced("a"), silenced("b")]).len(), 0);
-        assert_eq!(r.fresh(vec![silenced("b"), silenced("c")]).len(), 1);
-        assert_eq!(r.fresh(vec![]).len(), 0);
-        assert_eq!(r.fresh(vec![silenced("a")]).len(), 1, "re-added filter");
     }
 
     #[test]

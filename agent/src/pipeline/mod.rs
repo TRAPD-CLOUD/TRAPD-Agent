@@ -26,12 +26,7 @@ pub mod receipt;
 pub mod spool;
 mod spool_seal;
 
-// The env-override helpers are called from the Linux `main` only; the Windows
-// runtime builds its spool through `winsvc::run`.
-#[allow(unused_imports)]
-pub use spool::{
-    spool_max_from_env, spool_reserve_bytes_from_env, Spool, SpoolEntry, SPOOL_MAX_MEMORY,
-};
+pub use spool::{spool_max_from_env, Spool, SpoolEntry, SPOOL_MAX_MEMORY};
 
 /// Depth of the collector→consumer channel.
 ///

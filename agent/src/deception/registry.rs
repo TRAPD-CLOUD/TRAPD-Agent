@@ -146,6 +146,7 @@ pub struct HoneytokenRegistry {
 
 impl HoneytokenRegistry {
     /// Consume a detached reconciliation snapshot without cloning or writing it.
+    #[cfg(any(target_os = "linux", test))]
     pub fn list(self) -> Vec<HoneytokenRecord> {
         self.tokens
     }

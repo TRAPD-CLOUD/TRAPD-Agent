@@ -50,6 +50,7 @@ pub(crate) fn read_prefix(
     Ok((bytes, overflowed))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn read_text_capped(
     path: impl AsRef<std::path::Path>,
     limit: usize,

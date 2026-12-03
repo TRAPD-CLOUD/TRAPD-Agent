@@ -137,7 +137,6 @@ impl YaraScanner {
     }
 
     /// `true` when rules are loaded and scanning is active.
-    #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.rules.is_some()
     }

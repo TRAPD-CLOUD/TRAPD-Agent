@@ -36,7 +36,9 @@ const IPT_CHAIN: &str = "TRAPD_BLOCK";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Backend {
+    #[cfg_attr(windows, allow(dead_code))]
     Nft,
+    #[cfg_attr(windows, allow(dead_code))]
     Iptables,
     #[cfg(windows)]
     WindowsFirewall,

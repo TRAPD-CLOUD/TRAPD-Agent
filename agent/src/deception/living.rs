@@ -18,11 +18,15 @@
 //! raise an alert. Nothing about the user is read: the only inputs are the token's own
 //! timestamps and (when it was placed next to one) its neighbour's.
 
-use std::time::{Duration, SystemTime};
+#[cfg(any(unix, test))]
+use std::time::Duration;
+use std::time::SystemTime;
 
+#[cfg(any(unix, test))]
 const HOUR: u64 = 3_600;
 
 /// The timestamps to set, or `None` when the file already looks lived-in or must be left alone.
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Drift {
     pub atime: SystemTime,
@@ -39,6 +43,7 @@ pub struct Drift {
 /// The new time is never before the modification time (a file cannot be read before it
 /// was written), never in the future, and never moves backwards: a token that was read
 /// "recently" is left as it is.
+#[cfg(any(unix, test))]
 pub fn plan_drift(
     mtime: SystemTime,
     atime: SystemTime,

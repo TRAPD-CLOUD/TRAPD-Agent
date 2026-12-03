@@ -218,6 +218,8 @@ impl PolicyStore {
         }
     }
 
+    /// Used by the Linux LSM loader.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn rules(&self) -> &[IocRule] {
         &self.raw
     }

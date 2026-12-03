@@ -28,6 +28,7 @@ use tracing::{info, warn};
 use trapd_schema::{AgentEvent, DetectionData, EventAction, EventClass, EventData, Severity};
 
 pub mod clock;
+#[cfg(any(target_os = "linux", test))]
 pub mod linux;
 pub mod snapshot;
 pub mod tcg_log;

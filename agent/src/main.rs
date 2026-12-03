@@ -1,10 +1,3 @@
-// Shared modules (deception data model, signed-command verification, inventory
-// types) are compiled in full on Windows so the wire formats stay identical to
-// the Linux agent, but large parts have no Windows caller yet. Allow the
-// dead-code lint there rather than fragmenting shared modules with per-item
-// cfg gates.
-#![cfg_attr(windows, allow(dead_code))]
-
 #[cfg(target_os = "linux")]
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
@@ -820,32 +813,22 @@ async fn main() -> Result<()> {
 }
 
 /// How long shutdown waits for the event consumer to drain what is queued.
+#[cfg(target_os = "linux")]
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Persist one event locally and enqueue it for the backend.
-///
-/// This is the single point every event passes through on its way into the
-/// pipeline — collector telemetry *and* detection-engine findings alike — so it
-/// is where "accepted" is counted. Counting per-collector instead would miss
-/// findings, and the accounting invariant (`accepted == acknowledged + queued +
-/// dropped`) would silently stop holding.
-/// Resolves on SIGTERM (Unix); never resolves elsewhere.
+/// Resolves on SIGTERM.
+#[cfg(target_os = "linux")]
 async fn terminate_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                term.recv().await;
-            }
-            Err(e) => {
-                warn!("could not install SIGTERM handler: {e}");
-                std::future::pending::<()>().await;
-            }
+    use tokio::signal::unix::{signal, SignalKind};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            term.recv().await;
+        }
+        Err(e) => {
+            warn!("could not install SIGTERM handler: {e}");
+            std::future::pending::<()>().await;
         }
     }
-    #[cfg(not(unix))]
-    std::future::pending::<()>().await;
 }
 
 /// Consume one batch from the collector channel: count, tee to prevention,
@@ -854,6 +837,7 @@ async fn terminate_signal() {
 ///
 /// A retried checkpoint record skips everything except the spool: it has
 /// already been counted and exported by this consumer.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn consume_batch(
     batch: Vec<schema::AgentEvent>,
     checkpoints: &mut detection::CheckpointTracker,
@@ -878,6 +862,8 @@ pub(crate) async fn consume_batch(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum PreventionTee {
+    /// Used by the Linux consumer ([`consume_batch`]) only.
+    #[cfg_attr(windows, allow(dead_code))]
     All,
     /// Process creates were already teed, unmerged and without delay, by
     /// [`tee_process_creates`]; the batch is the merged telemetry view.

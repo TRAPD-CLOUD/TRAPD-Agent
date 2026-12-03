@@ -1258,6 +1258,9 @@ impl Spool {
 
     /// The tamper finding from start-up, if the journal did not match the seal
     /// the previous clean shutdown left. Returned once.
+    // NOTE: only the Linux main loop reports this; the Windows service path
+    // (`winsvc/run.rs`) does not call it yet.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn take_integrity_finding(&mut self) -> Option<trapd_schema::DetectionData> {
         self.integrity_finding.take()
     }
