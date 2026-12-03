@@ -5,7 +5,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 ## Repository Overview
 
 - Language/runtime: Rust 2021, Tokio async runtime.
-- Workspace members: `agent`, `crates/trapd-schema`, `crates/trapd-detection`, `xtask`.
+- Workspace members: `agent`, `crates/trapd-schema`, `crates/trapd-detection`, `crates/trapd-platform`, `xtask`.
 - Standalone crate: `trapd-agent-ebpf` is intentionally outside the root workspace because it targets `bpfel-unknown-none`.
 - Main binary: `agent/src/main.rs` builds `trapd-agent`.
 - Current package version: `trapd-agent` `0.2.0`.
@@ -14,6 +14,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 
 ## Important Paths
 
+- `crates/trapd-platform/src/{lib.rs,paths/,winacl.rs}`: filesystem layout, atomic/bounded file I/O and Windows ACL helpers (`paths`, `winacl`; the agent aliases them at its crate root so `crate::paths` / `crate::winacl` still resolve).
 - `crates/trapd-schema/src/lib.rs`: primary telemetry event envelope and event payload schemas.
 - `agent/src/enrollment/mod.rs`: first-run enrollment request/response and persisted credentials.
 - `agent/src/heartbeat/mod.rs`: heartbeat payload schema.

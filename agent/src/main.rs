@@ -19,7 +19,7 @@ mod http;
 mod identity;
 mod inventory;
 mod output;
-mod paths;
+use trapd_platform::paths;
 mod pipeline;
 mod prevention;
 #[cfg(target_os = "linux")]
@@ -30,7 +30,7 @@ mod telemetry;
 mod transport;
 mod update;
 #[cfg(windows)]
-mod winacl;
+use trapd_platform::winacl;
 #[cfg(windows)]
 mod winsvc;
 

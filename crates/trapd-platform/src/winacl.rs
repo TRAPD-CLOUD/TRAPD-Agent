@@ -23,10 +23,10 @@ use windows_sys::Win32::Security::{
 
 /// Directory readable and writable only by `SYSTEM` and `Administrators`, with
 /// inheritance cut so a permissive parent (`ProgramData`) cannot leak in.
-pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+pub(crate) const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// The same for a single file.
 #[cfg(test)]
-pub const PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+pub(crate) const PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// Quarantined objects must lose their original owner's implicit WRITE_DAC.
 pub const QUARANTINE_FILE_SDDL: &str = "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
@@ -73,15 +73,32 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// A `REG_DWORD` value below `hkey`. `flags` are extra `RRF_*` flags (for
+/// Predefined registry root a read targets. A typed root instead of a raw
+/// `HKEY` keeps [`reg_dword`] a safe API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegRoot {
+    LocalMachine,
+    CurrentUser,
+    Users,
+}
+
+impl RegRoot {
+    fn hkey(self) -> windows_sys::Win32::System::Registry::HKEY {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
+        };
+        match self {
+            RegRoot::LocalMachine => HKEY_LOCAL_MACHINE,
+            RegRoot::CurrentUser => HKEY_CURRENT_USER,
+            RegRoot::Users => HKEY_USERS,
+        }
+    }
+}
+
+/// A `REG_DWORD` value below `root`. `flags` are extra `RRF_*` flags (for
 /// example `RRF_SUBKEY_WOW6464KEY`); `RRF_RT_REG_DWORD` is always set. `None`
 /// when the value is missing, has another type or cannot be read.
-pub fn reg_dword(
-    hkey: windows_sys::Win32::System::Registry::HKEY,
-    path: &str,
-    name: &str,
-    flags: u32,
-) -> Option<u32> {
+pub fn reg_dword(root: RegRoot, path: &str, name: &str, flags: u32) -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD};
     let path = wide_str(path);
     let name = wide_str(name);
@@ -90,7 +107,7 @@ pub fn reg_dword(
     // SAFETY: terminated strings; the out-buffer is a u32 and `size` its byte length.
     let status = unsafe {
         RegGetValueW(
-            hkey,
+            root.hkey(),
             path.as_ptr(),
             name.as_ptr(),
             RRF_RT_REG_DWORD | flags,
@@ -296,7 +313,7 @@ fn set_security_typed(
 
 /// The DACL of `path` as an SDDL string.
 #[cfg(test)]
-pub fn get_dacl(path: &Path) -> Result<String> {
+pub(crate) fn get_dacl(path: &Path) -> Result<String> {
     get_security(path, DACL_SECURITY_INFORMATION)
 }
 

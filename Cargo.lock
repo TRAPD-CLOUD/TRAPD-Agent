@@ -2220,6 +2220,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trapd-detection",
+ "trapd-platform",
  "trapd-schema",
  "uuid",
  "walkdir",
@@ -2243,6 +2244,20 @@ dependencies = [
  "trapd-schema",
  "uuid",
  "yara",
+]
+
+[[package]]
+name = "trapd-platform"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "libc",
+ "nix",
+ "sha2 0.10.9",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
