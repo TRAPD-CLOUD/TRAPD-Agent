@@ -24,7 +24,9 @@ use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, warn};
 
-use super::audit::AuditEmitter;
+use crate::schema::{EventAction, Severity};
+
+use super::audit::{AuditEmitter, AuditRecord};
 use super::commands::{CommandEnvelope, SignedCommand, Verdict, Verifier};
 
 /// Number of consecutive failed polls before the puller emits a tamper-evident
@@ -146,19 +148,20 @@ impl CommandPuller {
                         failures = consecutive_failures,
                         "command channel unreachable for {consecutive_failures} consecutive polls"
                     );
-                    self.audit.emit(
-                        crate::schema::EventAction::AgentTamper,
-                        crate::schema::Severity::High,
-                        "command_channel_unreachable",
-                        self.url.clone(),
-                        false,
-                        format!(
-                            "{consecutive_failures} consecutive command-poll failures — \
-                             control channel may be severed"
+                    self.audit.record(
+                        AuditRecord::failed(
+                            EventAction::AgentTamper,
+                            Severity::High,
+                            "command_channel_unreachable",
+                            self.url.clone(),
+                            format!(
+                                "{consecutive_failures} consecutive command-poll failures — \
+                                 control channel may be severed"
+                            ),
+                        )
+                        .details(
+                            serde_json::json!({ "consecutive_failures": consecutive_failures }),
                         ),
-                        None,
-                        None,
-                        serde_json::json!({ "consecutive_failures": consecutive_failures }),
                     );
                 }
             }
@@ -223,17 +226,13 @@ impl CommandPuller {
                 Decoded::Command(cmd) => *cmd,
                 Decoded::Undecodable { command_id } => {
                     warn!(command_id = ?command_id, "undecodable command skipped");
-                    self.audit.emit(
-                        crate::schema::EventAction::CommandRejected,
-                        crate::schema::Severity::Medium,
+                    self.audit.record(AuditRecord::failed(
+                        EventAction::CommandRejected,
+                        Severity::Medium,
                         "command_rejected",
                         command_id.clone().unwrap_or_else(|| "<unknown>".into()),
-                        false,
                         "command could not be decoded by this agent version",
-                        None,
-                        None,
-                        serde_json::Value::Null,
-                    );
+                    ));
                     continue;
                 }
             };
@@ -246,16 +245,15 @@ impl CommandPuller {
                     }
                 }
                 Verdict::Rejected(rejection) => {
-                    self.audit.emit(
-                        crate::schema::EventAction::CommandRejected,
-                        crate::schema::Severity::High,
-                        "command_rejected",
-                        cmd.envelope.command_id.to_string(),
-                        false,
-                        rejection.reason,
-                        None,
-                        rejection.command_id.map(|id| id.to_string()),
-                        serde_json::Value::Null,
+                    self.audit.record(
+                        AuditRecord::failed(
+                            EventAction::CommandRejected,
+                            Severity::High,
+                            "command_rejected",
+                            cmd.envelope.command_id.to_string(),
+                            rejection.reason,
+                        )
+                        .command_id_opt(rejection.command_id.map(|id| id.to_string())),
                     );
                 }
             }

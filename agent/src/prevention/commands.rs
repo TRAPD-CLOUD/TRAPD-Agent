@@ -242,6 +242,17 @@ pub enum CommandPayload {
     },
 }
 
+impl CommandPayload {
+    /// The wire name of this command (`kill_pid`, `isolate_network`, ...): the
+    /// serde tag, so it cannot drift from the signed representation.
+    pub fn kind(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into())
+    }
+}
+
 /// Envelope signed by the backend.  All fields are part of the signed body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandEnvelope {
@@ -935,5 +946,33 @@ mod ed25519_semantics_tests {
         assert!(key
             .verify_strict(b"any message", &Signature::from_bytes(&sig))
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod payload_kind_tests {
+    use super::*;
+
+    #[test]
+    fn kind_is_the_serde_tag_of_every_payload_shape() {
+        for (json, expected) in [
+            (r#"{"kind":"kill_pid","pid":5}"#, "kill_pid"),
+            (
+                r#"{"kind":"isolate_network","allowlist_ips":[]}"#,
+                "isolate_network",
+            ),
+            (r#"{"kind":"deisolate_network"}"#, "deisolate_network"),
+            (
+                r#"{"kind":"upgrade_package","name":null}"#,
+                "upgrade_package",
+            ),
+            (
+                r#"{"kind":"collect_process_memory","pid":5}"#,
+                "collect_process_memory",
+            ),
+        ] {
+            let payload: CommandPayload = serde_json::from_str(json).unwrap();
+            assert_eq!(payload.kind(), expected);
+        }
     }
 }

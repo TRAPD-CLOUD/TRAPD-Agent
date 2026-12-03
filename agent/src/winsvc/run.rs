@@ -464,7 +464,7 @@ pub(super) async fn run_agent(
         info!("Prevention subsystem disabled (offline mode)");
         None
     } else {
-        match crate::prevention::runtime::start(
+        crate::prevention::runtime::bootstrap(
             &backend_url,
             &agent_id,
             Arc::clone(&tokens),
@@ -474,16 +474,6 @@ pub(super) async fn run_agent(
             reconcile_signal,
         )
         .await
-        {
-            Ok(prev_tx) => {
-                info!("Prevention subsystem started");
-                Some(prev_tx)
-            }
-            Err(e) => {
-                warn!(error = %e, "prevention subsystem failed to start — continuing in telemetry-only mode");
-                None
-            }
-        }
     };
 
     // Offline mode and policy-start failures must not turn a finite block

@@ -1,0 +1,179 @@
+//! Signed-command dispatch loop.
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc::Receiver;
+use tracing::warn;
+
+use crate::deception;
+use crate::prevention::audit::AuditEmitter;
+use crate::prevention::commands::{CommandEnvelope, CommandPayload};
+use crate::prevention::software;
+
+use super::Engine;
+
+impl Engine {
+    /// Spawn the command-dispatch loop.
+    pub fn spawn_command_loop(self: Arc<Self>, mut rx: Receiver<CommandEnvelope>) {
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                let Some(slot) = self.audit.reserve_result().await else {
+                    warn!(command_id = %cmd.command_id, "audit channel closed before dispatch");
+                    return;
+                };
+                // The intent is durable before anything runs; without it a crash
+                // could leave an action whose outcome nobody ever learns.
+                let record = match &self.result_outbox {
+                    Some(outbox) => {
+                        if let Err(error) = outbox.begin(cmd.command_id, &cmd.payload.kind()) {
+                            warn!(command_id = %cmd.command_id, %error, "command not run: intent not persisted");
+                            AuditEmitter::with_result_slot(slot, None, async {
+                                self.audit.command_refused(
+                                    &cmd.command_id.to_string(),
+                                    "cannot persist the command intent",
+                                );
+                            })
+                            .await;
+                            continue;
+                        }
+                        Some((Arc::clone(outbox), cmd.command_id))
+                    }
+                    None => None,
+                };
+                let me = Arc::clone(&self);
+                tokio::spawn(async move {
+                    let command_id = cmd.command_id;
+                    AuditEmitter::with_result_slot(slot, record, me.handle(cmd)).await;
+                    if let Some(outbox) = &me.result_outbox {
+                        if outbox.is_open(command_id) {
+                            outbox.finish_without_result(command_id);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    pub(super) async fn handle(&self, env: CommandEnvelope) {
+        let cmd_id = env.command_id.to_string();
+        if env.expires_at <= chrono::Utc::now() {
+            self.audit
+                .command_refused(&cmd_id, "command expired before execution");
+            return;
+        }
+        if !self.prevention_enabled() {
+            self.kernel_blocker.set_enabled(false).await;
+            self.audit
+                .command_refused(&cmd_id, "prevention is disabled by agent configuration");
+            return;
+        }
+        match &env.payload {
+            CommandPayload::KillPid {
+                pid,
+                process_generation,
+            } => {
+                self.cmd_kill_pid(*pid, process_generation.map(|g| g.0), &cmd_id);
+            }
+            CommandPayload::IsolateNetwork { allowlist_ips } => {
+                self.cmd_isolate(allowlist_ips.clone(), &cmd_id).await;
+            }
+            CommandPayload::DeisolateNetwork => {
+                self.cmd_deisolate(&cmd_id);
+            }
+            CommandPayload::QuarantineFile { path } => {
+                self.cmd_quarantine(path, &cmd_id);
+            }
+            CommandPayload::RestoreFile { quarantine_id } => {
+                self.cmd_restore(quarantine_id, &cmd_id);
+            }
+            CommandPayload::BlockIp { ip, ttl_secs } => {
+                self.cmd_block_ip(ip, *ttl_secs, &cmd_id).await;
+            }
+            CommandPayload::UnblockIp { ip } => {
+                self.cmd_unblock_ip(ip, &cmd_id).await;
+            }
+            CommandPayload::UpdatePolicy { rules } => {
+                self.cmd_update_policy(rules.clone(), &cmd_id).await;
+            }
+            CommandPayload::InstallPackage { name } => {
+                self.cmd_package(software::Operation::Install(name), &cmd_id)
+                    .await;
+            }
+            CommandPayload::RemovePackage { name } => {
+                self.cmd_package(software::Operation::Remove(name), &cmd_id)
+                    .await;
+            }
+            CommandPayload::UpgradePackage { name } => {
+                let op = match name {
+                    Some(n) => software::Operation::Upgrade(n),
+                    None => software::Operation::UpgradeAll,
+                };
+                self.cmd_package(op, &cmd_id).await;
+            }
+            CommandPayload::DeployHoneytoken {
+                path,
+                content_b64,
+                mode,
+                mimic_neighbor,
+                canary_marker,
+                out_of_band,
+                token_kind,
+                breadcrumbs,
+            } => {
+                self.cmd_deploy_honeytoken(
+                    path,
+                    content_b64,
+                    *mode,
+                    *mimic_neighbor,
+                    canary_marker.clone(),
+                    out_of_band.clone(),
+                    token_kind.clone(),
+                    breadcrumbs,
+                    &cmd_id,
+                );
+            }
+            CommandPayload::RevokeHoneytoken { path } => {
+                self.cmd_revoke_honeytoken(path, &cmd_id);
+            }
+            CommandPayload::SelftestHoneytoken { path } => {
+                // The result (pass or failure) is reported under the command id.
+                let _ =
+                    deception::selftest::run(&self.honeytokens, &self.audit, path, Some(&cmd_id))
+                        .await;
+            }
+            CommandPayload::FreezePid {
+                pid,
+                process_generation,
+            } => {
+                self.cmd_freeze_pid(*pid, process_generation.map(|g| g.0), &cmd_id);
+            }
+            CommandPayload::ThawPid {
+                pid,
+                process_generation,
+            } => {
+                self.cmd_thaw_pid(*pid, process_generation.map(|g| g.0), &cmd_id);
+            }
+            CommandPayload::RunScript {
+                interpreter,
+                script_b64,
+                timeout_secs,
+            } => {
+                self.cmd_run_script(interpreter.as_deref(), script_b64, *timeout_secs, &cmd_id)
+                    .await;
+            }
+            CommandPayload::CollectFile { path, max_bytes } => {
+                self.cmd_collect_file(path, *max_bytes, &cmd_id);
+            }
+            CommandPayload::ListDirectory { path } => {
+                self.cmd_list_directory(path, &cmd_id);
+            }
+            CommandPayload::CollectProcessMemory {
+                pid,
+                max_bytes,
+                process_start_time,
+            } => {
+                self.cmd_collect_process_memory(*pid, *max_bytes, *process_start_time, &cmd_id);
+            }
+        }
+    }
+}
