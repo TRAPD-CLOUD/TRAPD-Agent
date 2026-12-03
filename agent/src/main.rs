@@ -364,14 +364,7 @@ async fn main() -> Result<()> {
     let (tx, mut rx) = create_pipeline();
     // The journal was altered while the agent was down (see `spool_seal`).
     if let Some(finding) = spool_tamper {
-        let _ = tx.try_send(schema::AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            schema::EventClass::Detection,
-            schema::EventAction::Detected,
-            schema::Severity::High,
-            schema::EventData::Detection(Box::new(finding)),
-        ));
+        pipeline::emit_startup_finding(&tx, &agent_id, &hostname, schema::Severity::High, finding);
     }
     let mut handles = Vec::new();
 
@@ -417,14 +410,7 @@ async fn main() -> Result<()> {
     if let Some(finding) = heartbeat::lifecycle::unclean_shutdown_finding(
         heartbeat::lifecycle::begin_process().previous_shutdown(),
     ) {
-        let _ = tx.try_send(schema::AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            schema::EventClass::Detection,
-            schema::EventAction::Detected,
-            schema::Severity::Low,
-            schema::EventData::Detection(Box::new(finding)),
-        ));
+        pipeline::emit_startup_finding(&tx, &agent_id, &hostname, schema::Severity::Low, finding);
     }
 
     // The executable rewritten while no agent ran (swapped and restored).
