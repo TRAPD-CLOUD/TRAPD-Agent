@@ -2,8 +2,9 @@
 //!
 //! Two roles:
 //!
-//!   1. **Active kill** — `kill_pid()` sends SIGKILL to a PID, used by both
-//!      operator-issued `kill_pid` commands and IoC-rule hits.
+//!   1. **Active kill** — `kill_observed()` (in `trapd-response`) signals a process by
+//!      observed generation, used by both operator-issued `kill_pid` commands and
+//!      IoC-rule hits.
 //!   2. **Post-exec enforcement** — on every `ExecEventData` we evaluate the
 //!      current `PolicyStore`.  A `Block` match means the process is killed
 //!      *immediately*; an `Alert` match emits an event but lets it run.
@@ -17,8 +18,6 @@
 //! failed eBPF load) the engine feeds the `/proc` poller's process creations
 //! through the same path; polling can miss short-lived processes.
 
-#[cfg(target_os = "linux")]
-use anyhow::Context;
 use anyhow::Result;
 use tracing::{debug, info, warn};
 
@@ -27,104 +26,14 @@ use crate::schema::{EventAction, ExecEventData, Severity};
 use super::audit::{AuditEmitter, AuditRecord};
 use super::policy::{Match, PolicyHandle, RuleAction};
 
+// Control primitives live in `trapd-response`; call sites keep `process::kill_observed`.
+pub use trapd_response::process::{freeze_observed, kill_observed, thaw_observed};
+
 /// Kill the process an exec event describes. Where the event carries the
 /// process start time (Windows) the kill is bound to that identity, so a PID
 /// reused since the event cannot be hit.
 fn kill_exec(exec: &ExecEventData) -> Result<()> {
     kill_observed(exec.pid, exec.process_start_time)
-}
-
-/// Control exactly the observed process generation. Unknown identity fails closed.
-pub fn kill_observed(pid: i32, observed_start: Option<u64>) -> Result<()> {
-    #[cfg(windows)]
-    {
-        super::winproc::terminate(pid, observed_start)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        signal_observed(pid, observed_start, libc::SIGKILL)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (pid, observed_start);
-        anyhow::bail!("process control unsupported")
-    }
-}
-
-pub fn freeze_observed(pid: i32, observed_start: Option<u64>) -> Result<()> {
-    #[cfg(windows)]
-    {
-        super::winproc::suspend(pid, observed_start)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        signal_observed(pid, observed_start, libc::SIGSTOP)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (pid, observed_start);
-        anyhow::bail!("process control unsupported")
-    }
-}
-
-pub fn thaw_observed(pid: i32, observed_start: Option<u64>) -> Result<()> {
-    #[cfg(windows)]
-    {
-        super::winproc::resume(pid, observed_start)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        signal_observed(pid, observed_start, libc::SIGCONT)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = (pid, observed_start);
-        anyhow::bail!("process control unsupported")
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn signal_observed(pid: i32, observed_start: Option<u64>, signal: i32) -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let expected = observed_start
-        .filter(|t| *t > 0)
-        .ok_or_else(|| anyhow::anyhow!("unknown observed identity for pid {pid}; refusing"))?;
-    anyhow::ensure!(
-        pid > 1 && pid != std::process::id() as i32,
-        "unsafe target pid {pid}"
-    );
-    // Open the generation-stable kernel reference BEFORE the comparison. If
-    // reuse occurs before opening the start check rejects it; after opening the
-    // pidfd cannot address a replacement. Old kernels fail closed.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("pidfd_open");
-    }
-    // SAFETY: successful pidfd_open transferred one valid owned descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    let stat = procfs::process::Process::new(pid)?.stat()?;
-    anyhow::ensure!(
-        !crate::collectors::linux::process::is_kernel_thread(&stat),
-        "refusing to signal a kernel thread"
-    );
-    anyhow::ensure!(
-        stat.starttime == expected,
-        "pid {pid} belongs to a different or unknown process; refusing"
-    );
-    // SAFETY: valid pidfd, signal, no siginfo and no flags.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            fd.as_raw_fd(),
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    } < 0
-    {
-        return Err(std::io::Error::last_os_error()).context("pidfd_send_signal");
-    }
-    Ok(())
 }
 
 /// Look up the parent's comm by PPID.
@@ -289,15 +198,6 @@ mod tests {
     use super::super::policy::{IocRule, PolicyStore};
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kernel_thread_guard_uses_the_kernel_flag() {
-        let mut stat = procfs::process::Process::myself().unwrap().stat().unwrap();
-        assert!(!crate::collectors::linux::process::is_kernel_thread(&stat));
-        stat.flags |= 0x0020_0000;
-        assert!(crate::collectors::linux::process::is_kernel_thread(&stat));
-    }
-
     #[test]
     fn collector_digest_formats_normalize_to_policy_hex() {
         let hex = "AB".repeat(32);
@@ -328,25 +228,6 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("parent_start_time");
         let legacy: crate::schema::ProcessCreateData = serde_json::from_value(legacy).unwrap();
         assert_eq!(exec_from_create(&legacy).parent_start_time, None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn observed_kill_rejects_unknown_and_stale_generations() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
-        let pid = child.id() as i32;
-        let start = crate::telemetry::identity::process_start_time(pid).unwrap();
-        assert!(kill_observed(pid, None).is_err());
-        assert!(kill_observed(pid, Some(start + 1)).is_err());
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "unrelated generation must survive"
-        );
-        kill_observed(pid, Some(start)).expect("terminate exact generation using pidfd");
-        assert!(!child.wait().unwrap().success());
     }
 
     #[test]
@@ -454,7 +335,7 @@ mod windows_tests {
             .spawn()
             .unwrap();
         let ppid = std::process::id() as i32;
-        let parent_start = crate::telemetry::identity::process_start_time(ppid).unwrap();
+        let parent_start = trapd_platform::procstart::process_start_time(ppid).unwrap();
         let parent_name =
             super::super::winproc::image_name_observed(ppid, Some(parent_start)).unwrap();
         let policy = PolicyHandle::new(
@@ -472,7 +353,7 @@ mod windows_tests {
             pid: child.id() as i32,
             ppid,
             comm: "ping.exe".into(),
-            process_start_time: crate::telemetry::identity::process_start_time(child.id() as i32),
+            process_start_time: trapd_platform::procstart::process_start_time(child.id() as i32),
             ..Default::default()
         };
         for generation in [None, Some(0), Some(parent_start + 1)] {
@@ -522,7 +403,7 @@ mod windows_tests {
             pid,
             name: "PING.EXE".into(), // sensors report the on-disk casing
             exe: "C:\\Windows\\System32\\PING.EXE".into(),
-            process_start_time: crate::telemetry::identity::process_start_time(pid),
+            process_start_time: trapd_platform::procstart::process_start_time(pid),
             ..Default::default()
         };
         let exec = exec_from_create(&create);
@@ -560,7 +441,7 @@ mod windows_tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let audit = AuditEmitter::new(tx, "agent".into(), "host".into());
         // The event describes an older process that had this PID.
-        let stale_start = crate::telemetry::identity::process_start_time(pid).map(|t| t + 10_000);
+        let stale_start = trapd_platform::procstart::process_start_time(pid).map(|t| t + 10_000);
         let exec = exec_from_create(&crate::schema::ProcessCreateData {
             pid,
             name: "ping.exe".into(),

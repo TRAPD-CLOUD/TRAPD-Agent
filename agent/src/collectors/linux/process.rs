@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{interval, Duration};
 use tracing::warn;
+use trapd_response::process::is_kernel_thread;
 use walkdir::WalkDir;
 
 use crate::collectors::process_baseline::{
@@ -110,19 +111,6 @@ fn diff_processes(
     diff.created.sort_unstable();
     diff.terminated.sort_unstable();
     diff
-}
-
-/// `PF_KTHREAD` — the kernel's own flag marking a task as a kernel thread.
-///
-/// Using the flag rather than heuristics like "ppid == 2" is what makes this
-/// reliable: a userspace process can be reparented, but only the kernel sets
-/// this bit.
-const PF_KTHREAD: u32 = 0x0020_0000;
-
-/// Whether this task is a kernel thread, and therefore legitimately has no
-/// executable image and no command line.
-pub(crate) fn is_kernel_thread(stat: &procfs::process::Stat) -> bool {
-    stat.flags & PF_KTHREAD != 0
 }
 
 /// True if `path` currently has its SUID bit set.  `stat()`s the binary.

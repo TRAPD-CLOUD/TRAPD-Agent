@@ -49,10 +49,12 @@ jobs:
         run: cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets -- -D warnings
       - name: Native Windows Firewall containment rules
         if: ${{ !inputs.skip_code_checks }}
-        run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_windows_firewall_ -- --ignored --nocapture --test-threads=1
+        run: |
+          cargo test --target x86_64-pc-windows-msvc --manifest-path crates/trapd-response/Cargo.toml native_windows_firewall_ -- --ignored --nocapture --test-threads=1
+          cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_windows_firewall_ -- --ignored --nocapture --test-threads=1
       - name: Native Windows quarantine ownership and pinned file identity
         if: ${{ !inputs.skip_code_checks }}
-        run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_quarantine_ -- --ignored --nocapture --test-threads=1
+        run: cargo test --target x86_64-pc-windows-msvc --manifest-path crates/trapd-response/Cargo.toml native_quarantine_ -- --ignored --nocapture --test-threads=1
       - name: Windows unit tests
         if: ${{ !inputs.skip_code_checks }}
         run: cargo test --workspace --target x86_64-pc-windows-msvc

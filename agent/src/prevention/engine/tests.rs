@@ -113,7 +113,7 @@ async fn historical_windows_findings_never_authorize_automatic_response() {
 
 #[tokio::test]
 async fn isolation_dns_preflight_rejects_before_any_firewall_mutation() {
-    use crate::prevention::network::tests::{no_calls, setup};
+    use crate::prevention::network::test_support::{no_calls, setup};
     use crate::prevention::runtime::tests::fake_management_dns;
     let (mut engine, mut audit_rx) = test_engine();
     engine.cfg.net_backend = Backend::Iptables;
@@ -142,7 +142,7 @@ async fn isolation_dns_preflight_rejects_before_any_firewall_mutation() {
 
 #[tokio::test]
 async fn isolation_dns_preflight_accepts_explicit_resolvers_and_literal_backends() {
-    use crate::prevention::network::tests::{called, setup};
+    use crate::prevention::network::test_support::{called, setup};
     use crate::prevention::runtime::tests::fake_management_dns;
     let (mut engine, _) = test_engine();
     engine.cfg.net_backend = Backend::Iptables;
@@ -189,7 +189,7 @@ async fn isolation_resolves_the_backend_hostname_at_action_time() {
 
 #[tokio::test]
 async fn isolation_refreshes_rotated_dns_for_all_paths_and_fails_before_mutation() {
-    use crate::prevention::network::tests::{called, no_calls, setup};
+    use crate::prevention::network::test_support::{called, no_calls, setup};
     use crate::prevention::runtime::tests::fake_management_answers;
     let (mut engine, mut audit_rx) = test_engine();
     engine.cfg.net_backend = Backend::Iptables;
@@ -285,7 +285,7 @@ async fn isolation_refreshes_rotated_dns_for_all_paths_and_fails_before_mutation
 
 #[tokio::test]
 async fn isolation_rechecks_live_prevention_setting_before_firewall_mutation() {
-    use crate::prevention::network::tests::{no_calls, setup};
+    use crate::prevention::network::test_support::{no_calls, setup};
     let (mut engine, mut audit_rx) = test_engine();
     engine.cfg.net_backend = Backend::Iptables;
     engine.cfg.management_host = Some("::1".into());
@@ -301,7 +301,7 @@ async fn isolation_rechecks_live_prevention_setting_before_firewall_mutation() {
 
 #[tokio::test]
 async fn isolation_uses_live_allowlist_for_commands_and_automatic_responses() {
-    use crate::prevention::network::tests::{called, setup};
+    use crate::prevention::network::test_support::{called, setup};
     let (mut engine, _audit_rx) = test_engine();
     engine.cfg.net_backend = Backend::Iptables;
     engine.cfg.management_host = Some("2001:db8::1".into());
