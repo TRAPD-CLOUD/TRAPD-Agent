@@ -23,7 +23,7 @@ use super::{
 const SCHEMA_VERSION: u32 = 4;
 
 /// Build a full inventory snapshot for this host (all compliance checks on).
-#[allow(dead_code)] // convenience wrapper retained for tests/external callers
+#[cfg(test)]
 pub fn gather(agent_id: String, device_id: String, hostname: String) -> InventorySnapshot {
     gather_with_flags(
         agent_id,

@@ -59,6 +59,8 @@ pub const DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FRFX;;;BA)(A;OICI;RC;;;OW
 /// normally grants. Users need it to start the unelevated "Pair this computer"
 /// shortcut, which reads `pair.ps1` before it elevates. No write for anyone but
 /// SYSTEM. `Package.wxs` applies this string to `INSTALLFOLDER` only.
+// Applied by `Package.wxs`, not by the agent; the constant pins that string in tests.
+#[cfg_attr(windows, allow(dead_code))]
 pub const INSTALL_DIR_SDDL: &str =
     "D:P(A;OICI;FA;;;SY)(A;OICI;FRFX;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;RC;;;OW)";
 /// `<state>\maintenance\requests`: Administrators may only add a file

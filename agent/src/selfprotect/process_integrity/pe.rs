@@ -304,27 +304,6 @@ pub fn changed_pages(expected: &[[u8; 32]], actual: &[[u8; 32]]) -> Vec<usize> {
         .collect()
 }
 
-/// First differing byte offsets inside one page, merged into ranges (for the
-/// evidence of a finding).
-pub fn byte_diff(expected: &[u8], actual: &[u8], max_ranges: usize) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
-        if a != b {
-            if let Some((s, l)) = out.last_mut() {
-                if *s + *l == i {
-                    *l += 1;
-                    continue;
-                }
-            }
-            if out.len() >= max_ranges {
-                break;
-            }
-            out.push((i, 1));
-        }
-    }
-    out
-}
-
 /// Bytes of the expected image at an RVA (for critical-function prologues).
 pub fn expected_at(text: &TextImage, section: &Section, rva: u32, len: usize) -> Option<Vec<u8>> {
     let off = rva.checked_sub(section.virtual_address)? as usize;
@@ -553,8 +532,6 @@ mod tests {
         memory.bytes[0x100] = 0xc3;
         let changed = changed_pages(&expected_digests, &page_digests(&memory));
         assert_eq!(changed, vec![0]);
-        let ranges = byte_diff(&expected.bytes[..PAGE], &memory.bytes[..PAGE], 8);
-        assert_eq!(ranges, vec![(0x100, 1)]);
         assert_eq!(
             expected_at(&expected, &sec, 0x1100, 4).unwrap(),
             vec![0x4c, 0x8b, 0xd1, 0xb8]
@@ -576,17 +553,5 @@ mod tests {
             changed_pages(&page_digests(&expected), &page_digests(&memory)),
             vec![0]
         );
-    }
-
-    #[test]
-    fn byte_diff_merges_adjacent_bytes_and_is_bounded() {
-        let a = vec![0u8; 64];
-        let mut b = a.clone();
-        b[3] = 1;
-        b[4] = 1;
-        b[10] = 1;
-        b[20] = 1;
-        assert_eq!(byte_diff(&a, &b, 8), vec![(3, 2), (10, 1), (20, 1)]);
-        assert_eq!(byte_diff(&a, &b, 2), vec![(3, 2), (10, 1)]);
     }
 }

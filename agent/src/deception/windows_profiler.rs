@@ -541,7 +541,7 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(not(windows))]
-#[allow(dead_code)]
+#[allow(dead_code)] // only `RealDirProbe` (Windows) calls it
 fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
 }

@@ -84,6 +84,7 @@ pub trait Host {
 
 /// Turn on whatever is missing. Safe to repeat (upgrade, repair): ownership
 /// recorded by an earlier run is kept while the setting is still on.
+#[cfg(test)]
 pub fn apply(host: &mut dyn Host, prior: Receipt) -> Result<Receipt> {
     apply_recording(host, prior, &mut |_| Ok(()))
 }

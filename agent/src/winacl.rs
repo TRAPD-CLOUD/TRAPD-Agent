@@ -25,6 +25,7 @@ use windows_sys::Win32::Security::{
 /// inheritance cut so a permissive parent (`ProgramData`) cannot leak in.
 pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// The same for a single file.
+#[cfg(test)]
 pub const PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// Quarantined objects must lose their original owner's implicit WRITE_DAC.
 pub const QUARANTINE_FILE_SDDL: &str = "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)";
@@ -294,6 +295,7 @@ fn set_security_typed(
 }
 
 /// The DACL of `path` as an SDDL string.
+#[cfg(test)]
 pub fn get_dacl(path: &Path) -> Result<String> {
     get_security(path, DACL_SECURITY_INFORMATION)
 }

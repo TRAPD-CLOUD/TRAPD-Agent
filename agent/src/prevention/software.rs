@@ -107,6 +107,7 @@ pub async fn execute(op: Operation<'_>) -> OpResult {
 /// letters, digits and `+ - . : _ ~`; we also allow an optional `=version` or
 /// `-version` suffix.  Anything with whitespace, shell metacharacters, slashes
 /// or path traversal is rejected.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn is_valid_package_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 200 {
         return false;

@@ -111,6 +111,7 @@ impl LogSourceConfig {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn journal(name: &str, units: &[&str], parser: &str) -> Self {
         Self {
             name: name.into(),
@@ -126,28 +127,12 @@ impl LogSourceConfig {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn syslog(name: &str, listen: &str, parser: &str) -> Self {
-        Self {
-            name: name.into(),
-            source_type: "syslog".into(),
-            path: listen.into(),
-            parser: parser.into(),
-            multiline: None,
-            read_from: default_read_from(),
-            max_eps: default_max_eps(),
-            max_line_bytes: default_max_line_bytes(),
-            units: Vec::new(),
-            exclude: Vec::new(),
-        }
-    }
-
     pub fn with_multiline(mut self, ml: MultilineConfig) -> Self {
         self.multiline = Some(ml);
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn read_from_beginning(mut self) -> Self {
         self.read_from = "beginning".into();
         self
@@ -227,17 +212,6 @@ impl MultilineConfig {
         Self {
             // `2024-01-15 12:00:00.123 UTC [1234] LOG:` — new statement.
             start: r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}".into(),
-            max_lines: default_multiline_max_lines(),
-            max_bytes: default_multiline_max_bytes(),
-            timeout_ms: default_multiline_timeout_ms(),
-            negate: false,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn java_stack() -> Self {
-        Self {
-            start: r"^\d{4}-\d{2}-\d{2}[ T]|^\w{3} +\d{1,2} ".into(),
             max_lines: default_multiline_max_lines(),
             max_bytes: default_multiline_max_bytes(),
             timeout_ms: default_multiline_timeout_ms(),

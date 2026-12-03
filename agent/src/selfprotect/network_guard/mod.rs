@@ -28,13 +28,13 @@
 //! tenant or an EU provider operates. The request carries no identifiers: a
 //! bare `HEAD` with the generic agent User-Agent, over HTTPS only.
 
-// Compiled everywhere so the pure logic is unit-tested on Linux; some readers
-// exist for one OS only.
-#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-#![allow(dead_code)]
+// Compiled everywhere so the pure logic is unit-tested on Linux; the Windows
+// readers and parsers have no caller there.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod baseline;
 pub mod findings;
+#[cfg(any(target_os = "linux", test))]
 pub mod linux_fw;
 pub mod matching;
 pub mod redirect;
@@ -67,7 +67,9 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 /// Filter-change notifications closer together than this share one scan.
 const MIN_SCAN_GAP: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
 const MAX_TOOL_OUTPUT: usize = 8 * 1024 * 1024;
 const MAX_HOSTS_BYTES: u64 = 1024 * 1024;
 
@@ -253,6 +255,7 @@ async fn collect_targets(backend: &BackendTarget) -> Targets {
 }
 
 /// cgroup v2 path (no leading slash) from `/proc/self/cgroup` content.
+#[cfg(any(target_os = "linux", test))]
 pub fn own_cgroup_path(proc_cgroup: &str) -> Option<String> {
     let line = proc_cgroup.lines().find(|l| l.starts_with("0::"))?;
     let p = line.strip_prefix("0::")?.trim().trim_matches('/');

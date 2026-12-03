@@ -487,6 +487,7 @@ impl Tracer {
 }
 
 /// `TracerPid:` from a `/proc/<pid>/status` text; `None` when not traced.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_tracer_pid(status: &str) -> Option<u32> {
     status
         .lines()

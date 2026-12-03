@@ -162,6 +162,7 @@ pub fn stop_event_for(
 /// `systemctl is-system-running` prints `stopping` while the manager runs the
 /// shutdown transaction (poweroff, reboot, halt, kexec). Anything else,
 /// including an empty or unreadable answer, is not a host shutdown.
+#[cfg(any(unix, test))]
 pub fn kind_from_system_state(state: Option<&str>) -> StopKind {
     match state.map(str::trim) {
         Some("stopping") => StopKind::HostShutdown,
@@ -263,6 +264,7 @@ impl StopAnnouncer {
 
     /// Report the stop. Never fails and never takes longer than the budget of
     /// the chosen path.
+    #[cfg(any(unix, test))]
     pub async fn announce(&self, kind: StopKind, source: StopSource) {
         self.announce_authorized(kind, source, None).await
     }

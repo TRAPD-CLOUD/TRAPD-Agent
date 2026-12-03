@@ -365,6 +365,8 @@ pub fn load_pinned_key() -> Result<VerifyingKey> {
 /// Verify + claim a token from `path` for `purpose`, entirely offline. This is
 /// the entry point other verbs (the MSI uninstall custom action) call: success
 /// means the token is valid for this agent and has now been consumed.
+// Only the Linux `maintenance` verb calls this; on Windows the service claims the token.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn authorize_from_file(path: &Path, purpose: Purpose) -> Result<Claims> {
     let creds = crate::enrollment::load_persisted_blocking()
         .context("this agent is not enrolled; no maintenance token can apply")?;

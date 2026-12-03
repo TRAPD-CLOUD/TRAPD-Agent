@@ -157,7 +157,6 @@ impl MultilineAggregator {
         !self.buf.is_empty()
     }
 
-    #[allow(dead_code)]
     pub fn flush(&mut self) -> Option<String> {
         self.take()
     }
@@ -289,7 +288,6 @@ impl AuditAggregator {
         !self.buf.is_empty()
     }
 
-    #[allow(dead_code)]
     pub fn flush(&mut self) -> Option<String> {
         self.take()
     }

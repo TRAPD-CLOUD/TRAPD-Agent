@@ -11,7 +11,9 @@
 //! characters, buffers and field counts are bounded, and the event rate is
 //! budgeted ([`RateBudget`]).
 
-#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+// The uevent half is only reached by the Linux collector, the SetupAPI half only by
+// the Windows one; this module is compiled (and tested) on both.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
