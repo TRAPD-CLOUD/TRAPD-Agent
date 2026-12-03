@@ -50,9 +50,6 @@ impl PreviousShutdown {
 /// Finding for a start that follows an unclean shutdown. The marker is a hint
 /// (anyone who can write the state dir can forge it), so this is only a
 /// low-severity signal the backend can fold, never a response trigger.
-// NOTE: only the Linux main loop reports this; the Windows service path
-// (`winsvc/run.rs`) does not call it yet.
-#[cfg_attr(windows, allow(dead_code))]
 pub fn unclean_shutdown_finding(previous: PreviousShutdown) -> Option<trapd_schema::DetectionData> {
     (previous == PreviousShutdown::Unclean).then(|| trapd_schema::DetectionData {
         rule_id: "selfprotect.unclean_shutdown".into(),
