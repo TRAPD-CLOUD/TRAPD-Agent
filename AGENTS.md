@@ -5,7 +5,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 ## Repository Overview
 
 - Language/runtime: Rust 2021, Tokio async runtime.
-- Workspace members: `agent`, `crates/trapd-schema`, `crates/trapd-detection`, `crates/trapd-platform`, `xtask`.
+- Workspace members: `agent`, `crates/trapd-schema`, `crates/trapd-detection`, `crates/trapd-platform`, `crates/trapd-command`, `xtask`.
 - Standalone crate: `trapd-agent-ebpf` is intentionally outside the root workspace because it targets `bpfel-unknown-none`.
 - Main binary: `agent/src/main.rs` builds `trapd-agent`.
 - Current package version: `trapd-agent` `0.2.0`.
@@ -20,8 +20,8 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/heartbeat/mod.rs`: heartbeat payload schema.
 - `agent/src/inventory/mod.rs`: asset inventory payload schema.
 - `agent/src/config/mod.rs`: backend-delivered agent config schema.
-- `agent/src/prevention/commands.rs`: signed response command schema.
-- `agent/src/prevention/policy.rs`: IoC policy/rule schema.
+- `crates/trapd-command/src/commands.rs`: signed response command schema, Ed25519 verification, nonce/replay store (re-exported as `prevention::commands`).
+- `crates/trapd-command/src/policy.rs`: IoC policy/rule schema and matching (re-exported as `prevention::policy`).
 - `agent/src/deception/`: honeytoken deception subsystem — `profiler.rs` (deterministic recon profile / token candidates), `registry.rs` (deployed-token register at `<state>/honeytokens.json`, incl. out-of-band canary records), `validate.rs` (bait-content + out-of-band-canary validation and anti-fingerprinting guards), `mod.rs` (camouflaged deploy + safe revoke). Step 1 places and manages tokens; the on-host detection path lives in `detection/honeytoken.rs`.
 - `agent/src/collectors/linux/sensitive_files.rs`: sensitive credential-file read sensor (GAP T9). A fixed built-in list (`/etc/shadow`, `/etc/gshadow`, `/etc/security/opasswd`, `/etc/sudoers`, `/etc/sudoers.d/*`, `/etc/krb5.keytab`, `/etc/ssh/ssh_host_*_key`, `/root/.ssh/id_*` without `.pub`) is resolved to `(dev, ino)` into the `SENSITIVE_INODES` BPF map and re-resolved on inotify changes of the parent directories plus a 30 s tick (rename-over by `passwd`/`useradd` gives a new inode). The `vfs_open` kprobe checks the map after the honeytoken lookup, so ordinary opens never leave the kernel. Hits arrive on `SENSITIVE_READ_EVENTS` and become `filesystem`/`open` `FileOpenData` with `exe`, `process_start_time` (only when provably older than the open), `sensitive_class` and `suppressed_repeats`. Legitimate readers are not filtered; identical `(exe, path)` events are limited to 3 per 60 s and 120/min overall, every suppressed event counted as `rate_limit_applied`, with a 5 min log summary. Kernel ring-buffer drops use `DROPPED` slot `sensitive_read`. Coverage: `ebpf_sensitive_file_read`. User-level SSH keys and `/etc/passwd` are out of scope.
 - `agent/src/collectors/logs/`: shared log collector — `LogSource → Reader → Framing → Parser → Normalizer → Canonical Event`. File (inode/rotation/truncation/glob), systemd journal, syslog UDP/unix. Parsers for syslog, json, nginx, apache, postgresql, mysql, docker, sshd, sudo, auditd. Checkpoints at `<state>/log_offsets.json`.
@@ -223,7 +223,7 @@ accepted:
 - Auth: bearer `agent_secret`.
 - Request headers: optional `If-None-Match` with previous ETag.
 - Success responses: `200` with a **`SignedConfig`** (a signed `ConfigEnvelope`), or `304`.
-- The config is security-critical (it toggles `prevention_enabled`, the `auto_response_*` switches, `fim_paths`, `honeytoken_response`, `isolation_allowlist_ips`), so it is signed and verified exactly like a response command — the two channels share one verify routine (`load_verifying_key` / `verify_canonical` in `prevention/commands.rs`). The agent **rejects any unsigned/invalid/mis-addressed/rolled-back config** and keeps its last-known-good config.
+- The config is security-critical (it toggles `prevention_enabled`, the `auto_response_*` switches, `fim_paths`, `honeytoken_response`, `isolation_allowlist_ips`), so it is signed and verified exactly like a response command — the two channels share one verify routine (`load_verifying_key` / `verify_canonical` in `trapd-command` `commands.rs`). The agent **rejects any unsigned/invalid/mis-addressed/rolled-back config** and keeps its last-known-good config.
 - Signature: base64 Ed25519 over `canonical_json(ConfigEnvelope)`, verified with the same raw 32-byte key as commands (`<config>/command_signing.pub`).
 - Envelope is rejected when: signature invalid, `agent_id` is not this agent, `issued_at` is more than 5 minutes in the future, or `issued_at` is not strictly greater than the last applied config's (replay/rollback protection). The high-water mark is persisted to `<state>/config_issued_at.json`, so rollback is refused across restarts too.
 - The `ETag` is cached **only after a config is successfully verified+applied**, so a rejected (unsigned/tampered) payload is re-fetched and re-evaluated rather than masked behind a later `304`.

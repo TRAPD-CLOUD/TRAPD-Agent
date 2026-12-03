@@ -232,10 +232,6 @@ impl PolicyStore {
     pub fn has_parent_child_rules(&self) -> bool {
         !self.parent_child.is_empty()
     }
-    #[allow(dead_code)]
-    pub fn comm_set(&self) -> &HashSet<String> {
-        &self.comm
-    }
 
     /// Match a process exec event.  Returns the highest-severity match
     /// (`Block` wins over `Alert`).
@@ -459,7 +455,7 @@ impl PolicyHandle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PolicyFile {
+struct PolicyFile {
     #[serde(default)]
     pub rules: Vec<IocRule>,
 }

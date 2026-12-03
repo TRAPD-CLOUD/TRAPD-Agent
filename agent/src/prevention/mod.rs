@@ -18,8 +18,7 @@
 // platform-neutral: the signed-config channel reuses them on every OS. The
 // enforcement modules below act on Linux primitives (signals, iptables,
 // chattr, LSM) and are compiled for Linux only.
-pub mod commands;
-pub mod policy;
+pub use trapd_command::{commands, policy};
 
 pub mod audit;
 pub mod command_puller;

@@ -470,7 +470,7 @@ impl NonceStore {
         // No command may execute before its nonce is durable. Stage changes so
         // a failed write does not consume the nonce and prevent a safe retry.
         let bytes = serde_json::to_vec(&records)?;
-        crate::paths::write_atomic(&self.path, &bytes, 0o600)?;
+        trapd_platform::paths::write_atomic(&self.path, &bytes, 0o600)?;
         self.seen = records.iter().map(|r| r.nonce).collect();
         self.records = records;
         Ok(true)
