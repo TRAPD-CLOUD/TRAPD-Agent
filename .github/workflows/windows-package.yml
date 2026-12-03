@@ -8,6 +8,13 @@ on:
       require_signing:
         type: boolean
         default: false
+      # The release workflow gates on a green CI run for the exact tagged commit
+      # (ci-gate job), so it skips the clippy and test steps CI already ran and
+      # keeps the release build, the MSI build and the MSI acceptance test of
+      # the artifact that gets signed. CI itself leaves this false.
+      skip_code_checks:
+        type: boolean
+        default: false
     secrets:
       # Required when `require_signing` is true; otherwise optional (unsigned MSI).
       # The caller must pass it (`secrets: inherit`).
@@ -27,6 +34,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -36,20 +45,27 @@ jobs:
       - name: Build native Windows agent with static CRT
         run: cargo build --release --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml
       - name: Check native Windows code
+        if: ${{ !inputs.skip_code_checks }}
         run: cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets -- -D warnings
       - name: Native Windows Firewall containment rules
+        if: ${{ !inputs.skip_code_checks }}
         run: |
           cargo test --target x86_64-pc-windows-msvc --manifest-path crates/trapd-response/Cargo.toml native_windows_firewall_ -- --ignored --nocapture --test-threads=1
           cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_windows_firewall_ -- --ignored --nocapture --test-threads=1
       - name: Native Windows quarantine ownership and pinned file identity
+        if: ${{ !inputs.skip_code_checks }}
         run: cargo test --target x86_64-pc-windows-msvc --manifest-path crates/trapd-response/Cargo.toml native_quarantine_ -- --ignored --nocapture --test-threads=1
       - name: Windows unit tests
+        if: ${{ !inputs.skip_code_checks }}
         run: cargo test --workspace --target x86_64-pc-windows-msvc
       - name: Native sweeper directory trust boundary
+        if: ${{ !inputs.skip_code_checks }}
         run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml protected_file_in_a_writable_parent -- --ignored --nocapture --test-threads=1
       - name: Native audit ACL preservation
+        if: ${{ !inputs.skip_code_checks }}
         run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_audit_sacl_preserves -- --ignored --nocapture --test-threads=1
       - name: Native 4663 read detection acceptance
+        if: ${{ !inputs.skip_code_checks }}
         shell: pwsh
         run: |
           $backup = Join-Path $env:RUNNER_TEMP ('trapd-audit-' + [guid]::NewGuid() + '.csv')
@@ -67,6 +83,7 @@ jobs:
             Remove-Item $backup -ErrorAction SilentlyContinue
           }
       - name: Native ETW session restart acceptance
+        if: ${{ !inputs.skip_code_checks }}
         run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_etw_two_sessions -- --ignored --nocapture --test-threads=1
       - name: Install pinned packaging and acceptance dependencies
         run: |
