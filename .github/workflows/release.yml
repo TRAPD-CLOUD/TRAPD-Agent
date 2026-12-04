@@ -353,6 +353,43 @@ jobs:
             > release-updater.json
           wc -l release-statements.ndjson
 
+      - name: Verify the statements against the pinned release key
+        # Fails closed before anything is published if RELEASE_SIGNING_KEY (an
+        # environment secret, unreadable once set) is not the key the fleet
+        # pins (vars.TRAPD_HOSTED_RELEASE_PUBKEY, also baked into the .deb/MSI).
+        # A wrong key would publish a release no agent can install.
+        env:
+          PINNED_PUBKEY: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PINNED_PUBKEY}" ]; then
+            echo "::error::vars.TRAPD_HOSTED_RELEASE_PUBKEY is not set"
+            exit 1
+          fi
+          work="$(mktemp -d)"
+          # SubjectPublicKeyInfo prefix for a raw 32-byte Ed25519 key.
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "${PINNED_PUBKEY}" | base64 -d; } > "${work}/pub.der"
+          if [ "$(stat -c %s "${work}/pub.der")" -ne 44 ]; then
+            echo "::error::vars.TRAPD_HOSTED_RELEASE_PUBKEY is not a raw 32-byte Ed25519 key"
+            exit 1
+          fi
+          n=0
+          while IFS= read -r line; do
+            printf '%s' "${line}" | jq -j .payload > "${work}/payload"
+            printf '%s' "${line}" | jq -j .signature | base64 -d > "${work}/sig"
+            if ! openssl pkeyutl -verify -pubin -keyform DER -inkey "${work}/pub.der" -rawin \
+                 -in "${work}/payload" -sigfile "${work}/sig" >/dev/null; then
+              echo "::error::release statement $((n + 1)) does not verify against the pinned release key - RELEASE_SIGNING_KEY is not the fleet's key"
+              exit 1
+            fi
+            n=$((n + 1))
+          done < release-statements.ndjson
+          if [ "${n}" -eq 0 ]; then
+            echo "::error::no release statements to verify"
+            exit 1
+          fi
+          echo "${n} release statements verify against the pinned release key."
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
