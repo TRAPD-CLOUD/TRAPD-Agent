@@ -683,6 +683,74 @@ mod tests {
         assert_eq!(v.version, "0.5.0");
         assert_eq!(v.issued_at, 1_700_000_000);
     }
+
+    // ── Domain separation (plan item 0.6) ────────────────────────────────────
+    // Commands, signed configs and update directives share the command key and
+    // carry no explicit domain prefix. They stay separated only structurally:
+    // commands/configs are verified over the agent's canonical re-serialisation
+    // (first key `command_id` / `issued_at`), directives over the raw payload,
+    // parsed with `deny_unknown_fields` (first key `agent_id`). These tests pin
+    // that property so a future field change cannot silently merge the formats.
+
+    fn command_bytes() -> Vec<u8> {
+        use crate::prevention::commands::{CommandEnvelope, CommandPayload};
+        let env = CommandEnvelope {
+            command_id: uuid::Uuid::nil(),
+            issued_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            expires_at: chrono::DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+            agent_id: "agent-1".into(),
+            nonce: uuid::Uuid::nil(),
+            payload: CommandPayload::DeisolateNetwork,
+        };
+        serde_json::to_vec(&env).unwrap()
+    }
+
+    fn config_bytes() -> Vec<u8> {
+        let env = crate::config::ConfigEnvelope {
+            issued_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            agent_id: "agent-1".into(),
+            config: crate::config::AgentConfig::default(),
+        };
+        serde_json::to_vec(&env).unwrap()
+    }
+
+    #[test]
+    fn command_key_signatures_over_other_formats_are_not_directives() {
+        let f = fx();
+        let rk = f.release.verifying_key();
+        let ck = f.command.verifying_key();
+        for (what, bytes) in [("command", command_bytes()), ("config", config_bytes())] {
+            let payload = String::from_utf8(bytes).unwrap();
+            let offer = UpdateOffer::V1(SignedBlob {
+                signature: sign(&f.command, &payload),
+                payload,
+            });
+            assert_eq!(
+                verify_offer(&offer, &ctx(&f, &rk, &ck)).map(|_| ()),
+                Err(Reject::Malformed("directive")),
+                "a command-key signature over a {what} must not pass as an update directive"
+            );
+        }
+    }
+
+    #[test]
+    fn directive_payloads_do_not_parse_as_command_or_config_envelopes() {
+        let f = fx();
+        let rel = release_payload("0.5.0", GOOD_URL, 1024);
+        let UpdateOffer::V1(offer) = offer_with(&f, "agent-1", 101, &rel, &f.release) else {
+            panic!("offer_with builds a v1 directive");
+        };
+        let directive = offer.payload;
+        assert!(
+            serde_json::from_str::<crate::prevention::commands::CommandEnvelope>(&directive)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<crate::config::ConfigEnvelope>(&directive).is_err());
+        // Commands and configs are verified over their canonical form; the two
+        // canonical forms can never coincide because their first keys differ.
+        assert!(command_bytes().starts_with(b"{\"command_id\":"));
+        assert!(config_bytes().starts_with(b"{\"issued_at\":"));
+    }
 }
 
 #[cfg(test)]

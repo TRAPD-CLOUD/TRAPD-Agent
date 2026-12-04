@@ -45,6 +45,10 @@ jobs:
     uses: ./.github/workflows/windows-package.yml
     with:
       skip_code_checks: true
+      # Beta releases may carry an unsigned MSI while SignPath is not set up
+      # (#205). Stable may not: promote-release.yml verifies the Authenticode
+      # signature of the published MSI and refuses to promote without one.
+      require_signing: false
     # Passes SIGNPATH_API_TOKEN (optional) to the called workflow.
     secrets: inherit
 
@@ -174,6 +178,24 @@ jobs:
   release:
     needs: [windows-msi, linux-build, sbom-audit]
     runs-on: ubuntu-latest
+    # RELEASE_SIGNING_KEY, TRAPD_BACKEND_URL and TRAPD_RELEASE_PUBLISH_TOKEN are
+    # environment secrets of `release` (required reviewer, deployment refs `v*`
+    # tags and `main` only), never repository secrets: a repository secret is
+    # readable by any workflow a writer pushes on any branch, an environment
+    # secret only by a job that passed the environment's protection rules.
+    environment: release
+    # One job, one approval: signing, GitHub release, backend registration and
+    # the CDN copy all run behind the single `release` environment review.
+    # Recovery when only the CDN part failed: cdn-republish.yml (re-running this
+    # job would rebuild the Debian package and fail on the existing release).
+    concurrency:
+      group: release-channels
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      # OIDC for the AWS publisher role (trusts environment `release` only).
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -293,10 +315,10 @@ jobs:
 
       - name: Sign release statements (self-update)
         # One signed statement per updatable artifact: version, platform, URL,
-        # SHA-256 and size, signed with the offline release key. Agents refuse an
+        # SHA-256 and size, signed with the release key. Agents refuse an
         # update unless this signature verifies against the key provisioned on the
         # host, so GitHub (or anyone with write access to it) cannot push code to
-        # the fleet. The key only ever lives in this secret.
+        # the fleet. The key only ever lives in the `release` environment secret.
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -330,6 +352,43 @@ jobs:
             --asset-name trapd-update.sh --file trapd-update.sh \
             > release-updater.json
           wc -l release-statements.ndjson
+
+      - name: Verify the statements against the pinned release key
+        # Fails closed before anything is published if RELEASE_SIGNING_KEY (an
+        # environment secret, unreadable once set) is not the key the fleet
+        # pins (vars.TRAPD_HOSTED_RELEASE_PUBKEY, also baked into the .deb/MSI).
+        # A wrong key would publish a release no agent can install.
+        env:
+          PINNED_PUBKEY: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PINNED_PUBKEY}" ]; then
+            echo "::error::vars.TRAPD_HOSTED_RELEASE_PUBKEY is not set"
+            exit 1
+          fi
+          work="$(mktemp -d)"
+          # SubjectPublicKeyInfo prefix for a raw 32-byte Ed25519 key.
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "${PINNED_PUBKEY}" | base64 -d; } > "${work}/pub.der"
+          if [ "$(stat -c %s "${work}/pub.der")" -ne 44 ]; then
+            echo "::error::vars.TRAPD_HOSTED_RELEASE_PUBKEY is not a raw 32-byte Ed25519 key"
+            exit 1
+          fi
+          n=0
+          while IFS= read -r line; do
+            printf '%s' "${line}" | jq -j .payload > "${work}/payload"
+            printf '%s' "${line}" | jq -j .signature | base64 -d > "${work}/sig"
+            if ! openssl pkeyutl -verify -pubin -keyform DER -inkey "${work}/pub.der" -rawin \
+                 -in "${work}/payload" -sigfile "${work}/sig" >/dev/null; then
+              echo "::error::release statement $((n + 1)) does not verify against the pinned release key - RELEASE_SIGNING_KEY is not the fleet's key"
+              exit 1
+            fi
+            n=$((n + 1))
+          done < release-statements.ndjson
+          if [ "${n}" -eq 0 ]; then
+            echo "::error::no release statements to verify"
+            exit 1
+          fi
+          echo "${n} release statements verify against the pinned release key."
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -397,26 +456,6 @@ jobs:
             esac
           done < release-statements.ndjson
 
-  # Copies the published GitHub release to the release CDN
-  # (https://updates.trapd.de/agent/releases/<tag>/) and points the beta channel
-  # at it. The installers download only from there. Runs in the `release`
-  # environment, the only subject the AWS publisher role trusts (GitHub OIDC,
-  # no stored AWS keys). Uploads are create-only (bucket policy), so a re-run
-  # of this job is safe: identical objects are accepted, different ones fail.
-  # Re-run only this job; a re-run of the whole workflow rebuilds the binaries
-  # and can never match what is already published.
-  cdn-publish:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: release
-    concurrency:
-      group: release-channels
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    steps:
       - name: Check release CDN configuration
         id: cfg
         env:
@@ -434,17 +473,15 @@ jobs:
           fi
           echo "enabled=true" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
-        if: steps.cfg.outputs.enabled == 'true'
-
+      # Copy exactly the bytes GitHub serves, not the local staging dir.
       - name: Download the published release assets
         if: steps.cfg.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          gh release download "${GITHUB_REF_NAME}" -R "${REPO}" -D release-assets
-          ls -l release-assets
+          gh release download "${GITHUB_REF_NAME}" -R "${REPO}" -D cdn-assets
+          ls -l cdn-assets
 
       - name: Configure AWS credentials (OIDC)
         if: steps.cfg.outputs.enabled == 'true'
@@ -456,7 +493,7 @@ jobs:
 
       - name: Publish to the release CDN
         if: steps.cfg.outputs.enabled == 'true'
-        run: scripts/release-cdn.sh publish "${GITHUB_REF_NAME}" release-assets
+        run: scripts/release-cdn.sh publish "${GITHUB_REF_NAME}" cdn-assets
 
       - name: Point the beta channel at this release
         if: steps.cfg.outputs.enabled == 'true'

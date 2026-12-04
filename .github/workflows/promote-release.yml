@@ -16,11 +16,82 @@ on:
         required: false
         type: boolean
         default: false
+      allow_unsigned_windows:
+        description: "Promote even though the Windows MSI is not Authenticode-signed (only until SignPath is set up, #205; logged as a warning)"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
 jobs:
+  # Stable needs an Authenticode-signed MSI. Beta releases may ship an unsigned
+  # one (release.yml, while SignPath is not configured), so the signature is
+  # checked here, before anything is moved, on the exact bytes the stable
+  # channel serves: the immutable CDN object. The GitHub asset may be replaced
+  # after CDN publication, so it must also match the CDN bytes.
+  verify-windows-signature:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate tag
+        shell: bash
+        run: |
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like vX.Y.Z"
+            exit 1
+          fi
+      - name: Require a valid Authenticode signature on the release MSI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # Optional: expected signer certificate subject (set once SignPath
+          # is configured). Without it any valid, trusted signature passes.
+          EXPECTED_SIGNER: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned_windows }}
+        shell: pwsh
+        run: |
+          $name = 'trapd-agent-windows-x86_64.msi'
+          $dir = Join-Path $env:RUNNER_TEMP 'msi'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          # The bytes stable will serve: the create-only CDN object.
+          $cdn = "https://updates.trapd.de/agent/releases/$env:TAG"
+          $msi = Join-Path $dir $name
+          Invoke-WebRequest -Uri "$cdn/$name" -OutFile $msi -UseBasicParsing
+          $sums = (Invoke-WebRequest -Uri "$cdn/SHA256SUMS" -UseBasicParsing).Content
+          if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+          $line = ($sums -split "`n") | Where-Object { ($_.Trim() -split '\s+')[1] -eq $name } | Select-Object -First 1
+          if (-not $line) { throw "the CDN SHA256SUMS of $env:TAG does not list $name" }
+          $cdnSum = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLowerInvariant()
+          if ($actual -ne $cdnSum) { throw "the CDN MSI does not match the CDN SHA256SUMS" }
+          # The GitHub asset must be the same file (it can be replaced later; the CDN object cannot).
+          gh release download $env:TAG -R $env:REPO -p "$name.sha256" -D $dir
+          if ($LASTEXITCODE -ne 0) { throw "download of the GitHub .sha256 failed" }
+          $ghSum = ((Get-Content (Join-Path $dir "$name.sha256") -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          if ($ghSum -ne $actual) { throw "the GitHub release MSI differs from the CDN MSI; stable would serve the CDN bytes" }
+          $sig = Get-AuthenticodeSignature -FilePath $msi
+          if ($sig.Status -ne 'Valid') {
+            $msg = "${env:TAG}: the MSI is not validly Authenticode-signed (status: $($sig.Status)). Stable requires a signed MSI (#205)."
+            if ($env:ALLOW_UNSIGNED -eq 'true' -and $sig.Status -eq 'NotSigned') {
+              Write-Host "::warning::$msg Promoting anyway: allow_unsigned_windows was set by $env:GITHUB_ACTOR."
+              exit 0
+            }
+            # A present but broken signature (HashMismatch, NotTrusted, ...) is never overridable.
+            throw $msg
+          }
+          $subject = $sig.SignerCertificate.Subject
+          Write-Host "Signed by: $subject"
+          if ($env:EXPECTED_SIGNER -and $subject -ne $env:EXPECTED_SIGNER) {
+            throw "unexpected MSI signer: $subject"
+          }
+
   promote:
+    needs: verify-windows-signature
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release

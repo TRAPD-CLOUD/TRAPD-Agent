@@ -17,12 +17,12 @@ GitHub repository or CI cannot order hosts to install anything.
 
 | Material | Location | Who can read it |
 | --- | --- | --- |
-| Release key seed (secret) | GitHub secret `RELEASE_SIGNING_KEY` in `TRAPD-Agent`, plus one offline backup | Release workflow only |
+| Release key seed (secret) | Secret `RELEASE_SIGNING_KEY` of the GitHub **environment** `release` in `TRAPD-Agent` (never a repository secret), plus one offline backup | `release` job only, after reviewer approval |
 | Release public key | Repo variable `TRAPD_HOSTED_RELEASE_PUBKEY`; backend env `TRAPD_RELEASE_SIGNING_PUBKEY`; hosts at `/etc/trapd-release/release_signing.pub` (Windows: `config\release_signing.pub`) | Public |
 | Command public key | Repo variable `TRAPD_HOSTED_COMMAND_PUBKEY`; hosts at `/etc/trapd/command_signing.pub` | Public |
 | Maintenance public key | Repo variable `TRAPD_HOSTED_MAINTENANCE_PUBKEY` (uninstall/stop protection) | Public |
 | Backend URL and CA | Repo variables `TRAPD_HOSTED_BACKEND_URL`, `TRAPD_HOSTED_CA_PEM` | Public |
-| Publish token | Secret `TRAPD_RELEASE_PUBLISH_TOKEN` (CI) and backend env of the same name | CI and backend |
+| Publish token | Environment secret `TRAPD_RELEASE_PUBLISH_TOKEN` of `release` (CI) and backend env of the same name | CI and backend |
 
 `/etc/trapd-release` is read-only for the agent service. The agent can write
 `/etc/trapd`, so the release key must never be placed there.
@@ -57,7 +57,8 @@ cargo xtask release-keygen
 It prints the secret seed and the public key, both base64.
 
 1. Store the seed as the `RELEASE_SIGNING_KEY` secret
-   (`gh secret set RELEASE_SIGNING_KEY -R TRAPD-CLOUD/TRAPD-Agent`), then write
+   of the `release` environment
+   (`gh secret set RELEASE_SIGNING_KEY --env release -R TRAPD-CLOUD/TRAPD-Agent`), then write
    the offline backup. Clear the terminal and shell history.
 2. Store the public key as `TRAPD_HOSTED_RELEASE_PUBKEY` and as
    `TRAPD_RELEASE_SIGNING_PUBKEY` in the backend environment.
@@ -114,9 +115,14 @@ agent version accepts it.
 
 1. Bump the version in `agent/Cargo.toml`, merge to `main`, wait for green CI.
 2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. `release.yml` builds Linux, Windows exe and MSI, the eBPF object and the
+3. `release.yml` builds Linux, Windows exe and MSI (Authenticode-signed via
+   SignPath when configured; until then a **beta** MSI is unsigned, #205), the
+   eBPF object and the
    `.deb`, writes `SHA256SUMS` and SBOMs, signs `release-statements.ndjson`
-   (fails hard without `RELEASE_SIGNING_KEY`) and publishes the GitHub release
+   (fails hard without `RELEASE_SIGNING_KEY`; the `release` job runs in the
+   `release` environment and waits for **one** reviewer approval that covers
+   signing, publishing, registration and the CDN copy)
+   and publishes the GitHub release
    as a **pre-release that is not marked latest**, titled
    `TRAPD Agent vX.Y.Z (Beta)`, so nothing that follows GitHub's "latest"
    release sees it before promotion.
@@ -124,7 +130,7 @@ agent version accepts it.
    workflow posts the statements to `/api/v1/agent-releases` with channel
    `beta`. New releases start **paused at 0 %** rollout; nothing reaches hosts
    until an operator raises the rollout.
-5. Job `cdn-publish` (environment `release`) downloads the assets of the
+5. The same `release` job then downloads the assets of the
    GitHub release, checks them against `SHA256SUMS` and the `.sha256` files,
    uploads them create-only to `agent/releases/vX.Y.Z/` (statements next,
    `SHA256SUMS` last: a release is complete once `SHA256SUMS` exists),
@@ -133,10 +139,12 @@ agent version accepts it.
    Skipped with a notice while `vars.AWS_RELEASE_ROLE_ARN` is empty.
 6. Verify the published release (next section) before raising the rollout.
 
-If `cdn-publish` fails, re-run **only that job**. It is idempotent: an object
-that already exists with identical bytes is accepted, one with different bytes
-fails the job. Never re-run the whole workflow for a tag whose upload started:
-it rebuilds the binaries, and the new bytes can never match the published ones.
+If only the CDN steps fail, run the **`Release CDN republish`** workflow
+(`cdn-republish.yml`, workflow_dispatch, input `tag`). It is idempotent: an
+object that already exists with identical bytes is accepted, one with different
+bytes fails. Never re-run the release workflow or job for a tag whose release
+exists: it rebuilds the binaries, and the new bytes can never match the
+published ones.
 `set-channel` refuses to move a pointer to an older version than it currently
 names; re-running an old release's job therefore fails at the pointer step
 instead of moving beta backwards.
@@ -147,6 +155,12 @@ Run the **Promote release** workflow (`promote-release.yml`, Actions tab or
 `gh workflow run promote-release.yml -R TRAPD-CLOUD/TRAPD-Agent -f tag=vX.Y.Z`).
 It promotes the same artifacts, nothing is rebuilt:
 
+0. checks on a Windows runner that the published MSI matches its `.sha256`
+   and carries a **valid Authenticode signature** (optionally from
+   `vars.WINDOWS_SIGNER_SUBJECT`). Until SignPath is set up (#205) beta MSIs
+   are unsigned; promoting one needs the input `allow_unsigned_windows`, which
+   only overrides a *missing* signature (never a broken one) and leaves a
+   warning with the actor in the run log. Remove that input once signing works;
 1. checks that the GitHub release exists and that the CDN has the complete
    release (`SHA256SUMS`, `release-linux.json`);
 2. writes `agent/channels/stable.json` and invalidates `/agent/channels/*`,
@@ -178,8 +192,8 @@ hosts may already have verified those bytes.
    RELEASE_CDN_DISTRIBUTION_ID=<distribution id> \
      scripts/release-cdn.sh set-channel beta vX.Y.W --allow-downgrade
    ```
-3. Fix, bump to the next patch version and release it normally; `cdn-publish`
-   moves beta forward to it.
+3. Fix, bump to the next patch version and release it normally; the release
+   job moves beta forward to it.
 
 ## First-time setup of the release CDN publishing
 
@@ -275,7 +289,9 @@ follow-up.
    `revoked = true` on any release you did not build yourself. An
    attacker with only the release key still needs a command-key signed
    directive, so pausing removes the fast path.
-2. Delete the `RELEASE_SIGNING_KEY` secret so CI cannot sign further releases.
+2. Delete the `RELEASE_SIGNING_KEY` environment secret
+   (`gh secret delete RELEASE_SIGNING_KEY --env release -R TRAPD-CLOUD/TRAPD-Agent`)
+   so CI cannot sign further releases.
 3. Generate a new key, rotate it out-of-band as above, and record the
    incident in `SECURITY.md` follow-up notes.
 4. If the command key may also be affected, treat it as a fleet incident: both
