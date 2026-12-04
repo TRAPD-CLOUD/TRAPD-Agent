@@ -117,8 +117,9 @@ agent version accepts it.
 3. `release.yml` builds Linux, Windows exe and MSI, the eBPF object and the
    `.deb`, writes `SHA256SUMS` and SBOMs, signs `release-statements.ndjson`
    (fails hard without `RELEASE_SIGNING_KEY`) and publishes the GitHub release
-   as a **pre-release that is not marked latest**, so nothing that follows
-   GitHub's "latest" release sees it before promotion.
+   as a **pre-release that is not marked latest**, titled
+   `TRAPD Agent vX.Y.Z (Beta)`, so nothing that follows GitHub's "latest"
+   release sees it before promotion.
 4. If `TRAPD_BACKEND_URL` and `TRAPD_RELEASE_PUBLISH_TOKEN` are set, the
    workflow posts the statements to `/api/v1/agent-releases` with channel
    `beta`. New releases start **paused at 0 %** rollout; nothing reaches hosts
@@ -150,7 +151,8 @@ It promotes the same artifacts, nothing is rebuilt:
    release (`SHA256SUMS`, `release-linux.json`);
 2. writes `agent/channels/stable.json` and invalidates `/agent/channels/*`,
    then reads the pointer back through the CDN;
-3. marks the GitHub release as a full release and as latest;
+3. marks the GitHub release as a full release and as latest, and renames it
+   to `TRAPD Agent vX.Y.Z` (drops "(Beta)");
 4. calls `POST ${TRAPD_BACKEND_URL}/api/v1/agent-releases/promote` with
    `{"version":"X.Y.Z"}` and the publish token (skipped when not configured;
    anything but HTTP 200 fails the job).

@@ -334,6 +334,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          # The title carries the channel; promote-release.yml drops "(Beta)".
+          name: TRAPD Agent ${{ github.ref_name }} (Beta)
           files: |
             trapd-agent-linux-x86_64
             trapd-agent-linux-x86_64.sha256

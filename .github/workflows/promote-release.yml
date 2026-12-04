@@ -90,11 +90,12 @@ jobs:
           fi
           scripts/release-cdn.sh set-channel stable "${TAG}" "${extra[@]}"
 
-      - name: Mark the GitHub release as latest
+      - name: Mark the GitHub release as stable and latest
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: gh release edit "${TAG}" -R "${REPO}" --prerelease=false --latest
+        # Same title scheme as release.yml, without the "(Beta)" suffix.
+        run: gh release edit "${TAG}" -R "${REPO}" --prerelease=false --latest --title "TRAPD Agent ${TAG}"
 
       - name: Promote the release in the backend
         # The backend moves the release's channel to stable; it ships nothing
