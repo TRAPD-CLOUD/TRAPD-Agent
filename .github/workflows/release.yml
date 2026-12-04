@@ -170,10 +170,14 @@ jobs:
 
   # Assembles, checksums, signs and publishes. The only job that holds the
   # signing key and the publish token; it compiles nothing except the xtask
-  # signer.
+  # signer. Runs in the `release` environment: RELEASE_SIGNING_KEY,
+  # TRAPD_RELEASE_PUBLISH_TOKEN and TRAPD_BACKEND_URL are environment secrets
+  # there, so only a reviewer-approved run for a v* tag can read them (a
+  # workflow change on any other branch cannot).
   release:
     needs: [windows-msi, linux-build, sbom-audit]
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - uses: actions/checkout@v4
 
