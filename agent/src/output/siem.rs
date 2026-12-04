@@ -85,7 +85,7 @@ impl SiemForwarder {
         };
         // A plain (non-pinned) client: SIEM/HEC endpoints are operator-trusted
         // infrastructure, not the agent's authenticated control plane.
-        let http = reqwest::Client::builder()
+        let http = crate::http::plain_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .ok();

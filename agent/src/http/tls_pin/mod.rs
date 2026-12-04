@@ -23,6 +23,7 @@
 //! once a connection with a matching chain succeeds.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -224,6 +225,14 @@ pub struct PinState {
     signed_memory: Mutex<Option<signed_pins::HighWater>>,
     observed: Mutex<BTreeSet<String>>,
     mismatches: Mutex<HashMap<(String, Vec<String>), MismatchSlot>>,
+    /// Signed `require_pq_kex`: offer and accept only the hybrid post-quantum
+    /// key exchange (TLS 1.3 only). Applied like the signed pins.
+    require_pq_kex: AtomicBool,
+    /// Bumped whenever the pin policy or `require_pq_kex` actually changes.
+    /// [`crate::http::BackendClient`] drops its connection pool when it moves,
+    /// so no request after a policy change rides a connection whose handshake
+    /// was checked under the old policy.
+    generation: AtomicU64,
 }
 
 impl PinState {
@@ -242,8 +251,30 @@ impl PinState {
     /// Replace the effective policy (used by the signed-config resolution).
     pub fn set_policy(&self, policy: PinPolicy) {
         if let Ok(mut p) = self.policy.write() {
-            *p = policy;
+            if *p != policy {
+                *p = policy;
+                // Bumped while the write lock is held: a client that reads the new
+                // generation can only open handshakes that see the new policy.
+                self.generation.fetch_add(1, Ordering::SeqCst);
+            }
         }
+    }
+
+    /// Whether only the hybrid post-quantum key exchange may be used.
+    pub fn require_pq_kex(&self) -> bool {
+        self.require_pq_kex.load(Ordering::SeqCst)
+    }
+
+    /// Set the signed `require_pq_kex` switch; a change moves the generation.
+    pub fn set_require_pq_kex(&self, on: bool) {
+        if self.require_pq_kex.swap(on, Ordering::SeqCst) != on {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Changes whenever a connection established earlier may no longer be reused.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub fn policy(&self) -> PinPolicy {
@@ -390,7 +421,7 @@ fn der_sequence(content: &[u8]) -> Vec<u8> {
 
 impl PinningVerifier {
     pub fn new(roots: RootCertStore, state: Arc<PinState>) -> anyhow::Result<Arc<Self>> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::http::crypto_provider(false));
         let algs = provider.signature_verification_algorithms.all;
         let anchors = roots.roots.clone();
         let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)

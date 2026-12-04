@@ -255,7 +255,10 @@ impl PinState {
 /// so a removal cannot slip through) to `state`. Called when the process-wide state is created.
 pub fn apply_persisted(state: &PinState) {
     let signed = match crate::config::load_persisted() {
-        Ok(cfg) => SignedPins::from_config(&cfg),
+        Ok(cfg) => {
+            state.set_require_pq_kex(cfg.require_pq_kex);
+            SignedPins::from_config(&cfg)
+        }
         Err(e) => {
             warn!(error = %e, "TLS: persisted config unreadable; applying the pin high-water record only");
             SignedPins::default()
@@ -264,9 +267,11 @@ pub fn apply_persisted(state: &PinState) {
     state.apply_signed(&signed, &high_water_path());
 }
 
-/// Apply the pin fields of `cfg` to the process-wide pin state.
+/// Apply the TLS fields of `cfg` (pins and `require_pq_kex`) to the process-wide state.
 pub fn apply_signed_config(cfg: &AgentConfig) {
-    super::global().apply_signed(&SignedPins::from_config(cfg), &high_water_path());
+    let state = super::global();
+    state.set_require_pq_kex(cfg.require_pq_kex);
+    state.apply_signed(&SignedPins::from_config(cfg), &high_water_path());
 }
 
 #[cfg(test)]

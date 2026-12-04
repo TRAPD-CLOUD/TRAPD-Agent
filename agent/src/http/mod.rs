@@ -82,15 +82,219 @@ pub(crate) async fn control_json<T: serde::de::DeserializeOwned>(
 /// Fail-closed: returns `Err` when the control channel cannot be secured (no
 /// pinned `ca.crt` and no explicit opt-out, or a TLS build error). Callers must
 /// not silently fall back to an unpinned/plain client.
-pub fn control_client() -> Result<reqwest::Client> {
+pub fn control_client() -> Result<BackendClient> {
     build_client(Duration::from_secs(30), Duration::from_secs(10))
 }
 
 /// Client tuned for **event streaming**: a more generous request timeout to
 /// accommodate large batches, still bounded so a flush can never hang forever.
 /// Fail-closed identically to [`control_client`].
-pub fn streaming_client() -> Result<reqwest::Client> {
+pub fn streaming_client() -> Result<BackendClient> {
     build_client(Duration::from_secs(60), Duration::from_secs(10))
+}
+
+// --- crypto provider ----------------------------------------------------------
+
+/// The agent's rustls crypto provider: aws-lc-rs with the hybrid post-quantum
+/// key exchange X25519MLKEM768 offered first.
+///
+/// The group list is set here rather than taken from the provider's default,
+/// which puts X25519MLKEM768 first only with rustls' `prefer-post-quantum`
+/// feature (not enabled: `default-features = false`). With `require_pq` only
+/// X25519MLKEM768 is offered, so a peer without it fails the handshake instead
+/// of falling back to a classical exchange.
+pub fn crypto_provider(require_pq: bool) -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = if require_pq {
+        vec![kx_group::X25519MLKEM768]
+    } else {
+        vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ]
+    };
+    provider
+}
+
+/// Install [`crypto_provider`] as the process-wide rustls default, once.
+///
+/// reqwest is built without a bundled provider and panics when a client is
+/// built while no default is installed, so every client outside the backend
+/// channel goes through [`plain_client_builder`], which calls this first.
+pub fn install_default_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Err only when another provider is installed already (none is: this is
+        // the only installer in the process). Keep that one rather than panic.
+        let _ = crypto_provider(false).install_default();
+    });
+}
+
+/// Builder for a client that is **not** a backend channel (SIEM forwarding,
+/// release CDN downloads, reachability probes): reqwest's own TLS setup with
+/// the webpki roots and the agent's crypto provider. Backend traffic must use
+/// [`control_client`] / [`streaming_client`] instead.
+#[allow(clippy::disallowed_methods)] // the one sanctioned way to get a reqwest builder
+pub fn plain_client_builder() -> ClientBuilder {
+    install_default_provider();
+    ClientBuilder::new()
+}
+
+/// Plain client without proxy for loopback test fixtures.
+#[cfg(test)]
+pub fn test_plain_client() -> reqwest::Client {
+    plain_client_builder().no_proxy().build().unwrap()
+}
+
+// --- backend client -------------------------------------------------------------
+
+/// TLS material read once when the client is built: a change of `ca.crt` or
+/// the mTLS identity on disk still needs a restart, as before.
+struct TlsMaterial {
+    roots: RootCertStore,
+    identity: Option<ClientIdentity>,
+}
+
+struct ClientInner {
+    total_timeout: Duration,
+    connect_timeout: Duration,
+    material: TlsMaterial,
+    state: Arc<tls_pin::PinState>,
+    /// Policy generation the cached client was built for, and the client.
+    current: std::sync::Mutex<(u64, reqwest::Client)>,
+    /// Test clients never rebuild (no TLS material).
+    fixed: bool,
+}
+
+/// Backend client that keeps connections alive **within** one TLS policy
+/// generation and drops them all when the policy moves.
+///
+/// rustls checks pins only when a connection is established (and resumption
+/// stays disabled, so every handshake is a full one that runs the verifier).
+/// A pooled connection therefore carries the policy of its handshake. When a
+/// signed config changes the pins or `require_pq_kex`, [`tls_pin::PinState`]
+/// bumps its generation; the next [`BackendClient::current`] then builds a new
+/// `reqwest::Client` with an empty pool. Requests started after the change can
+/// only use connections whose handshake saw the new policy. Requests already in
+/// flight finish on their old connection.
+///
+/// Cheap to clone; clones share the cached client.
+#[derive(Clone)]
+pub struct BackendClient(Arc<ClientInner>);
+
+impl std::fmt::Debug for BackendClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendClient").finish_non_exhaustive()
+    }
+}
+
+impl BackendClient {
+    fn new(
+        total_timeout: Duration,
+        connect_timeout: Duration,
+        material: TlsMaterial,
+        state: Arc<tls_pin::PinState>,
+    ) -> Result<Self> {
+        let generation = state.generation();
+        let client = build_reqwest(total_timeout, connect_timeout, &material, &state)?;
+        Ok(Self(Arc::new(ClientInner {
+            total_timeout,
+            connect_timeout,
+            material,
+            state,
+            current: std::sync::Mutex::new((generation, client)),
+            fixed: false,
+        })))
+    }
+
+    /// Wrap a ready-made client that is never rebuilt (unit tests against
+    /// plain-HTTP loopback fixtures).
+    #[cfg(test)]
+    pub fn fixed(client: reqwest::Client) -> Self {
+        Self::fixed_inner(client)
+    }
+
+    /// A client for a component that must never talk to the backend (offline
+    /// mode): every TLS handshake is refused.
+    pub fn unused() -> Result<Self> {
+        Ok(Self::fixed_inner(refusing_client(
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )?))
+    }
+
+    /// Never-rebuilt client without proxy for plain-HTTP loopback test fixtures.
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self::fixed(test_plain_client())
+    }
+
+    fn fixed_inner(client: reqwest::Client) -> Self {
+        Self(Arc::new(ClientInner {
+            total_timeout: Duration::from_secs(1),
+            connect_timeout: Duration::from_secs(1),
+            material: TlsMaterial {
+                roots: RootCertStore::empty(),
+                identity: None,
+            },
+            state: Arc::new(tls_pin::PinState::default()),
+            current: std::sync::Mutex::new((0, client)),
+            fixed: true,
+        }))
+    }
+
+    /// The client for the current TLS policy. Rebuilt (new, empty connection
+    /// pool) when the policy generation moved since the last call.
+    pub fn current(&self) -> reqwest::Client {
+        let inner = &*self.0;
+        let mut cur = match inner.current.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner.fixed {
+            return cur.1.clone();
+        }
+        // Read before building: a change during the build leaves the cache one
+        // generation behind, so the next call rebuilds again.
+        let generation = inner.state.generation();
+        if cur.0 != generation {
+            let rebuilt = build_reqwest(
+                inner.total_timeout,
+                inner.connect_timeout,
+                &inner.material,
+                &inner.state,
+            )
+            .or_else(|e| {
+                // The material was valid when the client was first built, so this
+                // is not expected. Never keep the old pool: refuse every connection
+                // until the next policy change rebuilds.
+                tracing::error!(error = %e, "TLS: cannot rebuild the backend client; refusing connections");
+                refusing_client(inner.total_timeout, inner.connect_timeout)
+            });
+            match rebuilt {
+                Ok(client) => *cur = (generation, client),
+                // Both builds use fixed, valid settings; reaching this is a bug.
+                // The cache stays stale, so the next request tries again.
+                Err(e) => tracing::error!(error = %e, "TLS: cannot build a refusing client"),
+            }
+        }
+        cur.1.clone()
+    }
+
+    pub fn get<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.current().get(url)
+    }
+
+    pub fn post<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.current().post(url)
+    }
+
+    pub fn head<U: reqwest::IntoUrl>(&self, url: U) -> reqwest::RequestBuilder {
+        self.current().head(url)
+    }
 }
 
 /// Whether the operator has explicitly opted into the system trust store.
@@ -105,8 +309,9 @@ fn system_roots_opt_in() -> bool {
         .unwrap_or(false)
 }
 
-/// Build a `reqwest::Client` with:
-///   - rustls TLS backend (memory-safe, no OpenSSL dependency)
+/// Build a [`BackendClient`] with:
+///   - rustls TLS backend (memory-safe, no OpenSSL dependency) on aws-lc-rs,
+///     offering the hybrid post-quantum key exchange first ([`crypto_provider`])
 ///   - **mandatory** CA certificate pinning (`<config>/ca.crt`), unless the
 ///     operator opts into the system trust store via `TRAPD_TLS_ALLOW_SYSTEM_ROOTS`
 ///   - optional SPKI pinning / observation of the presented chain
@@ -116,52 +321,86 @@ fn system_roots_opt_in() -> bool {
 ///   - a stable `User-Agent` carrying the agent version
 ///
 /// Fail-closed: any unrecoverable TLS-configuration problem returns `Err`
-/// instead of degrading to a plain `reqwest::Client::new()`. A remote-control
+/// instead of degrading to an unpinned client. A remote-control
 /// agent must never ship commands/telemetry over a channel it could not pin.
-pub fn build_client(total_timeout: Duration, connect_timeout: Duration) -> Result<reqwest::Client> {
+pub fn build_client(total_timeout: Duration, connect_timeout: Duration) -> Result<BackendClient> {
+    let material = TlsMaterial {
+        roots: trust_anchors()?,
+        identity: mtls_identity(paths::config_dir())?,
+    };
+    if material.identity.is_some() {
+        info!("mTLS: client identity loaded");
+    }
+    BackendClient::new(
+        total_timeout,
+        connect_timeout,
+        material,
+        Arc::clone(tls_pin::global()),
+    )
+}
+
+fn build_reqwest(
+    total_timeout: Duration,
+    connect_timeout: Duration,
+    material: &TlsMaterial,
+    state: &Arc<tls_pin::PinState>,
+) -> Result<reqwest::Client> {
     base_builder(total_timeout, connect_timeout)
-        .use_preconfigured_tls(tls_config()?)
+        .use_preconfigured_tls(tls_config(material, state)?)
         .build()
         .context("http: failed to build TLS client")
 }
 
+/// Idle backend connections are kept this long. The heartbeat (default every
+/// 30 s) keeps its connection warm; a busy agent no longer pays a full TLS
+/// handshake (now with a ~1.2 KB ML-KEM key share each way) per request.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Settings shared by every backend client, apart from TLS.
 ///
-/// No idle connection is kept: SPKI pins are checked when a connection is *established*, never on
-/// a reused one, and a signed config can add, change or remove pins at any time. A pooled
-/// connection would otherwise keep serving requests under the old policy for as long as it stays
-/// busy (the heartbeat and transport reuse theirs every few seconds). A fresh handshake per
-/// request makes every policy change take effect on the next request; the control channels are
-/// low-rate, so the extra handshake is the price of that guarantee.
+/// Connections are pooled. Pins are still checked on every connection the
+/// agent *establishes*; [`BackendClient`] guarantees a policy change is never
+/// answered by a connection established under the previous policy.
+#[allow(clippy::disallowed_methods)] // backend channel: TLS is preconfigured below
 fn base_builder(total_timeout: Duration, connect_timeout: Duration) -> ClientBuilder {
+    install_default_provider();
     ClientBuilder::new()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT)
         .timeout(total_timeout)
         .connect_timeout(connect_timeout)
-        .pool_max_idle_per_host(0)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(4)
 }
 
-/// rustls configuration shared by every backend client: trust anchors, the
-/// pinning verifier and the optional client identity.
-fn tls_config() -> Result<rustls::ClientConfig> {
-    let roots = trust_anchors()?;
-    let verifier = PinningVerifier::new(roots, Arc::clone(tls_pin::global()))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+/// rustls configuration for the backend channel: trust anchors, the pinning
+/// verifier, the optional client identity and the key-exchange policy.
+fn tls_config(
+    material: &TlsMaterial,
+    state: &Arc<tls_pin::PinState>,
+) -> Result<rustls::ClientConfig> {
+    let require_pq = state.require_pq_kex();
+    let verifier = PinningVerifier::new(material.roots.clone(), Arc::clone(state))?;
+    let provider = Arc::new(crypto_provider(require_pq));
+    // The hybrid exchange exists only in TLS 1.3; requiring it rules out 1.2.
+    // Otherwise 1.2 stays available for middleboxes (approved TLS-inspection
+    // proxies) that cannot do 1.3. A peer that can is protected against a
+    // forced downgrade by TLS 1.3's downgrade sentinel and transcript hash.
+    let versions: &[&'static rustls::SupportedProtocolVersion] = if require_pq {
+        &[&rustls::version::TLS13]
+    } else {
+        rustls::DEFAULT_VERSIONS
+    };
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .context("TLS: unsupported protocol version set")?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    let mut cfg = match mtls_identity(paths::config_dir())? {
-        Some((certs, key)) => {
-            let config = builder
-                .with_client_auth_cert(certs, key)
-                .context("mTLS: invalid client identity")?;
-            info!("mTLS: client identity loaded");
-            config
-        }
+    let mut cfg = match &material.identity {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs.clone(), key.clone_key())
+            .context("mTLS: invalid client identity")?,
         None => builder.with_no_client_auth(),
     };
     finish_tls_config(&mut cfg);
@@ -173,6 +412,60 @@ fn finish_tls_config(cfg: &mut rustls::ClientConfig) {
     // rustls skips `verify_server_cert` on resumed handshakes, so a cached session would bypass a
     // pin policy that changed after it was established. Every handshake must run the verifier.
     cfg.resumption = rustls::client::Resumption::disabled();
+}
+
+/// Verifier that accepts no server: the fail-closed stand-in when a rebuild of
+/// the backend client fails.
+#[derive(Debug)]
+struct RefuseAll(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for RefuseAll {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(
+            "backend client unavailable after a TLS policy change".into(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("refused".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("refused".into()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn refusing_client(total_timeout: Duration, connect_timeout: Duration) -> Result<reqwest::Client> {
+    let provider = Arc::new(crypto_provider(false));
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RefuseAll(provider)))
+        .with_no_client_auth();
+    Ok(base_builder(total_timeout, connect_timeout)
+        .use_preconfigured_tls(cfg)
+        .build()?)
 }
 
 /// `<config>/ca.crt` as the *only* trusted root, pinning the backend to that CA
@@ -283,43 +576,369 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    #[tokio::test]
-    async fn every_request_opens_a_new_connection_so_a_pin_change_takes_effect_at_once() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&accepted);
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    // keep-alive offered: a pooled client would reuse this connection
-                    while let Ok(n) = sock.read(&mut buf).await {
-                        if n == 0 {
-                            return;
+    // --- loopback TLS server -------------------------------------------------
+
+    const SERVER_CA: &str = include_str!("../../tests/fixtures/tls/server/ca.pem");
+    const SERVER_LEAF: &str = include_str!("../../tests/fixtures/tls/server/leaf.pem");
+    const SERVER_KEY: &str = include_str!("../../tests/fixtures/tls/server/leaf.key");
+
+    /// What the loopback server saw: one entry per completed handshake (the
+    /// negotiated key exchange group and protocol version), plus every
+    /// accepted TCP connection.
+    #[derive(Default)]
+    struct Seen {
+        accepted: std::sync::atomic::AtomicUsize,
+        handshakes: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    /// TLS server on 127.0.0.1 answering every request with `ok` on a
+    /// keep-alive connection. `kx` restricts the server's key exchange groups.
+    fn tls_server(kx: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> (u16, Arc<Seen>) {
+        use rustls::pki_types::pem::PemObject;
+        use std::io::{Read, Write};
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = kx;
+        let cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        rustls::pki_types::CertificateDer::from_pem_slice(SERVER_LEAF.as_bytes())
+                            .unwrap(),
+                    ],
+                    rustls::pki_types::PrivateKeyDer::from_pem_slice(SERVER_KEY.as_bytes())
+                        .unwrap(),
+                )
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Seen::default());
+        let seen2 = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(sock) = sock else { return };
+                seen2
+                    .accepted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let cfg = Arc::clone(&cfg);
+                let seen = Arc::clone(&seen2);
+                std::thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(cfg).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, sock);
+                    let mut recorded = false;
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        if !recorded {
+                            recorded = true;
+                            let group = tls
+                                .conn
+                                .negotiated_key_exchange_group()
+                                .map(|g| format!("{:?}", g.name()))
+                                .unwrap_or_default();
+                            let version = format!("{:?}", tls.conn.protocol_version());
+                            seen.handshakes.lock().unwrap().push((group, version));
                         }
-                        let _ = sock
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                            .await;
+                        req.extend_from_slice(&buf[..n]);
+                        while let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            req.drain(..end + 4);
+                            if tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                     }
                 });
             }
         });
-        let client = super::base_builder(Duration::from_secs(5), Duration::from_secs(2))
-            .https_only(false) // loopback fixture tests connection reuse only
-            .no_proxy()
-            .build()
+        (port, seen)
+    }
+
+    fn pq_server() -> (u16, Arc<Seen>) {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        tls_server(vec![kx_group::X25519MLKEM768, kx_group::X25519])
+    }
+
+    fn classical_server() -> (u16, Arc<Seen>) {
+        tls_server(vec![rustls::crypto::aws_lc_rs::kx_group::X25519])
+    }
+
+    /// Backend client trusting the loopback CA, with its own policy state.
+    fn backend_client(state: Arc<super::tls_pin::PinState>) -> super::BackendClient {
+        use rustls::pki_types::pem::PemObject;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from_pem_slice(SERVER_CA.as_bytes()).unwrap())
             .unwrap();
+        super::BackendClient::new(
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            super::TlsMaterial {
+                roots,
+                identity: None,
+            },
+            state,
+        )
+        .unwrap()
+    }
+
+    async fn fetch(client: &super::BackendClient, port: u16) -> reqwest::Result<String> {
+        client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await?
+            .text()
+            .await
+    }
+
+    fn leaf_pin() -> String {
+        use rustls::pki_types::pem::PemObject;
+        let leaf =
+            rustls::pki_types::CertificateDer::from_pem_slice(SERVER_LEAF.as_bytes()).unwrap();
+        super::tls_pin::encode_pin(&super::tls_pin::spki_pin(&leaf).unwrap())
+    }
+
+    fn enforce(pins: &[String]) -> super::tls_pin::PinPolicy {
+        super::tls_pin::PinPolicy::from_lists(pins, &[]).0
+    }
+
+    const OTHER_PIN: &str = "RgIEHp8ygo95bEkxO3IrSBWdm8cGy1/QoyyqFCtJ6wo=";
+
+    #[tokio::test]
+    async fn hybrid_post_quantum_key_exchange_is_negotiated_with_a_capable_server() {
+        let (port, seen) = pq_server();
+        let client = backend_client(Arc::new(super::tls_pin::PinState::default()));
+        assert_eq!(fetch(&client, port).await.unwrap(), "ok");
+        let hs = seen.handshakes.lock().unwrap().clone();
+        assert_eq!(hs, vec![("X25519MLKEM768".into(), "Some(TLSv1_3)".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_classical_only_server_still_works_without_the_requirement() {
+        let (port, seen) = classical_server();
+        let client = backend_client(Arc::new(super::tls_pin::PinState::default()));
+        assert_eq!(fetch(&client, port).await.unwrap(), "ok");
+        assert_eq!(seen.handshakes.lock().unwrap()[0].0, "X25519");
+    }
+
+    #[tokio::test]
+    async fn require_pq_kex_refuses_a_classical_only_server() {
+        let (port, seen) = classical_server();
+        let state = Arc::new(super::tls_pin::PinState::default());
+        state.set_require_pq_kex(true);
+        let client = backend_client(Arc::clone(&state));
+        assert!(fetch(&client, port).await.is_err());
+        assert!(seen.handshakes.lock().unwrap().is_empty());
+
+        let (pq_port, pq_seen) = pq_server();
+        assert_eq!(fetch(&client, pq_port).await.unwrap(), "ok");
+        assert_eq!(
+            pq_seen.handshakes.lock().unwrap()[0],
+            ("X25519MLKEM768".into(), "Some(TLSv1_3)".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn connections_are_reused_while_the_policy_is_unchanged() {
+        let (port, seen) = pq_server();
+        let client = backend_client(Arc::new(super::tls_pin::PinState::default()));
         for _ in 0..3 {
-            let r = client.get(format!("http://{addr}/")).send().await.unwrap();
-            assert_eq!(r.text().await.unwrap(), "ok");
+            assert_eq!(fetch(&client, port).await.unwrap(), "ok");
         }
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(seen.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(seen.handshakes.lock().unwrap().len(), 1);
+    }
+
+    /// Regression test for the pool: a pooled connection was verified under the
+    /// policy of its handshake. A pin change must not be answered by it.
+    #[tokio::test]
+    async fn a_pin_change_is_never_answered_by_a_connection_from_the_old_policy() {
+        let (port, seen) = pq_server();
+        let state = Arc::new(super::tls_pin::PinState::default());
+        let client = backend_client(Arc::clone(&state));
+        assert_eq!(fetch(&client, port).await.unwrap(), "ok");
+
+        // The server's key is no longer pinned: the warm connection must not be used.
+        state.set_policy(enforce(&[OTHER_PIN.to_string()]));
+        assert!(fetch(&client, port).await.is_err());
+        assert_eq!(seen.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Pinned again: a fresh handshake under the new policy succeeds.
+        state.set_policy(enforce(&[leaf_pin()]));
+        assert_eq!(fetch(&client, port).await.unwrap(), "ok");
+        assert_eq!(seen.accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn switching_on_require_pq_kex_drops_a_classical_connection() {
+        let (port, _) = classical_server();
+        let state = Arc::new(super::tls_pin::PinState::default());
+        let client = backend_client(Arc::clone(&state));
+        assert_eq!(fetch(&client, port).await.unwrap(), "ok");
+        state.set_require_pq_kex(true);
+        assert!(fetch(&client, port).await.is_err());
+    }
+
+    /// Against a real backend proxy (e.g. Caddy >= 2.10 with `tls internal`):
+    /// `TRAPD_PQ_PROBE_URL=https://host:port/ TRAPD_PQ_PROBE_CA=/path/root.crt
+    /// cargo test -p trapd-agent real_proxy_accepts -- --ignored`.
+    /// `require_pq_kex` is on, so success proves X25519MLKEM768 was negotiated.
+    #[tokio::test]
+    #[ignore = "needs a running proxy, see doc comment"]
+    async fn real_proxy_accepts_the_hybrid_key_exchange() {
+        use rustls::pki_types::pem::PemObject;
+        let url = std::env::var("TRAPD_PQ_PROBE_URL").expect("TRAPD_PQ_PROBE_URL");
+        let ca =
+            std::fs::read(std::env::var("TRAPD_PQ_PROBE_CA").expect("TRAPD_PQ_PROBE_CA")).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls::pki_types::CertificateDer::pem_slice_iter(&ca) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let state = Arc::new(super::tls_pin::PinState::default());
+        state.set_require_pq_kex(true);
+        let client = super::BackendClient::new(
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            super::TlsMaterial {
+                roots,
+                identity: None,
+            },
+            state,
+        )
+        .unwrap();
+        let status = client.get(url).send().await.unwrap().status();
+        println!("status {status} over X25519MLKEM768 / TLS 1.3");
+    }
+
+    /// Rough cost of one full handshake per key exchange (CPU time on both sides
+    /// in-process, bytes on the wire). Not a benchmark: no network, no
+    /// contention, debug or release as built. Run with
+    /// `cargo test --release -p trapd-agent handshake_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, prints numbers"]
+    fn handshake_cost_report() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        use rustls::pki_types::pem::PemObject;
+        let server_cfg = |kx: &'static dyn rustls::crypto::SupportedKxGroup| {
+            let mut p = rustls::crypto::aws_lc_rs::default_provider();
+            p.kx_groups = vec![kx];
+            Arc::new(
+                rustls::ServerConfig::builder_with_provider(Arc::new(p))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![rustls::pki_types::CertificateDer::from_pem_slice(
+                            SERVER_LEAF.as_bytes(),
+                        )
+                        .unwrap()],
+                        rustls::pki_types::PrivateKeyDer::from_pem_slice(SERVER_KEY.as_bytes())
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from_pem_slice(SERVER_CA.as_bytes()).unwrap())
+            .unwrap();
+        // Like the agent: no resumption (and so no remembered key-exchange hint),
+        // every handshake is a full one.
+        let mut client_cfg =
+            rustls::ClientConfig::builder_with_provider(Arc::new(super::crypto_provider(false)))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        super::finish_tls_config(&mut client_cfg);
+        let client_cfg = Arc::new(client_cfg);
+        for (name, kx) in [
+            ("X25519", kx_group::X25519),
+            ("X25519MLKEM768", kx_group::X25519MLKEM768),
+        ] {
+            let scfg = server_cfg(kx);
+            let n = 200u32;
+            let (mut c2s, mut s2c) = (0usize, 0usize);
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                let mut c = rustls::ClientConnection::new(
+                    Arc::clone(&client_cfg),
+                    "localhost".try_into().unwrap(),
+                )
+                .unwrap();
+                let mut sv = rustls::ServerConnection::new(Arc::clone(&scfg)).unwrap();
+                let mut buf = Vec::new();
+                while c.is_handshaking() || sv.is_handshaking() {
+                    buf.clear();
+                    while c.wants_write() {
+                        c.write_tls(&mut buf).unwrap();
+                    }
+                    c2s += buf.len();
+                    let mut rd = &buf[..];
+                    while !rd.is_empty() {
+                        sv.read_tls(&mut rd).unwrap();
+                    }
+                    sv.process_new_packets().unwrap();
+                    buf.clear();
+                    while sv.wants_write() {
+                        sv.write_tls(&mut buf).unwrap();
+                    }
+                    s2c += buf.len();
+                    let mut rd = &buf[..];
+                    while !rd.is_empty() {
+                        c.read_tls(&mut rd).unwrap();
+                    }
+                    c.process_new_packets().unwrap();
+                }
+                assert_eq!(
+                    format!("{:?}", c.negotiated_key_exchange_group().unwrap().name()),
+                    name
+                );
+            }
+            let per = start.elapsed() / n;
+            println!(
+                "{name}: {per:?} per handshake (client+server CPU), \
+                 {} B client->server, {} B server->client",
+                c2s / n as usize,
+                s2c / n as usize
+            );
+        }
+    }
+
+    #[test]
+    fn generation_moves_only_on_a_real_change() {
+        let state = super::tls_pin::PinState::default();
+        let g0 = state.generation();
+        state.set_policy(super::tls_pin::PinPolicy::default());
+        state.set_require_pq_kex(false);
+        assert_eq!(state.generation(), g0);
+        state.set_require_pq_kex(true);
+        state.set_policy(enforce(&[OTHER_PIN.to_string()]));
+        assert_eq!(state.generation(), g0 + 2);
+    }
+
+    #[test]
+    fn the_strict_provider_offers_only_the_hybrid_group() {
+        let names = |p: rustls::crypto::CryptoProvider| -> Vec<String> {
+            p.kx_groups
+                .iter()
+                .map(|g| format!("{:?}", g.name()))
+                .collect()
+        };
+        assert_eq!(names(super::crypto_provider(true)), vec!["X25519MLKEM768"]);
+        assert_eq!(
+            names(super::crypto_provider(false)),
+            vec!["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+        );
     }
 
     #[tokio::test]
@@ -335,10 +954,7 @@ mod tests {
                 socket.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
                 socket.write_all(framing).await.unwrap();
             });
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
+            super::test_plain_client()
                 .get(format!("http://{addr}/"))
                 .send()
                 .await
@@ -386,7 +1002,7 @@ mod tests {
 
     #[test]
     fn tls_session_resumption_is_disabled_so_every_handshake_checks_the_pins() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(super::crypto_provider(false));
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

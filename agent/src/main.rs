@@ -72,6 +72,8 @@ fn main() -> Result<()> {
         return prevention::usernotify::run_helper(std::env::args().nth(2).as_deref());
     }
     detection_host::initialize();
+    // reqwest has no bundled provider: install aws-lc-rs before any client.
+    http::install_default_provider();
     winsvc::entry()
 }
 
@@ -80,6 +82,8 @@ fn main() -> Result<()> {
 async fn main() -> Result<()> {
     validate_arguments(std::env::args_os())?;
     detection_host::initialize();
+    // reqwest has no bundled provider: install aws-lc-rs before any client.
+    http::install_default_provider();
     if let Some(monitored_pid) = selfprotect::watchdog::detect() {
         selfprotect::watchdog::run_watchdog(monitored_pid);
     }
