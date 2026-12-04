@@ -5,12 +5,21 @@ name: Release key custody
 # of the release key until the Phase-4 offline root replaces it.
 #
 #   * repo-secret: checks the repository-level RELEASE_SIGNING_KEY (no
-#     environment, so only the repo secret is visible). Delete that secret
-#     once the environment check passes.
-#   * environment-secret: checks the `release` environment secret (needs the
-#     usual approval) and, with `export: true`, encrypts the key to the age
-#     recipient in vars.RELEASE_KEY_BACKUP_AGE_RECIPIENT. The artifact holds
-#     ciphertext only; the matching identity is offline (see deploy runbook).
+#     environment, so only the repo secret is visible).
+#   * environment-secret: checks the key the `release` environment resolves
+#     (needs the usual approval) and, with `export: true`, encrypts it to the
+#     age recipient in vars.RELEASE_KEY_BACKUP_AGE_RECIPIENT. The artifact
+#     holds ciphertext only; the matching identity is offline.
+#
+# Caveat: while the repository secret exists, a job in the `release`
+# environment silently falls back to it if the environment secret is missing,
+# so a green environment-secret job does NOT prove the environment secret
+# exists. Retire the repository secret only in this order:
+#   1. run with export, decrypt the backup offline, confirm it holds the
+#      pinned key;
+#   2. delete the repository secret;
+#   3. run again without export: now environment-secret can only read the
+#      environment secret. If it fails, restore the key from the backup.
 #
 # Only public-key fingerprints are printed. The plaintext seed never touches
 # the runner's disk: it is piped from the environment into openssl/age.
@@ -81,11 +90,15 @@ jobs:
           echo "Environment secret public key: ${pub}"
           echo "Pinned release public key:     ${PINNED}"
           if [ "${pub}" != "${PINNED}" ]; then
-            echo "### Environment secret: does NOT match the pinned key" >> "${GITHUB_STEP_SUMMARY}"
+            echo "### Release environment key: does NOT match the pinned key" >> "${GITHUB_STEP_SUMMARY}"
             echo "::error::environment RELEASE_SIGNING_KEY does not match vars.TRAPD_HOSTED_RELEASE_PUBKEY"
             exit 1
           fi
-          echo "### Environment secret: matches the pinned key" >> "${GITHUB_STEP_SUMMARY}"
+          {
+            echo "### Release environment key: matches the pinned key"
+            echo "While the repository secret exists this may be the repository secret (fallback);"
+            echo "see the order in the workflow header before deleting anything."
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Install age (Ubuntu archive)
         if: ${{ inputs.export }}
