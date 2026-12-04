@@ -483,7 +483,7 @@ async fn backend_reachable(backend: &BackendTarget) -> bool {
 }
 
 async fn probe_reachable(url: &reqwest::Url) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::http::plain_client_builder()
         .user_agent("trapd-agent")
         .timeout(PROBE_TIMEOUT)
         .build()

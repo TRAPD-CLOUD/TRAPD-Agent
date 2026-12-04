@@ -161,7 +161,7 @@ fn holder(base: &str, path: Option<PathBuf>, mode: Mode, probe: bool) -> Session
     st.probe_session_first = probe;
     SessionTokens {
         net: Some(Net {
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: crate::http::BackendClient::for_tests(),
             base: base.to_string(),
             agent_id: "agent-1".into(),
             project_id: "proj-1".into(),

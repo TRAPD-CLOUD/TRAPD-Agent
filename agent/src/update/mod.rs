@@ -85,7 +85,7 @@ fn staging() -> StagingPaths {
 }
 
 pub struct Updater {
-    control: reqwest::Client,
+    control: crate::http::BackendClient,
     download: reqwest::Client,
     update_url: String,
     tokens: std::sync::Arc<crate::identity::SessionTokens>,
@@ -492,8 +492,8 @@ mod tests {
         });
         let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
         let updater = Updater {
-            control: reqwest::Client::builder().no_proxy().build().unwrap(),
-            download: reqwest::Client::builder().no_proxy().build().unwrap(),
+            control: crate::http::BackendClient::for_tests(),
+            download: crate::http::test_plain_client(),
             update_url: url,
             tokens: crate::identity::SessionTokens::fixed("test-token"),
             agent_id: "agent-1".into(),

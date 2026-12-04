@@ -297,7 +297,7 @@ impl Drop for PairingFile {
 /// the person to confirm (new pairings are started when one expires); network
 /// errors back off and retry, a permanent rejection of `pair/start` is an error.
 pub(super) async fn obtain_enrollment_token(
-    client: &reqwest::Client,
+    client: &crate::http::BackendClient,
     base: &str,
     device_id: &str,
     hostname: &str,
@@ -306,7 +306,7 @@ pub(super) async fn obtain_enrollment_token(
 }
 
 async fn obtain_with(
-    client: &reqwest::Client,
+    client: &crate::http::BackendClient,
     base: &str,
     device_id: &str,
     hostname: &str,
@@ -359,7 +359,7 @@ async fn obtain_with(
 /// Poll until approved (`Some`) or the session is over (`None`: expired locally
 /// or the backend declared it dead).
 async fn poll_until_done(
-    client: &reqwest::Client,
+    client: &crate::http::BackendClient,
     base: &str,
     session: &Session,
 ) -> Option<Secret> {
@@ -384,7 +384,11 @@ async fn poll_until_done(
     }
 }
 
-async fn poll_once(client: &reqwest::Client, url: &str, device_code: &str) -> PollOutcome {
+async fn poll_once(
+    client: &crate::http::BackendClient,
+    url: &str,
+    device_code: &str,
+) -> PollOutcome {
     let resp = match client
         .post(url)
         .json(&PollRequest { device_code })
@@ -403,7 +407,7 @@ async fn poll_once(client: &reqwest::Client, url: &str, device_code: &str) -> Po
 }
 
 async fn start_with_retry(
-    client: &reqwest::Client,
+    client: &crate::http::BackendClient,
     base: &str,
     device_id: &str,
     hostname: &str,
@@ -434,7 +438,7 @@ async fn start_with_retry(
 }
 
 async fn try_start(
-    client: &reqwest::Client,
+    client: &crate::http::BackendClient,
     url: &str,
     base: &str,
     device_id: &str,
@@ -780,7 +784,7 @@ mod tests {
 
         let dir = scratch("flow");
         let file = dir.join("pairing.txt");
-        let client = reqwest::Client::new();
+        let client = crate::http::BackendClient::for_tests();
         let token = obtain_with(&client, &base, "dev-1", "host-1", &file)
             .await
             .unwrap();
@@ -799,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn reflected_enrollment_tokens_stay_out_of_failure_reasons() {
-        let client = reqwest::Client::new();
+        let client = crate::http::BackendClient::for_tests();
         for status in [403, 503] {
             let (base, _) = stub_backend(vec![("/enroll", status, "private-test-token")]).await;
             let err = crate::enrollment::try_enroll(
@@ -833,7 +837,7 @@ mod tests {
         .await;
         let dir = scratch("reject");
         let err = obtain_with(
-            &reqwest::Client::new(),
+            &crate::http::BackendClient::for_tests(),
             &base,
             "d",
             "h",

@@ -44,7 +44,7 @@ pub fn download_client() -> Result<reqwest::Client> {
             attempt.follow()
         }
     });
-    reqwest::ClientBuilder::new()
+    crate::http::plain_client_builder()
         .use_rustls_tls()
         .redirect(policy)
         .connect_timeout(Duration::from_secs(10))
@@ -160,9 +160,13 @@ mod tests {
         let url = serve(body.clone()).await;
         let dir = tempfile_dir();
         let dest = dir.join("staged.bin");
-        download_verified(&reqwest::Client::new(), &update_for(&url, &body), &dest)
-            .await
-            .unwrap();
+        download_verified(
+            &crate::http::test_plain_client(),
+            &update_for(&url, &body),
+            &dest,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), body);
     }
 
@@ -173,9 +177,13 @@ mod tests {
         let url = serve(vec![b'x'; signed.len()]).await;
         let dir = tempfile_dir();
         let dest = dir.join("staged.bin");
-        let err = download_verified(&reqwest::Client::new(), &update_for(&url, &signed), &dest)
-            .await
-            .unwrap_err();
+        let err = download_verified(
+            &crate::http::test_plain_client(),
+            &update_for(&url, &signed),
+            &dest,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
         assert!(
             !dest.exists(),
@@ -189,9 +197,13 @@ mod tests {
         let url = serve(b"much longer body than signed".to_vec()).await;
         let dir = tempfile_dir();
         let dest = dir.join("staged.bin");
-        let err = download_verified(&reqwest::Client::new(), &update_for(&url, &signed), &dest)
-            .await
-            .unwrap_err();
+        let err = download_verified(
+            &crate::http::test_plain_client(),
+            &update_for(&url, &signed),
+            &dest,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("signed size"), "{err}");
         assert!(!dest.exists());
     }

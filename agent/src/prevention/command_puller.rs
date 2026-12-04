@@ -98,7 +98,7 @@ fn decode_batch(body: &[u8]) -> Result<Vec<Decoded>, serde_json::Error> {
 }
 
 pub struct CommandPuller {
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     url: String,
     tokens: Arc<crate::identity::SessionTokens>,
     verifier: Arc<Verifier>,

@@ -1,0 +1,8 @@
+# Backend traffic must go through crate::http (pinned, post-quantum key
+# exchange); other clients through crate::http::plain_client_builder, which
+# installs the aws-lc-rs provider reqwest would otherwise panic without.
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use crate::http::{control_client, streaming_client, plain_client_builder}" },
+    { path = "reqwest::Client::builder", reason = "use crate::http::{control_client, streaming_client, plain_client_builder}" },
+    { path = "reqwest::ClientBuilder::new", reason = "use crate::http::{control_client, streaming_client, plain_client_builder}" },
+]

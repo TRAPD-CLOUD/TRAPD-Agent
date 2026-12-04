@@ -26,7 +26,11 @@ uuid               = { version = "1",   features = ["v4", "serde"] }
 chrono             = { version = "0.4", features = ["serde"] }
 hostname           = "0.4"
 sysinfo            = "0.30"
-reqwest            = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# No bundled crypto provider: every client gets the agent's aws-lc-rs provider
+# (crate::http), which offers the hybrid post-quantum key exchange X25519MLKEM768.
+# reqwest still enables rustls' `tls12` feature; TLS 1.3-only is enforced in
+# crate::http when the signed config requires the post-quantum key exchange.
+reqwest            = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 sha2               = "0.10"
 md-5               = "0.10"
 hex                = "0.4"
@@ -44,13 +48,15 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8
 # Custom ServerCertVerifier for SPKI pinning (selfprotect::network_guard::tls_pin).
 # Both crates are already in the tree through reqwest's rustls-tls; they are
 # direct dependencies only so the verifier and root store can be built by hand.
-# ring provider only: no aws-lc-rs (C toolchain) in the Windows cross build.
-rustls             = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs provider: the only rustls provider with X25519MLKEM768 (hybrid
+# post-quantum key exchange). Needs a C compiler (and NASM on Windows x86-64,
+# or its prebuilt objects); no CMake, Go or bindgen for the non-FIPS build.
+rustls             = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots       = "1"
 # Direct dependency (already in the tree through rustls) only to rebuild the validated certification
 # path of a handshake: pins must match certificates that took part in it, not whatever else the
 # server appended to its chain. Same features rustls enables.
-rustls-webpki      = { version = "0.103", default-features = false, features = ["ring", "std"] }
+rustls-webpki      = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [features]
 yara = ["trapd-detection/yara"]

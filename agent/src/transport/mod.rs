@@ -75,7 +75,7 @@ struct IngestResponse {
 
 pub struct Transport {
     buffer: Arc<Mutex<Spool>>,
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     ingest_url: String,
     tokens: Arc<crate::identity::SessionTokens>,
     /// Set once the backend has advertised `Accept-Encoding: gzip`. Compressing
@@ -1168,7 +1168,7 @@ mod tests {
         Transport {
             priority_wake,
             buffer: Arc::new(Mutex::new(spool)),
-            client: reqwest::Client::new(),
+            client: crate::http::BackendClient::for_tests(),
             ingest_url: url,
             tokens: crate::identity::SessionTokens::fixed("secret_test"),
             gzip_ok: AtomicBool::new(false),
@@ -1557,7 +1557,9 @@ mod tests {
             Transport {
                 priority_wake,
                 buffer: Arc::new(Mutex::new(spool)),
-                client: reqwest::Client::new(),
+                client: crate::http::BackendClient::fixed(
+                    crate::http::plain_client_builder().build().unwrap(),
+                ),
                 ingest_url: var("TRAPD_E2E_INGEST_URL"),
                 tokens: crate::identity::SessionTokens::fixed(var("TRAPD_E2E_TOKEN")),
                 gzip_ok: AtomicBool::new(false),

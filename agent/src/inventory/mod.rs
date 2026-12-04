@@ -231,7 +231,7 @@ pub struct UserAccount {
 // ── Reporter ────────────────────────────────────────────────────────────────
 
 pub struct InventoryReporter {
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     url: String,
     tokens: std::sync::Arc<crate::identity::SessionTokens>,
     agent_id: String,
@@ -258,7 +258,7 @@ impl InventoryReporter {
         // pinned control client only when online — so a pinning misconfig never
         // breaks pure-offline telemetry, while online stays fail-closed.
         let client = if offline {
-            reqwest::Client::new()
+            crate::http::BackendClient::unused()?
         } else {
             crate::http::control_client()?
         };

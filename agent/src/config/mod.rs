@@ -434,6 +434,13 @@ pub struct AgentConfig {
     /// from the signed bytes while off. Declared after `honeytoken_selftest_interval_secs`.
     #[serde(default, skip_serializing_if = "skip_if_false")]
     pub honeytoken_living_enabled: bool,
+    /// Accept only the hybrid post-quantum key exchange (X25519MLKEM768, TLS
+    /// 1.3) on the backend channel. Off by default and omitted from the signed
+    /// bytes while off: switch it on once every path to the backend (proxies,
+    /// TLS inspection) offers it, or the agent cannot connect. Declared after
+    /// `honeytoken_living_enabled`.
+    #[serde(default, skip_serializing_if = "skip_if_false")]
+    pub require_pq_kex: bool,
 }
 
 /// Upper bound per pin list in the signed config.
@@ -558,6 +565,7 @@ impl Default for AgentConfig {
             tls_pinning_disabled: false,
             honeytoken_selftest_interval_secs: 0,
             honeytoken_living_enabled: false,
+            require_pq_kex: false,
         }
     }
 }
@@ -942,7 +950,7 @@ type ApplyHook = Arc<dyn Fn(&AgentConfig) + Send + Sync>;
 
 pub struct ConfigPuller {
     config: Arc<RwLock<AgentConfig>>,
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     config_url: String,
     tokens: std::sync::Arc<crate::identity::SessionTokens>,
     etag: Option<String>,
@@ -1462,6 +1470,23 @@ mod signed_config_tests {
     }
 
     #[test]
+    fn require_pq_kex_defaults_off_and_stays_out_of_the_signed_bytes() {
+        let config = AgentConfig::default();
+        assert!(!config.require_pq_kex);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("require_pq_kex"));
+        let on = AgentConfig {
+            require_pq_kex: true,
+            ..AgentConfig::default()
+        };
+        let json = serde_json::to_string(&on).unwrap();
+        // Last field: the TS signer appends it after honeytoken_living_enabled.
+        assert!(json.ends_with(r#""require_pq_kex":true}"#), "{json}");
+        let back: AgentConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.require_pq_kex);
+    }
+
+    #[test]
     fn device_serial_capture_defaults_off_and_stays_out_of_the_signed_bytes() {
         let config = AgentConfig::default();
         assert!(!config.device_serial_capture_enabled);
@@ -1565,6 +1590,12 @@ mod signed_config_tests {
     const XLANG_PINS_OFF_SIG: &str =
         "cQV6/Y7CJPdmoFE/qReqlzPwsEHf9L/qX9fSnzXQ0lUJjb9U2Kr7NvTYNDwyeIgtzbIvUs7n1DFH5aCgChUaDw==";
 
+    /// Signed by the TRAPD console (`frontend/scripts/test-config-tls-pins.mts`,
+    /// "XLANG vector: config with require_pq_kex") with the same test seed.
+    const XLANG_PQ_KEX_ENV: &str = r#"{"issued_at":"2026-12-04T10:00:00Z","agent_id":"agent-test","config":{"poll_interval_secs":60,"heartbeat_interval_secs":30,"config_poll_interval_secs":60,"enabled_collectors":["process","network","system","authlog","filesystem"],"fs_watch_paths":["/etc","/bin","/tmp"],"prevention_enabled":true,"command_poll_interval_secs":10,"isolation_allowlist_ips":[],"fim_enabled":true,"fim_paths":["/etc","/usr/bin","/usr/sbin","/bin","/sbin","/boot"],"fim_interval_secs":900,"inventory_enabled":true,"honeytoken_detection_enabled":true,"honeytoken_response":"alert","honeytoken_accessor_allowlist":[],"honeytoken_deception_escalation":false,"honeytoken_paths":[],"auto_response_enabled":false,"auto_response_action":"alert","auto_response_min_severity":"critical","auto_response_min_confidence":90,"auto_response_allowlist":[],"memory_scan_enabled":true,"memory_scan_interval_secs":120,"rtr_enabled":false,"rtr_max_artifact_bytes":32768,"sigma_enabled":true,"sigma_rules":[],"anomaly_detection_enabled":true,"vuln_scan_enabled":true,"cis_benchmark_enabled":true,"siem_enabled":false,"siem_format":"cef","siem_syslog_address":"","siem_hec_url":"","siem_hec_token":"","cve_feed":[],"require_pq_kex":true}}"#;
+    const XLANG_PQ_KEX_SIG: &str =
+        "y8Q9hkiOF7hGoU06EyiUWYfSc1inyVoAoC4Mr9OttQWwnwE5koU1meFKzgrUzbvPxMRnsaoamvbC4/K9fhPpDg==";
+
     fn xlang_verify(env: &str, sig: &str, tag: &str) -> std::result::Result<AgentConfig, String> {
         let pub_path = tmp(&format!("xlang_{tag}_pub"));
         let wm_path = tmp(&format!("xlang_{tag}_issued.json"));
@@ -1587,6 +1618,13 @@ mod signed_config_tests {
         let off = xlang_verify(XLANG_PINS_OFF_ENV, XLANG_PINS_OFF_SIG, "pinsoff")
             .expect("TS-signed disable rejected");
         assert!(off.tls_pinning_disabled && off.backend_spki_pins.is_empty());
+    }
+
+    #[test]
+    fn accepts_ts_signed_config_with_require_pq_kex() {
+        let cfg = xlang_verify(XLANG_PQ_KEX_ENV, XLANG_PQ_KEX_SIG, "pqkex")
+            .expect("TS-signed require_pq_kex rejected");
+        assert!(cfg.require_pq_kex);
     }
 
     #[test]
