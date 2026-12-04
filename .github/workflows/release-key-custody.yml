@@ -1,0 +1,122 @@
+name: Release key custody
+
+# Manual, rare. GitHub secrets are write-only, so this is the only way to
+# answer "is the secret the key the fleet pins?" and to take an offline backup
+# of the release key until the Phase-4 offline root replaces it.
+#
+#   * repo-secret: checks the repository-level RELEASE_SIGNING_KEY (no
+#     environment, so only the repo secret is visible). Delete that secret
+#     once the environment check passes.
+#   * environment-secret: checks the `release` environment secret (needs the
+#     usual approval) and, with `export: true`, encrypts the key to the age
+#     recipient in vars.RELEASE_KEY_BACKUP_AGE_RECIPIENT. The artifact holds
+#     ciphertext only; the matching identity is offline (see deploy runbook).
+#
+# Only public-key fingerprints are printed. The plaintext seed never touches
+# the runner's disk: it is piped from the environment into openssl/age.
+on:
+  workflow_dispatch:
+    inputs:
+      export:
+        description: "Also export the environment key, age-encrypted, as a 1-day artifact"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  repo-secret:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Compare the repository secret with the pinned key
+        env:
+          KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          PINNED: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEY}" ]; then
+            echo "Repository secret RELEASE_SIGNING_KEY is not set."
+            echo "### Repository secret: not set" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          if [ "$(printf '%s' "${KEY}" | base64 -d | wc -c)" -ne 32 ]; then
+            echo "::error::repository RELEASE_SIGNING_KEY is not a base64 32-byte Ed25519 seed"
+            exit 1
+          fi
+          pub="$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'; printf '%s' "${KEY}" | base64 -d; } \
+            | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 -w0)"
+          echo "Repository secret public key: ${pub}"
+          echo "Pinned release public key:    ${PINNED}"
+          if [ "${pub}" != "${PINNED}" ]; then
+            echo "### Repository secret: does NOT match the pinned key" >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::repository RELEASE_SIGNING_KEY does not match vars.TRAPD_HOSTED_RELEASE_PUBKEY"
+            exit 1
+          fi
+          echo "### Repository secret: matches the pinned key" >> "${GITHUB_STEP_SUMMARY}"
+
+  environment-secret:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - name: Compare the environment secret with the pinned key
+        env:
+          KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          PINNED: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEY}" ]; then
+            echo "::error::RELEASE_SIGNING_KEY is not set in the release environment"
+            exit 1
+          fi
+          if [ "$(printf '%s' "${KEY}" | base64 -d | wc -c)" -ne 32 ]; then
+            echo "::error::environment RELEASE_SIGNING_KEY is not a base64 32-byte Ed25519 seed"
+            exit 1
+          fi
+          pub="$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'; printf '%s' "${KEY}" | base64 -d; } \
+            | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 -w0)"
+          echo "Environment secret public key: ${pub}"
+          echo "Pinned release public key:     ${PINNED}"
+          if [ "${pub}" != "${PINNED}" ]; then
+            echo "### Environment secret: does NOT match the pinned key" >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::environment RELEASE_SIGNING_KEY does not match vars.TRAPD_HOSTED_RELEASE_PUBKEY"
+            exit 1
+          fi
+          echo "### Environment secret: matches the pinned key" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Install age (Ubuntu archive)
+        if: ${{ inputs.export }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q age
+
+      - name: Encrypt the key to the offline backup recipient
+        if: ${{ inputs.export }}
+        env:
+          KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          PINNED: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+          RECIPIENT: ${{ vars.RELEASE_KEY_BACKUP_AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          # Bech32 X25519 recipient only; no SSH keys, no plugin recipients.
+          if ! printf '%s' "${RECIPIENT}" | grep -Eq '^age1[02-9ac-hj-np-z]{58}$'; then
+            echo "::error::vars.RELEASE_KEY_BACKUP_AGE_RECIPIENT is not an age X25519 recipient"
+            exit 1
+          fi
+          mkdir -p out
+          printf '# TRAPD release signing key (Ed25519 seed, base64)\n# Exported %s by run %s\n# Public key (pinned on all agents as TRAPD_HOSTED_RELEASE_PUBKEY): %s\nRELEASE_SIGNING_KEY=%s\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${GITHUB_RUN_ID}" "${PINNED}" "${KEY}" \
+            | age -r "${RECIPIENT}" -a -o out/trapd-release-signing-key.age
+          sha256sum out/trapd-release-signing-key.age | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload the encrypted backup
+        if: ${{ inputs.export }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trapd-release-signing-key-age
+          path: out/trapd-release-signing-key.age
+          retention-days: 1
+          if-no-files-found: error
