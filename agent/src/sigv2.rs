@@ -52,6 +52,11 @@ pub fn init(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
     if let Some(v) = VERIFIER.get() {
         return Some(Arc::clone(v));
     }
+    let v = build_for(agent_id, project_id)?;
+    Some(Arc::clone(VERIFIER.get_or_init(|| v)))
+}
+
+fn build_for(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
     match build(
         agent_id,
         project_id,
@@ -65,7 +70,7 @@ pub fn init(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
                 legacy_v1 = v.policy().accept_legacy_v1,
                 "envelope-v2 verifier ready"
             );
-            Some(Arc::clone(VERIFIER.get_or_init(|| Arc::new(v))))
+            Some(Arc::new(v))
         }
         Err(e) => {
             warn!(error = %e, "envelope-v2 verifier unavailable — v2 signed objects will be refused");
@@ -75,12 +80,15 @@ pub fn init(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
 }
 
 /// For short-lived helper processes (maintenance CLI, Windows service
-/// control path): the installed verifier, or one initialised from the
-/// persisted enrollment credentials.
+/// control path): the installed verifier, or one built from the persisted
+/// enrollment credentials. A verifier built here is **not** installed
+/// process-wide: only the agent runtime's [`init`] does that, before it builds
+/// the command and config consumers, so the heartbeat (which advertises v2 from
+/// [`get`]) can never claim v2 while those consumers were built without it.
 pub fn get_or_init_persisted() -> Option<Arc<Verifier>> {
     get().or_else(|| {
         let creds = crate::enrollment::load_persisted_blocking()?;
-        init(&creds.agent_id, &creds.project_id)
+        build_for(&creds.agent_id, &creds.project_id)
     })
 }
 
