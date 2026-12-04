@@ -6,6 +6,19 @@ use crate::{Context, SigAlg};
 /// configs are far smaller; the bound only stops memory abuse.
 pub const DEFAULT_MAX_PROTECTED_BYTES: usize = 256 * 1024;
 
+/// Agent configs carry the operator's Sigma rules and may be large. The agent
+/// reads at most 4 MiB of config response (`MAX_CONFIG_BYTES`); base64 grows
+/// the protected bytes by 4/3, so 3 MiB minus headroom for the envelope fields
+/// and signatures keeps a maximal v2 config inside that read limit.
+pub const MAX_CONFIG_PROTECTED_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
+
+fn max_protected_bytes_for(c: Context) -> usize {
+    match c {
+        Context::Config => MAX_CONFIG_PROTECTED_BYTES,
+        _ => DEFAULT_MAX_PROTECTED_BYTES,
+    }
+}
+
 /// Which targets a context may address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeRule {
@@ -75,7 +88,7 @@ impl VerifierPolicy {
                     c,
                     ContextPolicy {
                         required_algs: algs(c).into_iter().collect(),
-                        max_protected_bytes: DEFAULT_MAX_PROTECTED_BYTES,
+                        max_protected_bytes: max_protected_bytes_for(c),
                         max_ttl_secs: ttl_for(c),
                         scope: rule_for(c),
                     },

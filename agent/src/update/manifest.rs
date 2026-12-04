@@ -119,6 +119,26 @@ impl UpdateOffer {
             UpdateOffer::V2(e) => e.protected.as_bytes(),
         }
     }
+
+    /// The `issued_at` a v2 directive *claims*, read without verification.
+    ///
+    /// Only for recovering an update that was already accepted: the recovery
+    /// helper re-verifies the staged directive (signature, recipient, binding
+    /// to the recovery journal) at this time instead of "now", so a directive
+    /// that expired while the helper was down can still drive the rollback of
+    /// its own transaction. A forged value cannot help an attacker, because the
+    /// signature still covers it and the journal binds the exact bytes.
+    pub fn claimed_issued_at(&self) -> Option<i64> {
+        let UpdateOffer::V2(e) = self else {
+            return None;
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&e.protected)
+            .ok()?;
+        serde_json::from_slice::<trapd_sig::Protected>(&bytes)
+            .ok()
+            .map(|p| p.issued_at)
+    }
 }
 
 /// A downloadable artifact whose URL, size and digest passed verification.
@@ -785,6 +805,37 @@ mod v2_tests {
             run(&f, &offer(&f, "agent-2", NOW), NOW - 1, NOW),
             Err(Reject::WrongRecipient)
         );
+    }
+
+    #[test]
+    fn expired_v2_directive_verifies_at_its_claimed_issue_time_for_recovery() {
+        let f = fx(VerifierPolicy::production_default());
+        let env = f
+            .command
+            .sign(
+                Context::UpdateDirective,
+                Scope::agent("proj-1", "agent-1"),
+                NOW,
+                Some(NOW + 600),
+                &serde_json::json!({"release": release_blob(&f.release)}),
+            )
+            .unwrap();
+        let o: UpdateOffer = serde_json::from_value(serde_json::to_value(env).unwrap()).unwrap();
+        let later = NOW + 3600;
+        // A fresh acceptance after expiry is refused ...
+        assert_eq!(
+            run(&f, &o, NOW - 1, later),
+            Err(Reject::Envelope("expired"))
+        );
+        // ... recovery re-verifies at the claimed issue time instead.
+        assert_eq!(o.claimed_issued_at(), Some(NOW));
+        assert!(run(&f, &o, NOW - 1, o.claimed_issued_at().unwrap()).is_ok());
+        // A v1 directive has no claimed time (it never expires).
+        let v1 = UpdateOffer::V1(SignedBlob {
+            payload: "{}".into(),
+            signature: String::new(),
+        });
+        assert_eq!(v1.claimed_issued_at(), None);
     }
 
     #[test]

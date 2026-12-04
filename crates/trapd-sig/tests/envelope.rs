@@ -318,6 +318,52 @@ fn oversize_payload_is_rejected_before_verification() {
 }
 
 #[test]
+fn large_configs_keep_their_v1_allowance_other_contexts_do_not() {
+    let s = CompositeSigner::new(vec![ed(1)]).unwrap();
+    let v = verifier(
+        &s,
+        &[Context::Command, Context::Config],
+        VerifierPolicy::production_default(),
+    );
+    // 1 MiB of Sigma rules: valid as a config, too large for a command.
+    let big = json!({"rules": "x".repeat(1024 * 1024)});
+    let config = s
+        .sign(
+            Context::Config,
+            Scope::agent(PROJECT, AGENT),
+            NOW,
+            None,
+            &big,
+        )
+        .unwrap();
+    assert!(v.verify(&config, Context::Config, NOW).is_ok());
+    let command = s
+        .sign(
+            Context::Command,
+            Scope::agent(PROJECT, AGENT),
+            NOW,
+            Some(NOW + 60),
+            &big,
+        )
+        .unwrap();
+    assert_eq!(code(v.verify(&command, Context::Command, NOW)), "too_large");
+    // A maximal v2 config still fits the agent's 4 MiB config read limit.
+    let max = trapd_sig::MAX_CONFIG_PROTECTED_BYTES;
+    assert!(max.div_ceil(3) * 4 + 16 * 1024 <= 4 * 1024 * 1024);
+    let over = json!({"rules": "x".repeat(max)});
+    let config = s
+        .sign(
+            Context::Config,
+            Scope::agent(PROJECT, AGENT),
+            NOW,
+            None,
+            &over,
+        )
+        .unwrap();
+    assert_eq!(code(v.verify(&config, Context::Config, NOW)), "too_large");
+}
+
+#[test]
 fn scope_is_enforced() {
     let s = CompositeSigner::new(vec![ed(1)]).unwrap();
     let v = verifier(

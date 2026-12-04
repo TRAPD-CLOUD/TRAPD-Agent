@@ -783,11 +783,21 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     // The watermark was advanced when the offer was accepted, so verify as if
     // it were still one below and require the offer to be exactly that one.
     let state = UpdateState::load(ctx.paths)?;
+    // Recovery of an already accepted transaction re-verifies the directive at
+    // the time it claims to have been issued, not now: a v2 directive may have
+    // expired while the previous helper was down, and refusing it here would
+    // leave the host without its rollback. Signature, recipient and the
+    // journal's binding to these exact bytes are still checked.
+    let verify_now = match (&pending_recovery, offer.claimed_issued_at()) {
+        (Some(_), Some(issued_at)) => issued_at,
+        _ => ctx.verify.now,
+    };
     let verify = VerifyContext {
         last_issued_at: state.last_issued_at - 1,
         current_version: pending_recovery
             .as_ref()
             .map_or(ctx.verify.current_version, |r| r.previous_version.as_str()),
+        now: verify_now,
         ..clone_ctx(&ctx.verify)
     };
     let verified = verify_offer(&offer, &verify)
