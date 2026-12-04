@@ -94,8 +94,17 @@ for line in (p/'events.ndjson').read_text().splitlines():
   hits.append({'data':d})
 assert hits,'no Honeytoken data'
 # Short-lived processes keep their command line (issue #218).
-for i in range(1,31):
- assert f'/bin/true trapd-argv-probe {i} two words' in argv_cmds,('argv lost',i,sum(1 for c in argv_cmds if not c),len(argv_cmds))
+probes=[f'/bin/true trapd-argv-probe {i} two words' for i in range(1,31)]
+burst=[f'/bin/true trapd-argv-burst {i}' for i in range(1,101)]
+# Every command line that arrived is complete: not empty, cut short or swapped.
+wrong=[c for c in argv_cmds if c=='' or (c.startswith('/bin/true trapd-argv') and c not in probes+burst)]
+assert not wrong,('argv wrong',wrong[:5],len(wrong),'events',len(argv_cmds))
+missing=[c for c in probes if c not in argv_cmds]
+assert not missing,('argv lost',missing[:5],len(missing),'events',len(argv_cmds))
+# A concurrent burst may meet the pipeline's counted load shedding; an exec
+# missing without such a drop is lost.
+shed=[c for c in burst if c not in argv_cmds]
+assert not shed or 'userspace_channel_full' in (p/'agent.log').read_text(),('burst exec lost without a counted drop',shed[:5],len(shed))
 assert not any(e['data']['token_id'].startswith('33333333-') and e['data']['access_kind'] in ['exec','open'] for e in hits),'failed exec became content access'
 assert not any(e['data'].get('accessor',{}).get('pid')==pid for e in hits),'agent self access leaked'
 # File telemetry of the same actions (write opens, rename) must arrive too.
@@ -112,6 +121,9 @@ if mode=='inode':
 else:assert counts['mmap','alert']==0,counts
 log=(p/'agent.log').read_text()
 assert 'Shutdown complete' in log,'agent did not shut down cleanly'
+# With kernel BTF argv comes from the new process image; without it the
+# execve-entry capture (with failed-exec cleanup) has to hold up on its own.
+assert ('read from the new process image' in log)==(mode=='inode'),'exec argv source'
 assert ('attached with verified kernel BTF' if mode=='inode' else 'kernel BTF layout unavailable') in log
 print(mode, 'PASS', json.dumps({kind+'/'+grade:n for (kind,grade),n in sorted(counts.items())}))
 PY

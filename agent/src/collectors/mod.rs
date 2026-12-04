@@ -42,7 +42,10 @@ pub(crate) fn read_prefix(
             "expected regular file",
         ));
     }
-    let mut bytes = Vec::new();
+    // Room for a typical file in the first read: from an empty Vec,
+    // read_to_end starts with a 32-byte probe, and a /proc file of a process
+    // that exits before the next read then ends after those 32 bytes.
+    let mut bytes = Vec::with_capacity(limit.min(4096).saturating_add(1));
     file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     let overflowed = bytes.len() > limit;

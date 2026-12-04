@@ -15,6 +15,11 @@ sleep 8
 # Short-lived processes: /proc/<pid>/cmdline is gone before the agent reads
 # it, so the command line must come from the kernel (issue #218).
 for i in $(seq 1 30); do /bin/true trapd-argv-probe "$i" 'two words'; done
+# The same for a burst of concurrent ones, which the execve-entry capture
+# could lose under exec churn.
+burst=()
+for i in $(seq 1 100); do /bin/true trapd-argv-burst "$i" & burst+=($!); done
+wait "${burst[@]}"
 /test/probe /test/decoy.txt 2097152
 /test/probe /test/decoy.txt 65536
 ln -s decoy-invalid /test/invalid-alias

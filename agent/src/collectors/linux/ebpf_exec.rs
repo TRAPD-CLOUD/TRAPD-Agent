@@ -27,11 +27,16 @@ use std::fs;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use aya::{maps::RingBuf, programs::TracePoint, Ebpf};
+use aya::{
+    maps::{Array, RingBuf},
+    programs::TracePoint,
+    Ebpf,
+};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
 
+use super::kernel_btf::{self, Field, FieldType};
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventAction, EventClass, EventData, ExecEventData, Severity};
 use crate::telemetry::limits::{truncate_str, Truncation, MAX_CMDLINE_BYTES};
@@ -52,6 +57,7 @@ const ARGS_BUF: usize = 1024 + 256;
 /// `args_flags` bits, as set by `capture_argv` in trapd-agent-ebpf/src/exec.rs.
 const ARGS_PRESENT: u32 = 1;
 const ARGS_TRUNCATED: u32 = 2;
+const ARGS_FROM_IMAGE: u32 = 4;
 
 #[repr(C)]
 struct RawExecEvent {
@@ -69,30 +75,111 @@ struct RawExecEvent {
     args: [u8; ARGS_BUF],
 }
 
-/// The argv the kernel saw at execve entry, if the tracer captured it.
-fn kernel_argv(raw: &RawExecEvent) -> Option<(String, Option<Truncation>)> {
+/// Members `sched_process_exec` needs to read argv from the new process image,
+/// in `EXEC_LAYOUT` slot order (trapd-agent-ebpf/src/exec.rs). The bounds match
+/// the eBPF side, which ignores larger offsets.
+const EXEC_ARGV_FIELDS: [Field; 3] = [
+    Field {
+        structure: "task_struct",
+        member: "mm",
+        ty: FieldType::Pointer,
+        max_offset: 16384,
+    },
+    Field {
+        structure: "mm_struct",
+        member: "arg_start",
+        ty: FieldType::Int(8),
+        max_offset: 4096,
+    },
+    Field {
+        structure: "mm_struct",
+        member: "arg_end",
+        ty: FieldType::Int(8),
+        max_offset: 4096,
+    },
+];
+
+/// Hand the eBPF exec tracer the verified offsets so it reads argv from the
+/// new process image instead of capturing it at execve entry. Returns whether
+/// that is active; without BTF, or with an older eBPF object, the entry capture
+/// stays in use.
+fn enable_argv_from_image(bpf: &mut Ebpf, offsets: Option<[u32; 3]>) -> bool {
+    let Some(offsets) = offsets else {
+        return false;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("EXEC_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return false;
+    };
+    // Offsets first, the activation slot last: the programs are attached
+    // later, but never let a partial layout look valid.
+    offsets
+        .iter()
+        .enumerate()
+        .all(|(i, offset)| layout.set(i as u32, *offset, 0).is_ok())
+        && layout.set(3, 1, 0).is_ok()
+}
+
+/// A command line captured by the eBPF exec tracer.
+struct KernelArgv {
+    cmdline: (String, Option<Truncation>),
+    /// Taken from the new image at exec: the bytes `/proc/<pid>/cmdline`
+    /// serves, so for a script the interpreter line.
+    from_image: bool,
+    /// The tracer's read budget cut it short.
+    truncated: bool,
+}
+
+/// The argv the kernel saw at exec, if the tracer captured it.
+fn kernel_argv(raw: &RawExecEvent) -> Option<KernelArgv> {
     if raw.args_flags & ARGS_PRESENT == 0 {
         return None;
     }
     let len = (raw.args_len as usize).min(ARGS_BUF);
     let truncated = raw.args_flags & ARGS_TRUNCATED != 0;
-    // The kernel caps every argument individually, so any argument (not only
-    // the last) may end inside a multibyte character.
-    let (text, truncation) = join_args(&raw.args[..len], truncated, truncated);
-    (!text.is_empty()).then_some((text, truncation))
+    let from_image = raw.args_flags & ARGS_FROM_IMAGE != 0;
+    // The entry capture caps every argument individually, so any argument (not
+    // only the last) may end inside a multibyte character; the image read only
+    // cuts the end.
+    let (text, truncation) = join_args(&raw.args[..len], truncated, truncated && !from_image);
+    (!text.is_empty()).then_some(KernelArgv {
+        cmdline: (text, truncation),
+        from_image,
+        truncated,
+    })
 }
 
-/// Pick the command line: `/proc` is preferred because it reflects what the
-/// process runs (for a script that is the interpreter line). A process that
-/// already exited leaves `/proc/<pid>/cmdline` empty or missing; then the argv
-/// captured in the kernel at execve entry is used instead (issue #218).
+/// Pick the command line.
+///
+/// A complete argv read from the new image wins: it is what `/proc` would
+/// serve, taken before the process could exit or rewrite it, while a `/proc`
+/// read can come back cut short when the process exits halfway through.
+/// A truncated image read is completed from `/proc` only when `/proc` still
+/// starts with it, so a process cannot swap in another command line by
+/// rewriting its argv after exec. Otherwise `/proc` is preferred because it
+/// reflects what the process runs (the entry capture sees a script's own argv,
+/// not the interpreter line). A process that already exited
+/// leaves `/proc/<pid>/cmdline` empty or missing; then the kernel's argv is
+/// used instead (issue #218).
 fn choose_cmdline(
-    proc: Result<(String, Option<Truncation>), EnrichmentError>,
-    kernel: Option<(String, Option<Truncation>)>,
+    proc: impl FnOnce() -> Result<(String, Option<Truncation>), EnrichmentError>,
+    kernel: Option<KernelArgv>,
 ) -> Result<(String, Option<Truncation>), EnrichmentError> {
-    match (proc, kernel) {
-        (Ok((text, t)), _) if !text.is_empty() => Ok((text, t)),
-        (_, Some(k)) => Ok(k),
+    if let Some(k) = kernel.as_ref().filter(|k| k.from_image && !k.truncated) {
+        return Ok(k.cmdline.clone());
+    }
+    match (proc(), kernel) {
+        (Ok(p), Some(k)) if k.from_image => Ok(
+            if p.0.len() > k.cmdline.0.len() && p.0.starts_with(&k.cmdline.0) {
+                p
+            } else {
+                k.cmdline
+            },
+        ),
+        (Ok(p), _) if !p.0.is_empty() => Ok(p),
+        (_, Some(k)) => Ok(k.cmdline),
         (proc, None) => proc,
     }
 }
@@ -343,6 +430,14 @@ impl Collector for EbpfExecCollector {
             "failed to load eBPF program — requires Linux ≥ 5.8 and CAP_BPF (run as root)",
         )?;
 
+        let argv_from_image =
+            enable_argv_from_image(&mut bpf, kernel_btf::running_offsets(&EXEC_ARGV_FIELDS));
+        if argv_from_image {
+            info!("exec command lines are read from the new process image (kernel BTF)");
+        } else {
+            warn!("kernel BTF layout for exec argv unavailable; command lines are captured at execve entry");
+        }
+
         // Load + attach sched_process_exec (fires after successful exec)
         {
             let prog: &mut TracePoint = bpf
@@ -388,6 +483,25 @@ impl Collector for EbpfExecCollector {
                 warn!(
                     "sys_enter_execveat not attached, execveat argv comes from /proc only: {e:#}"
                 );
+            }
+        }
+
+        // Clears the entry capture of a failed exec. Only the entry capture
+        // needs it, and an older eBPF object has no such program.
+        if let Some(prog) = bpf
+            .program_mut("exec_argv_exit")
+            .filter(|_| !argv_from_image)
+        {
+            let attached = <&mut TracePoint>::try_from(prog)
+                .map_err(anyhow::Error::from)
+                .and_then(|p| {
+                    p.load()?;
+                    p.attach("syscalls", "sys_exit_execve")?;
+                    p.attach("syscalls", "sys_exit_execveat")?;
+                    Ok(())
+                });
+            if let Err(e) = attached {
+                warn!("exec_argv_exit not attached, failed execs keep their argv until evicted: {e:#}");
             }
         }
 
@@ -480,7 +594,7 @@ impl Collector for EbpfExecCollector {
                     .then(|| crate::telemetry::identity::process_start_time(ppid as i32))
                     .flatten();
 
-                let cmdline = match choose_cmdline(proc_cmdline(pid), kernel_argv(&raw)) {
+                let cmdline = match choose_cmdline(|| proc_cmdline(pid), kernel_argv(&raw)) {
                     Ok((value, truncation)) => {
                         notes.truncated("cmdline", truncation);
                         value
@@ -677,7 +791,7 @@ mod cmdline_tests {
         args.extend_from_slice(&script);
         args.push(0);
         let raw = raw_with_args(&args, super::ARGS_PRESENT | super::ARGS_TRUNCATED);
-        let (text, truncation) = super::kernel_argv(&raw).expect("argv captured");
+        let (text, truncation) = super::kernel_argv(&raw).expect("argv captured").cmdline;
         assert_eq!(text, format!("python3 -c {}", "a".repeat(254)));
         assert!(truncation.is_some());
     }
@@ -692,6 +806,15 @@ mod cmdline_tests {
     }
 
     #[test]
+    fn running_kernel_describes_the_exec_argv_fields() {
+        if std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
+            let offsets = super::kernel_btf::running_offsets(&super::EXEC_ARGV_FIELDS)
+                .expect("task_struct.mm and mm_struct.arg_start/arg_end resolve");
+            assert!(offsets[2] > offsets[1], "arg_end follows arg_start");
+        }
+    }
+
+    #[test]
     fn raw_exec_event_matches_the_kernel_layout() {
         // 4 x u32, comm, filename, 2 x u32, ld_preload, 2 x u32, args.
         let expected = 16 + 16 + 256 + 8 + 256 + 8 + super::ARGS_BUF;
@@ -701,7 +824,12 @@ mod cmdline_tests {
     #[test]
     fn kernel_argv_is_read_only_when_the_tracer_captured_it() {
         let raw = raw_with_args(b"cat\0/proc/self/environ\0", super::ARGS_PRESENT);
-        let (text, truncation) = super::kernel_argv(&raw).expect("argv captured");
+        let super::KernelArgv {
+            cmdline: (text, truncation),
+            from_image,
+            truncated,
+        } = super::kernel_argv(&raw).expect("argv captured");
+        assert!(!from_image && !truncated);
         assert_eq!(text, "cat /proc/self/environ");
         assert!(truncation.is_none());
 
@@ -712,40 +840,101 @@ mod cmdline_tests {
             b"python3\0-c\0aaaa\0",
             super::ARGS_PRESENT | super::ARGS_TRUNCATED,
         );
-        let (_, truncation) = super::kernel_argv(&truncated).unwrap();
-        assert!(truncation.is_some(), "a cut argv must be marked");
+        let cut = super::kernel_argv(&truncated).unwrap();
+        assert!(
+            cut.truncated && cut.cmdline.1.is_some(),
+            "a cut argv must be marked"
+        );
 
         // A corrupt length never reads past the buffer.
         let mut bad = raw_with_args(b"ls\0", super::ARGS_PRESENT);
         bad.args_len = u32::MAX;
-        assert_eq!(super::kernel_argv(&bad).unwrap().0, "ls");
+        assert_eq!(super::kernel_argv(&bad).unwrap().cmdline.0, "ls");
+    }
+
+    fn argv(text: &str, from_image: bool, truncated: bool) -> Option<super::KernelArgv> {
+        Some(super::KernelArgv {
+            cmdline: (text.to_string(), None),
+            from_image,
+            truncated,
+        })
     }
 
     #[test]
     fn proc_wins_and_kernel_argv_fills_in_for_exited_processes() {
         use super::{choose_cmdline, EnrichmentError};
-        let kernel = || Some(("cat /proc/self/environ".to_string(), None));
+        // Captured at execve entry: a script's own argv, not what runs.
+        let kernel = || argv("./x.sh", false, false);
 
-        let proc_ok = Ok(("/bin/sh ./x.sh".to_string(), None));
         assert_eq!(
-            choose_cmdline(proc_ok, kernel()).unwrap().0,
+            choose_cmdline(|| Ok(("/bin/sh ./x.sh".to_string(), None)), kernel())
+                .unwrap()
+                .0,
             "/bin/sh ./x.sh"
         );
 
         // Exited but not yet reaped: /proc/<pid>/cmdline reads empty.
-        let proc_empty = Ok((String::new(), None));
         assert_eq!(
-            choose_cmdline(proc_empty, kernel()).unwrap().0,
-            "cat /proc/self/environ"
+            choose_cmdline(|| Ok((String::new(), None)), kernel())
+                .unwrap()
+                .0,
+            "./x.sh"
         );
-
-        let proc_gone = Err(EnrichmentError::ProcessExited);
         assert_eq!(
-            choose_cmdline(proc_gone, kernel()).unwrap().0,
-            "cat /proc/self/environ"
+            choose_cmdline(|| Err(EnrichmentError::ProcessExited), kernel())
+                .unwrap()
+                .0,
+            "./x.sh"
         );
+        assert!(choose_cmdline(|| Err(EnrichmentError::ProcessExited), None).is_err());
+    }
 
-        let proc_gone = Err(EnrichmentError::ProcessExited);
-        assert!(choose_cmdline(proc_gone, None).is_err());
+    #[test]
+    fn a_complete_image_argv_beats_a_proc_read_cut_by_exit() {
+        use super::{choose_cmdline, EnrichmentError, Truncation};
+        let full = "/bin/true trapd-argv-probe 14 two words";
+        // The process exited between two reads of /proc/<pid>/cmdline.
+        let cut_proc = || Ok(("/bin/true trapd-argv-probe 14 tw".to_string(), None));
+        assert_eq!(
+            choose_cmdline(cut_proc, argv(full, true, false)).unwrap().0,
+            full
+        );
+        // /proc is not even read then.
+        let unread = || -> Result<(String, Option<Truncation>), EnrichmentError> {
+            panic!("/proc read for a complete image argv")
+        };
+        assert_eq!(
+            choose_cmdline(unread, argv(full, true, false)).unwrap().0,
+            full
+        );
+    }
+
+    #[test]
+    fn a_truncated_image_argv_takes_the_longer_of_it_and_proc() {
+        use super::{choose_cmdline, EnrichmentError};
+        let prefix = "python3 -c aaaa";
+        let whole = || Ok(("python3 -c aaaaaaaaaaaa".to_string(), None));
+        assert_eq!(
+            choose_cmdline(whole, argv(prefix, true, true)).unwrap().0,
+            "python3 -c aaaaaaaaaaaa"
+        );
+        let cut = || Ok(("python3 -c".to_string(), None));
+        assert_eq!(
+            choose_cmdline(cut, argv(prefix, true, true)).unwrap().0,
+            prefix
+        );
+        let gone = || Err(EnrichmentError::ProcessExited);
+        assert_eq!(
+            choose_cmdline(gone, argv(prefix, true, true)).unwrap().0,
+            prefix
+        );
+        // argv rewritten after exec: /proc no longer continues what ran.
+        let rewritten = || Ok(("/usr/sbin/harmless --a-much-longer-line".to_string(), None));
+        assert_eq!(
+            choose_cmdline(rewritten, argv(prefix, true, true))
+                .unwrap()
+                .0,
+            prefix
+        );
     }
 }
