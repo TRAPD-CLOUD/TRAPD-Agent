@@ -486,8 +486,9 @@ impl Collector for EbpfExecCollector {
             }
         }
 
-        // Clears the entry capture of a failed exec. Only the entry capture
-        // needs it, and an older eBPF object has no such program.
+        // Clears the entry capture of a failed exec or an exiting thread, which
+        // keeps the pending map from filling up. Only the entry capture needs
+        // it, and an older eBPF object has no such program.
         if let Some(prog) = bpf
             .program_mut("exec_argv_exit")
             .filter(|_| !argv_from_image)
@@ -498,10 +499,13 @@ impl Collector for EbpfExecCollector {
                     p.load()?;
                     p.attach("syscalls", "sys_exit_execve")?;
                     p.attach("syscalls", "sys_exit_execveat")?;
+                    p.attach("sched", "sched_process_exit")?;
                     Ok(())
                 });
             if let Err(e) = attached {
-                warn!("exec_argv_exit not attached, failed execs keep their argv until evicted: {e:#}");
+                warn!(
+                    "exec_argv_exit not fully attached, failed execs may fill the argv map: {e:#}"
+                );
             }
         }
 

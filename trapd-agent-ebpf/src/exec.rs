@@ -5,7 +5,7 @@ use aya_ebpf::{
         bpf_probe_read_kernel_str_bytes, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{map, tracepoint},
-    maps::{Array, LruHashMap, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, PerCpuArray, RingBuf},
     programs::TracePointContext,
     EbpfContext,
 };
@@ -72,10 +72,14 @@ static ARGV_ZERO: PerCpuArray<PendingArgv> = PerCpuArray::with_max_entries(1, 0)
 
 /// argv keyed by the exec'ing thread id. `/proc/<pid>/cmdline` is empty or
 /// gone once a short-lived process has exited, so the command line is taken
-/// from the syscall arguments instead (issue #218). LRU so failed execs that
-/// never reach `sched_process_exec` age out.
+/// from the syscall arguments instead (issue #218). A plain hash map, not an
+/// LRU: the LRU's per-CPU free lists evicted captures of concurrent execs long
+/// before it was full (58 of 100 concurrent execs on 7.0.0-azure). Entries
+/// leave when `sched_process_exec` takes them, when the syscall returns
+/// (`exec_argv_exit`) and when the thread exits, so the map holds execs in
+/// flight only; a full map drops the capture (counted) and /proc is used.
 #[map]
-static ARGV_PENDING: LruHashMap<u32, PendingArgv> = LruHashMap::with_max_entries(1024, 0);
+static ARGV_PENDING: HashMap<u32, PendingArgv> = HashMap::with_max_entries(1024, 0);
 
 /// Offsets for reading argv from the new process image, written by the agent
 /// from the running kernel's BTF (slot order must match `EXEC_ARGV_FIELDS` in
@@ -328,13 +332,13 @@ fn capture_argv(argv_uptr: u64) {
     a.flags = flags;
 }
 
-/// Tracepoint: syscalls/sys_exit_execve and sys_exit_execveat.
+/// Tracepoint: syscalls/sys_exit_execve, sys_exit_execveat and
+/// sched/sched_process_exit.
 ///
-/// A failed exec never reaches `sched_process_exec`, so its pending argv used
-/// to stay until LRU eviction. Host-wide exec churn (shells trying every PATH
-/// entry) fills the map, and the LRU can then also evict the capture of an
-/// exec still in flight, leaving its command line empty. Drop the entry
-/// when the syscall returns; after a successful exec it is already gone.
+/// A failed exec never reaches `sched_process_exec`, so its pending argv
+/// would stay forever; host-wide exec churn (shells trying every PATH entry)
+/// would fill the map. Drop the entry when the syscall returns or the thread
+/// exits; after a successful exec it is already gone.
 #[tracepoint]
 pub fn exec_argv_exit(_ctx: TracePointContext) -> u32 {
     let tid = bpf_get_current_pid_tgid() as u32;
