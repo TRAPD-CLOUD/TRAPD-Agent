@@ -109,7 +109,7 @@ struct State {
 }
 
 struct Net {
-    http: reqwest::Client,
+    http: crate::http::BackendClient,
     base: String,
     agent_id: String,
     project_id: String,

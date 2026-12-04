@@ -207,7 +207,7 @@ async fn read_capped(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
 static BEAT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct Heartbeat {
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     heartbeat_url: String,
     tokens: Arc<crate::identity::SessionTokens>,
     agent_id: String,
@@ -491,10 +491,7 @@ mod tests {
             }
             let _ = sock.write_all(b"0\r\n\r\n").await;
         });
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
+        crate::http::test_plain_client()
             .get(format!("http://{addr}/"))
             .send()
             .await

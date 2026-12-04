@@ -67,7 +67,7 @@ fn body(entry: &Entry) -> Option<ResultBody<'_>> {
 }
 
 pub struct ResultReporter {
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     base: String,
     tokens: Arc<crate::identity::SessionTokens>,
     outbox: Arc<ResultOutbox>,

@@ -235,7 +235,7 @@ pub async fn load_or_enroll(
 
 /// Perform exactly one enrollment HTTP round-trip and classify the outcome.
 async fn try_enroll(
-    client: &reqwest::Client,
+    client: &crate::http::BackendClient,
     enroll_url: &str,
     enroll_token: &str,
     device_id: &str,

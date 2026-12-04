@@ -155,7 +155,7 @@ fn backoff(fails: u32) -> Duration {
 pub struct Uploader {
     journal: Arc<Journal>,
     tokens: Arc<SessionTokens>,
-    client: reqwest::Client,
+    client: crate::http::BackendClient,
     url: String,
 }
 

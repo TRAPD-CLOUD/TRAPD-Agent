@@ -1715,6 +1715,19 @@ switch pinning off, the agent keeps enforcing the last set and reports
 `tls_pinning_disabled: true` clears it. Details and limits (a local admin can still
 wipe the state dir) in `agent/src/selfprotect/network_guard/signed_pins.rs`.
 
+**Post-quantum key exchange.** The backend channel (rustls on aws-lc-rs,
+`agent/src/http/mod.rs`) offers the hybrid X25519MLKEM768 first, then X25519,
+P-256, P-384. `require_pq_kex: true` (trailing field after
+`honeytoken_living_enabled`, omitted while false) restricts it to
+X25519MLKEM768 and TLS 1.3: a backend path without it (an old proxy, a
+TLS-inspection appliance) then refuses the connection, and the agent cannot
+fetch a config that switches it back off. Agents that predate the field reject
+a config that carries it (canonical bytes differ) and keep their last-known-good
+config, so switch it on only after the fleet runs a version that knows it.
+Backend connections are pooled; a change of the pins or of `require_pq_kex`
+drops the pool (`BackendClient`), so no request after the change rides a
+connection whose handshake saw the old policy.
+
 This is independent of, and must not be conflated with, **#30**
 (release-artifact / `install.sh` supply-chain signing): #30 anchors trust in
 the *binary* shipped to a host, whereas this note anchors trust in the
