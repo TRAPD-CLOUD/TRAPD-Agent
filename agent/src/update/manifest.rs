@@ -721,10 +721,10 @@ mod tests {
         let ck = f.command.verifying_key();
         for (what, bytes) in [("command", command_bytes()), ("config", config_bytes())] {
             let payload = String::from_utf8(bytes).unwrap();
-            let offer = UpdateOffer {
+            let offer = UpdateOffer::V1(SignedBlob {
                 signature: sign(&f.command, &payload),
                 payload,
-            };
+            });
             assert_eq!(
                 verify_offer(&offer, &ctx(&f, &rk, &ck)).map(|_| ()),
                 Err(Reject::Malformed("directive")),
@@ -737,7 +737,10 @@ mod tests {
     fn directive_payloads_do_not_parse_as_command_or_config_envelopes() {
         let f = fx();
         let rel = release_payload("0.5.0", GOOD_URL, 1024);
-        let directive = offer_with(&f, "agent-1", 101, &rel, &f.release).payload;
+        let UpdateOffer::V1(offer) = offer_with(&f, "agent-1", 101, &rel, &f.release) else {
+            panic!("offer_with builds a v1 directive");
+        };
+        let directive = offer.payload;
         assert!(
             serde_json::from_str::<crate::prevention::commands::CommandEnvelope>(&directive)
                 .is_err()
