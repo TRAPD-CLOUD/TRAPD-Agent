@@ -63,9 +63,12 @@ pub struct PendingArgv {
 #[map]
 static EXEC_EVENTS: RingBuf = RingBuf::with_byte_size(2 * 1024 * 1024, 0);
 
-/// Scratch space for building a `PendingArgv` (too large for the BPF stack).
+/// An all-zero `PendingArgv` to create a pending entry from (too large for the
+/// BPF stack). Never written: on kernels that run syscall tracepoints
+/// preemptibly, two execs on one CPU would otherwise share a per-CPU buffer
+/// and overwrite each other's capture.
 #[map]
-static ARGV_SCRATCH: PerCpuArray<PendingArgv> = PerCpuArray::with_max_entries(1, 0);
+static ARGV_ZERO: PerCpuArray<PendingArgv> = PerCpuArray::with_max_entries(1, 0);
 
 /// argv keyed by the exec'ing thread id. `/proc/<pid>/cmdline` is empty or
 /// gone once a short-lived process has exited, so the command line is taken
@@ -267,11 +270,20 @@ fn capture_argv(argv_uptr: u64) {
     if argv_uptr == 0 || exec_layout().is_some() {
         return;
     }
-    let scratch = match ARGV_SCRATCH.get_ptr_mut(0) {
-        Some(p) => p,
+    // Create the entry first and fill it in place: it belongs to this thread
+    // alone, and its zero flags mark it absent until the capture completes.
+    let zero = match ARGV_ZERO.get(0) {
+        Some(z) => z,
         None => return,
     };
-    let a = unsafe { &mut *scratch };
+    if ARGV_PENDING.insert(&tid, zero, 0).is_err() {
+        crate::dropcount::record_drop(crate::dropcount::SLOT_EXEC);
+        return;
+    }
+    let a = match ARGV_PENDING.get_ptr_mut(&tid) {
+        Some(p) => unsafe { &mut *p },
+        None => return,
+    };
     let mut off: usize = 0;
     let mut flags = ARGS_PRESENT;
     let mut ended = false;
@@ -314,9 +326,6 @@ fn capture_argv(argv_uptr: u64) {
     }
     a.len = if off < ARGS_BUF { off as u32 } else { ARGS_BUF as u32 };
     a.flags = flags;
-    if ARGV_PENDING.insert(&tid, a, 0).is_err() {
-        crate::dropcount::record_drop(crate::dropcount::SLOT_EXEC);
-    }
 }
 
 /// Tracepoint: syscalls/sys_exit_execve and sys_exit_execveat.
