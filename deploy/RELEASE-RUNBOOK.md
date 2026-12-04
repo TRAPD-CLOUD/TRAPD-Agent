@@ -17,12 +17,17 @@ GitHub repository or CI cannot order hosts to install anything.
 
 | Material | Location | Who can read it |
 | --- | --- | --- |
-| Release key seed (secret) | GitHub secret `RELEASE_SIGNING_KEY` in `TRAPD-Agent`, plus one offline backup | Release workflow only |
+| Release key seed (secret) | Environment secret `RELEASE_SIGNING_KEY` of the `release` environment in `TRAPD-Agent`, plus one offline backup | Reviewer-approved release jobs only |
 | Release public key | Repo variable `TRAPD_HOSTED_RELEASE_PUBKEY`; backend env `TRAPD_RELEASE_SIGNING_PUBKEY`; hosts at `/etc/trapd-release/release_signing.pub` (Windows: `config\release_signing.pub`) | Public |
 | Command public key | Repo variable `TRAPD_HOSTED_COMMAND_PUBKEY`; hosts at `/etc/trapd/command_signing.pub` | Public |
 | Maintenance public key | Repo variable `TRAPD_HOSTED_MAINTENANCE_PUBKEY` (uninstall/stop protection) | Public |
 | Backend URL and CA | Repo variables `TRAPD_HOSTED_BACKEND_URL`, `TRAPD_HOSTED_CA_PEM` | Public |
-| Publish token | Secret `TRAPD_RELEASE_PUBLISH_TOKEN` (CI) and backend env of the same name | CI and backend |
+| Publish token | Environment secret `TRAPD_RELEASE_PUBLISH_TOKEN` of the `release` environment (CI) and backend env of the same name | Reviewer-approved release jobs and backend |
+| Backend URL for registration | Environment secret `TRAPD_BACKEND_URL` of the `release` environment | Reviewer-approved release jobs |
+
+None of these may exist as repository secrets: a repository secret is readable
+by any workflow on any branch, an environment secret only by jobs that the
+environment's branch/tag policy and reviewers let through.
 
 `/etc/trapd-release` is read-only for the agent service. The agent can write
 `/etc/trapd`, so the release key must never be placed there.
@@ -56,8 +61,8 @@ cargo xtask release-keygen
 
 It prints the secret seed and the public key, both base64.
 
-1. Store the seed as the `RELEASE_SIGNING_KEY` secret
-   (`gh secret set RELEASE_SIGNING_KEY -R TRAPD-CLOUD/TRAPD-Agent`), then write
+1. Store the seed as the `RELEASE_SIGNING_KEY` environment secret
+   (`gh secret set RELEASE_SIGNING_KEY --env release -R TRAPD-CLOUD/TRAPD-Agent`), then write
    the offline backup. Clear the terminal and shell history.
 2. Store the public key as `TRAPD_HOSTED_RELEASE_PUBKEY` and as
    `TRAPD_RELEASE_SIGNING_PUBKEY` in the backend environment.
@@ -119,7 +124,9 @@ agent version accepts it.
    (fails hard without `RELEASE_SIGNING_KEY`) and publishes the GitHub release
    as a **pre-release that is not marked latest**, titled
    `TRAPD Agent vX.Y.Z (Beta)`, so nothing that follows GitHub's "latest"
-   release sees it before promotion.
+   release sees it before promotion. The `release` job waits for a reviewer
+   in the `release` environment before it can read the signing key; the
+   `cdn-publish` job asks a second time before uploading to the CDN.
 4. If `TRAPD_BACKEND_URL` and `TRAPD_RELEASE_PUBLISH_TOKEN` are set, the
    workflow posts the statements to `/api/v1/agent-releases` with channel
    `beta`. New releases start **paused at 0 %** rollout; nothing reaches hosts
@@ -260,7 +267,7 @@ Planned rotation (for example yearly, or when a release owner leaves):
    (`sha256sum /etc/trapd-release/release_signing.pub`,
    `Get-FileHash C:\ProgramData\TRAPD\config\release_signing.pub`) against
    the SHA-256 of the new raw key.
-4. Once all hosts carry the new key, replace `RELEASE_SIGNING_KEY` and
+4. Once all hosts carry the new key, replace the `RELEASE_SIGNING_KEY` environment secret and
    `TRAPD_RELEASE_SIGNING_PUBKEY` (backend) with the new values.
 5. Hosts that missed step 2 stop accepting self-updates; they keep running and
    need the key replaced by hand.
@@ -275,7 +282,9 @@ follow-up.
    `revoked = true` on any release you did not build yourself. An
    attacker with only the release key still needs a command-key signed
    directive, so pausing removes the fast path.
-2. Delete the `RELEASE_SIGNING_KEY` secret so CI cannot sign further releases.
+2. Delete the `RELEASE_SIGNING_KEY` environment secret
+   (`gh secret delete RELEASE_SIGNING_KEY --env release -R TRAPD-CLOUD/TRAPD-Agent`)
+   so CI cannot sign further releases.
 3. Generate a new key, rotate it out-of-band as above, and record the
    incident in `SECURITY.md` follow-up notes.
 4. If the command key may also be affected, treat it as a fleet incident: both
