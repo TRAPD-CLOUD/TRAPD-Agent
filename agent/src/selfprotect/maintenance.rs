@@ -46,10 +46,16 @@ use crate::paths;
 use crate::selfprotect::stop_marker::{self, Reason, StopMarker};
 
 pub const TOKEN_VERSION: u32 = 1;
-/// Hard cap on the token text; the backend never issues more.
+/// Claims version inside an envelope-v2 token.
+pub const TOKEN_VERSION_V2: u32 = 2;
+/// Hard cap on the v1 token text; the backend never issues more.
 pub const MAX_TOKEN_BYTES: usize = 1024;
+/// Envelope-v2 tokens (`v2.` + base64url(envelope JSON)) carry hybrid
+/// signatures (ML-DSA-65 alone is 3309 bytes), so they get a larger cap.
+pub const MAX_V2_TOKEN_BYTES: usize = 16 * 1024;
+const V2_TOKEN_PREFIX: &str = "v2.";
 /// A token file holds the token plus at most a trailing newline.
-const MAX_TOKEN_FILE_BYTES: u64 = MAX_TOKEN_BYTES as u64 + 2;
+const MAX_TOKEN_FILE_BYTES: u64 = MAX_V2_TOKEN_BYTES as u64 + 2;
 pub const MAX_TTL_SECS: i64 = 3600;
 pub const CLOCK_SKEW_SECS: i64 = 120;
 const DOMAIN: &[u8] = b"trapd-maintenance-token-v1\0";
@@ -129,8 +135,11 @@ fn is_nonce(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Verify `token` for this agent and purpose at `now` (unix seconds). Pure: no
-/// I/O, no replay check (see [`ConsumedStore::claim`]).
+/// Verify `token` for this agent and purpose at `now` (unix seconds). No
+/// replay check (see [`ConsumedStore::claim`]). Uses the process-wide
+/// envelope-v2 verifier (initialised from the enrollment state on first use)
+/// for `v2.` tokens and for the policy that decides whether v1 is still
+/// accepted.
 pub fn verify_token(
     token: &str,
     key: &VerifyingKey,
@@ -138,6 +147,25 @@ pub fn verify_token(
     purpose: Purpose,
     now: i64,
 ) -> std::result::Result<Claims, VerifyError> {
+    let v2 = crate::sigv2::get_or_init_persisted();
+    verify_token_with(token, key, v2.as_deref(), agent_id, purpose, now)
+}
+
+/// [`verify_token`] with an explicit v2 verifier. Pure: no I/O.
+pub fn verify_token_with(
+    token: &str,
+    key: &VerifyingKey,
+    v2: Option<&trapd_sig::Verifier>,
+    agent_id: &str,
+    purpose: Purpose,
+    now: i64,
+) -> std::result::Result<Claims, VerifyError> {
+    if let Some(body) = token.strip_prefix(V2_TOKEN_PREFIX) {
+        return verify_token_v2(body, v2, agent_id, purpose, now);
+    }
+    if v2.is_some_and(|v| !v.policy().accept_legacy_v1) {
+        return Err(VerifyError::BadVersion);
+    }
     if token.len() > MAX_TOKEN_BYTES {
         return Err(VerifyError::Oversized);
     }
@@ -167,6 +195,56 @@ pub fn verify_token(
     if claims.v != TOKEN_VERSION {
         return Err(VerifyError::BadVersion);
     }
+    check_claims(claims, agent_id, purpose, now)
+}
+
+/// `v2.` + base64url(no padding) of a `trapd-sig` envelope for context
+/// `trapd/maint/v1` whose payload is a [`Claims`] object with `v: 2`.
+fn verify_token_v2(
+    body: &str,
+    v2: Option<&trapd_sig::Verifier>,
+    agent_id: &str,
+    purpose: Purpose,
+    now: i64,
+) -> std::result::Result<Claims, VerifyError> {
+    if body.len() + V2_TOKEN_PREFIX.len() > MAX_V2_TOKEN_BYTES {
+        return Err(VerifyError::Oversized);
+    }
+    let v2 = v2.ok_or(VerifyError::BadVersion)?;
+    let json = URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| VerifyError::Malformed)?;
+    let env: trapd_sig::SignedEnvelope =
+        serde_json::from_slice(&json).map_err(|_| VerifyError::Malformed)?;
+    let verified = v2
+        .verify(&env, trapd_sig::Context::Maintenance, now)
+        .map_err(|e| match e {
+            trapd_sig::Error::ScopeMismatch(_) => VerifyError::WrongAgent,
+            trapd_sig::Error::Expired => VerifyError::Expired,
+            trapd_sig::Error::NotYetValid => VerifyError::NotYetValid,
+            trapd_sig::Error::Malformed(_)
+            | trapd_sig::Error::TooLarge { .. }
+            | trapd_sig::Error::LifetimeTooLong => VerifyError::Malformed,
+            _ => VerifyError::BadSignature,
+        })?;
+    let claims: Claims = verified.payload_as().map_err(|_| VerifyError::Malformed)?;
+    if claims.v != TOKEN_VERSION_V2 {
+        return Err(VerifyError::BadVersion);
+    }
+    // The envelope's validity window and the claims must be the same one.
+    if verified.issued_at != claims.iat || verified.expires_at != Some(claims.exp) {
+        return Err(VerifyError::Malformed);
+    }
+    check_claims(claims, agent_id, purpose, now)
+}
+
+/// Checks shared by v1 and v2 after authentication.
+fn check_claims(
+    claims: Claims,
+    agent_id: &str,
+    purpose: Purpose,
+    now: i64,
+) -> std::result::Result<Claims, VerifyError> {
     if !is_nonce(&claims.nonce)
         || claims.exp <= claims.iat
         || claims.exp - claims.iat > MAX_TTL_SECS
@@ -1404,8 +1482,23 @@ mod tests {
             std::fs::write(&ok, bad).unwrap();
             assert!(read_token_file(&ok).is_err(), "{bad:?}");
         }
-        std::fs::write(&ok, "a".repeat(MAX_TOKEN_BYTES + 3)).unwrap();
+        // The file bound covers the larger v2 tokens; a v1 token above its own
+        // cap is still read but refused by `verify_token` (Oversized).
+        std::fs::write(&ok, "a".repeat(MAX_V2_TOKEN_BYTES + 3)).unwrap();
         assert!(read_token_file(&ok).is_err(), "oversized");
+        std::fs::write(&ok, "a".repeat(MAX_TOKEN_BYTES + 3)).unwrap();
+        let long_v1 = read_token_file(&ok).unwrap();
+        assert_eq!(
+            verify_token_with(
+                &long_v1,
+                &key().verifying_key(),
+                None,
+                AGENT,
+                Purpose::Stop,
+                NOW
+            ),
+            Err(VerifyError::Oversized)
+        );
         assert!(read_token_file(&dir.path().join("missing")).is_err());
         assert!(read_token_file(dir.path()).is_err(), "directory");
     }
@@ -1800,5 +1893,135 @@ mod tests {
     #[test]
     fn stop_request_control_is_in_the_user_defined_range() {
         assert!((128..=255).contains(&STOP_REQUEST_CONTROL));
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    //! `v2.` maintenance tokens: envelope-v2 for context `trapd/maint/v1`,
+    //! Claims with `v: 2`, envelope window == claims window.
+    use super::*;
+    use trapd_sig::{
+        CompositeSigner, Context, Ed25519Signer, Identity, MlDsaSigner, PartSigner, Scope, SigAlg,
+        TrustStore, VerifierPolicy,
+    };
+
+    const AGENT: &str = "agent_abc";
+    const NOW: i64 = 1_800_000_000;
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn signer() -> CompositeSigner {
+        let parts: Vec<Box<dyn PartSigner>> = vec![
+            Box::new(Ed25519Signer::from_seed(&[41; 32])),
+            Box::new(MlDsaSigner::from_seed(SigAlg::MlDsa65, &[42; 32]).unwrap()),
+        ];
+        CompositeSigner::new(parts).unwrap()
+    }
+
+    fn verifier(s: &CompositeSigner, policy: VerifierPolicy) -> trapd_sig::Verifier {
+        let mut trust = TrustStore::new();
+        trust.insert(s.trusted_key([Context::Maintenance], None).unwrap());
+        trapd_sig::Verifier::new(
+            trust,
+            policy,
+            Identity {
+                agent_id: AGENT.into(),
+                project_id: Some("proj-1".into()),
+                ..Identity::default()
+            },
+        )
+    }
+
+    fn token(s: &CompositeSigner, agent: &str, iat: i64, exp: i64, claims_exp: i64) -> String {
+        let claims = serde_json::json!({
+            "v": 2, "agent_id": AGENT, "tenant_id": "t-1", "purpose": "stop",
+            "nonce": NONCE, "iat": iat, "exp": claims_exp,
+        });
+        let env = s
+            .sign(
+                Context::Maintenance,
+                Scope::agent("proj-1", agent),
+                iat,
+                Some(exp),
+                &claims,
+            )
+            .unwrap();
+        format!(
+            "v2.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&env).unwrap())
+        )
+    }
+
+    fn v1_key() -> VerifyingKey {
+        ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key()
+    }
+
+    #[test]
+    fn hybrid_v2_token_verifies_and_fits_the_size_cap() {
+        let s = signer();
+        let v = verifier(&s, VerifierPolicy::hybrid(1));
+        let t = token(&s, AGENT, NOW, NOW + 900, NOW + 900);
+        assert!(t.len() <= MAX_V2_TOKEN_BYTES, "token is {} bytes", t.len());
+        let c = verify_token_with(&t, &v1_key(), Some(&v), AGENT, Purpose::Stop, NOW + 1).unwrap();
+        assert_eq!(c.nonce, NONCE);
+        assert_eq!(
+            verify_token_with(&t, &v1_key(), Some(&v), AGENT, Purpose::Uninstall, NOW + 1),
+            Err(VerifyError::WrongPurpose)
+        );
+    }
+
+    #[test]
+    fn v2_token_rejections() {
+        let s = signer();
+        let v = verifier(&s, VerifierPolicy::hybrid(1));
+        let other = token(&s, "agent_other", NOW, NOW + 900, NOW + 900);
+        assert_eq!(
+            verify_token_with(&other, &v1_key(), Some(&v), AGENT, Purpose::Stop, NOW),
+            Err(VerifyError::WrongAgent)
+        );
+        // Envelope window and claims window disagree.
+        let skewed = token(&s, AGENT, NOW, NOW + 900, NOW + 600);
+        assert_eq!(
+            verify_token_with(&skewed, &v1_key(), Some(&v), AGENT, Purpose::Stop, NOW),
+            Err(VerifyError::Malformed)
+        );
+        // Over the maintenance TTL limit (1 h).
+        let long = token(&s, AGENT, NOW, NOW + 7200, NOW + 7200);
+        assert_eq!(
+            verify_token_with(&long, &v1_key(), Some(&v), AGENT, Purpose::Stop, NOW),
+            Err(VerifyError::Malformed)
+        );
+        let good = token(&s, AGENT, NOW, NOW + 900, NOW + 900);
+        assert_eq!(
+            verify_token_with(&good, &v1_key(), None, AGENT, Purpose::Stop, NOW),
+            Err(VerifyError::BadVersion)
+        );
+        let huge = format!("v2.{}", "A".repeat(MAX_V2_TOKEN_BYTES));
+        assert_eq!(
+            verify_token_with(&huge, &v1_key(), Some(&v), AGENT, Purpose::Stop, NOW),
+            Err(VerifyError::Oversized)
+        );
+        let mut tampered = good.into_bytes();
+        let i = tampered.len() - 10;
+        tampered[i] = if tampered[i] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        assert!(
+            verify_token_with(&tampered, &v1_key(), Some(&v), AGENT, Purpose::Stop, NOW).is_err()
+        );
+    }
+
+    #[test]
+    fn v1_token_refused_once_policy_drops_legacy() {
+        // The fixed v1 token from `interoperates_with_the_backend_signer`.
+        let t = "eyJ2IjoxLCJhZ2VudF9pZCI6ImFnZW50X2FiYyIsInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsInB1cnBvc2UiOiJzdG9wIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwfQ.x8lV7chAjVUM-4zHg4xh9XSXznFr8fhO_ihJBv6HJ6XbJi47HZhcaCTDt2ayHTMmH-KBX8qn8HJPw0eHILoGBA";
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let s = signer();
+        let lax = verifier(&s, VerifierPolicy::production_default());
+        assert!(verify_token_with(t, &key, Some(&lax), AGENT, Purpose::Stop, NOW + 1).is_ok());
+        let strict = verifier(&s, VerifierPolicy::hybrid(1));
+        assert_eq!(
+            verify_token_with(t, &key, Some(&strict), AGENT, Purpose::Stop, NOW + 1),
+            Err(VerifyError::BadVersion)
+        );
     }
 }
