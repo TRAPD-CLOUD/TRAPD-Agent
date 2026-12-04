@@ -10,8 +10,16 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-/// Must equal `ALLOWED_URL_PREFIX` in the agent: anything else is rejected by
-/// every agent and by the backend at registration.
+/// Must be one of `ALLOWED_URL_PREFIXES` in the agent: anything else is rejected
+/// by every agent and by the backend at registration.
+///
+/// Still the GitHub prefix, although installers download from the release CDN
+/// (`https://updates.trapd.de/agent/releases/<tag>/`): agents in the field only
+/// accept GitHub URLs, and a statement is the one thing a self-update trusts.
+/// Switch to the CDN prefix once the minimum supported agent version accepts it
+/// (added with `ALLOWED_URL_PREFIXES`) and the backend's registration check
+/// does too. The bootstrap verifier (`deploy/release-verification.sh`) already
+/// accepts both, so installers need no change then.
 const URL_PREFIX: &str = "https://github.com/trapd-cloud/trapd-agent/releases/download/";
 
 pub struct Artifact<'a> {

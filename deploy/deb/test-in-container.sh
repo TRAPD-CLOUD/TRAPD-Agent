@@ -176,10 +176,7 @@ while (( $# )); do
         *) url="$1"; shift ;;
     esac
 done
-if [[ "$url" == */releases/latest ]]; then
-    printf '{"tag_name":"v9.8.7"}\n'
-    exit 0
-fi
+# The fixture assets include the channel pointers (stable.json, beta.json).
 artifact="${url##*/}"
 cp "/work/assets/$artifact" "$out" || exit 22
 if [[ "$artifact" == trapd-agent-linux-x86_64 && -n "${TRAPD_INSTALL_TEST_BAD_CHECKSUM:-}" ]]; then

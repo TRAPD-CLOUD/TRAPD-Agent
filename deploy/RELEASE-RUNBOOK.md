@@ -64,28 +64,152 @@ It prints the secret seed and the public key, both base64.
 
 The current key was generated on 2026-10-06.
 
-## Cutting a release
+## Release CDN and channels
+
+Installers (`install.sh`, `trapd-update.sh`, `install.ps1`) download releases
+only from the release CDN, `https://updates.trapd.de` (S3 bucket
+`trapd-agent-releases` in eu-central-1 behind CloudFront). There is no
+fallback to GitHub or any other location: one source of truth, and a CDN
+outage makes installs fail rather than silently switch origin.
+
+| Path | Content | Cache-Control | Mutable |
+| --- | --- | --- | --- |
+| `agent/releases/vX.Y.Z/<asset>` | every asset of the GitHub release, byte for byte | `public, max-age=31536000, immutable` | never |
+| `agent/channels/stable.json`, `agent/channels/beta.json` | channel pointer | `public, max-age=60` | yes |
+
+Channel pointer schema (exactly these three keys, nothing else):
+
+```json
+{"channel":"stable","version":"X.Y.Z","tag":"vX.Y.Z"}
+```
+
+`channel` must equal the file's channel, `version` is `MAJOR.MINOR.PATCH`
+(no pre-release suffix) and `tag` is `v` + `version`. Installers reject any
+other content. The pointer is **not signed**: it only selects a release. What
+gets installed is still decided by the signed release statements (Linux) or the
+pinned Authenticode signer (Windows), and installed Linux hosts never
+downgrade. Someone who can write the pointer can at most hold new installs on
+an older signed release.
+
+`install.sh` and `trapd-update.sh` read `TRAPD_UPDATE_CHANNEL` (`stable`, the
+default, or `beta`); `install.ps1` takes `-Channel stable|beta`. The internal
+early-access ring is a backend rollout concept, not a CDN channel.
+
+**Published objects are immutable.** The bucket policy denies a put under
+`agent/releases/` without `If-None-Match` (so an existing object answers 412)
+and denies every delete there, for everyone including the publisher role. A
+published file can never be fixed in place; a broken release is fixed with a
+new version.
+
+Signed statements still name GitHub URLs
+(`https://github.com/trapd-cloud/trapd-agent/releases/download/vX.Y.Z/...`):
+agents in the field accept only that prefix for self-updates. The URL binds an
+artifact to its tag and name; the installers check that binding and the
+digest, not where they downloaded from. Agents from this version on also
+accept `https://updates.trapd.de/agent/releases/`; switch `xtask` (and the
+backend's registration prefix check) to the CDN once the minimum supported
+agent version accepts it.
+
+## Cutting a release (beta)
 
 1. Bump the version in `agent/Cargo.toml`, merge to `main`, wait for green CI.
 2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. `release.yml` builds Linux, Windows exe and MSI, the eBPF object and the
    `.deb`, writes `SHA256SUMS` and SBOMs, signs `release-statements.ndjson`
-   (fails hard without `RELEASE_SIGNING_KEY`) and publishes the GitHub release.
+   (fails hard without `RELEASE_SIGNING_KEY`) and publishes the GitHub release
+   as a **pre-release that is not marked latest**, titled
+   `TRAPD Agent vX.Y.Z (Beta)`, so nothing that follows GitHub's "latest"
+   release sees it before promotion.
 4. If `TRAPD_BACKEND_URL` and `TRAPD_RELEASE_PUBLISH_TOKEN` are set, the
-   workflow posts the statements to `/api/v1/agent-releases`. New releases
-   start **paused at 0 %** rollout; nothing reaches hosts until an operator
-   raises the rollout.
-5. Verify the published release (next section) before raising the rollout.
+   workflow posts the statements to `/api/v1/agent-releases` with channel
+   `beta`. New releases start **paused at 0 %** rollout; nothing reaches hosts
+   until an operator raises the rollout.
+5. Job `cdn-publish` (environment `release`) downloads the assets of the
+   GitHub release, checks them against `SHA256SUMS` and the `.sha256` files,
+   uploads them create-only to `agent/releases/vX.Y.Z/` (statements next,
+   `SHA256SUMS` last: a release is complete once `SHA256SUMS` exists),
+   re-downloads every file through `https://updates.trapd.de` and compares it,
+   then writes `agent/channels/beta.json` and invalidates `/agent/channels/*`.
+   Skipped with a notice while `vars.AWS_RELEASE_ROLE_ARN` is empty.
+6. Verify the published release (next section) before raising the rollout.
+
+If `cdn-publish` fails, re-run **only that job**. It is idempotent: an object
+that already exists with identical bytes is accepted, one with different bytes
+fails the job. Never re-run the whole workflow for a tag whose upload started:
+it rebuilds the binaries, and the new bytes can never match the published ones.
+`set-channel` refuses to move a pointer to an older version than it currently
+names; re-running an old release's job therefore fails at the pointer step
+instead of moving beta backwards.
+
+## Promoting a release to stable
+
+Run the **Promote release** workflow (`promote-release.yml`, Actions tab or
+`gh workflow run promote-release.yml -R TRAPD-CLOUD/TRAPD-Agent -f tag=vX.Y.Z`).
+It promotes the same artifacts, nothing is rebuilt:
+
+1. checks that the GitHub release exists and that the CDN has the complete
+   release (`SHA256SUMS`, `release-linux.json`);
+2. writes `agent/channels/stable.json` and invalidates `/agent/channels/*`,
+   then reads the pointer back through the CDN;
+3. marks the GitHub release as a full release and as latest, and renames it
+   to `TRAPD Agent vX.Y.Z` (drops "(Beta)");
+4. calls `POST ${TRAPD_BACKEND_URL}/api/v1/agent-releases/promote` with
+   `{"version":"X.Y.Z"}` and the publish token (skipped when not configured;
+   anything but HTTP 200 fails the job).
+
+Every step is idempotent: a failed run is fixed by running it again with the
+same tag. Pointing stable at an older version than the current stable needs
+the input `allow_downgrade` (rollback for new installs only; installed hosts
+never downgrade).
+
+## Recovering from a broken beta
+
+Never try to overwrite or delete the published files: the bucket refuses, and
+hosts may already have verified those bytes.
+
+1. Revoke the release in the backend (`agent_releases.revoked = true`, or
+   `paused = true` while investigating) so no agent is ordered to install it.
+2. Do not promote it. New beta installs keep getting it while `beta.json`
+   names it. If that must stop before the fix is out, an AWS administrator
+   (the publisher role is only usable from GitHub Actions) points beta back at
+   the previous good version with the script the workflows use:
+
+   ```sh
+   RELEASE_CDN_DISTRIBUTION_ID=<distribution id> \
+     scripts/release-cdn.sh set-channel beta vX.Y.W --allow-downgrade
+   ```
+3. Fix, bump to the next patch version and release it normally; `cdn-publish`
+   moves beta forward to it.
+
+## First-time setup of the release CDN publishing
+
+1. GitHub environment `release` in `TRAPD-CLOUD/TRAPD-Agent`. Allow tags
+   `v*` (for `release.yml`) and branch `main` (for `promote-release.yml`) in
+   its deployment branch and tag policy, and add required reviewers if
+   promotion should need a second person.
+2. Repository variables `AWS_RELEASE_ROLE_ARN`
+   (`arn:aws:iam::002556388605:role/github/trapd-agent-release-publisher`) and
+   `RELEASE_CDN_DISTRIBUTION_ID` (the CloudFront distribution of
+   `updates.trapd.de`). Both are identifiers, not secrets.
+3. The role trusts GitHub OIDC only for
+   `repo:TRAPD-CLOUD/TRAPD-Agent:environment:release` (audience
+   `sts.amazonaws.com`) and may put `agent/releases/*` and `agent/channels/*`,
+   get `agent/*`, and create/read invalidations of that one distribution. No
+   AWS access keys are stored in GitHub.
+4. Until the first promotion there is no `stable.json`, so default installs
+   fail with a download error. Promote the first CDN release right after
+   checking it.
 
 ## Verifying a published release
 
-Run this from any machine; it only needs the public key.
+Run this from any machine; it only needs the public key. It checks the files
+as the CDN serves them, which is what installers download.
 
 ```sh
 mkdir rel && cd rel
-gh release download vX.Y.Z -R TRAPD-CLOUD/TRAPD-Agent \
-  -p release-statements.ndjson -p release-linux.json \
-  -p trapd-agent-linux-x86_64 -p trapd-agent-exec
+for f in release-statements.ndjson release-linux.json trapd-agent-linux-x86_64 trapd-agent-exec; do
+  curl -fsS --proto '=https' -o "$f" "https://updates.trapd.de/agent/releases/vX.Y.Z/$f"
+done
 python3 -I - "$(gh variable get TRAPD_HOSTED_RELEASE_PUBKEY -R TRAPD-CLOUD/TRAPD-Agent)" <<'EOF'
 import base64, hashlib, json, sys
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey

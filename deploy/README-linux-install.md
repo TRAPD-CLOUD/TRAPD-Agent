@@ -31,6 +31,12 @@ tracepoints with CAP_PERFMON; see `README-deb.md` (perf policy). Undo it with
 
 Device pairing is the default. For unattended enrollment, provision a root-owned mode-0600 file at `/etc/trapd/enrollment.token` and remove it after enrollment.
 
+Releases come only from the release CDN: the version from
+`https://updates.trapd.de/agent/channels/<channel>.json`, the files from
+`https://updates.trapd.de/agent/releases/<tag>/` (no fallback to GitHub).
+`TRAPD_UPDATE_CHANNEL` selects `stable` (default) or `beta`; see
+`RELEASE-RUNBOOK.md` for the pointer format.
+
 The installer verifies all three artifacts before replacing any executable:
 
 - `release-linux.json` authenticates the Linux agent and its coupled eBPF object.

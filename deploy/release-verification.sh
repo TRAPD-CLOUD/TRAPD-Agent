@@ -70,6 +70,22 @@ try:
         (stage / "release-key.raw").write_bytes(raw)
         # RFC 8410 SubjectPublicKeyInfo wrapping the existing raw Ed25519 key.
         (stage / "release-key.der").write_bytes(bytes.fromhex("302a300506032b6570032100") + raw)
+    elif mode == "channel":
+        # Unsigned pointer: it only selects which release to fetch. Signatures,
+        # digests and the downgrade rule below still decide what is installed.
+        (channel,) = args
+        if channel not in ("stable", "beta"):
+            reject("release channel must be stable or beta")
+        pointer = stage / "channel.json"
+        if pointer.stat().st_size > 4096:
+            reject("release channel pointer too large")
+        data = parse(pointer.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or set(data) != {"channel", "version", "tag"} or data["channel"] != channel:
+            reject("malformed release channel pointer")
+        version(data["version"])
+        if data["tag"] != "v" + data["version"]:
+            reject("release channel pointer tag does not match its version")
+        print(data["tag"])
     elif mode == "verify":
         tag, current = args
         if not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag):
@@ -77,10 +93,13 @@ try:
         expected_version = tag.removeprefix("v")
         if current and version(expected_version) < version(current):
             reject("refusing release downgrade")
-        prefix = "https://github.com/trapd-cloud/trapd-agent/releases/download/" + tag + "/"
+        # The signed URL binds each artifact to this tag and asset name. It names
+        # where the release was published (GitHub today, the release CDN later),
+        # not where this script downloaded it from: the bytes are checked below.
+        allowed = [base + tag + "/" for base in ("https://github.com/trapd-cloud/trapd-agent/releases/download/", "https://updates.trapd.de/agent/releases/")]
 
         def artifact(spec, name):
-            if not isinstance(spec, dict) or spec.get("url") != prefix + name:
+            if not isinstance(spec, dict) or spec.get("url") not in [prefix + name for prefix in allowed]:
                 reject("signed artifact URL/name does not match requested release")
             size = spec.get("size")
             digest = spec.get("sha256")
@@ -141,14 +160,29 @@ prepare_release_verification() {
     release_verifier "$1" "$RELEASE_KEY_FILE" "$RELEASE_STAGE"
 }
 
+# Single source of releases: the release CDN. There is deliberately no fallback
+# to another download location.
+RELEASE_CDN="https://updates.trapd.de/agent"
+
+# Sets LATEST_TAG from the channel pointer (TRAPD_UPDATE_CHANNEL, default stable).
+resolve_release_tag() {
+    local channel="${TRAPD_UPDATE_CHANNEL:-stable}"
+    case "$channel" in
+        stable|beta) ;;
+        *) echo "ERROR: TRAPD_UPDATE_CHANNEL must be stable or beta." >&2; return 1 ;;
+    esac
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 4096 "$RELEASE_CDN/channels/$channel.json" -o "$RELEASE_STAGE/channel.json"
+    LATEST_TAG="$(release_verifier channel "$RELEASE_KEY_FILE" "$RELEASE_STAGE" "$channel")"
+}
+
 stage_verified_release() {
-    local name base="https://github.com/${REPO}/releases/download/${LATEST_TAG}"
+    local name base="${RELEASE_CDN}/releases/${LATEST_TAG}"
     [[ "$LATEST_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid release tag." >&2; return 1; }
     for name in release-linux.json release-updater.json; do
-        curl -fsSL --max-time 60 --max-filesize 65536 "$base/$name" -o "$RELEASE_STAGE/$name"
+        curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 65536 "$base/$name" -o "$RELEASE_STAGE/$name"
     done
     for name in "$BINARY_NAME" "$EBPF_BINARY_NAME" trapd-update.sh; do
-        curl -fsSL --max-time 300 --max-filesize 209715200 "$base/$name" -o "$RELEASE_STAGE/$name"
+        curl -fsSL --proto '=https' --proto-redir '=https' --max-time 300 --max-filesize 209715200 "$base/$name" -o "$RELEASE_STAGE/$name"
     done
     release_verifier verify "$RELEASE_KEY_FILE" "$RELEASE_STAGE" "$LATEST_TAG" "$CURRENT_VERSION"
 }

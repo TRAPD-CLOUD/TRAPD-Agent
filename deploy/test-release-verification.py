@@ -11,6 +11,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 PREFIX = "https://github.com/trapd-cloud/trapd-agent/releases/download/v9.8.7/"
+CDN_PREFIX = "https://updates.trapd.de/agent/releases/v9.8.7/"
 
 
 class ReleaseVerification(unittest.TestCase):
@@ -44,12 +45,13 @@ class ReleaseVerification(unittest.TestCase):
             (self.assets / name).write_bytes(data)
             (self.assets / (name + ".sha256")).write_text(hashlib.sha256(data).hexdigest() + "  " + name + "\n")
         self.sign()
+        for channel in ("stable", "beta"):
+            self.pointer(channel, dict(channel=channel, version="9.8.7", tag="v9.8.7"))
         self.fake("curl", '''#!/usr/bin/env python3
-import json, os, pathlib, shutil, sys
+import os, pathlib, shutil, sys
 args=sys.argv[1:]
 url=next(a for a in args if a.startswith("https://"))
-if url.endswith("/latest"):
- print(json.dumps({"tag_name": "v9.8.7"})); sys.exit(0)
+with open(os.environ["CURL_LOG"], "a") as log: log.write(url + "\\n")
 source=pathlib.Path(os.environ["ASSETS"])/url.rsplit("/",1)[-1]
 if not source.exists(): sys.exit(22)
 shutil.copyfile(source,args[args.index("-o")+1])
@@ -65,8 +67,8 @@ while args:
  else: clean.append(a)
 sys.exit(subprocess.call(["/usr/bin/install", *clean]))
 ''')
-        self.env = dict(os.environ, PATH=str(self.bin) + ":" + os.environ["PATH"], ASSETS=str(self.assets), SERVICE_MARKER=str(self.root / "services"), REFRESH_MARKER=str(self.root / "refreshed"))
-        for name in ["TRAPD_RELEASE_PUBKEY_B64", "TRAPD_UPDATE_NO_SELF_REFRESH"]:
+        self.env = dict(os.environ, PATH=str(self.bin) + ":" + os.environ["PATH"], ASSETS=str(self.assets), SERVICE_MARKER=str(self.root / "services"), REFRESH_MARKER=str(self.root / "refreshed"), CURL_LOG=str(self.root / "curl.log"))
+        for name in ["TRAPD_RELEASE_PUBKEY_B64", "TRAPD_UPDATE_NO_SELF_REFRESH", "TRAPD_UPDATE_CHANNEL"]:
             self.env.pop(name, None)
 
     def fake(self, name, text):
@@ -74,15 +76,19 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
         p.write_text(text)
         p.chmod(0o755)
 
-    def spec(self, name):
-        data = (self.assets / name).read_bytes()
-        return dict(url=PREFIX + name, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    def pointer(self, channel, content):
+        text = content if isinstance(content, str) else json.dumps(content)
+        (self.assets / (channel + ".json")).write_text(text)
 
-    def sign(self, version="9.8.7", os_name="linux"):
+    def spec(self, name, prefix=PREFIX):
+        data = (self.assets / name).read_bytes()
+        return dict(url=prefix + name, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+
+    def sign(self, version="9.8.7", os_name="linux", prefix=PREFIX):
         for filename, asset in [("release-linux.json", "trapd-agent-linux-x86_64"), ("release-updater.json", "trapd-update.sh")]:
-            statement = dict(self.spec(asset), version=version, os=os_name, arch="x86_64")
+            statement = dict(self.spec(asset, prefix), version=version, os=os_name, arch="x86_64")
             if asset != "trapd-update.sh":
-                statement["ebpf"] = self.spec("trapd-agent-exec")
+                statement["ebpf"] = self.spec("trapd-agent-exec", prefix)
             payload = json.dumps(statement, separators=(",", ":"))
             raw = self.root / "payload"
             raw.write_text(payload)
@@ -242,6 +248,83 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
             result = self.run_script(name, cwd=hostile)
             self.assertFalse(marker.exists(), name + ": planted module was imported")
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def fetched_urls(self):
+        return (self.root / "curl.log").read_text().split()
+
+    def test_downloads_only_from_release_cdn_stable_pointer(self):
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                (self.root / "curl.log").unlink(missing_ok=True)
+                result = self.run_script(name)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                urls = self.fetched_urls()
+                self.assertEqual(urls[0], "https://updates.trapd.de/agent/channels/stable.json")
+                for url in urls[1:]:
+                    self.assertTrue(url.startswith(CDN_PREFIX), url)
+
+    def test_beta_channel_reads_beta_pointer(self):
+        self.env["TRAPD_UPDATE_CHANNEL"] = "beta"
+        self.pointer("stable", "not used")
+        result = self.run_script("install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.fetched_urls()[0], "https://updates.trapd.de/agent/channels/beta.json")
+
+    def test_unknown_channel_refused_before_download(self):
+        for channel in ["internal", "../stable", "Stable", "stable/../beta"]:
+            self.env["TRAPD_UPDATE_CHANNEL"] = channel
+            for name in ["install.sh", "trapd-update.sh"]:
+                with self.subTest(channel=channel, name=name):
+                    (self.root / "curl.log").unlink(missing_ok=True)
+                    self.assertNotEqual(self.run_script(name).returncode, 0)
+                    self.assertFalse((self.root / "curl.log").exists())
+                    self.assert_untouched()
+
+    def test_malformed_channel_pointer_refused(self):
+        for content in [
+            "",
+            "[]",
+            '{"channel":"stable","version":"9.8.7","tag":"v9.8.7","extra":1}',
+            '{"channel":"stable","version":"9.8.7","tag":"v9.8.7","tag":"v9.8.7"}',
+            '{"channel":"beta","version":"9.8.7","tag":"v9.8.7"}',
+            '{"channel":"stable","version":"9.8.7","tag":"v9.8.6"}',
+            '{"channel":"stable","version":"9.8.7-beta.1","tag":"v9.8.7-beta.1"}',
+            '{"channel":"stable","version":"9.8.7/../x","tag":"v9.8.7/../x"}',
+            '{"channel":"stable","version":9,"tag":"v9"}',
+            '{"channel":"stable","version":"9.8.7","tag":"v9.8.7"}' + " " * 5000,
+        ]:
+            self.pointer("stable", content)
+            for name in ["install.sh", "trapd-update.sh"]:
+                with self.subTest(content=content[:80], name=name):
+                    self.assertNotEqual(self.run_script(name).returncode, 0)
+                    self.assert_untouched()
+
+    def test_missing_channel_pointer_refused(self):
+        (self.assets / "stable.json").unlink()
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                self.assertNotEqual(self.run_script(name).returncode, 0)
+                self.assert_untouched()
+
+    def test_statements_signed_with_cdn_urls_accepted(self):
+        self.sign(prefix=CDN_PREFIX)
+        result = self.run_script("install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.agent.read_bytes(), (self.assets / "trapd-agent-linux-x86_64").read_bytes())
+
+    def test_statements_signed_for_other_location_rejected(self):
+        for prefix in [
+            "https://updates.trapd.de/agent/releases/v9.8.6/",
+            "https://updates.trapd.de/agent/channels/v9.8.7/",
+            "https://evil.example/agent/releases/v9.8.7/",
+            "http://updates.trapd.de/agent/releases/v9.8.7/",
+            "https://github.com/other/repo/releases/download/v9.8.7/",
+        ]:
+            self.sign(prefix=prefix)
+            for name in ["install.sh", "trapd-update.sh"]:
+                with self.subTest(prefix=prefix, name=name):
+                    self.assertNotEqual(self.run_script(name).returncode, 0)
+                    self.assert_untouched()
 
     @unittest.skipUnless(os.environ.get("TRAPD_TEST_XTASK"), "set TRAPD_TEST_XTASK to the built Rust release signer")
     def test_rust_release_signer_output_is_accepted_by_bootstrap(self):
