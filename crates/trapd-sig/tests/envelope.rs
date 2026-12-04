@@ -319,14 +319,16 @@ fn oversize_payload_is_rejected_before_verification() {
 
 #[test]
 fn large_configs_keep_their_v1_allowance_other_contexts_do_not() {
+    // Commands allow a 1 MB honeytoken file (MAX_COMMAND_PROTECTED_BYTES).
+    assert!(trapd_sig::MAX_COMMAND_PROTECTED_BYTES > 1_000_000 + 64 * 1024);
     let s = CompositeSigner::new(vec![ed(1)]).unwrap();
     let v = verifier(
         &s,
         &[Context::Command, Context::Config],
         VerifierPolicy::production_default(),
     );
-    // 1 MiB of Sigma rules: valid as a config, too large for a command.
-    let big = json!({"rules": "x".repeat(1024 * 1024)});
+    // Just over 2 MiB: valid as a config, too large for a command.
+    let big = json!({"rules": "x".repeat(2 * 1024 * 1024 + 1)});
     let config = s
         .sign(
             Context::Config,

@@ -12,9 +12,14 @@ pub const DEFAULT_MAX_PROTECTED_BYTES: usize = 256 * 1024;
 /// and signatures keeps a maximal v2 config inside that read limit.
 pub const MAX_CONFIG_PROTECTED_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
 
+/// Commands may carry honeytoken files (one `content_b64` up to 1,000,000
+/// characters plus breadcrumbs); the console bounds a whole command to this.
+pub const MAX_COMMAND_PROTECTED_BYTES: usize = 2 * 1024 * 1024;
+
 fn max_protected_bytes_for(c: Context) -> usize {
     match c {
         Context::Config => MAX_CONFIG_PROTECTED_BYTES,
+        Context::Command => MAX_COMMAND_PROTECTED_BYTES,
         _ => DEFAULT_MAX_PROTECTED_BYTES,
     }
 }

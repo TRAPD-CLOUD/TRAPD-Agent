@@ -50,7 +50,7 @@ pub use epoch::{admit_policy, EpochStore, FileEpochStore, MemoryEpochStore};
 pub use error::Error;
 pub use policy::{
     ContextPolicy, ScopeRule, VerifierPolicy, DEFAULT_MAX_PROTECTED_BYTES,
-    MAX_CONFIG_PROTECTED_BYTES,
+    MAX_COMMAND_PROTECTED_BYTES, MAX_CONFIG_PROTECTED_BYTES,
 };
 pub use scope::{Identity, Scope, Target};
 pub use sign::{CompositeSigner, Ed25519Signer, MlDsaSigner, PartSigner};
