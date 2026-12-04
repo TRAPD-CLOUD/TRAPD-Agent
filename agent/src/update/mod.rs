@@ -196,6 +196,7 @@ impl Updater {
         }
         let offer: UpdateOffer = resp.json().await.context("update: malformed offer")?;
 
+        let v2 = crate::sigv2::get();
         let ctx = VerifyContext {
             release_key: &self.release_key,
             command_key: &self.command_key,
@@ -204,6 +205,8 @@ impl Updater {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             last_issued_at: state.last_issued_at,
+            v2: v2.as_deref(),
+            now: chrono::Utc::now().timestamp(),
         };
         let verified = match verify_offer(&offer, &ctx) {
             Ok(v) => v,
@@ -243,10 +246,9 @@ impl Updater {
         .save(&self.paths)?;
         crate::paths::write_atomic(
             &self.paths.offer(),
-            serde_json::to_string(&serde_json::json!({
-                "payload": offer.payload, "signature": offer.signature,
-            }))?
-            .as_bytes(),
+            // The exact wire form (v1 blob or v2 envelope) is staged; the
+            // root helper re-verifies it before touching any file.
+            serde_json::to_string(&offer)?.as_bytes(),
             0o600,
         )?;
         info!(version = %verified.version, "update: staged, waiting for the apply helper");
@@ -336,6 +338,10 @@ impl Platform for SystemdPlatform {
 #[derive(Deserialize)]
 struct CredentialsFile {
     agent_id: String,
+    /// Needed for the envelope-v2 scope check; older files may lack it, in
+    /// which case only v1 directives can be applied.
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 /// `trapd-agent --apply-update`: run by a root unit (Linux) or spawned by the
@@ -349,11 +355,15 @@ pub fn run_apply_helper() -> Result<()> {
     // The helper runs from, and trusts files in, the staging directory.
     #[cfg(windows)]
     windows::verify_private_staging(&paths.dir)?;
-    let agent_id = std::fs::read(crate::paths::credentials_file())
+    let creds = std::fs::read(crate::paths::credentials_file())
         .ok()
         .and_then(|b| serde_json::from_slice::<CredentialsFile>(&b).ok())
-        .context("update: cannot read agent credentials")?
-        .agent_id;
+        .context("update: cannot read agent credentials")?;
+    let agent_id = creds.agent_id;
+    let v2 = creds
+        .project_id
+        .as_deref()
+        .and_then(|project| crate::sigv2::init(&agent_id, project));
     let release_key = crate::prevention::commands::load_verifying_key(&release_pubkey_path())?;
     let command_key =
         crate::prevention::commands::load_verifying_key(&crate::prevention::command_pubkey_path())?;
@@ -387,6 +397,8 @@ pub fn run_apply_helper() -> Result<()> {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             last_issued_at: 0,
+            v2: v2.as_deref(),
+            now: chrono::Utc::now().timestamp(),
         },
         target: &target,
         ebpf_target: ebpf_target.as_deref(),

@@ -14,6 +14,7 @@ trapd-schema = { path = "../crates/trapd-schema" }
 trapd-detection = { path = "../crates/trapd-detection" }
 trapd-platform = { path = "../crates/trapd-platform" }
 trapd-command = { path = "../crates/trapd-command" }
+trapd-sig = { path = "../crates/trapd-sig" }
 trapd-response = { path = "../crates/trapd-response" }
 tokio              = { version = "1",    features = ["full"] }
 serde              = { version = "1",    features = ["derive"] }

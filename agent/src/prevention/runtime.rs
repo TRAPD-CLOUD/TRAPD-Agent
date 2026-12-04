@@ -93,7 +93,10 @@ pub async fn start(
 
     let verifier = match Verifier::new(&command_pubkey_path(), agent_id.to_string(), &nonce_store())
     {
-        Ok(v) => Some(Arc::new(v)),
+        Ok(v) => Some(Arc::new(match crate::sigv2::get() {
+            Some(v2) => v.with_v2(v2),
+            None => v,
+        })),
         Err(e) => {
             warn!(error = %e, "command verifier unavailable — backend commands will not be processed");
             None

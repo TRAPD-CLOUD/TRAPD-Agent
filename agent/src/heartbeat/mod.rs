@@ -48,6 +48,11 @@ struct HeartbeatPayload {
     /// threshold, never to suppress a finding.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     host_shutdown: bool,
+    /// Highest signed-envelope version this agent verifies: `2` once the
+    /// envelope-v2 verifier is ready, omitted otherwise (= legacy v1 only).
+    /// The backend signs v2 only for agents that report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sig_envelope: Option<u8>,
     /// Delivery accounting since process start, to verify loss after outages.
     pipeline: PipelineCounters,
     /// What the sensors can currently see (empty object when unknown).
@@ -319,6 +324,7 @@ impl Heartbeat {
             agent_last_restart: life.last_restart(),
             previous_shutdown: life.previous_shutdown(),
             host_shutdown,
+            sig_envelope: crate::sigv2::get().map(|_| trapd_sig::ENVELOPE_VERSION as u8),
             pipeline: PipelineCounters::from_snapshot(
                 &crate::telemetry::metrics::metrics().snapshot(),
             ),
@@ -539,7 +545,20 @@ mod tests {
 
     #[test]
     fn host_shutdown_is_only_on_the_wire_when_set() {
-        let beat = |flag: bool| {
+        let beat = |flag: bool| beat_with(flag, None);
+        assert!(beat(false).get("host_shutdown").is_none());
+        assert_eq!(beat(true)["host_shutdown"], true);
+    }
+
+    #[test]
+    fn envelope_capability_is_only_on_the_wire_when_v2_is_ready() {
+        // Omitted = legacy v1 only; the backend keeps signing v1 for this agent.
+        assert!(beat_with(false, None).get("sig_envelope").is_none());
+        assert_eq!(beat_with(false, Some(2))["sig_envelope"], 2);
+    }
+
+    fn beat_with(flag: bool, sig_envelope: Option<u8>) -> serde_json::Value {
+        {
             serde_json::to_value(HeartbeatPayload {
                 agent_id: "a".into(),
                 hostname: "h".into(),
@@ -550,15 +569,14 @@ mod tests {
                 agent_last_restart: String::new(),
                 previous_shutdown: lifecycle::PreviousShutdown::Clean,
                 host_shutdown: flag,
+                sig_envelope,
                 pipeline: PipelineCounters::from_snapshot(&MetricsSnapshot::default()),
                 coverage: Default::default(),
                 shadow_hits: Default::default(),
                 platform_posture: None,
             })
             .unwrap()
-        };
-        assert!(beat(false).get("host_shutdown").is_none());
-        assert_eq!(beat(true)["host_shutdown"], true);
+        }
     }
 
     #[test]

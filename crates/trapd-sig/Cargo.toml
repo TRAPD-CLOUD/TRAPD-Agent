@@ -1,0 +1,30 @@
+[package]
+name = "trapd-sig"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "TRAPD signed envelope v2: crypto-agile, hybrid (classical + post-quantum) signatures with domain separation and a data-driven verifier policy"
+
+[features]
+default = ["slh-dsa"]
+# SLH-DSA (FIPS 205) verification via RustCrypto `slh-dsa`. aws-lc-rs 1.18
+# has no SLH-DSA, so this pure-Rust crate is used for *verification only*
+# (the release root is signed offline with OpenSSL >= 3.5).
+slh-dsa = ["dep:slh-dsa"]
+
+[dependencies]
+# Single primary implementation for ML-DSA (FIPS 204). Only the C build of
+# AWS-LC, no ring-compat extras.
+aws-lc-rs     = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64        = "0.22"
+# Ed25519 stays on ed25519-dalek: the agent already depends on it and relies on
+# `verify_strict` semantics (rejects small-order keys / non-canonical S).
+ed25519-dalek = "3"
+serde         = { version = "1", features = ["derive"] }
+serde_json    = "1"
+sha2          = "0.10"
+slh-dsa       = { version = "0.2", optional = true }
+
+[dev-dependencies]
+hex = "0.4"
+slh-dsa = "0.2"

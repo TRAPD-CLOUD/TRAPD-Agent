@@ -783,11 +783,21 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     // The watermark was advanced when the offer was accepted, so verify as if
     // it were still one below and require the offer to be exactly that one.
     let state = UpdateState::load(ctx.paths)?;
+    // Recovery of an already accepted transaction re-verifies the directive at
+    // the time it claims to have been issued, not now: a v2 directive may have
+    // expired while the previous helper was down, and refusing it here would
+    // leave the host without its rollback. Signature, recipient and the
+    // journal's binding to these exact bytes are still checked.
+    let verify_now = match (&pending_recovery, offer.claimed_issued_at()) {
+        (Some(_), Some(issued_at)) => issued_at,
+        _ => ctx.verify.now,
+    };
     let verify = VerifyContext {
         last_issued_at: state.last_issued_at - 1,
         current_version: pending_recovery
             .as_ref()
             .map_or(ctx.verify.current_version, |r| r.previous_version.as_str()),
+        now: verify_now,
         ..clone_ctx(&ctx.verify)
     };
     let verified = verify_offer(&offer, &verify)
@@ -880,7 +890,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
             ctx,
             &verified.version,
             &intended,
-            &hex::encode(Sha256::digest(offer.payload.as_bytes())),
+            &hex::encode(Sha256::digest(offer.directive_bytes())),
         )?;
         return recover_update(ctx, platform, &recovery);
     }
@@ -889,7 +899,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         version: verified.version.clone(),
         previous_version: ctx.verify.current_version.to_string(),
         installed: Vec::new(),
-        signed_directive_sha256: hex::encode(Sha256::digest(offer.payload.as_bytes())),
+        signed_directive_sha256: hex::encode(Sha256::digest(offer.directive_bytes())),
     };
     // The restart below is planned and signature-verified: mark it so the
     // agent reports an authorized stop (with from/to version for the backend to
@@ -969,6 +979,8 @@ fn clone_ctx<'a>(c: &VerifyContext<'a>) -> VerifyContext<'a> {
         os: c.os,
         arch: c.arch,
         last_issued_at: c.last_issued_at,
+        v2: c.v2,
+        now: c.now,
     }
 }
 
@@ -1211,6 +1223,9 @@ mod tests {
         if include_signature {
             let offer: UpdateOffer =
                 serde_json::from_slice(&std::fs::read(env.paths.offer()).unwrap()).unwrap();
+            let UpdateOffer::V1(offer) = offer else {
+                panic!("expected a v1 offer")
+            };
             let mut directive: serde_json::Value = serde_json::from_str(&offer.payload).unwrap();
             let mut release: serde_json::Value =
                 serde_json::from_str(directive["release"]["payload"].as_str().unwrap()).unwrap();
@@ -1231,6 +1246,9 @@ mod tests {
         let env = setup(b"NEW BINARY", None);
         let offer: UpdateOffer =
             serde_json::from_slice(&std::fs::read(env.paths.offer()).unwrap()).unwrap();
+        let UpdateOffer::V1(offer) = offer else {
+            panic!("expected a v1 offer")
+        };
         let mut directive: serde_json::Value = serde_json::from_str(&offer.payload).unwrap();
         let mut release: serde_json::Value =
             serde_json::from_str(directive["release"]["payload"].as_str().unwrap()).unwrap();
@@ -1764,7 +1782,7 @@ mod tests {
         let evidence = ProtectedAbsence::new(
             &env.target,
             &env.ebpf_target,
-            &hex::encode(Sha256::digest(offer.payload.as_bytes())),
+            &hex::encode(Sha256::digest(offer.directive_bytes())),
             &hex::encode(Sha256::digest(b"NEW EBPF")),
         )
         .unwrap();
@@ -2032,6 +2050,8 @@ mod tests {
                 os,
                 arch: "x86_64",
                 last_issued_at: 0,
+                v2: None,
+                now: 0,
             },
             target: &env.target,
             ebpf_target: Some(&env.ebpf_target),

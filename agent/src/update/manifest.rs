@@ -18,7 +18,7 @@
 
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
@@ -38,7 +38,7 @@ pub const ALLOWED_URL_PREFIXES: &[&str] = &[
     "https://updates.trapd.de/agent/releases/",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedBlob {
     pub payload: String,
     pub signature: String,
@@ -91,8 +91,55 @@ struct SignedBlobOwned {
     signature: String,
 }
 
-/// Wire format of `GET /api/v1/agents/{id}/update` when an update is offered.
-pub type UpdateOffer = SignedBlob;
+/// Envelope-v2 update directive payload (context `trapd/update/v1`). The
+/// recipient is the signed scope and `issued_at` comes from the envelope, so
+/// neither is repeated here.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateDirectiveV2 {
+    release: SignedBlobOwned,
+}
+
+/// Wire format of `GET /api/v1/agents/{id}/update` when an update is offered:
+/// a v1 directive blob or an envelope-v2 directive. The release statement
+/// inside stays a v1 [`SignedBlob`] until the root delegation (phase 4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UpdateOffer {
+    V2(trapd_sig::SignedEnvelope),
+    V1(SignedBlob),
+}
+
+impl UpdateOffer {
+    /// Bytes that identify the signed directive (hashed into the recovery
+    /// journal): the v1 payload, or the v2 envelope's `protected` field.
+    pub fn directive_bytes(&self) -> &[u8] {
+        match self {
+            UpdateOffer::V1(b) => b.payload.as_bytes(),
+            UpdateOffer::V2(e) => e.protected.as_bytes(),
+        }
+    }
+
+    /// The `issued_at` a v2 directive *claims*, read without verification.
+    ///
+    /// Only for recovering an update that was already accepted: the recovery
+    /// helper re-verifies the staged directive (signature, recipient, binding
+    /// to the recovery journal) at this time instead of "now", so a directive
+    /// that expired while the helper was down can still drive the rollback of
+    /// its own transaction. A forged value cannot help an attacker, because the
+    /// signature still covers it and the journal binds the exact bytes.
+    pub fn claimed_issued_at(&self) -> Option<i64> {
+        let UpdateOffer::V2(e) = self else {
+            return None;
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&e.protected)
+            .ok()?;
+        serde_json::from_slice::<trapd_sig::Protected>(&bytes)
+            .ok()
+            .map(|p| p.issued_at)
+    }
+}
 
 /// A downloadable artifact whose URL, size and digest passed verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +171,10 @@ pub enum Reject {
     NotNewer,
     UrlNotAllowed,
     TooLarge,
+    /// Legacy v1 directive refused by the signature policy.
+    LegacyRefused,
+    /// Envelope-v2 verification failed (stable `trapd-sig` error code).
+    Envelope(&'static str),
 }
 
 impl fmt::Display for Reject {
@@ -137,6 +188,8 @@ impl fmt::Display for Reject {
             Reject::NotNewer => f.write_str("release is not newer than the running version"),
             Reject::UrlNotAllowed => f.write_str("artifact url is not an allowed release url"),
             Reject::TooLarge => f.write_str("artifact exceeds the size limit"),
+            Reject::LegacyRefused => f.write_str("legacy v1 directive refused by signature policy"),
+            Reject::Envelope(code) => write!(f, "v2 directive rejected ({code})"),
         }
     }
 }
@@ -150,6 +203,10 @@ pub struct VerifyContext<'a> {
     pub arch: &'a str,
     /// Highest `issued_at` accepted so far (persisted by the caller).
     pub last_issued_at: i64,
+    /// Envelope-v2 verifier; `None` refuses v2 directives.
+    pub v2: Option<&'a trapd_sig::Verifier>,
+    /// Unix seconds, for v2 time checks (keeps this module free of clocks).
+    pub now: i64,
 }
 
 fn verify_blob(
@@ -185,30 +242,49 @@ pub fn verify_offer(
     offer: &UpdateOffer,
     ctx: &VerifyContext<'_>,
 ) -> Result<VerifiedUpdate, Reject> {
-    verify_blob(
-        ctx.command_key,
-        &offer.payload,
-        &offer.signature,
-        "directive",
-    )?;
-    let directive: UpdateDirective =
-        serde_json::from_str(&offer.payload).map_err(|_| Reject::Malformed("directive"))?;
-
-    if directive.agent_id != ctx.agent_id {
-        return Err(Reject::WrongRecipient);
-    }
-    if directive.issued_at <= ctx.last_issued_at {
+    let (issued_at, release_blob) = match offer {
+        UpdateOffer::V1(blob) => {
+            if ctx.v2.is_some_and(|v| !v.policy().accept_legacy_v1) {
+                return Err(Reject::LegacyRefused);
+            }
+            verify_blob(ctx.command_key, &blob.payload, &blob.signature, "directive")?;
+            let directive: UpdateDirective =
+                serde_json::from_str(&blob.payload).map_err(|_| Reject::Malformed("directive"))?;
+            if directive.agent_id != ctx.agent_id {
+                return Err(Reject::WrongRecipient);
+            }
+            (directive.issued_at, directive.release)
+        }
+        UpdateOffer::V2(env) => {
+            let v2 = ctx.v2.ok_or(Reject::Envelope("no_v2_verifier"))?;
+            let verified = v2
+                .verify(env, trapd_sig::Context::UpdateDirective, ctx.now)
+                .map_err(|e| match e {
+                    trapd_sig::Error::ScopeMismatch(_) => Reject::WrongRecipient,
+                    other => Reject::Envelope(other.code()),
+                })?;
+            // Only per-agent directives until the agent knows its cohorts.
+            if verified.scope.target != trapd_sig::Target::Agent(ctx.agent_id.to_string()) {
+                return Err(Reject::WrongRecipient);
+            }
+            let directive: UpdateDirectiveV2 = verified
+                .payload_as()
+                .map_err(|_| Reject::Malformed("directive"))?;
+            (verified.issued_at, directive.release)
+        }
+    };
+    if issued_at <= ctx.last_issued_at {
         return Err(Reject::Replay);
     }
 
     verify_blob(
         ctx.release_key,
-        &directive.release.payload,
-        &directive.release.signature,
+        &release_blob.payload,
+        &release_blob.signature,
         "release",
     )?;
-    let release: ReleaseStatement = serde_json::from_str(&directive.release.payload)
-        .map_err(|_| Reject::Malformed("release"))?;
+    let release: ReleaseStatement =
+        serde_json::from_str(&release_blob.payload).map_err(|_| Reject::Malformed("release"))?;
 
     if release.os != ctx.os || release.arch != ctx.arch {
         return Err(Reject::PlatformMismatch);
@@ -244,7 +320,7 @@ pub fn verify_offer(
         size: main.size,
         binary_signature,
         ebpf,
-        issued_at: directive.issued_at,
+        issued_at,
     })
 }
 
@@ -331,7 +407,7 @@ mod tests {
         })
         .to_string();
         let signature = sign(&f.command, &payload);
-        UpdateOffer { payload, signature }
+        UpdateOffer::V1(SignedBlob { payload, signature })
     }
 
     fn ctx<'a>(f: &'a Fixture, rk: &'a VerifyingKey, ck: &'a VerifyingKey) -> VerifyContext<'a> {
@@ -344,6 +420,15 @@ mod tests {
             os: "linux",
             arch: "x86_64",
             last_issued_at: 100,
+            v2: None,
+            now: 0,
+        }
+    }
+
+    fn v1(o: &mut UpdateOffer) -> &mut SignedBlob {
+        match o {
+            UpdateOffer::V1(b) => b,
+            UpdateOffer::V2(_) => panic!("expected a v1 offer"),
         }
     }
 
@@ -377,7 +462,8 @@ mod tests {
         let f = fx();
         let rel = release_payload("0.5.0", GOOD_URL, 1024);
         let mut o = offer_with(&f, "agent-1", 101, &rel, &f.release);
-        o.signature = sign(&f.release, &o.payload);
+        let b = v1(&mut o);
+        b.signature = sign(&f.release, &b.payload);
         assert_eq!(run(&f, &o), Err(Reject::BadSignature("directive")));
     }
 
@@ -386,7 +472,8 @@ mod tests {
         let f = fx();
         let rel = release_payload("0.5.0", GOOD_URL, 1024);
         let mut o = offer_with(&f, "agent-1", 101, &rel, &f.release);
-        o.payload = o.payload.replace("0.5.0", "9.9.9");
+        let b = v1(&mut o);
+        b.payload = b.payload.replace("0.5.0", "9.9.9");
         assert_eq!(run(&f, &o), Err(Reject::BadSignature("directive")));
     }
 
@@ -595,5 +682,199 @@ mod tests {
         let v = verify_offer(&offer, &ctx(&f, &rk, &ck)).expect("backend offer must verify");
         assert_eq!(v.version, "0.5.0");
         assert_eq!(v.issued_at, 1_700_000_000);
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    //! Envelope-v2 update directives: the release statement stays v1, the
+    //! directive's recipient and issued_at come from the signed envelope.
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use ed25519_dalek::{Signer, SigningKey};
+    use trapd_sig::{
+        CompositeSigner, Context, Ed25519Signer, Identity, Scope, SigAlg, TrustStore,
+        VerifierPolicy,
+    };
+
+    const URL: &str =
+        "https://github.com/trapd-cloud/trapd-agent/releases/download/v0.5.0/trapd-agent-linux-x86_64";
+
+    fn release_blob(k: &SigningKey) -> serde_json::Value {
+        let payload = serde_json::json!({
+            "version": "0.5.0", "os": "linux", "arch": "x86_64",
+            "url": URL, "sha256": "00".repeat(32), "size": 1024,
+        })
+        .to_string();
+        let signature = STANDARD.encode(k.sign(payload.as_bytes()).to_bytes());
+        serde_json::json!({"payload": payload, "signature": signature})
+    }
+
+    struct Fx {
+        release: SigningKey,
+        command: CompositeSigner,
+        v2: trapd_sig::Verifier,
+    }
+
+    fn fx(policy: VerifierPolicy) -> Fx {
+        let command =
+            CompositeSigner::new(vec![Box::new(Ed25519Signer::from_seed(&[31; 32]))]).unwrap();
+        let mut trust = TrustStore::new();
+        trust.insert(
+            command
+                .trusted_key([Context::UpdateDirective], None)
+                .unwrap(),
+        );
+        let identity = Identity {
+            agent_id: "agent-1".into(),
+            project_id: Some("proj-1".into()),
+            ..Identity::default()
+        };
+        Fx {
+            release: SigningKey::from_bytes(&[32; 32]),
+            command,
+            v2: trapd_sig::Verifier::new(trust, policy, identity),
+        }
+    }
+
+    fn offer(f: &Fx, agent: &str, issued_at: i64) -> UpdateOffer {
+        let env = f
+            .command
+            .sign(
+                Context::UpdateDirective,
+                Scope::agent("proj-1", agent),
+                issued_at,
+                None,
+                &serde_json::json!({"release": release_blob(&f.release)}),
+            )
+            .unwrap();
+        serde_json::from_value(serde_json::to_value(env).unwrap()).unwrap()
+    }
+
+    fn run(f: &Fx, o: &UpdateOffer, last: i64, now: i64) -> Result<VerifiedUpdate, Reject> {
+        let rk = f.release.verifying_key();
+        let ck_bytes: [u8; 32] = f
+            .command
+            .trusted_key([Context::UpdateDirective], None)
+            .unwrap()
+            .public_key(SigAlg::Ed25519)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ck = VerifyingKey::from_bytes(&ck_bytes).unwrap();
+        verify_offer(
+            o,
+            &VerifyContext {
+                release_key: &rk,
+                command_key: &ck,
+                agent_id: "agent-1",
+                current_version: "0.4.4",
+                os: "linux",
+                arch: "x86_64",
+                last_issued_at: last,
+                v2: Some(&f.v2),
+                now,
+            },
+        )
+    }
+
+    const NOW: i64 = 1_765_000_000;
+
+    #[test]
+    fn v2_directive_with_v1_release_is_accepted() {
+        let f = fx(VerifierPolicy::production_default());
+        let o = offer(&f, "agent-1", NOW);
+        assert!(matches!(o, UpdateOffer::V2(_)));
+        let v = run(&f, &o, NOW - 1, NOW).unwrap();
+        assert_eq!(v.version, "0.5.0");
+        assert_eq!(v.issued_at, NOW);
+        // The staged form round-trips to the same variant.
+        let staged: UpdateOffer =
+            serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert!(matches!(staged, UpdateOffer::V2(_)));
+    }
+
+    #[test]
+    fn v2_directive_replay_and_other_agent_are_refused() {
+        let f = fx(VerifierPolicy::production_default());
+        assert_eq!(
+            run(&f, &offer(&f, "agent-1", NOW), NOW, NOW),
+            Err(Reject::Replay)
+        );
+        assert_eq!(
+            run(&f, &offer(&f, "agent-2", NOW), NOW - 1, NOW),
+            Err(Reject::WrongRecipient)
+        );
+    }
+
+    #[test]
+    fn expired_v2_directive_verifies_at_its_claimed_issue_time_for_recovery() {
+        let f = fx(VerifierPolicy::production_default());
+        let env = f
+            .command
+            .sign(
+                Context::UpdateDirective,
+                Scope::agent("proj-1", "agent-1"),
+                NOW,
+                Some(NOW + 600),
+                &serde_json::json!({"release": release_blob(&f.release)}),
+            )
+            .unwrap();
+        let o: UpdateOffer = serde_json::from_value(serde_json::to_value(env).unwrap()).unwrap();
+        let later = NOW + 3600;
+        // A fresh acceptance after expiry is refused ...
+        assert_eq!(
+            run(&f, &o, NOW - 1, later),
+            Err(Reject::Envelope("expired"))
+        );
+        // ... recovery re-verifies at the claimed issue time instead.
+        assert_eq!(o.claimed_issued_at(), Some(NOW));
+        assert!(run(&f, &o, NOW - 1, o.claimed_issued_at().unwrap()).is_ok());
+        // A v1 directive has no claimed time (it never expires).
+        let v1 = UpdateOffer::V1(SignedBlob {
+            payload: "{}".into(),
+            signature: String::new(),
+        });
+        assert_eq!(v1.claimed_issued_at(), None);
+    }
+
+    #[test]
+    fn v2_directive_without_verifier_is_refused() {
+        let f = fx(VerifierPolicy::production_default());
+        let o = offer(&f, "agent-1", NOW);
+        let rk = f.release.verifying_key();
+        let ck = SigningKey::from_bytes(&[31; 32]).verifying_key();
+        let r = verify_offer(
+            &o,
+            &VerifyContext {
+                release_key: &rk,
+                command_key: &ck,
+                agent_id: "agent-1",
+                current_version: "0.4.4",
+                os: "linux",
+                arch: "x86_64",
+                last_issued_at: 0,
+                v2: None,
+                now: NOW,
+            },
+        );
+        assert_eq!(r, Err(Reject::Envelope("no_v2_verifier")));
+    }
+
+    #[test]
+    fn legacy_v1_directive_refused_when_policy_says_so() {
+        let mut policy = VerifierPolicy::production_default();
+        policy.accept_legacy_v1 = false;
+        let f = fx(policy);
+        let payload = serde_json::json!({
+            "agent_id": "agent-1", "issued_at": NOW, "release": release_blob(&f.release),
+        })
+        .to_string();
+        let k = SigningKey::from_bytes(&[31; 32]);
+        let o = UpdateOffer::V1(SignedBlob {
+            signature: STANDARD.encode(k.sign(payload.as_bytes()).to_bytes()),
+            payload,
+        });
+        assert_eq!(run(&f, &o, 0, NOW), Err(Reject::LegacyRefused));
     }
 }

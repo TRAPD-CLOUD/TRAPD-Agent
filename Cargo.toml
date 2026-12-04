@@ -2,7 +2,7 @@
 # trapd-agent-ebpf lives outside this workspace: it targets bpfel-unknown-none
 # and requires a different toolchain (nightly + bpf-linker). Build it with:
 #   cargo xtask build-ebpf --release
-members  = ["agent", "crates/trapd-schema", "crates/trapd-detection", "crates/trapd-platform", "crates/trapd-command", "crates/trapd-response", "xtask"]
+members  = ["agent", "crates/trapd-schema", "crates/trapd-detection", "crates/trapd-platform", "crates/trapd-command", "crates/trapd-sig", "crates/trapd-response", "xtask"]
 exclude = ["fuzz"]
 resolver = "2"
 
@@ -15,3 +15,12 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# SLH-DSA verification (trapd-sig) is unusably slow unoptimised; keep test
+# runs fast without touching the release profile.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
