@@ -1,7 +1,7 @@
 //! Long-poll loop that fetches signed response commands from the backend.
 //!
 //! Backend endpoint:
-//!   `GET /api/v1/agents/{agent_id}/commands?wait=25`  →  `[SignedCommand, ...]`
+//!   `GET /api/v1/agents/{agent_id}/commands?wait=25`  →  `[SignedCommand | v2 SignedEnvelope, ...]`
 //!
 //! `wait` asks the backend to hold the request until a command is queued (or
 //! 25 s pass), so a response command arrives in about one round trip. A backend
@@ -27,7 +27,7 @@ use tracing::{debug, warn};
 use crate::schema::{EventAction, Severity};
 
 use super::audit::{AuditEmitter, AuditRecord};
-use super::commands::{CommandEnvelope, SignedCommand, Verdict, Verifier};
+use super::commands::{CommandEnvelope, Verdict, Verifier, WireCommand};
 
 /// Number of consecutive failed polls before the puller emits a tamper-evident
 /// audit event that the command channel may be severed.
@@ -69,7 +69,7 @@ fn next_pause(outcome: PollOutcome, took: Duration, interval: Duration) -> Durat
 /// One element of a polled batch.
 #[derive(Debug)]
 enum Decoded {
-    Command(Box<SignedCommand>),
+    Command(Box<WireCommand>),
     /// Not a command this agent understands. `command_id` is set when the
     /// element still carries a well-formed one.
     Undecodable {
@@ -89,7 +89,7 @@ fn decode_batch(body: &[u8]) -> Result<Vec<Decoded>, serde_json::Error> {
                 .and_then(serde_json::Value::as_str)
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                 .map(|id| id.to_string());
-            match serde_json::from_value::<SignedCommand>(item) {
+            match serde_json::from_value::<WireCommand>(item) {
                 Ok(command) => Decoded::Command(Box::new(command)),
                 Err(_) => Decoded::Undecodable { command_id },
             }
@@ -236,7 +236,7 @@ impl CommandPuller {
                     continue;
                 }
             };
-            match self.verifier.verify(&cmd) {
+            match self.verifier.verify_wire(&cmd) {
                 Verdict::Ok(envelope) => {
                     debug!(command_id = %envelope.command_id, "command verified");
                     if self.out.send(envelope).await.is_err() {
@@ -250,7 +250,7 @@ impl CommandPuller {
                             EventAction::CommandRejected,
                             Severity::High,
                             "command_rejected",
-                            cmd.envelope.command_id.to_string(),
+                            cmd.audit_target(),
                             rejection.reason,
                         )
                         .command_id_opt(rejection.command_id.map(|id| id.to_string())),
@@ -340,7 +340,7 @@ mod tests {
         }
         match &decoded[1] {
             Decoded::Command(cmd) => {
-                assert_eq!(cmd.envelope.command_id.to_string(), RELEASE_ID);
+                assert_eq!(cmd.audit_target(), RELEASE_ID);
             }
             other => panic!("expected the release command, got {other:?}"),
         }

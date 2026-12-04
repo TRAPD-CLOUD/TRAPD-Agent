@@ -596,12 +596,26 @@ pub struct ConfigEnvelope {
     pub config: AgentConfig,
 }
 
+/// A config response in either wire format: v1 [`SignedConfig`] or an
+/// envelope-v2 object for context `trapd/config/v1` whose payload is a
+/// [`ConfigEnvelope`]. v2 is tried first; the shapes are disjoint.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WireConfig {
+    V2(trapd_sig::SignedEnvelope),
+    // Boxed: `AgentConfig` is much larger than a v2 envelope.
+    V1(Box<SignedConfig>),
+}
+
 /// Verifies `SignedConfig` envelopes against the pinned command-signing key and
 /// enforces a strictly increasing `issued_at` high-water mark.
 pub struct ConfigVerifier {
     key: VerifyingKey,
     agent_id: String,
     watermark: IssuedAtStore,
+    /// Envelope-v2 verifier; `None` refuses v2 configs. Its policy decides
+    /// whether v1 is still accepted.
+    v2: Option<std::sync::Arc<trapd_sig::Verifier>>,
 }
 
 impl ConfigVerifier {
@@ -618,28 +632,82 @@ impl ConfigVerifier {
             key,
             agent_id,
             watermark,
+            v2: None,
         })
+    }
+
+    /// Also accept envelope-v2 configs, verified by `v2`.
+    pub fn with_v2(mut self, v2: std::sync::Arc<trapd_sig::Verifier>) -> Self {
+        self.v2 = Some(v2);
+        self
+    }
+
+    /// Signature (v1 or v2) and recipient check only; returns the
+    /// authenticated envelope. No state is touched.
+    fn authenticate(&self, wire: &WireConfig) -> std::result::Result<ConfigEnvelope, String> {
+        match wire {
+            WireConfig::V1(signed) => {
+                if self
+                    .v2
+                    .as_ref()
+                    .is_some_and(|v| !v.policy().accept_legacy_v1)
+                {
+                    return Err("legacy v1 config refused by signature policy".into());
+                }
+                verify_canonical(&self.key, &signed.envelope, &signed.signature)?;
+                Ok(signed.envelope.clone())
+            }
+            WireConfig::V2(env) => {
+                let v2 = self
+                    .v2
+                    .as_ref()
+                    .ok_or("v2 config but no v2 verifier is configured")?;
+                let verified = v2
+                    .verify(env, trapd_sig::Context::Config, Utc::now().timestamp())
+                    .map_err(|e| format!("v2 config rejected: {e}"))?;
+                let envelope: ConfigEnvelope = verified
+                    .payload_as()
+                    .map_err(|e| format!("v2 config payload: {e}"))?;
+                // Group-addressed configs (one signature per policy version)
+                // need a payload without `agent_id`; until that format exists
+                // the signed scope must name exactly the envelope's agent.
+                if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
+                    return Err("v2 config scope and envelope name different agents".into());
+                }
+                Ok(envelope)
+            }
+        }
+    }
+
+    /// Verify a config in either wire format and advance the watermark.
+    pub fn verify_wire(&mut self, wire: &WireConfig) -> std::result::Result<AgentConfig, String> {
+        let envelope = self.authenticate(wire)?;
+        self.accept(&envelope)
     }
 
     /// Verify a signed config end-to-end. Returns the inner `AgentConfig` only
     /// when the signature, recipient and monotonic `issued_at` all check out;
     /// the `Err` string explains the rejection for the caller's log.
+    #[cfg(test)]
     pub fn verify(&mut self, signed: &SignedConfig) -> std::result::Result<AgentConfig, String> {
         // Signature check (canonical-JSON, re-serialised) is shared verbatim with
         // the response-command channel via `verify_canonical`, so an unsigned or
         // tampered config is rejected identically to an unsigned/tampered command.
-        verify_canonical(&self.key, &signed.envelope, &signed.signature)?;
+        self.verify_wire(&WireConfig::V1(Box::new(signed.clone())))
+    }
 
-        signed.envelope.config.validate_tls_pins()?;
+    /// Checks after authentication: pins, recipient, freshness, watermark.
+    fn accept(&mut self, envelope: &ConfigEnvelope) -> std::result::Result<AgentConfig, String> {
+        envelope.config.validate_tls_pins()?;
 
-        if signed.envelope.agent_id != self.agent_id {
+        if envelope.agent_id != self.agent_id {
             return Err(format!(
                 "config addressed to {}, not us ({})",
-                signed.envelope.agent_id, self.agent_id
+                envelope.agent_id, self.agent_id
             ));
         }
 
-        let issued_at = signed.envelope.issued_at;
+        let issued_at = envelope.issued_at;
         // Guard against an absurd future timestamp (clock-skew tolerance: 5 min),
         // mirroring the response-command freshness check.
         if issued_at > Utc::now() + chrono::Duration::minutes(5) {
@@ -655,11 +723,11 @@ impl ConfigVerifier {
             }
         }
         self.watermark
-            .advance(issued_at, &signed.envelope.config)
+            .advance(issued_at, &envelope.config)
             .map_err(|e| format!("cannot persist config replay protection: {e:#}"))?;
 
         debug!(%issued_at, "signed config verified");
-        Ok(signed.envelope.config.clone())
+        Ok(envelope.config.clone())
     }
 
     /// True when `signed` is the envelope that is already applied: authentic,
@@ -667,13 +735,21 @@ impl ConfigVerifier {
     /// same config as `current`. The server re-serves it on every poll; that is
     /// not a rollback, so it must not be reported as a rejection. A different
     /// config under the same `issued_at` still is one.
+    #[cfg(test)]
     pub fn is_applied_replay(&self, signed: &SignedConfig, current: &AgentConfig) -> bool {
-        verify_canonical(&self.key, &signed.envelope, &signed.signature).is_ok()
-            && signed.envelope.agent_id == self.agent_id
-            && self.watermark.last() == Some(signed.envelope.issued_at)
+        self.is_applied_replay_wire(&WireConfig::V1(Box::new(signed.clone())), current)
+    }
+
+    /// [`Self::is_applied_replay`] for either wire format.
+    pub fn is_applied_replay_wire(&self, wire: &WireConfig, current: &AgentConfig) -> bool {
+        let Ok(envelope) = self.authenticate(wire) else {
+            return false;
+        };
+        envelope.agent_id == self.agent_id
+            && self.watermark.last() == Some(envelope.issued_at)
             && matches!(
                 (
-                    serde_json::to_value(&signed.envelope.config),
+                    serde_json::to_value(&envelope.config),
                     serde_json::to_value(current)
                 ),
                 (Ok(a), Ok(b)) if a == b
@@ -966,7 +1042,10 @@ impl ConfigPuller {
             agent_id.to_string(),
             &config_watermark_path(),
         ) {
-            Ok(v) => Some(v),
+            Ok(v) => Some(match crate::sigv2::get() {
+                Some(v2) => v.with_v2(v2),
+                None => v,
+            }),
             Err(e) => {
                 warn!(
                     error = %e,
@@ -1074,14 +1153,14 @@ impl ConfigPuller {
                 return false;
             }
         };
-        let signed: SignedConfig = match serde_json::from_slice(body) {
+        let signed: WireConfig = match serde_json::from_slice(body) {
             Ok(s) => s,
             Err(e) => {
                 warn!("Failed to parse signed config response: {e}");
                 return false;
             }
         };
-        match verifier.verify(&signed) {
+        match verifier.verify_wire(&signed) {
             Ok(new_cfg) => match self.config.write() {
                 Ok(mut cfg) => {
                     *cfg = new_cfg.clone();
@@ -1102,7 +1181,7 @@ impl ConfigPuller {
                 let unchanged = self
                     .config
                     .read()
-                    .map(|cur| verifier.is_applied_replay(&signed, &cur))
+                    .map(|cur| verifier.is_applied_replay_wire(&signed, &cur))
                     .unwrap_or(false);
                 if unchanged {
                     debug!("backend re-served the config that is already applied");
@@ -1898,5 +1977,123 @@ mod signed_config_tests {
             ))
             .is_ok());
         cleanup(pub_path, wm_path);
+    }
+}
+
+#[cfg(test)]
+mod signed_config_v2_tests {
+    //! Envelope-v2 configs next to v1: shared watermark, scope binding, and
+    //! the policy switch that refuses legacy v1.
+    use super::*;
+    use std::sync::Arc;
+    use trapd_sig::{
+        CompositeSigner, Context, Ed25519Signer, Identity, Scope, SigAlg, TrustStore,
+        VerifierPolicy,
+    };
+
+    const AGENT: &str = "agent-v2";
+    const PROJECT: &str = "proj-1";
+
+    fn tmp(suffix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("trapd_cfg2_{}_{suffix}", uuid::Uuid::new_v4()))
+    }
+
+    fn signer() -> CompositeSigner {
+        CompositeSigner::new(vec![Box::new(Ed25519Signer::from_seed(&[21; 32]))]).unwrap()
+    }
+
+    fn verifier(s: &CompositeSigner, policy: VerifierPolicy) -> (ConfigVerifier, [PathBuf; 2]) {
+        let key = s.trusted_key([Context::Config], None).unwrap();
+        let pub_path = tmp("pub");
+        let wm = tmp("wm");
+        std::fs::write(&pub_path, key.public_key(SigAlg::Ed25519).unwrap()).unwrap();
+        let mut trust = TrustStore::new();
+        trust.insert(key);
+        let identity = Identity {
+            agent_id: AGENT.into(),
+            project_id: Some(PROJECT.into()),
+            ..Identity::default()
+        };
+        let v = ConfigVerifier::new(&pub_path, AGENT.into(), &wm)
+            .unwrap()
+            .with_v2(Arc::new(trapd_sig::Verifier::new(trust, policy, identity)));
+        (v, [pub_path, wm])
+    }
+
+    fn v2_config(s: &CompositeSigner, scope_agent: &str, issued_at: DateTime<Utc>) -> WireConfig {
+        let envelope = ConfigEnvelope {
+            issued_at,
+            agent_id: AGENT.into(),
+            config: AgentConfig::default(),
+        };
+        let env = s
+            .sign(
+                Context::Config,
+                Scope::agent(PROJECT, scope_agent),
+                Utc::now().timestamp(),
+                None,
+                &envelope,
+            )
+            .unwrap();
+        serde_json::from_value(serde_json::to_value(env).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v2_config_is_accepted_and_shares_the_watermark() {
+        let s = signer();
+        let (mut v, files) = verifier(&s, VerifierPolicy::production_default());
+        let t = Utc::now();
+        let wire = v2_config(&s, AGENT, t);
+        assert!(matches!(wire, WireConfig::V2(_)));
+        v.verify_wire(&wire).unwrap();
+        // Re-served identical config is recognised, a replay is refused.
+        assert!(v.is_applied_replay_wire(&wire, &AgentConfig::default()));
+        assert!(v.verify_wire(&wire).unwrap_err().contains("stale"));
+        assert!(v
+            .verify_wire(&v2_config(&s, AGENT, t - chrono::Duration::seconds(1)))
+            .is_err());
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    fn v2_config_for_another_agent_is_refused() {
+        let s = signer();
+        let (mut v, files) = verifier(&s, VerifierPolicy::production_default());
+        assert!(v
+            .verify_wire(&v2_config(&s, "agent-other", Utc::now()))
+            .is_err());
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    fn policy_without_legacy_v1_refuses_v1_configs() {
+        let s = signer();
+        let mut policy = VerifierPolicy::production_default();
+        policy.accept_legacy_v1 = false;
+        let (mut v, files) = verifier(&s, policy);
+        let envelope = ConfigEnvelope {
+            issued_at: Utc::now(),
+            agent_id: AGENT.into(),
+            config: AgentConfig::default(),
+        };
+        let sig = {
+            use base64::Engine as _;
+            use ed25519_dalek::Signer as _;
+            let k = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
+            base64::engine::general_purpose::STANDARD
+                .encode(k.sign(&serde_json::to_vec(&envelope).unwrap()).to_bytes())
+        };
+        let v1 = WireConfig::V1(Box::new(SignedConfig {
+            envelope,
+            signature: sig,
+        }));
+        assert!(v.verify_wire(&v1).unwrap_err().contains("legacy v1"));
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }

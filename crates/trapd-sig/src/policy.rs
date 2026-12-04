@@ -1,0 +1,113 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{Context, SigAlg};
+
+/// Default upper bound for the decoded `protected` bytes. Commands and
+/// configs are far smaller; the bound only stops memory abuse.
+pub const DEFAULT_MAX_PROTECTED_BYTES: usize = 256 * 1024;
+
+/// Which targets a context may address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeRule {
+    /// Exactly this agent (commands, maintenance tokens).
+    Agent,
+    /// This agent, or a cohort / policy group the agent belongs to (configs,
+    /// update directives / rollout waves).
+    AgentOrGroup,
+    /// Tenant-wide object (audit checkpoints).
+    Tenant,
+    /// Not tenant-scoped at all (release statements, delegations).
+    Global,
+}
+
+/// Verification rules for one [`Context`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPolicy {
+    /// Every one of these must be present and valid.
+    pub required_algs: BTreeSet<SigAlg>,
+    pub max_protected_bytes: usize,
+    /// If set, `expires_at` is mandatory and may be at most this far after
+    /// `issued_at`.
+    pub max_ttl_secs: Option<i64>,
+    pub scope: ScopeRule,
+}
+
+/// The verifier policy is **data**: it is shipped (later: inside a signed
+/// delegation), compared by epoch, and never hard-coded in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifierPolicy {
+    /// Monotone version. See [`crate::admit_policy`].
+    pub epoch: u64,
+    /// Whether the channel may still accept its legacy (v1, Ed25519-only,
+    /// pre-envelope) wire format. Turned off by a later epoch.
+    pub accept_legacy_v1: bool,
+    /// Require scope.cell / scope.tenant_id to be present *and* known locally.
+    /// Off until enrollment provides tenant and cell to the agent.
+    pub require_tenant_and_cell: bool,
+    pub contexts: BTreeMap<Context, ContextPolicy>,
+}
+
+fn rule_for(c: Context) -> ScopeRule {
+    match c {
+        Context::Command | Context::Maintenance => ScopeRule::Agent,
+        Context::Config | Context::UpdateDirective => ScopeRule::AgentOrGroup,
+        Context::Audit => ScopeRule::Tenant,
+        Context::Release | Context::Delegation => ScopeRule::Global,
+    }
+}
+
+fn ttl_for(c: Context) -> Option<i64> {
+    match c {
+        // Mirrors the v1 limits: maintenance tokens live <= 1 h, commands are
+        // short-lived. Configs/updates/releases are guarded by watermarks.
+        Context::Maintenance => Some(3600),
+        Context::Command => Some(24 * 3600),
+        _ => None,
+    }
+}
+
+impl VerifierPolicy {
+    fn with(epoch: u64, accept_legacy_v1: bool, algs: impl Fn(Context) -> Vec<SigAlg>) -> Self {
+        let contexts = Context::ALL
+            .into_iter()
+            .map(|c| {
+                (
+                    c,
+                    ContextPolicy {
+                        required_algs: algs(c).into_iter().collect(),
+                        max_protected_bytes: DEFAULT_MAX_PROTECTED_BYTES,
+                        max_ttl_secs: ttl_for(c),
+                        scope: rule_for(c),
+                    },
+                )
+            })
+            .collect();
+        VerifierPolicy {
+            epoch,
+            accept_legacy_v1,
+            require_tenant_and_cell: false,
+            contexts,
+        }
+    }
+
+    /// Phase-2 production policy (epoch 0): v2 accepted with Ed25519 alone,
+    /// legacy v1 still accepted. Lets the format ship before large PQ
+    /// signatures do.
+    pub fn production_default() -> Self {
+        Self::with(0, true, |_| vec![SigAlg::Ed25519])
+    }
+
+    /// Target hybrid policy (BSI TR-02102-1 style: every part must verify):
+    /// online keys Ed25519 + ML-DSA-65; root-signed delegations SLH-DSA +
+    /// Ed25519. Legacy v1 is refused.
+    pub fn hybrid(epoch: u64) -> Self {
+        Self::with(epoch, false, |c| match c {
+            Context::Delegation => vec![SigAlg::SlhDsaShake192s, SigAlg::Ed25519],
+            _ => vec![SigAlg::Ed25519, SigAlg::MlDsa65],
+        })
+    }
+
+    pub fn context(&self, c: Context) -> Option<&ContextPolicy> {
+        self.contexts.get(&c)
+    }
+}
