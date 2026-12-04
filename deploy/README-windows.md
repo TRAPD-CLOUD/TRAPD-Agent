@@ -70,7 +70,9 @@ TLS pinning fails closed unless `TRAPD_TLS_ALLOW_SYSTEM_ROOTS=1` is explicitly
 configured. First enrollment needs a reachable backend and a valid token.
 
 An optional `trapd-agent-windows-install.ps1` release selector downloads the MSI
-and its checksum, with `-Channel stable` (default) or `-Channel beta`. It invokes
+and its checksum from the release CDN (`https://updates.trapd.de`, channel
+pointer `agent/channels/<channel>.json`, see `RELEASE-RUNBOOK.md`), with
+`-Channel stable` (default) or `-Channel beta`. It invokes
 Windows Installer; it does not replace service binaries independently. The
 SHA256 file comes from the same release, so it proves integrity only. The script
 therefore also requires a valid Authenticode signature (`Get-AuthenticodeSignature`

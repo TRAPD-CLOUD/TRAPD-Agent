@@ -62,6 +62,7 @@ jobs:
       - run: deploy/test-deception-dropin.sh
       - run: python3 deploy/embed-release-verifier.py --check
       - run: python3 deploy/test-release-verification.py
+      - run: python3 scripts/test-release-cdn.py
 
   # RustSec advisory scan of Cargo.lock. cargo-audit (not cargo-deny): we only
   # need the advisory check, it needs no config file, and a prebuilt binary

@@ -356,16 +356,23 @@ jobs:
             release-linux.json
             release-updater.json
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          # Every release starts as beta. Only promote-release.yml marks it as
+          # a full, latest release, so anything that follows GitHub's "latest"
+          # sees a version only after its promotion to stable. (Tags are always
+          # vX.Y.Z: the version check above and the agent reject pre-release
+          # versions.)
+          prerelease: true
+          make_latest: false
 
       - name: Register signed releases with the backend
         # Registration never ships anything: the backend creates each release
         # paused at 0 % and re-verifies the signature against its pinned key. An
         # operator opts in to the rollout separately. Skipped when not configured.
+        # Always channel beta; promote-release.yml moves a release to stable.
         env:
           TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
           TRAPD_RELEASE_PUBLISH_TOKEN: ${{ secrets.TRAPD_RELEASE_PUBLISH_TOKEN }}
-          CHANNEL: ${{ contains(github.ref_name, '-') && 'beta' || 'stable' }}
+          CHANNEL: beta
         run: |
           if [ -z "${TRAPD_BACKEND_URL}" ] || [ -z "${TRAPD_RELEASE_PUBLISH_TOKEN}" ] || [ ! -s release-statements.ndjson ]; then
             echo "::notice::backend registration skipped (not configured or nothing signed)"
@@ -387,3 +394,70 @@ jobs:
               *) echo "::error::release registration failed (HTTP ${code})"; exit 1 ;;
             esac
           done < release-statements.ndjson
+
+  # Copies the published GitHub release to the release CDN
+  # (https://updates.trapd.de/agent/releases/<tag>/) and points the beta channel
+  # at it. The installers download only from there. Runs in the `release`
+  # environment, the only subject the AWS publisher role trusts (GitHub OIDC,
+  # no stored AWS keys). Uploads are create-only (bucket policy), so a re-run
+  # of this job is safe: identical objects are accepted, different ones fail.
+  # Re-run only this job; a re-run of the whole workflow rebuilds the binaries
+  # and can never match what is already published.
+  cdn-publish:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    concurrency:
+      group: release-channels
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check release CDN configuration
+        id: cfg
+        env:
+          ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          DISTRIBUTION_ID: ${{ vars.RELEASE_CDN_DISTRIBUTION_ID }}
+        run: |
+          if [ -z "${ROLE_ARN}" ]; then
+            echo "::notice::release CDN publishing skipped (repository variable AWS_RELEASE_ROLE_ARN not set)"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${DISTRIBUTION_ID}" ]; then
+            echo "::error::AWS_RELEASE_ROLE_ARN is set but RELEASE_CDN_DISTRIBUTION_ID is not"
+            exit 1
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.enabled == 'true'
+
+      - name: Download the published release assets
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release download "${GITHUB_REF_NAME}" -R "${REPO}" -D release-assets
+          ls -l release-assets
+
+      - name: Configure AWS credentials (OIDC)
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          role-session-name: trapd-agent-release-${{ github.run_id }}
+          aws-region: eu-central-1
+
+      - name: Publish to the release CDN
+        if: steps.cfg.outputs.enabled == 'true'
+        run: scripts/release-cdn.sh publish "${GITHUB_REF_NAME}" release-assets
+
+      - name: Point the beta channel at this release
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          RELEASE_CDN_DISTRIBUTION_ID: ${{ vars.RELEASE_CDN_DISTRIBUTION_ID }}
+        run: scripts/release-cdn.sh set-channel beta "${GITHUB_REF_NAME}"

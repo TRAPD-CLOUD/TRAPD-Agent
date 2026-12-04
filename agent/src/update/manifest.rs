@@ -25,10 +25,18 @@ use std::fmt;
 /// Upper bound for an update artifact (the Windows MSI is the largest asset).
 pub const MAX_ARTIFACT_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Artifacts may only be fetched from this repository's release downloads.
-/// Part of the trust decision, so a compile-time constant rather than config.
-pub const ALLOWED_URL_PREFIX: &str =
-    "https://github.com/trapd-cloud/trapd-agent/releases/download/";
+/// Artifacts may only be fetched from this repository's GitHub release
+/// downloads or from the TRAPD release CDN. Part of the trust decision, so a
+/// compile-time constant rather than config. Each prefix ends in '/', so the
+/// host cannot be extended (`updates.trapd.de.evil.example`).
+///
+/// The CDN entry lets a later release statement name the CDN instead of GitHub
+/// (`xtask/src/release.rs` still signs GitHub URLs until every supported agent
+/// accepts this prefix).
+pub const ALLOWED_URL_PREFIXES: &[&str] = &[
+    "https://github.com/trapd-cloud/trapd-agent/releases/download/",
+    "https://updates.trapd.de/agent/releases/",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SignedBlob {
@@ -241,11 +249,14 @@ pub fn verify_offer(
 }
 
 fn validate_artifact(url: &str, sha256: &str, size: u64) -> Result<VerifiedArtifact, Reject> {
-    // The prefix ends in '/', so "…/download/../x" style tricks are the only
-    // way to leave it; reject any dot-segment or userinfo/query smuggling.
-    if !url.starts_with(ALLOWED_URL_PREFIX)
+    // Each prefix ends in '/', so "…/download/../x" style tricks are the only
+    // way to leave it; reject any dot-segment or userinfo/query smuggling, and
+    // percent-escapes, which URL parsers decode into dot-segments ("%2e%2e").
+    if !ALLOWED_URL_PREFIXES
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
         || url.contains("..")
-        || url.contains(['?', '#', '@', '\\'])
+        || url.contains(['?', '#', '@', '\\', '%'])
     {
         return Err(Reject::UrlNotAllowed);
     }
@@ -440,10 +451,56 @@ mod tests {
             "https://github.com/trapd-cloud/trapd-agent/releases/download/../../../x/a",
             "https://github.com/trapd-cloud/trapd-agent/releases/download/v0.5.0/a?x=1",
             "https://github.com/trapd-cloud/trapd-agent/releases/download/@evil.example/a",
+            "https://github.com/trapd-cloud/trapd-agent/releases/download/%2e%2e/%2e%2e/x/a",
         ] {
             let rel = release_payload("0.5.0", url, 1024);
             let o = offer_with(&f, "agent-1", 101, &rel, &f.release);
             assert_eq!(run(&f, &o), Err(Reject::UrlNotAllowed), "{url}");
+        }
+    }
+
+    const CDN_URL: &str = "https://updates.trapd.de/agent/releases/v0.5.0/trapd-agent-linux-x86_64";
+
+    #[test]
+    fn accepts_release_cdn_urls() {
+        let f = fx();
+        let rel = release_payload("0.5.0", CDN_URL, 1024);
+        let v = run(&f, &offer_with(&f, "agent-1", 101, &rel, &f.release)).unwrap();
+        assert_eq!(v.url, CDN_URL);
+
+        let rel = release_with_ebpf("linux", CDN_EBPF_URL);
+        let v = run(&f, &offer_with(&f, "agent-1", 101, &rel, &f.release)).unwrap();
+        assert_eq!(v.ebpf.expect("companion present").url, CDN_EBPF_URL);
+    }
+
+    #[test]
+    fn rejects_cdn_urls_outside_the_release_path() {
+        let f = fx();
+        for url in [
+            "http://updates.trapd.de/agent/releases/v0.5.0/a",
+            "https://updates.trapd.de.evil.example/agent/releases/v0.5.0/a",
+            "https://evil@updates.trapd.de/agent/releases/v0.5.0/a",
+            "https://updates.trapd.de:8443/agent/releases/v0.5.0/a",
+            "https://UPDATES.trapd.de/agent/releases/v0.5.0/a",
+            "https://updates.trapd.de/agent/channels/stable.json",
+            "https://updates.trapd.de/agent/releases",
+            "https://updates.trapd.de/agent/releasesX/v0.5.0/a",
+            "https://updates.trapd.de/agent/releases/../channels/stable.json",
+            "https://updates.trapd.de/agent/releases/v0.5.0/../../channels/a",
+            "https://updates.trapd.de/agent/releases/%2e%2e/channels/stable.json",
+            "https://updates.trapd.de/agent/releases/v0.5.0/%2E%2E/a",
+            "https://updates.trapd.de/agent/releases/v0.5.0\\..\\a",
+            "https://updates.trapd.de/agent/releases/v0.5.0/a?x=1",
+            "https://updates.trapd.de/agent/releases/v0.5.0/a#frag",
+            "https://updates.trapd.de/agent/releases/@evil.example/a",
+        ] {
+            let rel = release_payload("0.5.0", url, 1024);
+            let o = offer_with(&f, "agent-1", 101, &rel, &f.release);
+            assert_eq!(run(&f, &o), Err(Reject::UrlNotAllowed), "{url}");
+
+            let rel = release_with_ebpf("linux", url);
+            let o = offer_with(&f, "agent-1", 101, &rel, &f.release);
+            assert_eq!(run(&f, &o), Err(Reject::UrlNotAllowed), "ebpf {url}");
         }
     }
 
@@ -476,6 +533,7 @@ mod tests {
 
     const EBPF_URL: &str =
         "https://github.com/trapd-cloud/trapd-agent/releases/download/v0.5.0/trapd-agent-exec";
+    const CDN_EBPF_URL: &str = "https://updates.trapd.de/agent/releases/v0.5.0/trapd-agent-exec";
 
     #[test]
     fn accepts_a_signed_ebpf_companion() {

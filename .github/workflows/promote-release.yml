@@ -1,0 +1,120 @@
+name: Promote release
+
+# Promotes an already published beta release to stable: the same artifacts,
+# nothing is rebuilt. Order: CDN stable pointer, GitHub "latest", backend. Each
+# step is idempotent, so a failed run is fixed by running it again with the same
+# tag. See deploy/RELEASE-RUNBOOK.md.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to promote to stable (vX.Y.Z)"
+        required: true
+        type: string
+      allow_downgrade:
+        description: "Allow pointing stable at a version older than the current stable (rollback for new installs only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    concurrency:
+      group: release-channels
+      cancel-in-progress: false
+    permissions:
+      # gh release edit (prerelease flag, latest)
+      contents: write
+      # GitHub OIDC for the AWS release publisher role
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate input and configuration
+        env:
+          ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          DISTRIBUTION_ID: ${{ vars.RELEASE_CDN_DISTRIBUTION_ID }}
+        run: |
+          # The promotion script comes from the dispatched ref; only main's
+          # reviewed copy may move the stable pointer. (The environment's
+          # branch policy should enforce the same.)
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::run this workflow from main"
+            exit 1
+          fi
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like vX.Y.Z"
+            exit 1
+          fi
+          if [ -z "${ROLE_ARN}" ] || [ -z "${DISTRIBUTION_ID}" ]; then
+            echo "::error::repository variables AWS_RELEASE_ROLE_ARN and RELEASE_CDN_DISTRIBUTION_ID are required"
+            exit 1
+          fi
+
+      - name: Require a published GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          draft="$(gh release view "${TAG}" -R "${REPO}" --json isDraft --jq .isDraft)"
+          if [ "${draft}" != "false" ]; then
+            echo "::error::${TAG} is not a published GitHub release"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          role-session-name: trapd-agent-promote-${{ github.run_id }}
+          aws-region: eu-central-1
+
+      # Fails unless the release is completely on the CDN (SHA256SUMS is the
+      # last object written) and, without allow_downgrade, unless it is not
+      # older than the current stable.
+      - name: Point the stable channel at this release
+        env:
+          RELEASE_CDN_DISTRIBUTION_ID: ${{ vars.RELEASE_CDN_DISTRIBUTION_ID }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
+        run: |
+          extra=()
+          if [ "${ALLOW_DOWNGRADE}" = "true" ]; then
+            extra+=(--allow-downgrade)
+          fi
+          scripts/release-cdn.sh set-channel stable "${TAG}" "${extra[@]}"
+
+      - name: Mark the GitHub release as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh release edit "${TAG}" -R "${REPO}" --prerelease=false --latest
+
+      - name: Promote the release in the backend
+        # The backend moves the release's channel to stable; it ships nothing
+        # by itself (rollout stays an operator decision). Skipped when not
+        # configured, like registration in release.yml.
+        env:
+          TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
+          TRAPD_RELEASE_PUBLISH_TOKEN: ${{ secrets.TRAPD_RELEASE_PUBLISH_TOKEN }}
+        run: |
+          if [ -z "${TRAPD_BACKEND_URL}" ] || [ -z "${TRAPD_RELEASE_PUBLISH_TOKEN}" ]; then
+            echo "::notice::backend promotion skipped (not configured)"
+            exit 0
+          fi
+          body="$(jq -cn --arg version "${TAG#v}" '{version: $version}')"
+          code="$(curl -sS --proto '=https' --max-time 30 -o /dev/null -w '%{http_code}' -X POST "${TRAPD_BACKEND_URL%/}/api/v1/agent-releases/promote" \
+            -H "Authorization: Bearer ${TRAPD_RELEASE_PUBLISH_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "${body}")"
+          if [ "${code}" != "200" ]; then
+            echo "::error::backend promotion failed (HTTP ${code})"
+            exit 1
+          fi
+          echo "backend promoted ${TAG#v} to stable (HTTP ${code})"
