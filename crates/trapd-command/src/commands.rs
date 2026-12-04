@@ -286,12 +286,51 @@ pub struct Rejection {
     pub command_id: Option<Uuid>,
 }
 
+/// A polled command in either wire format.
+///
+/// * **v1**: [`SignedCommand`], Ed25519 over the canonical JSON envelope.
+/// * **v2**: a `trapd-sig` [`trapd_sig::SignedEnvelope`] for context
+///   `trapd/cmd/v1` whose payload is a [`CommandEnvelope`]; signature
+///   algorithms and the accepted key are decided by the v2 verifier policy.
+///
+/// v2 is tried first; the shapes cannot be confused (v2 has
+/// `v`/`key_id`/`protected`/`sigs` and rejects unknown fields).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WireCommand {
+    V2(trapd_sig::SignedEnvelope),
+    V1(SignedCommand),
+}
+
+impl WireCommand {
+    /// Identifier for a rejection audit record. For v1 the (unauthenticated)
+    /// command id; for v2 nothing inside is trusted before verification, so
+    /// only a bounded, sanitised key id is shown.
+    pub fn audit_target(&self) -> String {
+        match self {
+            WireCommand::V1(c) => c.envelope.command_id.to_string(),
+            WireCommand::V2(e) => {
+                let id: String = e
+                    .key_id
+                    .chars()
+                    .take(64)
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                    .collect();
+                format!("v2:{id}")
+            }
+        }
+    }
+}
+
 /// Loads + caches the Ed25519 verifying key.  Cheap to clone.
 #[derive(Clone)]
 pub struct Verifier {
     key: VerifyingKey,
     agent_id: String,
     nonces: Arc<Mutex<NonceStore>>,
+    /// Envelope-v2 verifier (trust store + policy + identity). `None` means
+    /// v2 commands are refused and only v1 is processed.
+    v2: Option<Arc<trapd_sig::Verifier>>,
 }
 
 /// Load the operator-provisioned **raw 32-byte** Ed25519 verifying key from
@@ -343,7 +382,61 @@ impl Verifier {
             key,
             agent_id,
             nonces,
+            v2: None,
         })
+    }
+
+    /// Also accept envelope-v2 commands, verified by `v2`. The v2 policy
+    /// decides whether legacy v1 commands are still accepted.
+    pub fn with_v2(mut self, v2: Arc<trapd_sig::Verifier>) -> Self {
+        self.v2 = Some(v2);
+        self
+    }
+
+    /// Verify a command in either wire format.
+    pub fn verify_wire(&self, cmd: &WireCommand) -> Verdict {
+        match cmd {
+            WireCommand::V1(c) => {
+                if self
+                    .v2
+                    .as_ref()
+                    .is_some_and(|v| !v.policy().accept_legacy_v1)
+                {
+                    return Verdict::Rejected(Rejection {
+                        reason: "legacy v1 command refused by signature policy".into(),
+                        command_id: None,
+                    });
+                }
+                self.verify(c)
+            }
+            WireCommand::V2(env) => self.verify_v2(env, Utc::now()),
+        }
+    }
+
+    fn verify_v2(&self, env: &trapd_sig::SignedEnvelope, now: DateTime<Utc>) -> Verdict {
+        let reject = |reason: String| {
+            Verdict::Rejected(Rejection {
+                reason,
+                command_id: None,
+            })
+        };
+        let Some(v2) = &self.v2 else {
+            return reject("v2 command but no v2 verifier is configured".into());
+        };
+        let verified = match v2.verify(env, trapd_sig::Context::Command, now.timestamp()) {
+            Ok(v) => v,
+            Err(e) => return reject(format!("v2 command rejected: {e}")),
+        };
+        let envelope: CommandEnvelope = match verified.payload_as() {
+            Ok(e) => e,
+            Err(e) => return reject(format!("v2 command payload: {e}")),
+        };
+        // The signed scope already addressed this agent; the inner envelope
+        // must name the same agent so the two can never disagree.
+        if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
+            return reject("v2 command scope and envelope name different agents".into());
+        }
+        self.check_envelope(&envelope, now)
     }
 
     /// Verify a `SignedCommand` end-to-end.  Failure reasons are returned so
@@ -355,25 +448,27 @@ impl Verifier {
         if let Err(reason) = verify_canonical(&self.key, &cmd.envelope, &cmd.signature) {
             return reject(reason, None);
         }
+        self.check_envelope(&cmd.envelope, Utc::now())
+    }
 
-        if cmd.envelope.agent_id != self.agent_id {
+    /// Checks shared by v1 and v2 once the signature is authentic: recipient,
+    /// freshness and single use.
+    fn check_envelope(&self, envelope: &CommandEnvelope, now: DateTime<Utc>) -> Verdict {
+        let reject = |reason, command_id| Verdict::Rejected(Rejection { reason, command_id });
+        if envelope.agent_id != self.agent_id {
             return reject("command addressed to another agent".into(), None);
         }
 
-        let now = Utc::now();
-        if cmd.envelope.expires_at < now {
+        if envelope.expires_at < now {
             return reject(
-                format!(
-                    "command expired at {} (now {})",
-                    cmd.envelope.expires_at, now
-                ),
-                Some(cmd.envelope.command_id),
+                format!("command expired at {} (now {})", envelope.expires_at, now),
+                Some(envelope.command_id),
             );
         }
-        if cmd.envelope.issued_at > now + chrono::Duration::minutes(5) {
+        if envelope.issued_at > now + chrono::Duration::minutes(5) {
             return reject(
-                format!("command issued in the future ({})", cmd.envelope.issued_at),
-                Some(cmd.envelope.command_id),
+                format!("command issued in the future ({})", envelope.issued_at),
+                Some(envelope.command_id),
             );
         }
 
@@ -386,11 +481,7 @@ impl Verifier {
             .nonces
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match store.try_insert(
-            cmd.envelope.command_id,
-            cmd.envelope.nonce,
-            cmd.envelope.expires_at,
-        ) {
+        match store.try_insert(envelope.command_id, envelope.nonce, envelope.expires_at) {
             Ok(true) => {}
             Ok(false) => return reject("command or nonce already seen".into(), None),
             Err(e) => return reject(format!("cannot persist replay protection: {e:#}"), None),
@@ -398,11 +489,11 @@ impl Verifier {
         drop(store);
 
         debug!(
-            command_id = %cmd.envelope.command_id,
+            command_id = %envelope.command_id,
             "signed command verified",
         );
 
-        Verdict::Ok(cmd.envelope.clone())
+        Verdict::Ok(envelope.clone())
     }
 }
 
@@ -982,5 +1073,233 @@ mod payload_kind_tests {
             let payload: CommandPayload = serde_json::from_str(json).unwrap();
             assert_eq!(payload.kind(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    //! Envelope-v2 commands next to v1: same post-signature checks (recipient,
+    //! expiry, single use), v1 acceptance governed by the v2 policy.
+    use super::*;
+    use trapd_sig::{
+        CompositeSigner, Context, Ed25519Signer, Identity, MlDsaSigner, PartSigner, Scope, SigAlg,
+        TrustStore, VerifierPolicy,
+    };
+
+    const AGENT: &str = "agent-test";
+    const PROJECT: &str = "proj-1";
+
+    fn temp(suffix: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "trapd_cmd_v2_{}_{seq}_{suffix}",
+            std::process::id()
+        ))
+    }
+
+    fn signer(hybrid: bool) -> CompositeSigner {
+        let mut parts: Vec<Box<dyn PartSigner>> =
+            vec![Box::new(Ed25519Signer::from_seed(&[9; 32]))];
+        if hybrid {
+            parts.push(Box::new(
+                MlDsaSigner::from_seed(SigAlg::MlDsa65, &[10; 32]).unwrap(),
+            ));
+        }
+        CompositeSigner::new(parts).unwrap()
+    }
+
+    fn verifier(
+        s: &CompositeSigner,
+        policy: VerifierPolicy,
+    ) -> (Verifier, Vec<std::path::PathBuf>) {
+        let pub_path = temp("pub");
+        let nonce_path = temp("nonces.json");
+        // The v1 key file is still required; use the Ed25519 part of `s`.
+        let ed = s.trusted_key([Context::Command], None).unwrap();
+        std::fs::write(&pub_path, ed.public_key(SigAlg::Ed25519).unwrap()).unwrap();
+        let mut trust = TrustStore::new();
+        trust.insert(ed);
+        let identity = Identity {
+            agent_id: AGENT.into(),
+            project_id: Some(PROJECT.into()),
+            ..Identity::default()
+        };
+        let v2 = Arc::new(trapd_sig::Verifier::new(trust, policy, identity));
+        let v = Verifier::new(&pub_path, AGENT.into(), &nonce_path)
+            .unwrap()
+            .with_v2(v2);
+        (v, vec![pub_path, nonce_path])
+    }
+
+    fn envelope(agent: &str) -> CommandEnvelope {
+        let now = Utc::now();
+        CommandEnvelope {
+            command_id: Uuid::new_v4(),
+            issued_at: now,
+            expires_at: now + chrono::Duration::minutes(10),
+            agent_id: agent.into(),
+            nonce: Uuid::new_v4(),
+            payload: CommandPayload::KillPid {
+                pid: 1234,
+                process_generation: None,
+            },
+        }
+    }
+
+    fn wire_v2(s: &CompositeSigner, scope_agent: &str, env: &CommandEnvelope) -> WireCommand {
+        let now = Utc::now().timestamp();
+        let signed = s
+            .sign(
+                Context::Command,
+                Scope::agent(PROJECT, scope_agent),
+                now,
+                Some(now + 600),
+                env,
+            )
+            .unwrap();
+        // Round-trip through JSON like the puller does.
+        serde_json::from_value(serde_json::to_value(signed).unwrap()).unwrap()
+    }
+
+    fn cleanup(paths: Vec<std::path::PathBuf>) {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn v2_command_is_accepted_once() {
+        let s = signer(false);
+        let (v, paths) = verifier(&s, VerifierPolicy::production_default());
+        let wire = wire_v2(&s, AGENT, &envelope(AGENT));
+        assert!(matches!(wire, WireCommand::V2(_)));
+        assert!(matches!(v.verify_wire(&wire), Verdict::Ok(_)));
+        assert!(
+            matches!(v.verify_wire(&wire), Verdict::Rejected(_)),
+            "v2 replay accepted"
+        );
+        cleanup(paths);
+    }
+
+    #[test]
+    fn hybrid_policy_requires_ml_dsa_and_refuses_v1() {
+        let s = signer(true);
+        let pub_path = temp("pub");
+        let nonce_path = temp("nonces.json");
+        let key = s.trusted_key([Context::Command], None).unwrap();
+        std::fs::write(&pub_path, key.public_key(SigAlg::Ed25519).unwrap()).unwrap();
+        let mut trust = TrustStore::new();
+        trust.insert(key);
+        let identity = Identity {
+            agent_id: AGENT.into(),
+            project_id: Some(PROJECT.into()),
+            ..Identity::default()
+        };
+        let v = Verifier::new(&pub_path, AGENT.into(), &nonce_path)
+            .unwrap()
+            .with_v2(Arc::new(trapd_sig::Verifier::new(
+                trust,
+                VerifierPolicy::hybrid(1),
+                identity,
+            )));
+
+        assert!(matches!(
+            v.verify_wire(&wire_v2(&s, AGENT, &envelope(AGENT))),
+            Verdict::Ok(_)
+        ));
+
+        // Same Ed25519 key, legacy v1 wire: refused by the policy.
+        let env = envelope(AGENT);
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let sig = {
+            use ed25519_dalek::Signer as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(ed.sign(&serde_json::to_vec(&env).unwrap()).to_bytes())
+        };
+        let v1 = WireCommand::V1(SignedCommand {
+            envelope: env,
+            signature: sig,
+        });
+        match v.verify_wire(&v1) {
+            Verdict::Rejected(r) => assert!(r.reason.contains("legacy v1"), "{}", r.reason),
+            Verdict::Ok(_) => panic!("v1 accepted under hybrid policy"),
+        }
+        cleanup(vec![pub_path, nonce_path]);
+    }
+
+    #[test]
+    fn v1_still_accepted_under_production_policy() {
+        let s = signer(false);
+        let (v, paths) = verifier(&s, VerifierPolicy::production_default());
+        let env = envelope(AGENT);
+        let ed = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let sig = {
+            use ed25519_dalek::Signer as _;
+            base64::engine::general_purpose::STANDARD
+                .encode(ed.sign(&serde_json::to_vec(&env).unwrap()).to_bytes())
+        };
+        let wire: WireCommand = serde_json::from_value(serde_json::json!({
+            "envelope": env, "signature": sig
+        }))
+        .unwrap();
+        assert!(matches!(wire, WireCommand::V1(_)));
+        assert!(matches!(v.verify_wire(&wire), Verdict::Ok(_)));
+        cleanup(paths);
+    }
+
+    #[test]
+    fn scope_and_envelope_must_name_the_same_agent() {
+        let s = signer(false);
+        let (v, paths) = verifier(&s, VerifierPolicy::production_default());
+        // Scope addresses us, inner envelope another agent.
+        let wire = wire_v2(&s, AGENT, &envelope("agent-other"));
+        assert!(matches!(v.verify_wire(&wire), Verdict::Rejected(_)));
+        // Scope addresses another agent.
+        let wire = wire_v2(&s, "agent-other", &envelope(AGENT));
+        assert!(matches!(v.verify_wire(&wire), Verdict::Rejected(_)));
+        cleanup(paths);
+    }
+
+    #[test]
+    fn v2_without_v2_verifier_is_refused() {
+        let s = signer(false);
+        let pub_path = temp("pub");
+        let nonce_path = temp("nonces.json");
+        let key = s.trusted_key([Context::Command], None).unwrap();
+        std::fs::write(&pub_path, key.public_key(SigAlg::Ed25519).unwrap()).unwrap();
+        let v = Verifier::new(&pub_path, AGENT.into(), &nonce_path).unwrap();
+        assert!(matches!(
+            v.verify_wire(&wire_v2(&s, AGENT, &envelope(AGENT))),
+            Verdict::Rejected(_)
+        ));
+        cleanup(vec![pub_path, nonce_path]);
+    }
+
+    #[test]
+    fn v2_command_cannot_be_replayed_as_config() {
+        // Domain separation end to end: a v2 command envelope verified for the
+        // config context fails even though the key is trusted for both.
+        let s = signer(false);
+        let mut trust = TrustStore::new();
+        trust.insert(
+            s.trusted_key([Context::Command, Context::Config], None)
+                .unwrap(),
+        );
+        let identity = Identity {
+            agent_id: AGENT.into(),
+            project_id: Some(PROJECT.into()),
+            ..Identity::default()
+        };
+        let v2 = trapd_sig::Verifier::new(trust, VerifierPolicy::production_default(), identity);
+        let WireCommand::V2(env) = wire_v2(&s, AGENT, &envelope(AGENT)) else {
+            unreachable!()
+        };
+        assert_eq!(
+            v2.verify(&env, Context::Config, Utc::now().timestamp())
+                .unwrap_err()
+                .code(),
+            "bad_signature"
+        );
     }
 }

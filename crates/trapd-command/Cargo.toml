@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 trapd-platform = { path = "../trapd-platform" }
+trapd-sig      = { path = "../trapd-sig" }
 anyhow        = "1"
 base64        = "0.22"
 chrono        = { version = "0.4", features = ["serde"] }

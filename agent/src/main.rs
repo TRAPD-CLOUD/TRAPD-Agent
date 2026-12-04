@@ -26,6 +26,7 @@ mod prevention;
 mod rootkit;
 use trapd_schema as schema;
 mod selfprotect;
+mod sigv2;
 mod telemetry;
 mod transport;
 mod update;
@@ -304,6 +305,9 @@ async fn main() -> Result<()> {
         let tokens = identity::SessionTokens::bootstrap(&backend_url, &creds);
         selfprotect::journal::upload::start(&tokens, &backend_url, &creds.agent_id);
         let project_id = creds.project_id.clone();
+        // Envelope-v2 verifier (signature policy, pinned keys, scope); used by
+        // the command, config, update and maintenance channels next to v1.
+        sigv2::init(&agent_id, &project_id);
         (backend_url, agent_id, tokens, project_id)
     };
 

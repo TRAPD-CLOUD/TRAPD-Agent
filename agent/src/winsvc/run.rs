@@ -333,6 +333,10 @@ pub(super) async fn run_agent(
         .await;
         let tokens = crate::identity::SessionTokens::bootstrap(&backend_url, &creds);
         crate::selfprotect::journal::upload::start(&tokens, &backend_url, &creds.agent_id);
+        // Envelope-v2 verifier, as in the Linux `main`: it must exist before the
+        // command, config, update and maintenance consumers are built below, so
+        // the heartbeat never advertises v2 while those still refuse it.
+        crate::sigv2::init(&creds.agent_id, &creds.project_id);
         (backend_url, creds.agent_id.clone(), tokens)
     };
 
