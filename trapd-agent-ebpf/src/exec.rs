@@ -1,11 +1,11 @@
 use aya_ebpf::{
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
-        bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes, bpf_probe_read_user,
-        bpf_probe_read_user_str_bytes,
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task,
+        bpf_get_current_uid_gid, bpf_probe_read_kernel, bpf_probe_read_kernel_buf,
+        bpf_probe_read_kernel_str_bytes, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{map, tracepoint},
-    maps::{LruHashMap, PerCpuArray, RingBuf},
+    maps::{Array, LruHashMap, PerCpuArray, RingBuf},
     programs::TracePointContext,
     EbpfContext,
 };
@@ -25,6 +25,9 @@ const MAX_ARGS: usize = 32;
 /// `args_flags` bits.
 const ARGS_PRESENT: u32 = 1;
 const ARGS_TRUNCATED: u32 = 2;
+/// Read from the new image (`mm->arg_start`), the bytes `/proc/<pid>/cmdline`
+/// serves, rather than from the caller's memory at execve entry.
+const ARGS_FROM_IMAGE: u32 = 4;
 
 /// Raw exec event — layout must match `RawExecEvent` in agent/src/collectors/linux/ebpf_exec.rs.
 #[repr(C)]
@@ -60,9 +63,12 @@ pub struct PendingArgv {
 #[map]
 static EXEC_EVENTS: RingBuf = RingBuf::with_byte_size(2 * 1024 * 1024, 0);
 
-/// Scratch space for building a `PendingArgv` (too large for the BPF stack).
+/// An all-zero `PendingArgv` to create a pending entry from (too large for the
+/// BPF stack). Never written: on kernels that run syscall tracepoints
+/// preemptibly, two execs on one CPU would otherwise share a per-CPU buffer
+/// and overwrite each other's capture.
 #[map]
-static ARGV_SCRATCH: PerCpuArray<PendingArgv> = PerCpuArray::with_max_entries(1, 0);
+static ARGV_ZERO: PerCpuArray<PendingArgv> = PerCpuArray::with_max_entries(1, 0);
 
 /// argv keyed by the exec'ing thread id. `/proc/<pid>/cmdline` is empty or
 /// gone once a short-lived process has exited, so the command line is taken
@@ -70,6 +76,88 @@ static ARGV_SCRATCH: PerCpuArray<PendingArgv> = PerCpuArray::with_max_entries(1,
 /// never reach `sched_process_exec` age out.
 #[map]
 static ARGV_PENDING: LruHashMap<u32, PendingArgv> = LruHashMap::with_max_entries(1024, 0);
+
+/// Offsets for reading argv from the new process image, written by the agent
+/// from the running kernel's BTF (slot order must match `EXEC_ARGV_FIELDS` in
+/// agent/src/collectors/linux/ebpf_exec.rs): `task_struct.mm`,
+/// `mm_struct.arg_start`, `mm_struct.arg_end`, then 1 once all three are set.
+/// Unset (no BTF, old agent) keeps the capture at execve entry.
+#[map]
+static EXEC_LAYOUT: Array<u32> = Array::with_max_entries(4, 0);
+
+/// Bounds the agent enforces too; anything larger is treated as unset.
+const MAX_TASK_OFFSET: u32 = 16384;
+const MAX_MM_OFFSET: u32 = 4096;
+
+/// `(task_struct.mm, mm_struct.arg_start, mm_struct.arg_end)` when the agent
+/// supplied a verified layout.
+#[inline(always)]
+fn exec_layout() -> Option<(u32, u32, u32)> {
+    if EXEC_LAYOUT.get(3).copied() != Some(1) {
+        return None;
+    }
+    let mm = *EXEC_LAYOUT.get(0)?;
+    let start = *EXEC_LAYOUT.get(1)?;
+    let end = *EXEC_LAYOUT.get(2)?;
+    if mm > MAX_TASK_OFFSET || start > MAX_MM_OFFSET || end > MAX_MM_OFFSET {
+        return None;
+    }
+    Some((mm, start, end))
+}
+
+/// Copy argv from the new image's `mm->arg_start..arg_end` into `ev`.
+///
+/// At `sched_process_exec` the kernel has just copied the arguments onto the
+/// new stack, so the pages are resident and belong to exactly this exec. That
+/// avoids both failure modes of the execve-entry capture: user pages that are
+/// not resident (BPF cannot fault them in) and a pending entry lost before
+/// the exec completes (issue #218 follow-up). For a script the result is the
+/// interpreter line, the same as `/proc/<pid>/cmdline`.
+#[inline(always)]
+fn argv_from_image(ev: &mut ExecEvent, (mm_off, start_off, end_off): (u32, u32, u32)) -> bool {
+    let task = unsafe { bpf_get_current_task() } as usize;
+    if task == 0 {
+        return false;
+    }
+    let mm: u64 = match unsafe {
+        bpf_probe_read_kernel(task.wrapping_add(mm_off as usize) as *const u64)
+    } {
+        Ok(mm) if mm != 0 => mm,
+        _ => return false,
+    };
+    let start: u64 = unsafe {
+        bpf_probe_read_kernel((mm as usize).wrapping_add(start_off as usize) as *const u64)
+            .unwrap_or(0)
+    };
+    let end: u64 = unsafe {
+        bpf_probe_read_kernel((mm as usize).wrapping_add(end_off as usize) as *const u64)
+            .unwrap_or(0)
+    };
+    if start == 0 || end <= start {
+        return false;
+    }
+    let total = end - start;
+    let (len, flags) = if total > ARGS_LEN as u64 {
+        (ARGS_LEN as u32, ARGS_PRESENT | ARGS_FROM_IMAGE | ARGS_TRUNCATED)
+    } else {
+        (total as u32, ARGS_PRESENT | ARGS_FROM_IMAGE)
+    };
+    // 1..=ARGS_LEN in a form the verifier can prove for the helper's size.
+    let len = ((len - 1) & (ARGS_LEN as u32 - 1)) + 1;
+    let rc = unsafe {
+        aya_ebpf::helpers::gen::bpf_probe_read_user(
+            ev.args.as_mut_ptr() as *mut core::ffi::c_void,
+            len,
+            start as *const core::ffi::c_void,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    ev.args_len = len;
+    ev.args_flags = flags;
+    true
+}
 
 /// Tracepoint: sched/sched_process_exec
 ///
@@ -140,12 +228,18 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
     ev.args_len       = 0;
     ev.args_flags     = 0;
 
+    let from_image = match exec_layout() {
+        Some(layout) => argv_from_image(ev, layout),
+        None => false,
+    };
+
     // old_pid is the id of the thread that called execve (a non-leader thread
     // takes over the leader's pid during exec), which is the pending key.
     let old_tid: i32 = unsafe { ctx.read_at(16).unwrap_or(-1) };
     if old_tid > 0 {
         let key = old_tid as u32;
-        if let Some(p) = ARGV_PENDING.get_ptr_mut(&key) {
+        let pending = if from_image { None } else { ARGV_PENDING.get_ptr_mut(&key) };
+        if let Some(p) = pending {
             let p = p as *const PendingArgv;
             // Copy map memory to ring memory with a helper: a struct copy of
             // this size would go through the 512-byte BPF stack.
@@ -167,19 +261,29 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
 
 /// Read up to [`MAX_ARGS`] argv strings from user memory into the pending map
 /// for the current thread. Always clears an older entry first, so a failed
-/// capture can never leave a previous exec's argv to be attached.
+/// capture can never leave a previous exec's argv to be attached. Skipped when
+/// `sched_process_exec` reads argv from the new image instead.
 #[inline(always)]
 fn capture_argv(argv_uptr: u64) {
     let tid = bpf_get_current_pid_tgid() as u32;
     let _ = ARGV_PENDING.remove(&tid);
-    if argv_uptr == 0 {
+    if argv_uptr == 0 || exec_layout().is_some() {
         return;
     }
-    let scratch = match ARGV_SCRATCH.get_ptr_mut(0) {
-        Some(p) => p,
+    // Create the entry first and fill it in place: it belongs to this thread
+    // alone, and its zero flags mark it absent until the capture completes.
+    let zero = match ARGV_ZERO.get(0) {
+        Some(z) => z,
         None => return,
     };
-    let a = unsafe { &mut *scratch };
+    if ARGV_PENDING.insert(&tid, zero, 0).is_err() {
+        crate::dropcount::record_drop(crate::dropcount::SLOT_EXEC);
+        return;
+    }
+    let a = match ARGV_PENDING.get_ptr_mut(&tid) {
+        Some(p) => unsafe { &mut *p },
+        None => return,
+    };
     let mut off: usize = 0;
     let mut flags = ARGS_PRESENT;
     let mut ended = false;
@@ -222,9 +326,20 @@ fn capture_argv(argv_uptr: u64) {
     }
     a.len = if off < ARGS_BUF { off as u32 } else { ARGS_BUF as u32 };
     a.flags = flags;
-    if ARGV_PENDING.insert(&tid, a, 0).is_err() {
-        crate::dropcount::record_drop(crate::dropcount::SLOT_EXEC);
-    }
+}
+
+/// Tracepoint: syscalls/sys_exit_execve and sys_exit_execveat.
+///
+/// A failed exec never reaches `sched_process_exec`, so its pending argv used
+/// to stay until LRU eviction. Host-wide exec churn (shells trying every PATH
+/// entry) fills the map, and the LRU can then also evict the capture of an
+/// exec still in flight, leaving its command line empty. Drop the entry
+/// when the syscall returns; after a successful exec it is already gone.
+#[tracepoint]
+pub fn exec_argv_exit(_ctx: TracePointContext) -> u32 {
+    let tid = bpf_get_current_pid_tgid() as u32;
+    let _ = ARGV_PENDING.remove(&tid);
+    0
 }
 
 /// Tracepoint: syscalls/sys_enter_execveat — argv capture only.
