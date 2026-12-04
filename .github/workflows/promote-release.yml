@@ -27,7 +27,9 @@ permissions: {}
 jobs:
   # Stable needs an Authenticode-signed MSI. Beta releases may ship an unsigned
   # one (release.yml, while SignPath is not configured), so the signature is
-  # checked here, on the exact bytes GitHub serves, before anything is moved.
+  # checked here, before anything is moved, on the exact bytes the stable
+  # channel serves: the immutable CDN object. The GitHub asset may be replaced
+  # after CDN publication, so it must also match the CDN bytes.
   verify-windows-signature:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -53,13 +55,25 @@ jobs:
           ALLOW_UNSIGNED: ${{ inputs.allow_unsigned_windows }}
         shell: pwsh
         run: |
+          $name = 'trapd-agent-windows-x86_64.msi'
           $dir = Join-Path $env:RUNNER_TEMP 'msi'
-          gh release download $env:TAG -R $env:REPO -p 'trapd-agent-windows-x86_64.msi' -p 'trapd-agent-windows-x86_64.msi.sha256' -D $dir
-          if ($LASTEXITCODE -ne 0) { throw "download of the release MSI failed" }
-          $msi = Join-Path $dir 'trapd-agent-windows-x86_64.msi'
-          $expected = ((Get-Content (Join-Path $dir 'trapd-agent-windows-x86_64.msi.sha256') -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          # The bytes stable will serve: the create-only CDN object.
+          $cdn = "https://updates.trapd.de/agent/releases/$env:TAG"
+          $msi = Join-Path $dir $name
+          Invoke-WebRequest -Uri "$cdn/$name" -OutFile $msi -UseBasicParsing
+          $sums = (Invoke-WebRequest -Uri "$cdn/SHA256SUMS" -UseBasicParsing).Content
+          if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+          $line = ($sums -split "`n") | Where-Object { ($_.Trim() -split '\s+')[1] -eq $name } | Select-Object -First 1
+          if (-not $line) { throw "the CDN SHA256SUMS of $env:TAG does not list $name" }
+          $cdnSum = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
           $actual = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "MSI does not match its published .sha256" }
+          if ($actual -ne $cdnSum) { throw "the CDN MSI does not match the CDN SHA256SUMS" }
+          # The GitHub asset must be the same file (it can be replaced later; the CDN object cannot).
+          gh release download $env:TAG -R $env:REPO -p "$name.sha256" -D $dir
+          if ($LASTEXITCODE -ne 0) { throw "download of the GitHub .sha256 failed" }
+          $ghSum = ((Get-Content (Join-Path $dir "$name.sha256") -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          if ($ghSum -ne $actual) { throw "the GitHub release MSI differs from the CDN MSI; stable would serve the CDN bytes" }
           $sig = Get-AuthenticodeSignature -FilePath $msi
           if ($sig.Status -ne 'Valid') {
             $msg = "${env:TAG}: the MSI is not validly Authenticode-signed (status: $($sig.Status)). Stable requires a signed MSI (#205)."
