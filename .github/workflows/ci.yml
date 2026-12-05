@@ -53,6 +53,23 @@ jobs:
 
   # Builds the Debian package from dummy binaries and installs / upgrades /
   # purges it in ubuntu and debian containers (needs Docker on the runner).
+  # Plan phase 5.4: trapd-sig primitives against Wycheproof vectors and an
+  # independent implementation (OpenSSL >= 3.5 from Debian trixie; the
+  # ubuntu-latest system OpenSSL is 3.0 and has no ML-DSA).
+  sig-differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL 3.5
+        run: apt-get update && apt-get install -y --no-install-recommends openssl cmake clang && openssl version
+      - name: Differential tests
+        env:
+          TRAPD_OPENSSL: /usr/bin/openssl
+          TRAPD_REQUIRE_OPENSSL: "1"
+        run: cargo test -p trapd-sig --lib differential_tests -- --nocapture
+
   deb-package:
     runs-on: ubuntu-latest
     timeout-minutes: 10

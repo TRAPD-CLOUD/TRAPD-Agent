@@ -42,6 +42,9 @@ mod scope;
 mod sign;
 mod trust;
 
+#[cfg(test)]
+mod differential_tests;
+
 pub use alg::SigAlg;
 pub use envelope::{
     Context, Protected, SigPart, SignedEnvelope, Verified, Verifier, ENVELOPE_VERSION,
