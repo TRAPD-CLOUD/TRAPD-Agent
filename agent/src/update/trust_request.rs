@@ -16,7 +16,9 @@
 //!    whatever the outcome, so a bad request cannot loop.
 //!
 //! Linux: the helper's `.path` unit watches the spool file next to the staged
-//! offer, so writing it starts the root helper. Windows (and other non-Linux
+//! offer, so writing it starts the root helper. Units from 0.7.14 watch only
+//! the offer; for them the agent also writes an empty offer (a wake marker the
+//! helper never applies), and the woken helper repairs its units first. Windows (and other non-Linux
 //! builds): the agent runs as SYSTEM and the trust directory is protected by
 //! the SYSTEM-only data-tree DACL; the same [`process_pending`] runs in the
 //! agent process right after the spool is written. There is no extra privilege
@@ -61,6 +63,10 @@ pub fn submit(signed: &SignedEnvelope) {
         return;
     }
     info!("control epoch raise requested; the update helper re-verifies and stores it");
+    // Path units from 0.7.14 watch only the staged offer; wake the helper
+    // through it (an empty offer applies nothing, see `wake_helper`).
+    #[cfg(target_os = "linux")]
+    super::wake_helper(&paths);
     #[cfg(not(target_os = "linux"))]
     super::process_trust_requests_in_process(&paths);
 }

@@ -131,6 +131,11 @@ impl Updater {
     }
 
     pub async fn run(self) {
+        // Units written by an older installer, and a trust finalization a
+        // crash left pending, are only fixed by the root helper; start it
+        // once per agent start instead of waiting for the next release.
+        #[cfg(target_os = "linux")]
+        wake_helper(&self.paths);
         // Stagger fleets so every agent does not poll on the hour.
         let jitter = Duration::from_secs(u64::from(rand_u32() % 300));
         tokio::time::sleep(jitter).await;
@@ -295,7 +300,9 @@ fn resume_staged_update(
 }
 
 fn staged_within(paths: &StagingPaths, window: Duration) -> bool {
-    paths.recovery().exists() || file_is_fresh(&paths.offer(), window)
+    // An empty offer is a wake marker for the helper, not a staged update.
+    let offer_staged = std::fs::metadata(paths.offer()).is_ok_and(|m| m.len() > 0);
+    paths.recovery().exists() || (offer_staged && file_is_fresh(&paths.offer(), window))
 }
 
 fn file_is_fresh(path: &std::path::Path, window: Duration) -> bool {
@@ -390,13 +397,67 @@ struct CredentialsFile {
     project_id: Option<String>,
 }
 
+/// An empty `staged.offer.json` is a wake-up, not an offer: it lets the agent
+/// start the root helper through the path unit, including the 0.7.14 one that
+/// watches nothing else (see [`wake_helper`]). It can never be applied; the
+/// helper removes it and only repairs units, processes trust requests and
+/// finalizes trust state, all of which need nothing from the agent.
+fn take_wake_marker(paths: &StagingPaths) -> bool {
+    match std::fs::symlink_metadata(paths.offer()) {
+        Ok(m) if m.is_file() && m.len() == 0 => {
+            if let Err(e) = std::fs::remove_file(paths.offer()) {
+                warn!(error = %e, "update: cannot remove the wake marker");
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Agent side: start the root apply helper without staging anything, so it
+/// repairs stale units, processes a spooled trust request and retries a
+/// pending trust finalization. Only on managed systemd hosts with the path
+/// unit loaded (elsewhere nothing would remove the marker), and never over an
+/// existing offer or an update in flight.
+#[cfg(target_os = "linux")]
+pub(crate) fn wake_helper(paths: &StagingPaths) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if units::host_layout().is_none() || paths.offer().exists() || paths.recovery().exists() {
+        return;
+    }
+    match units::UnitManager::fragment_path(&units::Systemctl, units::APPLY_PATH) {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, "update: cannot query the apply path unit; helper not woken");
+            return;
+        }
+    }
+    let result = std::fs::create_dir_all(&paths.dir).and_then(|()| {
+        // `create_new`: never truncate an offer staged in the meantime.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(paths.offer())
+            .map(drop)
+    });
+    match result {
+        Ok(()) => info!("update: woke the apply helper (unit check, trust requests)"),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => warn!(error = %e, "update: cannot wake the apply helper"),
+    }
+}
+
 /// `trapd-agent --apply-update`: run by a root unit (Linux) or spawned by the
 /// service (Windows). Applies the staged update, or rolls it back.
 pub fn run_apply_helper() -> Result<()> {
     let paths = staging();
+    let woken = take_wake_marker(&paths);
     let has_offer = paths.offer().exists();
     let has_trust_request = trust_request::request_path(&paths).exists();
-    if !has_offer && !has_trust_request {
+    let finalization_due = trust_state::TrustState::open().has_pending_finalization();
+    if !has_offer && !has_trust_request && !woken && !finalization_due {
         info!("update: nothing staged");
         return Ok(());
     }
@@ -445,6 +506,9 @@ pub fn run_apply_helper() -> Result<()> {
         process_trust_requests(&paths, &agent_id, v2.as_deref());
     }
     if !has_offer {
+        // A crash after an update's completion may have left its floors
+        // unraised; with an offer, `apply_staged` does the same first.
+        apply::finalize_settled_trust(&paths, Some(&trust_state::TrustState::open()))?;
         return Ok(());
     }
     let release_key = crate::prevention::commands::load_verifying_key(&release_pubkey_path())?;
@@ -507,6 +571,28 @@ pub fn run_apply_helper() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex P2: an offer-less wake (empty offer, the only trigger a 0.7.14
+    /// path unit watches) is consumed by the helper and never treated as a
+    /// staged update, by the helper or by the agent's poll.
+    #[test]
+    fn empty_offer_is_a_wake_marker_not_an_update() {
+        let paths = StagingPaths {
+            dir: std::env::temp_dir().join(format!("trapd-wake-{}", uuid::Uuid::new_v4())),
+        };
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        assert!(!take_wake_marker(&paths), "no marker");
+        std::fs::write(paths.offer(), b"").unwrap();
+        assert!(!staged_within(&paths, STAGED_RETRY_AFTER));
+        assert!(take_wake_marker(&paths));
+        assert!(!paths.offer().exists());
+        // A real offer is left alone.
+        std::fs::write(paths.offer(), b"{}").unwrap();
+        assert!(!take_wake_marker(&paths));
+        assert!(paths.offer().exists());
+        assert!(staged_within(&paths, STAGED_RETRY_AFTER));
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
 
     #[test]
     fn pending_windows_recovery_is_checked_at_grace_expiry_instead_of_next_hour() {

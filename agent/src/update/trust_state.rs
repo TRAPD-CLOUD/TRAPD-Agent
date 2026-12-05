@@ -55,6 +55,15 @@ const PENDING_DELEGATION_FILE: &str = "release-delegation.pending.json";
 /// Committed delegation replaced by an update whose completion is not yet
 /// durably recorded; keeps the rollback binary authorized until then.
 const PREVIOUS_DELEGATION_FILE: &str = "release-delegation.previous.json";
+/// Floors a committed delegation still has to raise once its update's
+/// completion is durable (see [`TrustState::finalize_pending`]).
+const PENDING_FINALIZATION_FILE: &str = "release-delegation.finalize.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingFinalization {
+    delegation_epoch: u64,
+    release_policy_epoch: u64,
+}
 
 /// Directory of the tamper-protected trust state (see module docs).
 ///
@@ -167,16 +176,33 @@ impl TrustState {
         epoch: u64,
         release_policy_epoch: u64,
     ) -> Result<()> {
-        self.commit_delegation(delegation)?;
-        self.finalize_delegation(epoch, release_policy_epoch)
+        self.commit_delegation(delegation, epoch, release_policy_epoch)?;
+        self.finalize_pending().map(|_| ())
     }
 
     /// Make `delegation` the committed one after a healthy start. The one it
     /// replaces is kept as "previous" (still trusted, floors unchanged) until
     /// [`Self::finalize_delegation`], so a crash before the update's completion
     /// is durable cannot strand a rollback binary signed by the old key.
-    pub fn commit_delegation(&self, delegation: &SignedEnvelope) -> Result<()> {
+    ///
+    /// The floors it must raise are recorded first, in the trust directory, so
+    /// that finalization survives a crash or I/O error between the update's
+    /// completion and [`Self::finalize_pending`]: the helper retries it on
+    /// every start. A rollback drops the record ([`Self::discard_finalization`]).
+    pub fn commit_delegation(
+        &self,
+        delegation: &SignedEnvelope,
+        epoch: u64,
+        release_policy_epoch: u64,
+    ) -> Result<()> {
         self.ensure_dir()?;
+        let record = serde_json::to_vec(&PendingFinalization {
+            delegation_epoch: epoch,
+            release_policy_epoch,
+        })
+        .context("serialize pending finalization")?;
+        crate::paths::write_atomic(&self.dir.join(PENDING_FINALIZATION_FILE), &record, 0o600)
+            .context("trust state: cannot record pending finalization")?;
         let current = self.dir.join(DELEGATION_FILE);
         let previous = self.dir.join(PREVIOUS_DELEGATION_FILE);
         // Never overwrite an existing "previous": it belongs to an earlier
@@ -194,9 +220,43 @@ impl TrustState {
         self.discard_pending_delegation()
     }
 
-    /// After the update's completion is durably recorded: raise the floors
-    /// (never lowers a value) and retire the previous delegation.
-    pub fn finalize_delegation(&self, epoch: u64, release_policy_epoch: u64) -> Result<()> {
+    /// After the update's completion is durably recorded: apply the recorded
+    /// finalization, if any. Idempotent: the floors only rise, the record is
+    /// removed last, so a repeat after a crash in between is harmless.
+    /// Returns whether a record was applied.
+    pub fn finalize_pending(&self) -> Result<bool> {
+        let path = self.dir.join(PENDING_FINALIZATION_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).context("trust state: read pending finalization"),
+        };
+        let record: PendingFinalization =
+            serde_json::from_slice(&bytes).context("trust state: parse pending finalization")?;
+        self.finalize_delegation(record.delegation_epoch, record.release_policy_epoch)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e).context("trust state: clear pending finalization"),
+        }
+    }
+
+    /// Whether a committed delegation still waits for [`Self::finalize_pending`].
+    pub fn has_pending_finalization(&self) -> bool {
+        self.dir.join(PENDING_FINALIZATION_FILE).exists()
+    }
+
+    /// Drop a recorded finalization (the update it belongs to was rolled back).
+    pub fn discard_finalization(&self) -> Result<()> {
+        match std::fs::remove_file(self.dir.join(PENDING_FINALIZATION_FILE)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("trust state: discard pending finalization"),
+        }
+    }
+
+    /// Raise the floors (never lowers a value) and retire the previous delegation.
+    fn finalize_delegation(&self, epoch: u64, release_policy_epoch: u64) -> Result<()> {
         self.ensure_dir()?;
         for (name, value) in [
             (DELEGATION_EPOCH_FILE, epoch),

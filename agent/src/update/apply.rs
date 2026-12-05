@@ -695,19 +695,48 @@ fn write_self_update_marker(ctx: &ApplyContext<'_>, from_version: &str, to_versi
 /// Undo a failed file installation before any restart of the new service.
 fn abort_update(ctx: &ApplyContext<'_>, installed: &[Installed], version: &str) -> Result<()> {
     restore_files(installed)?;
+    discard_staged_trust(ctx)?;
     finish_rollback(ctx, version)?;
-    discard_staged_trust(ctx);
     clear_absence_evidence(installed)
 }
 
 /// The restored binary is authorized by the committed delegation; the staged
-/// one must not linger and keep the failed release's keys trusted.
-fn discard_staged_trust(ctx: &ApplyContext<'_>) {
-    if let Some(trust) = ctx.trust {
-        if let Err(e) = trust.discard_pending_delegation() {
-            tracing::warn!(error = %format!("{e:#}"), "update: cannot discard staged delegation");
-        }
+/// one must not linger and keep the failed release's keys trusted. Runs
+/// before the rollback's completion is recorded: a finalization record that
+/// outlived the journal would later raise the floors of the failed release.
+fn discard_staged_trust(ctx: &ApplyContext<'_>) -> Result<()> {
+    let Some(trust) = ctx.trust else {
+        return Ok(());
+    };
+    if let Err(e) = trust.discard_pending_delegation() {
+        tracing::warn!(error = %format!("{e:#}"), "update: cannot discard staged delegation");
     }
+    trust
+        .discard_finalization()
+        .context("update: rollback cannot drop the trust finalization; recovery retained")
+}
+
+/// Raise the floors of a committed delegation once no update is in flight
+/// (no recovery journal: completion was recorded, or the rollback already
+/// dropped the record). Idempotent; run at every helper start and after an
+/// update completes, so a crash right after completion only delays it.
+pub(super) fn finalize_settled_trust(
+    paths: &StagingPaths,
+    trust: Option<&super::trust_state::TrustState>,
+) -> Result<()> {
+    let Some(trust) = trust else {
+        return Ok(());
+    };
+    if paths.recovery().exists() {
+        return Ok(());
+    }
+    if trust
+        .finalize_pending()
+        .context("update: finalize release trust state")?
+    {
+        tracing::info!("update: release trust state finalized");
+    }
+    Ok(())
 }
 
 /// Rollback stops the (new) service on purpose: mark it as a planned
@@ -737,8 +766,8 @@ fn recover_update_unmarked(
     platform
         .restart_service()
         .context("update: restored service could not restart; recovery retained")?;
+    discard_staged_trust(ctx)?;
     finish_rollback(ctx, &recovery.version)?;
-    discard_staged_trust(ctx);
     clear_absence_evidence(&recovery.installed)?;
     Ok(Outcome::RolledBack {
         attempted: recovery.version.clone(),
@@ -781,7 +810,9 @@ pub fn apply_staged(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Result<O
 }
 
 fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Result<Outcome> {
-    if let Some(outcome) = resume_completed_staging(ctx.paths)? {
+    let resumed = resume_completed_staging(ctx.paths)?;
+    finalize_settled_trust(ctx.paths, ctx.trust)?;
+    if let Some(outcome) = resumed {
         return Ok(outcome);
     }
     let offer_bytes = std::fs::read(ctx.paths.offer()).context("update: read staged offer")?;
@@ -1007,7 +1038,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         // staged delegation keeps the running binary authorized, and the next
         // verified update records the same state again.
         if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
-            if let Err(e) = trust.commit_delegation(&d.envelope) {
+            if let Err(e) = trust.commit_delegation(&d.envelope, d.epoch, d.release_policy_epoch) {
                 tracing::error!(error = %format!("{e:#}"), "update: cannot persist release trust state");
             }
         }
@@ -1019,10 +1050,9 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         )?;
         // Only once completion is durable: a crash before this point may still
         // recover to the old binary, which the previous delegation authorizes.
-        if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
-            if let Err(e) = trust.finalize_delegation(d.epoch, d.release_policy_epoch) {
-                tracing::error!(error = %format!("{e:#}"), "update: cannot finalize release trust state");
-            }
+        // A failure here is retried at the next helper start.
+        if let Err(e) = finalize_settled_trust(ctx.paths, ctx.trust) {
+            tracing::error!(error = %format!("{e:#}"), "update: cannot finalize release trust state");
         }
         clear_absence_evidence(&recovery.installed)?;
         Ok(outcome)
@@ -2790,7 +2820,7 @@ mod tests {
                 )
                 .unwrap();
             t.stage_delegation(&b).unwrap();
-            t.commit_delegation(&b).unwrap();
+            t.commit_delegation(&b, 7, 0).unwrap();
             // Crash here: finish_update never ran, recovery may restore A's binary.
             let keys = delegated_release_ed25519_keys(&t, &root);
             assert!(
@@ -2799,10 +2829,11 @@ mod tests {
             );
             assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 3);
             // A repeated commit (e.g. helper retry) must not lose A either.
-            t.commit_delegation(&b).unwrap();
+            t.commit_delegation(&b, 7, 0).unwrap();
             assert!(delegated_release_ed25519_keys(&t, &root).contains(&old_key));
 
-            t.finalize_delegation(7, 0).unwrap();
+            assert!(t.finalize_pending().unwrap());
+            assert!(!t.finalize_pending().unwrap(), "idempotent");
             let keys = delegated_release_ed25519_keys(&t, &root);
             assert!(!keys.contains(&old_key));
             assert!(t.previous_delegation().is_none());
@@ -2832,6 +2863,35 @@ mod tests {
                 "finalized after completion"
             );
             let root = chain().root;
+            assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
+            assert!(!t.has_pending_finalization());
+        }
+
+        /// Codex P2: a crash (or I/O error) after `finish_update` but before
+        /// finalization must not leave the floors behind forever. The next
+        /// helper start finalizes from the record, offer or not.
+        #[test]
+        fn finalization_survives_a_crash_after_completion() {
+            let env = setup(b"NEW BINARY", None);
+            let t = trust(&env);
+            let root = chain().root;
+            t.stage_delegation(&delegation(7)).unwrap();
+            t.commit_delegation(&delegation(7), 7, 1).unwrap();
+            // Update still in flight (journal present): nothing is finalized.
+            std::fs::write(env.paths.recovery(), b"{}").unwrap();
+            finalize_settled_trust(&env.paths, Some(&t)).unwrap();
+            assert!(t.has_pending_finalization());
+            assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 0);
+            // finish_update removed journal and offer, then the helper died.
+            std::fs::remove_file(env.paths.recovery()).unwrap();
+            let _ = std::fs::remove_file(env.paths.offer());
+            finalize_settled_trust(&env.paths, Some(&t)).unwrap();
+            let c = t.chain(root.clone()).unwrap();
+            assert_eq!(c.min_delegation_epoch, 7);
+            assert_eq!(c.release_epoch_floor, 1);
+            assert!(!t.has_pending_finalization());
+            // Repeat start: no-op.
+            finalize_settled_trust(&env.paths, Some(&t)).unwrap();
             assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
         }
     }
