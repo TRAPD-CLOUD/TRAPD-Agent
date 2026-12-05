@@ -578,6 +578,12 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/usr/local/bin /usr/lib/trapd-agent /var/lib/trapd /etc/trapd
+# Tamper-protected trust state of the update chain (delegation / release /
+# signature policy epoch floors, cached release delegation). Only this root
+# helper writes it; the agent unit does not list it in ReadWritePaths, so
+# under ProtectSystem=strict a compromised agent cannot lower a floor.
+StateDirectory=trapd-trust
+StateDirectoryMode=0700
 EOF
 
 cat > "$APPLY_PATH_FILE" <<'EOF'

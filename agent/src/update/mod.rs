@@ -10,6 +10,7 @@
 pub mod apply;
 pub mod download;
 pub mod manifest;
+pub mod trust_state;
 #[cfg(windows)]
 pub mod windows;
 
@@ -197,6 +198,7 @@ impl Updater {
         let offer: UpdateOffer = resp.json().await.context("update: malformed offer")?;
 
         let v2 = crate::sigv2::get();
+        let chain = trust_state::load_release_chain().context("update: release trust state")?;
         let ctx = VerifyContext {
             release_key: &self.release_key,
             command_key: &self.command_key,
@@ -207,6 +209,7 @@ impl Updater {
             last_issued_at: state.last_issued_at,
             v2: v2.as_deref(),
             now: chrono::Utc::now().timestamp(),
+            chain: Some(&chain),
         };
         let verified = match verify_offer(&offer, &ctx) {
             Ok(v) => v,
@@ -387,6 +390,8 @@ pub fn run_apply_helper() -> Result<()> {
     let ebpf_target: Option<std::path::PathBuf> = None;
 
     let baseline = crate::selfprotect::binary_integrity::hash_store_path();
+    let chain = trust_state::load_release_chain().context("update: release trust state")?;
+    let trust = trust_state::TrustState::open();
 
     let ctx = ApplyContext {
         verify: VerifyContext {
@@ -399,7 +404,9 @@ pub fn run_apply_helper() -> Result<()> {
             last_issued_at: 0,
             v2: v2.as_deref(),
             now: chrono::Utc::now().timestamp(),
+            chain: Some(&chain),
         },
+        trust: Some(&trust),
         target: &target,
         ebpf_target: ebpf_target.as_deref(),
         baseline: Some(&baseline),

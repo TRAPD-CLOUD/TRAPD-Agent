@@ -133,5 +133,7 @@ windows-service = "0.7"
 roxmltree = "0.20"
 
 [dev-dependencies]
+# Dev roots (SLH-DSA signing) for the release-chain tests only.
+trapd-sig = { path = "../crates/trapd-sig", features = ["slh-dsa-sign"] }
 # Mock firewall binaries for the engine tests (`network::test_support`).
 trapd-response = { path = "../crates/trapd-response", features = ["test-support"] }

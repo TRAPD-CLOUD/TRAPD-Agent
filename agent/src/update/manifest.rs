@@ -81,7 +81,7 @@ struct UpdateDirective {
     /// Unix seconds. Must be strictly greater than the last accepted value.
     issued_at: i64,
     /// The release statement exactly as signed in CI.
-    release: SignedBlobOwned,
+    release: ReleaseRef,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,12 +97,24 @@ struct SignedBlobOwned {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateDirectiveV2 {
-    release: SignedBlobOwned,
+    release: ReleaseRef,
+}
+
+/// The release statement inside a directive: a legacy v1 blob (Ed25519
+/// under `release_signing.pub`) or, from phase 4, a v2 [`trapd_sig::ReleaseBundle`]
+/// (root -> delegation -> hybrid Ed25519 + ML-DSA-65 release key). The shapes
+/// are disjoint (`payload`/`signature` vs `delegation`/`statement`, both with
+/// `deny_unknown_fields`), so untagged dispatch is unambiguous.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReleaseRef {
+    V2(trapd_sig::ReleaseBundle),
+    V1(SignedBlobOwned),
 }
 
 /// Wire format of `GET /api/v1/agents/{id}/update` when an update is offered:
-/// a v1 directive blob or an envelope-v2 directive. The release statement
-/// inside stays a v1 [`SignedBlob`] until the root delegation (phase 4).
+/// a v1 directive blob or an envelope-v2 directive. Either carries a
+/// [`ReleaseRef`]: a legacy v1 release blob or a v2 release bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UpdateOffer {
@@ -159,6 +171,20 @@ pub struct VerifiedUpdate {
     /// Companion eBPF object (Linux), installed together with the binary.
     pub ebpf: Option<VerifiedArtifact>,
     pub issued_at: i64,
+    /// Set when the release came as a v2 bundle: the verified delegation,
+    /// which the privileged helper persists (floors + cache).
+    pub delegation: Option<AcceptedDelegation>,
+}
+
+/// The delegation a v2 release was verified under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedDelegation {
+    pub envelope: trapd_sig::SignedEnvelope,
+    pub epoch: u64,
+    pub release_policy_epoch: u64,
+    /// Ed25519 halves of the delegated release keys: the binary signature
+    /// (`binary_signature`, Ed25519 over the SHA-256) is checked against these.
+    pub release_ed25519: Vec<VerifyingKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -175,6 +201,10 @@ pub enum Reject {
     LegacyRefused,
     /// Envelope-v2 verification failed (stable `trapd-sig` error code).
     Envelope(&'static str),
+    /// Legacy v1 release statement refused by the release policy epoch.
+    LegacyReleaseRefused,
+    /// Root -> delegation -> release chain failed (stable `trapd-sig` code).
+    Chain(&'static str),
 }
 
 impl fmt::Display for Reject {
@@ -190,6 +220,10 @@ impl fmt::Display for Reject {
             Reject::TooLarge => f.write_str("artifact exceeds the size limit"),
             Reject::LegacyRefused => f.write_str("legacy v1 directive refused by signature policy"),
             Reject::Envelope(code) => write!(f, "v2 directive rejected ({code})"),
+            Reject::LegacyReleaseRefused => {
+                f.write_str("legacy v1 release statement refused by release policy epoch")
+            }
+            Reject::Chain(code) => write!(f, "release chain rejected ({code})"),
         }
     }
 }
@@ -207,6 +241,8 @@ pub struct VerifyContext<'a> {
     pub v2: Option<&'a trapd_sig::Verifier>,
     /// Unix seconds, for v2 time checks (keeps this module free of clocks).
     pub now: i64,
+    /// Root set and floors for v2 release bundles; `None` refuses bundles.
+    pub chain: Option<&'a super::trust_state::ReleaseChain>,
 }
 
 fn verify_blob(
@@ -277,14 +313,7 @@ pub fn verify_offer(
         return Err(Reject::Replay);
     }
 
-    verify_blob(
-        ctx.release_key,
-        &release_blob.payload,
-        &release_blob.signature,
-        "release",
-    )?;
-    let release: ReleaseStatement =
-        serde_json::from_str(&release_blob.payload).map_err(|_| Reject::Malformed("release"))?;
+    let (release, delegation) = verify_release(&release_blob, ctx)?;
 
     if release.os != ctx.os || release.arch != ctx.arch {
         return Err(Reject::PlatformMismatch);
@@ -321,7 +350,48 @@ pub fn verify_offer(
         binary_signature,
         ebpf,
         issued_at,
+        delegation,
     })
+}
+
+fn verify_release(
+    release: &ReleaseRef,
+    ctx: &VerifyContext<'_>,
+) -> Result<(ReleaseStatement, Option<AcceptedDelegation>), Reject> {
+    match release {
+        ReleaseRef::V1(blob) => {
+            if ctx
+                .chain
+                .is_some_and(|c| c.release_epoch_floor >= trapd_sig::RELEASE_EPOCH_V2_ONLY)
+            {
+                return Err(Reject::LegacyReleaseRefused);
+            }
+            verify_blob(ctx.release_key, &blob.payload, &blob.signature, "release")?;
+            let statement =
+                serde_json::from_str(&blob.payload).map_err(|_| Reject::Malformed("release"))?;
+            Ok((statement, None))
+        }
+        ReleaseRef::V2(bundle) => {
+            let chain = ctx.chain.ok_or(Reject::Chain("no_root_set"))?;
+            let (verified, d) = trapd_sig::verify_release_bundle(
+                bundle,
+                &chain.root,
+                ctx.now,
+                chain.min_delegation_epoch,
+            )
+            .map_err(|e| Reject::Chain(e.code()))?;
+            let statement = verified
+                .payload_as()
+                .map_err(|_| Reject::Malformed("release"))?;
+            let accepted = AcceptedDelegation {
+                envelope: bundle.delegation.clone(),
+                epoch: d.delegation.epoch,
+                release_policy_epoch: d.delegation.release_policy_epoch,
+                release_ed25519: super::trust_state::ed25519_release_keys(&d),
+            };
+            Ok((statement, Some(accepted)))
+        }
+    }
 }
 
 fn validate_artifact(url: &str, sha256: &str, size: u64) -> Result<VerifiedArtifact, Reject> {
@@ -422,6 +492,7 @@ mod tests {
             last_issued_at: 100,
             v2: None,
             now: 0,
+            chain: None,
         }
     }
 
@@ -435,6 +506,154 @@ mod tests {
     fn run(f: &Fixture, offer: &UpdateOffer) -> Result<VerifiedUpdate, Reject> {
         let (rk, ck) = (f.release.verifying_key(), f.command.verifying_key());
         verify_offer(offer, &ctx(f, &rk, &ck))
+    }
+
+    mod chain_v2 {
+        use super::*;
+        use crate::update::trust_state::ReleaseChain;
+        use trapd_sig::{
+            CompositeSigner, Context, DelegatedKey, Delegation, Ed25519Signer, MlDsaSigner,
+            PublicKeyPart, ReleaseBundle, Role, RootSet, Scope, SigAlg, SlhDsaSigner,
+        };
+
+        const T: i64 = 1_765_000_000;
+
+        fn root() -> CompositeSigner {
+            CompositeSigner::new(vec![
+                Box::new(SlhDsaSigner::from_seeds(&[1; 24], &[2; 24], &[3; 24])),
+                Box::new(Ed25519Signer::from_seed(&[4; 32])),
+            ])
+            .unwrap()
+        }
+
+        fn release_signer() -> CompositeSigner {
+            CompositeSigner::new(vec![
+                Box::new(Ed25519Signer::from_seed(&[1; 32])),
+                Box::new(MlDsaSigner::from_seed(SigAlg::MlDsa65, &[9; 32]).unwrap()),
+            ])
+            .unwrap()
+        }
+
+        fn parts(s: &CompositeSigner, ctx: Context) -> Vec<(SigAlg, Vec<u8>)> {
+            let k = s.trusted_key([ctx], None).unwrap();
+            k.algorithms()
+                .map(|a| (a, k.public_key(a).unwrap().to_vec()))
+                .collect()
+        }
+
+        fn chain(floor: u64) -> ReleaseChain {
+            ReleaseChain {
+                root: RootSet::from_keys(vec![parts(&root(), Context::Delegation)]).unwrap(),
+                min_delegation_epoch: 0,
+                release_epoch_floor: floor,
+            }
+        }
+
+        fn bundle(expires_at: i64) -> serde_json::Value {
+            let rel = release_signer();
+            let d = Delegation {
+                cell: None,
+                epoch: 1,
+                release_policy_epoch: 0,
+                keys: vec![DelegatedKey {
+                    role: Role::Release,
+                    parts: parts(&rel, Context::Release)
+                        .into_iter()
+                        .map(|(a, pk)| PublicKeyPart::new(a, &pk))
+                        .collect(),
+                    not_after: expires_at,
+                }],
+            };
+            let delegation = root()
+                .sign(
+                    Context::Delegation,
+                    Scope::global(),
+                    T,
+                    Some(expires_at),
+                    &d,
+                )
+                .unwrap();
+            let statement: serde_json::Value =
+                serde_json::from_str(&release_payload("0.5.0", GOOD_URL, 1024)).unwrap();
+            let statement = rel
+                .sign(Context::Release, Scope::global(), T, None, &statement)
+                .unwrap();
+            serde_json::to_value(ReleaseBundle {
+                delegation,
+                statement,
+            })
+            .unwrap()
+        }
+
+        fn offer(f: &Fixture, release: serde_json::Value) -> UpdateOffer {
+            let payload = serde_json::json!({
+                "agent_id": "agent-1", "issued_at": 101, "release": release,
+            })
+            .to_string();
+            let signature = sign(&f.command, &payload);
+            UpdateOffer::V1(SignedBlob { payload, signature })
+        }
+
+        fn run_chain(
+            f: &Fixture,
+            o: &UpdateOffer,
+            c: Option<&ReleaseChain>,
+            now: i64,
+        ) -> Result<VerifiedUpdate, Reject> {
+            let (rk, ck) = (f.release.verifying_key(), f.command.verifying_key());
+            let mut cx = ctx(f, &rk, &ck);
+            cx.chain = c;
+            cx.now = now;
+            verify_offer(o, &cx)
+        }
+
+        fn v1_release(f: &Fixture) -> serde_json::Value {
+            let rel = release_payload("0.5.0", GOOD_URL, 1024);
+            serde_json::json!({ "payload": rel, "signature": sign(&f.release, &rel) })
+        }
+
+        /// Old package -> transition release -> new release: the transition
+        /// build (floor 0) takes both a v1 blob and a v2 bundle; after a v2
+        /// update raised the floor, the next build refuses v1.
+        #[test]
+        fn transition_accepts_v1_and_v2_then_v1_is_refused() {
+            let f = fx();
+            let c0 = chain(0);
+            let v = run_chain(&f, &offer(&f, v1_release(&f)), Some(&c0), T).unwrap();
+            assert!(v.delegation.is_none());
+            let v = run_chain(&f, &offer(&f, bundle(T + 86_400)), Some(&c0), T).unwrap();
+            assert_eq!(v.version, "0.5.0");
+            let d = v.delegation.expect("v2 carries its delegation");
+            assert_eq!(d.epoch, 1);
+            assert_eq!(d.release_ed25519, vec![f.release.verifying_key()]);
+            // Downgrade to v1 after the release epoch moved to v2-only.
+            let c1 = chain(trapd_sig::RELEASE_EPOCH_V2_ONLY);
+            assert_eq!(
+                run_chain(&f, &offer(&f, v1_release(&f)), Some(&c1), T),
+                Err(Reject::LegacyReleaseRefused)
+            );
+            run_chain(&f, &offer(&f, bundle(T + 86_400)), Some(&c1), T).unwrap();
+        }
+
+        #[test]
+        fn expired_delegation_is_refused() {
+            let f = fx();
+            let o = offer(&f, bundle(T + 86_400));
+            assert!(matches!(
+                run_chain(&f, &o, Some(&chain(0)), T + 2 * 86_400),
+                Err(Reject::Chain(_))
+            ));
+        }
+
+        #[test]
+        fn v2_without_root_set_is_refused() {
+            let f = fx();
+            let o = offer(&f, bundle(T + 86_400));
+            assert_eq!(
+                run_chain(&f, &o, None, T),
+                Err(Reject::Chain("no_root_set"))
+            );
+        }
     }
 
     #[test]
@@ -842,6 +1061,7 @@ mod v2_tests {
                 last_issued_at: last,
                 v2: Some(&f.v2),
                 now,
+                chain: None,
             },
         )
     }
@@ -924,6 +1144,7 @@ mod v2_tests {
                 last_issued_at: 0,
                 v2: None,
                 now: NOW,
+                chain: None,
             },
         );
         assert_eq!(r, Err(Reject::Envelope("no_v2_verifier")));

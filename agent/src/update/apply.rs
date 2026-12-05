@@ -101,6 +101,10 @@ impl UpdateState {
 
 pub struct ApplyContext<'a> {
     pub verify: VerifyContext<'a>,
+    /// Tamper-protected trust state. When set, a release verified through a
+    /// v2 bundle raises the stored delegation / release-policy floors and
+    /// caches the delegation before any file is replaced.
+    pub trust: Option<&'a super::trust_state::TrustState>,
     /// Install path of the running binary.
     pub target: &'a Path,
     /// Install path of the eBPF object (Linux). Required when the update ships
@@ -835,23 +839,41 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     // never remove an old signature to bypass the startup integrity check.
     // Same key resolution as the startup check (`release_signing.pub`, then
     // the legacy `signing.pub`), so update and startup can never disagree.
-    let signature_install = match ctx.baseline.and_then(Path::parent).and_then(|config| {
+    //
+    // A release that came as a v2 bundle is checked against the Ed25519 halves
+    // of the delegated release keys instead: the delegation, not the pinned
+    // legacy key, authorizes it (and the startup check accepts the same keys
+    // through the cached delegation).
+    let config_dir = ctx.baseline.and_then(Path::parent);
+    let pinned = config_dir.and_then(|config| {
         crate::selfprotect::binary_integrity::resolve_signing_key(
             &crate::update::release_key_dir(),
             config,
         )
-        .map(|key| (config, key))
-    }) {
-        Some((config, key_path)) => {
+    });
+    let delegated: &[ed25519_dalek::VerifyingKey] = verified
+        .delegation
+        .as_ref()
+        .map_or(&[], |d| d.release_ed25519.as_slice());
+    let signature_install = match config_dir {
+        Some(config) if pinned.is_some() || !delegated.is_empty() => {
             let target = config.join("binary.sig");
             match verified.binary_signature {
                 Some(bytes) => {
-                    let key = crate::selfprotect::binary_integrity::load_signing_key(&key_path)?;
-                    key.verify_strict(
-                        &verified.sha256,
-                        &ed25519_dalek::Signature::from_bytes(&bytes),
-                    )
-                    .context("update: invalid binary signature")?;
+                    let sig = ed25519_dalek::Signature::from_bytes(&bytes);
+                    let ok = if verified.delegation.is_some() {
+                        delegated
+                            .iter()
+                            .any(|k| k.verify_strict(&verified.sha256, &sig).is_ok())
+                    } else {
+                        let key_path = pinned.as_deref().context("update: no release key")?;
+                        crate::selfprotect::binary_integrity::load_signing_key(key_path)?
+                            .verify_strict(&verified.sha256, &sig)
+                            .is_ok()
+                    };
+                    if !ok {
+                        bail!("update: invalid binary signature");
+                    }
                     Some((target, bytes))
                 }
                 None if target.exists() => {
@@ -862,6 +884,15 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         }
         _ => None,
     };
+
+    // Raise the monotone floors (delegation epoch, release policy epoch)
+    // before anything is replaced: once a host has seen a newer delegation it
+    // never goes back, even if this update later rolls back.
+    if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
+        trust
+            .record_delegation(&d.envelope, d.epoch, d.release_policy_epoch)
+            .context("update: persist release trust state")?;
+    }
 
     // The journal cannot authorize a removal merely by claiming the original
     // file was absent. Bind such claims to the actual signed release artifacts,
@@ -981,6 +1012,7 @@ fn clone_ctx<'a>(c: &VerifyContext<'a>) -> VerifyContext<'a> {
         last_issued_at: c.last_issued_at,
         v2: c.v2,
         now: c.now,
+        chain: c.chain,
     }
 }
 
@@ -2052,7 +2084,9 @@ mod tests {
                 last_issued_at: 0,
                 v2: None,
                 now: 0,
+                chain: None,
             },
+            trust: None,
             target: &env.target,
             ebpf_target: Some(&env.ebpf_target),
             baseline,

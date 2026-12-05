@@ -32,13 +32,19 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context as _, Result};
 use tracing::{error, info, warn};
 use trapd_sig::{
-    admit_policy, Context, EpochStore, FileEpochStore, Identity, SigAlg, TrustStore, TrustedKey,
-    Verifier, VerifierPolicy,
+    admit_policy, Context, EpochStore, Identity, SigAlg, TrustStore, TrustedKey, Verifier,
+    VerifierPolicy,
 };
 
 static VERIFIER: OnceLock<Arc<Verifier>> = OnceLock::new();
 
-const EPOCH_FILE: &str = "sig_policy_epoch";
+/// The policy epoch lives in the tamper-protected trust state
+/// (`update::trust_state`), not in the agent-writable state dir: a
+/// compromised agent must not be able to reset it to 0 and re-enable
+/// Ed25519-only / legacy v1 objects. Only the privileged helper or the
+/// installer can raise it on Linux.
+#[cfg(test)]
+const EPOCH_FILE: &str = crate::update::trust_state::SIG_POLICY_EPOCH_FILE;
 
 /// The process-wide v2 verifier, once [`init`] succeeded.
 pub fn get() -> Option<Arc<Verifier>> {
@@ -62,7 +68,7 @@ fn build_for(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
         project_id,
         &crate::prevention::command_pubkey_path(),
         &crate::update::release_key_dir(),
-        &FileEpochStore::new(crate::paths::state_dir().join(EPOCH_FILE)),
+        &crate::update::trust_state::TrustState::open().sig_policy_epochs(),
     ) {
         Ok(v) => {
             info!(
@@ -301,7 +307,7 @@ mod tests {
             "p",
             &d.join("command_signing.pub"),
             &d,
-            &FileEpochStore::new(&f),
+            &trapd_sig::FileEpochStore::new(&f),
         )
         .unwrap();
         assert!(!v.policy().accept_legacy_v1);

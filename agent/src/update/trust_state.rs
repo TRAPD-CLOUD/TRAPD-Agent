@@ -1,0 +1,288 @@
+//! Offline root set and the tamper-protected trust state of the update chain
+//! (plan phase 4).
+//!
+//! * The **root set** (SLH-DSA-SHAKE-192s + Ed25519 per key, D1) is compiled
+//!   into the binary from `agent/trust/root-set.json`. It is empty until the
+//!   root ceremony (`deploy/ROOT-CEREMONY.md`); while it is empty, a
+//!   `root-set.json` next to `release_signing.pub` in [`release_key_dir`]
+//!   (root-owned, read-only for the agent) is used instead, for dev and
+//!   self-hosted test installs. A non-empty compiled set always wins.
+//! * The **trust state** holds the monotone floors (delegation epoch, release
+//!   policy epoch, envelope-v2 policy epoch) and the last verified release
+//!   delegation. It lives in [`trust_state_dir`], which only the privileged
+//!   apply helper (or the installer) can write:
+//!   - Linux: `/var/lib/trapd-trust`, created by the helper unit's
+//!     `StateDirectory=trapd-trust` (0700 root). The agent unit runs with
+//!     `ProtectSystem=strict` and that path is not in its `ReadWritePaths`, so
+//!     even a compromised agent process cannot lower a floor.
+//!   - Windows: `<config>\trust`, inside the data tree whose DACL grants write
+//!     only to SYSTEM (Administrators read). The agent itself runs as SYSTEM,
+//!     so there this protects against unprivileged users, not against code
+//!     running in the agent process.
+//!
+//! The previous location (`<state>/sig_policy_epoch`, writable by the agent)
+//! is no longer read: every deployed value there is 0, the floor every build
+//! starts from anyway.
+//!
+//! [`release_key_dir`]: super::release_key_dir
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use trapd_sig::{EpochStore, FileEpochStore, RootSet, SignedEnvelope};
+
+/// Compiled root set. Replaced by the ceremony output (public keys only).
+const COMPILED_ROOT_SET: &str = include_str!("../../trust/root-set.json");
+
+/// Release policy epoch this build enforces regardless of stored state.
+///
+/// * `0` — transition release: accepts v1 (Ed25519-only) release statements
+///   and v2 bundles.
+/// * `1` ([`trapd_sig::RELEASE_EPOCH_V2_ONLY`]) — set in the first release
+///   after the transition; from then on only v2 bundles are accepted.
+pub const BUILD_RELEASE_EPOCH: u64 = 0;
+
+pub const SIG_POLICY_EPOCH_FILE: &str = "sig_policy_epoch";
+const DELEGATION_EPOCH_FILE: &str = "delegation_epoch";
+const RELEASE_EPOCH_FILE: &str = "release_epoch";
+const DELEGATION_FILE: &str = "release-delegation.json";
+
+/// Directory of the tamper-protected trust state (see module docs). Override
+/// with `TRAPD_TRUST_STATE_DIR` (tests, non-standard layouts).
+pub fn trust_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TRAPD_TRUST_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/var/lib/trapd-trust")
+    } else if cfg!(windows) {
+        crate::paths::config_dir().join("trust")
+    } else {
+        crate::paths::state_dir().join("trust")
+    }
+}
+
+/// The pinned root set: compiled first, then the file fallback.
+pub fn root_set() -> Result<RootSet> {
+    root_set_from(COMPILED_ROOT_SET.as_bytes(), &super::release_key_dir())
+}
+
+fn root_set_from(compiled: &[u8], release_dir: &Path) -> Result<RootSet> {
+    let compiled = RootSet::from_json(compiled).context("compiled root set is invalid")?;
+    if !compiled.is_empty() {
+        return Ok(compiled);
+    }
+    let path = release_dir.join("root-set.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => RootSet::from_json(&bytes)
+            .map_err(|e| anyhow::anyhow!("{} is invalid: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RootSet::default()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// Everything [`super::manifest::verify_offer`] needs for v2 release bundles.
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseChain {
+    pub root: RootSet,
+    /// Highest delegation epoch accepted before.
+    pub min_delegation_epoch: u64,
+    /// `>= RELEASE_EPOCH_V2_ONLY` refuses v1 release statements.
+    pub release_epoch_floor: u64,
+}
+
+/// Root set plus the persisted floors. Fails closed on corrupt state.
+pub fn load_release_chain() -> Result<ReleaseChain> {
+    TrustState::open().chain(root_set()?)
+}
+
+/// Monotone floors in one directory.
+pub struct TrustState {
+    dir: PathBuf,
+}
+
+impl TrustState {
+    pub fn new(dir: PathBuf) -> Self {
+        TrustState { dir }
+    }
+
+    pub fn open() -> Self {
+        Self::new(trust_state_dir())
+    }
+
+    pub fn sig_policy_epochs(&self) -> FileEpochStore {
+        FileEpochStore::new(self.dir.join(SIG_POLICY_EPOCH_FILE))
+    }
+
+    fn store(&self, name: &str) -> FileEpochStore {
+        FileEpochStore::new(self.dir.join(name))
+    }
+
+    /// Load the chain state. A corrupt floor file fails closed.
+    pub fn chain(&self, root: RootSet) -> Result<ReleaseChain> {
+        let min_delegation_epoch = self
+            .store(DELEGATION_EPOCH_FILE)
+            .load()
+            .context("trust state: delegation epoch unreadable")?;
+        let stored_release = self
+            .store(RELEASE_EPOCH_FILE)
+            .load()
+            .context("trust state: release epoch unreadable")?;
+        Ok(ReleaseChain {
+            root,
+            min_delegation_epoch,
+            // BUILD_RELEASE_EPOCH is 0 in the transition release; the next
+            // release raises it, which makes this max() meaningful.
+            #[allow(clippy::unnecessary_min_or_max)]
+            release_epoch_floor: stored_release.max(BUILD_RELEASE_EPOCH),
+        })
+    }
+
+    /// Raise the floors after a v2 release was verified (privileged helper
+    /// only). Never lowers a value. Also caches the delegation, which the
+    /// startup binary check uses to find the delegated release keys.
+    pub fn record_delegation(
+        &self,
+        delegation: &SignedEnvelope,
+        epoch: u64,
+        release_policy_epoch: u64,
+    ) -> Result<()> {
+        self.ensure_dir()?;
+        for (name, value) in [
+            (DELEGATION_EPOCH_FILE, epoch),
+            (RELEASE_EPOCH_FILE, release_policy_epoch),
+        ] {
+            let store = self.store(name);
+            let current = store
+                .load()
+                .with_context(|| format!("trust state: {name} unreadable"))?;
+            if value > current {
+                store
+                    .store(value)
+                    .with_context(|| format!("trust state: cannot persist {name}"))?;
+            }
+        }
+        let json = serde_json::to_vec(delegation).context("serialize delegation")?;
+        crate::paths::write_atomic(&self.dir.join(DELEGATION_FILE), &json, 0o600)
+            .context("trust state: cannot cache delegation")
+    }
+
+    /// The cached release delegation, if any (unverified: callers verify it
+    /// against the root set).
+    pub fn cached_delegation(&self) -> Option<SignedEnvelope> {
+        let bytes = std::fs::read(self.dir.join(DELEGATION_FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::paths::private_directory(&self.dir)
+                .with_context(|| format!("trust state dir {}", self.dir.display()))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::create_dir_all(&self.dir)
+                .with_context(|| format!("trust state dir {}", self.dir.display()))?;
+            crate::paths::secure_data_tree();
+        }
+        Ok(())
+    }
+}
+
+/// Ed25519 halves of the release keys in the cached delegation, verified
+/// against the root set. The delegation is checked at the time it claims to
+/// have been issued, not now: it was already accepted when the running binary
+/// was installed, and the binary's signature does not stop being valid when
+/// the delegation expires. Its epoch must still meet the stored floor.
+pub fn delegated_release_ed25519_keys(
+    state: &TrustState,
+    root: &RootSet,
+) -> Vec<ed25519_dalek::VerifyingKey> {
+    let Some(env) = state.cached_delegation() else {
+        return Vec::new();
+    };
+    let Some(issued_at) = trapd_sig::claimed_issued_at(&env) else {
+        return Vec::new();
+    };
+    let floor = state
+        .store(DELEGATION_EPOCH_FILE)
+        .load()
+        .unwrap_or(u64::MAX);
+    match trapd_sig::verify_delegation(&env, root, None, issued_at, floor) {
+        Ok(d) => ed25519_release_keys(&d),
+        Err(e) => {
+            tracing::warn!(error = %e, "cached release delegation does not verify; ignored");
+            Vec::new()
+        }
+    }
+}
+
+/// Ed25519 parts of all release keys of a verified delegation.
+pub fn ed25519_release_keys(d: &trapd_sig::VerifiedDelegation) -> Vec<ed25519_dalek::VerifyingKey> {
+    use base64::Engine as _;
+    d.keys_with_role(trapd_sig::Role::Release)
+        .flat_map(|k| k.parts.iter())
+        .filter(|p| p.alg == u64::from(trapd_sig::SigAlg::Ed25519.id()))
+        .filter_map(|p| {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&p.pk)
+                .ok()?;
+            ed25519_dalek::VerifyingKey::from_bytes(&raw.try_into().ok()?).ok()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        // 0700 like the real state dir: private_directory refuses
+        // group-writable ancestors.
+        let p = std::env::temp_dir().join(format!("trapd-trust-{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&p)
+            .unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn compiled_root_set_parses() {
+        RootSet::from_json(COMPILED_ROOT_SET.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn file_fallback_only_when_compiled_set_is_empty() {
+        let dir = tmp();
+        let empty = br#"{"format":"trapd/root-set/v1","keys":[]}"#;
+        assert!(root_set_from(empty, &dir).unwrap().is_empty());
+        std::fs::write(dir.join("root-set.json"), b"garbage").unwrap();
+        assert!(root_set_from(empty, &dir).is_err());
+    }
+
+    #[test]
+    fn floors_only_rise_and_build_epoch_applies() {
+        let dir = tmp();
+        let state = TrustState::new(dir.join("trust"));
+        let chain = state.chain(RootSet::default()).unwrap();
+        assert_eq!(chain.min_delegation_epoch, 0);
+        assert_eq!(chain.release_epoch_floor, BUILD_RELEASE_EPOCH);
+
+        let env: SignedEnvelope = serde_json::from_value(serde_json::json!({
+            "v": 2, "key_id": "k1-00", "protected": "", "sigs": []
+        }))
+        .unwrap();
+        state.record_delegation(&env, 5, 1).unwrap();
+        state.record_delegation(&env, 3, 0).unwrap();
+        let chain = state.chain(RootSet::default()).unwrap();
+        assert_eq!(chain.min_delegation_epoch, 5);
+        assert_eq!(chain.release_epoch_floor, 1);
+
+        std::fs::write(dir.join("trust").join(RELEASE_EPOCH_FILE), "x").unwrap();
+        assert!(state.chain(RootSet::default()).is_err());
+    }
+}
