@@ -534,8 +534,12 @@ pub fn run_apply_helper() -> Result<()> {
     let ebpf_target: Option<std::path::PathBuf> = None;
 
     let baseline = crate::selfprotect::binary_integrity::hash_store_path();
-    let chain = trust_state::load_release_chain().context("update: release trust state")?;
     let trust = trust_state::TrustState::open();
+    // Finalize a pending trust state before the floors are read: the offer
+    // must be verified against the raised ones. (With a recovery journal it is
+    // deferred, and `apply_staged` then resumes or recovers without verifying.)
+    apply::finalize_settled_trust(&paths, Some(&trust))?;
+    let chain = trust_state::load_release_chain().context("update: release trust state")?;
 
     let ctx = ApplyContext {
         verify: VerifyContext {
