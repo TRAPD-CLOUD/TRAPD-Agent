@@ -320,8 +320,25 @@ RELEASE_SIGNING_KEY_V2=… cargo xtask sign-release --v2 --delegation delegation
 ```
 
 It prints one `{"delegation":…,"statement":…}` line. The agent accepts it in
-the `release` field of an update directive wherever a v1 blob used to be. The
-backend still stores and serves v1 blobs only; storing v2 bundles is open work.
+the `release` field of an update directive wherever a v1 blob used to be.
+
+**Registering in the backend:** `POST /api/v1/agent-releases` takes
+`{payload, signature}` (v1), `{bundle}` (v2-only) or both (transition release;
+v1 and bundle must name the same version/os/arch/sha256). The backend checks the
+v1 signature against `TRAPD_RELEASE_SIGNING_PUBKEY` but only shape-checks the
+bundle: the chain anchors in the offline root set, which only agents and
+`verify-release` pin. The delegation is stored once per document and served at
+`GET /api/v1/release-delegations`. Agents that pin a root set poll with
+`release_format=2` and receive the bundle; agents without one (0.7.12-0.7.14)
+receive the v1 blob, and a v2-only release is never offered to them.
+
+**Installers** (`install.sh`, `trapd-update.sh`, the console installer) still
+verify the Ed25519 v1 blob only and do not read a bundle yet. Re-implementing
+the root -> delegation -> hybrid chain (expiry clamps, roles, epochs) in the
+embedded Python verifier would duplicate `trapd-sig` in a second language; the
+planned route is a standalone `verify-release` binary pinned by digest in the
+installer. Until then a v2-only release must not be published to the channel
+pointers that installers read.
 
 **Transition:**
 
