@@ -372,19 +372,33 @@ thumbprint; no Windows v2 bundle exists yet, so it is unchanged.
 
 1. Release N (transition release, `BUILD_RELEASE_EPOCH = 0`): accepts v1 blobs
    and v2 bundles. It is signed v1 as before. Its root set is pinned.
-   Self-update replaces only the binary, not the systemd units. Hosts that
-   self-update from an older `.deb` keep a `trapd-agent-update.service`
-   without `StateDirectory=trapd-trust` and a `.path` unit without the
-   control-epoch trigger. On those hosts the helper cannot create
-   `/var/lib/trapd-trust` (read-only under `ProtectSystem=strict`). The first
-   v2 update fails closed with `persist release trust state: Read-only file
-   system` and the old version keeps running. Control-epoch requests are never
-   picked up.
-2. Once release N **and its units** are installed everywhere (`.deb`/`install.sh`
-   upgrade, not self-update), publish releases as v2 bundles. Check a host with
-   `systemctl cat trapd-agent-update.service | grep StateDirectory=trapd-trust`.
-   A v2 update records the delegation epoch and release policy epoch in the
-   trust state.
+   Self-update replaces only the binary. Hosts that self-update from 0.7.14
+   or older keep a `trapd-agent-update.service` without
+   `StateDirectory=trapd-trust`, a `.path` unit without the control-epoch
+   trigger and (if enabled) a honeytoken drop-in without
+   `ReadOnlyPaths=-/var/lib/trapd-trust`. Release N repairs them itself: the
+   expected unit content is compiled into the binary (so it is covered by the
+   binary's signed release statement), and the first time its apply helper
+   runs (next staged offer), it compares the installed units by directive.
+   If they are stale, it applies nothing, asks systemd for a transient root
+   unit `trapd-agent-unit-repair` (`trapd-agent --repair-units`), and exits.
+   The repair rewrites the stale files atomically (0644 root), creates
+   `/var/lib/trapd-trust` (0700 root), reloads systemd, restarts the `.path`
+   unit (and the agent if the drop-in changed), re-checks, and only then
+   starts the apply helper again under the new unit. Any error stops the
+   repair, keeps the running binary, and leaves the staged offer for the next
+   trigger. Only `trapd-agent-update.service`, `trapd-agent-update.path` and
+   an existing `/etc/systemd/system/trapd-agent.service.d/deception.conf` are
+   managed; a unit loaded from outside `/etc/systemd/system`,
+   `/usr/lib/systemd/system` or `/lib/systemd/system` makes the helper fail
+   closed. Tested under a real systemd by `deploy/test-unit-repair-systemd.sh
+   <binary>` (0.7.14 units + new binary, privileged container).
+2. Once release N is installed everywhere: publish releases as v2 bundles.
+   The first v2 offer on a host triggers the unit repair above before it is
+   applied, so it lands one helper run later. Check a host with
+   `systemctl cat trapd-agent-update.service | grep StateDirectory=trapd-trust`
+   and `journalctl -u trapd-agent-unit-repair`. A v2 update records the
+   delegation epoch and release policy epoch in the trust state.
 3. Release N+1 sets `BUILD_RELEASE_EPOCH = 1`, and new delegations carry
    `--release-policy-epoch 1`. From then on, v1 blobs are refused (no downgrade
    to v1 signatures).
