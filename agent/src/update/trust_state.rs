@@ -158,8 +158,9 @@ impl TrustState {
     }
 
     /// Raise the floors after a v2 release was verified (privileged helper
-    /// only) and cache its delegation, in one step. The apply helper uses the
+    /// only) and cache its delegation, in one step (tests). The apply helper uses the
     /// split [`Self::commit_delegation`] / [`Self::finalize_delegation`].
+    #[cfg(test)]
     pub fn record_delegation(
         &self,
         delegation: &SignedEnvelope,
