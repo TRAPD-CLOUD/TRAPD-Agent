@@ -1063,3 +1063,86 @@ fn regenerate_golden_vectors() {
     let out = serde_json::to_vec_pretty(&cases).unwrap();
     std::fs::write(vectors_path(), out).unwrap();
 }
+
+// ── phase 5.2: hybrid sizes at the channel limits ───────────────────────────
+
+/// Decoded `protected` length of `env`.
+fn protected_len(env: &SignedEnvelope) -> usize {
+    base64::engine::general_purpose::STANDARD
+        .decode(&env.protected)
+        .unwrap()
+        .len()
+}
+
+/// Sign a control message whose decoded `protected` is exactly `target` bytes.
+fn sign_sized(s: &CompositeSigner, ctx: Context, target: usize) -> SignedEnvelope {
+    let sign = |pad: usize| {
+        s.sign(
+            ctx,
+            Scope::agent(PROJECT, AGENT),
+            NOW,
+            Some(NOW + 60),
+            &json!({ "pad": "x".repeat(pad) }),
+        )
+        .unwrap()
+    };
+    let overhead = protected_len(&sign(0));
+    let env = sign(target - overhead);
+    assert_eq!(protected_len(&env), target);
+    env
+}
+
+#[test]
+fn hybrid_control_messages_at_their_limits() {
+    let s = CompositeSigner::new(vec![ed(1), ml65(2)]).unwrap();
+    let v = verifier(
+        &s,
+        &CONTROL_CONTEXTS,
+        VerifierPolicy::hybrid_control(CONTROL_HYBRID_EPOCH),
+    );
+    for ctx in CONTROL_CONTEXTS {
+        let limit = v.policy().context(ctx).unwrap().max_protected_bytes;
+        let at = sign_sized(&s, ctx, limit);
+        assert!(v.verify(&at, ctx, NOW).is_ok(), "{ctx:?} at limit");
+        let wire = serde_json::to_vec(&at).unwrap();
+        // Both signatures together stay a small, bounded overhead: they live
+        // in the body, never in a header.
+        let sig_overhead = wire.len() - at.protected.len();
+        assert!(sig_overhead < 8 * 1024, "{ctx:?}: {sig_overhead}");
+        if ctx == Context::Config {
+            // The agent reads at most 4 MiB of config response.
+            assert!(wire.len() <= 4 * 1024 * 1024, "config wire {}", wire.len());
+        }
+        let over = sign_sized(&s, ctx, limit + 1);
+        assert_eq!(code(v.verify(&over, ctx, NOW)), "too_large", "{ctx:?}");
+    }
+}
+
+#[test]
+fn hybrid_control_policy_refuses_ed25519_only_control_but_not_releases() {
+    let classic = CompositeSigner::new(vec![ed(1)]).unwrap();
+    let hybrid = CompositeSigner::new(vec![ed(1), ml65(2)]).unwrap();
+    let mut trust = TrustStore::new();
+    trust.insert(classic.trusted_key(Context::ALL, None).unwrap());
+    trust.insert(hybrid.trusted_key(CONTROL_CONTEXTS, None).unwrap());
+    let v = Verifier::new(
+        trust,
+        VerifierPolicy::hybrid_control(CONTROL_HYBRID_EPOCH),
+        identity(),
+    );
+    assert_eq!(
+        code(v.verify(&sign_cmd(&classic), Context::Command, NOW)),
+        "policy_unsatisfiable"
+    );
+    assert!(v.verify(&sign_cmd(&hybrid), Context::Command, NOW).is_ok());
+    let release = classic
+        .sign(
+            Context::Release,
+            Scope::global(),
+            NOW,
+            None,
+            &json!({"v": 1}),
+        )
+        .unwrap();
+    assert!(v.verify(&release, Context::Release, NOW).is_ok());
+}
