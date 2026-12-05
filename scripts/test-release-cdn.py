@@ -175,6 +175,21 @@ class ReleaseCdn(unittest.TestCase):
                 self.assertEqual(self.puts(), [])
                 (self.assets / name).write_bytes(data)
 
+    def test_v2_bundles_go_after_artifacts_and_before_v1_statements(self):
+        for name in ("release-linux.bundle.json", "release-updater.bundle.json", "release-verifier.json"):
+            (self.assets / name).write_bytes(b"{}")
+        self.publish()
+        keys = [p["key"].removeprefix(f"agent/releases/{TAG}/") for p in self.puts()]
+        self.assertEqual(keys[-7:-4], ["release-linux.bundle.json", "release-updater.bundle.json", "release-verifier.json"])
+        self.assertEqual(keys[-4:-1], ["release-statements.ndjson", "release-linux.json", "release-updater.json"])
+
+    def test_partial_v2_bundle_pair_uploads_nothing(self):
+        (self.assets / "release-linux.bundle.json").write_bytes(b"{}")
+        result = self.run_cdn("publish", TAG, str(self.assets))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pair", result.stderr)
+        self.assertEqual(self.puts(), [])
+
     def test_invalid_tags_and_channels_rejected(self):
         for args in (("publish", "v9.8.7-beta.1", str(self.assets)), ("publish", "../v9.8.7", str(self.assets)),
                      ("set-channel", "stable", "9.8.7"), ("set-channel", "internal", TAG),
