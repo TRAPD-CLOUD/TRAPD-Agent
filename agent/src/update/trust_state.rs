@@ -50,6 +50,8 @@ pub const SIG_CONTROL_EPOCH_FILE: &str = "sig_control_epoch";
 const DELEGATION_EPOCH_FILE: &str = "delegation_epoch";
 const RELEASE_EPOCH_FILE: &str = "release_epoch";
 const DELEGATION_FILE: &str = "release-delegation.json";
+/// Delegation of an update that is installed but not yet confirmed healthy.
+const PENDING_DELEGATION_FILE: &str = "release-delegation.pending.json";
 
 /// Directory of the tamper-protected trust state (see module docs).
 ///
@@ -178,14 +180,45 @@ impl TrustState {
         }
         let json = serde_json::to_vec(delegation).context("serialize delegation")?;
         crate::paths::write_atomic(&self.dir.join(DELEGATION_FILE), &json, 0o600)
-            .context("trust state: cannot cache delegation")
+            .context("trust state: cannot cache delegation")?;
+        self.discard_pending_delegation()
     }
 
     /// The cached release delegation, if any (unverified: callers verify it
     /// against the root set).
     pub fn cached_delegation(&self) -> Option<SignedEnvelope> {
-        let bytes = std::fs::read(self.dir.join(DELEGATION_FILE)).ok()?;
+        Self::read_delegation(&self.dir.join(DELEGATION_FILE))
+    }
+
+    /// The delegation of an update in flight, if any (unverified).
+    pub fn pending_delegation(&self) -> Option<SignedEnvelope> {
+        Self::read_delegation(&self.dir.join(PENDING_DELEGATION_FILE))
+    }
+
+    fn read_delegation(path: &Path) -> Option<SignedEnvelope> {
+        let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Make a verified delegation's release keys available to the startup
+    /// binary check *before* the new binary starts, without touching the
+    /// committed delegation or any floor. The installed (rollback) binary stays
+    /// authorized by the committed delegation until [`Self::record_delegation`]
+    /// commits the new one after a healthy start.
+    pub fn stage_delegation(&self, delegation: &SignedEnvelope) -> Result<()> {
+        self.ensure_dir()?;
+        let json = serde_json::to_vec(delegation).context("serialize delegation")?;
+        crate::paths::write_atomic(&self.dir.join(PENDING_DELEGATION_FILE), &json, 0o600)
+            .context("trust state: cannot stage delegation")
+    }
+
+    /// Drop a staged delegation (update rolled back or committed).
+    pub fn discard_pending_delegation(&self) -> Result<()> {
+        match std::fs::remove_file(self.dir.join(PENDING_DELEGATION_FILE)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("trust state: cannot discard staged delegation"),
+        }
     }
 
     pub(crate) fn ensure_dir(&self) -> Result<()> {
@@ -204,32 +237,37 @@ impl TrustState {
     }
 }
 
-/// Ed25519 halves of the release keys in the cached delegation, verified
-/// against the root set. The delegation is checked at the time it claims to
-/// have been issued, not now: it was already accepted when the running binary
-/// was installed, and the binary's signature does not stop being valid when
-/// the delegation expires. Its epoch must still meet the stored floor.
+/// Ed25519 halves of the release keys in the committed and the staged
+/// delegation, each verified against the root set. Both are needed while an
+/// update is in flight: the new binary is signed by a staged key, the rollback
+/// binary by a committed one. A delegation is checked at the time it claims to
+/// have been issued, not now: it was already accepted when the binary was
+/// installed, and the binary's signature does not stop being valid when the
+/// delegation expires. Its epoch must still meet the stored floor.
 pub fn delegated_release_ed25519_keys(
     state: &TrustState,
     root: &RootSet,
 ) -> Vec<ed25519_dalek::VerifyingKey> {
-    let Some(env) = state.cached_delegation() else {
-        return Vec::new();
-    };
-    let Some(issued_at) = trapd_sig::claimed_issued_at(&env) else {
-        return Vec::new();
-    };
     let floor = state
         .store(DELEGATION_EPOCH_FILE)
         .load()
         .unwrap_or(u64::MAX);
-    match trapd_sig::verify_delegation(&env, root, None, issued_at, floor) {
-        Ok(d) => ed25519_release_keys(&d),
-        Err(e) => {
-            tracing::warn!(error = %e, "cached release delegation does not verify; ignored");
-            Vec::new()
+    let mut keys = Vec::new();
+    for env in [state.cached_delegation(), state.pending_delegation()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(issued_at) = trapd_sig::claimed_issued_at(&env) else {
+            continue;
+        };
+        match trapd_sig::verify_delegation(&env, root, None, issued_at, floor) {
+            Ok(d) => keys.extend(ed25519_release_keys(&d)),
+            Err(e) => {
+                tracing::warn!(error = %e, "cached release delegation does not verify; ignored");
+            }
         }
     }
+    keys
 }
 
 /// Ed25519 parts of all release keys of a verified delegation.
