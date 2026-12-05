@@ -10,6 +10,10 @@
 pub mod apply;
 pub mod download;
 pub mod manifest;
+pub mod trust_request;
+pub mod trust_state;
+#[cfg(target_os = "linux")]
+pub mod units;
 #[cfg(windows)]
 pub mod windows;
 
@@ -31,6 +35,13 @@ const STAGED_RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
 /// How long the helper waits for the new version's first good heartbeat.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RECOVERY_GRACE: Duration = Duration::from_secs(300);
+/// Agent start: how often and how long to wait for an update in flight (its
+/// staged offer or recovery) to finish before waking the helper. Covers the
+/// helper's health wait plus a restart.
+#[cfg(target_os = "linux")]
+const WAKE_IDLE_STEP: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const WAKE_IDLE_ROUNDS: u32 = 60;
 
 fn next_check_delay(paths: &StagingPaths, normal: Duration, windows: bool) -> Duration {
     if !windows {
@@ -65,7 +76,11 @@ fn next_check_delay(paths: &StagingPaths, normal: Duration, windows: bool) -> Du
 /// needs the real release key. Override with `TRAPD_RELEASE_KEY_DIR` (tests,
 /// non-standard layouts).
 pub(crate) fn release_key_dir() -> std::path::PathBuf {
+    // Debug builds only: the agent unit's EnvironmentFile (/etc/trapd/agent.env)
+    // is agent-writable, and this directory holds the release key and the
+    // root-set fallback, which must stay out of the agent's reach.
     std::env::var_os("TRAPD_RELEASE_KEY_DIR")
+        .filter(|_| cfg!(debug_assertions))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             if cfg!(target_os = "linux") {
@@ -123,6 +138,17 @@ impl Updater {
     }
 
     pub async fn run(self) {
+        // Units written by an older installer, and a trust finalization a
+        // crash left pending, are only fixed by the root helper; start it
+        // once per agent start instead of waiting for the next release.
+        // Right after a self-update the staged offer is still in place (the
+        // old helper removes it only once this process reported healthy), so
+        // wait for the staging area to settle first; until then `wake_helper`
+        // would skip and stale units would stay until the next restart.
+        #[cfg(target_os = "linux")]
+        if wait_until_idle(&self.paths, WAKE_IDLE_STEP, WAKE_IDLE_ROUNDS).await {
+            wake_helper(&self.paths);
+        }
         // Stagger fleets so every agent does not poll on the hour.
         let jitter = Duration::from_secs(u64::from(rand_u32() % 300));
         tokio::time::sleep(jitter).await;
@@ -180,6 +206,11 @@ impl Updater {
                 ("os", std::env::consts::OS),
                 ("arch", std::env::consts::ARCH),
             ]);
+        if trust_state::root_set().is_ok_and(|r| !r.is_empty()) {
+            // Only with a pinned root set can this host verify v2 release
+            // bundles; without the flag the backend keeps sending v1 blobs.
+            req = req.query(&[("release_format", "2")]);
+        }
         if let Some(bad) = &state.blocked_version {
             // Lets the backend pause a rollout that fails on real hosts.
             req = req.query(&[("last_failed", bad.as_str())]);
@@ -197,6 +228,7 @@ impl Updater {
         let offer: UpdateOffer = resp.json().await.context("update: malformed offer")?;
 
         let v2 = crate::sigv2::get();
+        let chain = trust_state::load_release_chain().context("update: release trust state")?;
         let ctx = VerifyContext {
             release_key: &self.release_key,
             command_key: &self.command_key,
@@ -207,6 +239,7 @@ impl Updater {
             last_issued_at: state.last_issued_at,
             v2: v2.as_deref(),
             now: chrono::Utc::now().timestamp(),
+            chain: Some(&chain),
         };
         let verified = match verify_offer(&offer, &ctx) {
             Ok(v) => v,
@@ -280,7 +313,9 @@ fn resume_staged_update(
 }
 
 fn staged_within(paths: &StagingPaths, window: Duration) -> bool {
-    paths.recovery().exists() || file_is_fresh(&paths.offer(), window)
+    // An empty offer is a wake marker for the helper, not a staged update.
+    let offer_staged = std::fs::metadata(paths.offer()).is_ok_and(|m| m.len() > 0);
+    paths.recovery().exists() || (offer_staged && file_is_fresh(&paths.offer(), window))
 }
 
 fn file_is_fresh(path: &std::path::Path, window: Duration) -> bool {
@@ -335,6 +370,37 @@ impl Platform for SystemdPlatform {
     }
 }
 
+/// Verify and apply a spooled control-epoch request (see [`trust_request`]).
+/// Errors are logged, never fatal for the update that may follow.
+fn process_trust_requests(paths: &StagingPaths, agent_id: &str, v2: Option<&trapd_sig::Verifier>) {
+    match trust_request::process_pending(
+        paths,
+        agent_id,
+        v2,
+        crate::sigv2::hybrid_ready(),
+        &trust_state::TrustState::open(),
+        chrono::Utc::now().timestamp(),
+    ) {
+        Ok(Some(epoch)) => info!(epoch, "trust: control epoch raised"),
+        Ok(None) => {}
+        Err(e) => warn!(error = %e, "trust: control epoch request refused"),
+    }
+}
+
+/// Windows / non-Linux: no separate privileged helper watches the spool; the
+/// agent (SYSTEM) runs the same verification in-process.
+#[cfg(not(target_os = "linux"))]
+fn process_trust_requests_in_process(paths: &StagingPaths) {
+    let Some(creds) = std::fs::read(crate::paths::credentials_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CredentialsFile>(&b).ok())
+    else {
+        warn!("trust: cannot read agent credentials; control epoch request left for the helper");
+        return;
+    };
+    process_trust_requests(paths, &creds.agent_id, crate::sigv2::get().as_deref());
+}
+
 #[derive(Deserialize)]
 struct CredentialsFile {
     agent_id: String,
@@ -344,13 +410,113 @@ struct CredentialsFile {
     project_id: Option<String>,
 }
 
+/// An empty `staged.offer.json` is a wake-up, not an offer: it lets the agent
+/// start the root helper through the path unit, including the 0.7.14 one that
+/// watches nothing else (see [`wake_helper`]). It can never be applied; the
+/// helper removes it and only repairs units, processes trust requests and
+/// finalizes trust state, all of which need nothing from the agent.
+fn take_wake_marker(paths: &StagingPaths) -> bool {
+    match std::fs::symlink_metadata(paths.offer()) {
+        Ok(m) if m.is_file() && m.len() == 0 => {
+            if let Err(e) = std::fs::remove_file(paths.offer()) {
+                warn!(error = %e, "update: cannot remove the wake marker");
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the staging area holds no offer (not even a wake marker) and no
+/// recovery, polling up to `rounds` more times `step` apart.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+async fn wait_until_idle(paths: &StagingPaths, step: Duration, rounds: u32) -> bool {
+    for round in 0..=rounds {
+        if !paths.offer().exists() && !paths.recovery().exists() {
+            return true;
+        }
+        if round < rounds {
+            tokio::time::sleep(step).await;
+        }
+    }
+    false
+}
+
+/// Agent side: start the root apply helper without staging anything, so it
+/// repairs stale units, processes a spooled trust request and retries a
+/// pending trust finalization. Only on managed systemd hosts with the path
+/// unit loaded (elsewhere nothing would remove the marker), and never over an
+/// existing offer or an update in flight.
+#[cfg(target_os = "linux")]
+pub(crate) fn wake_helper(paths: &StagingPaths) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if units::host_layout().is_none() || paths.offer().exists() || paths.recovery().exists() {
+        return;
+    }
+    match units::UnitManager::fragment_path(&units::Systemctl, units::APPLY_PATH) {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, "update: cannot query the apply path unit; helper not woken");
+            return;
+        }
+    }
+    let result = std::fs::create_dir_all(&paths.dir).and_then(|()| {
+        // `create_new`: never truncate an offer staged in the meantime.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(paths.offer())
+            .map(drop)
+    });
+    match result {
+        Ok(()) => info!("update: woke the apply helper (unit check, trust requests)"),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => warn!(error = %e, "update: cannot wake the apply helper"),
+    }
+}
+
 /// `trapd-agent --apply-update`: run by a root unit (Linux) or spawned by the
 /// service (Windows). Applies the staged update, or rolls it back.
 pub fn run_apply_helper() -> Result<()> {
     let paths = staging();
-    if !paths.offer().exists() {
+    let woken = take_wake_marker(&paths);
+    let has_offer = paths.offer().exists();
+    let has_trust_request = trust_request::request_path(&paths).exists();
+    let finalization_due = trust_state::TrustState::open().has_pending_finalization();
+    if !has_offer && !has_trust_request && !woken && !finalization_due {
         info!("update: nothing staged");
         return Ok(());
+    }
+    // Units first: the v2 chain needs the newer helper unit (trust directory,
+    // epoch-request path). Nothing is applied and no trust state is written
+    // until they are current; see `units`.
+    #[cfg(target_os = "linux")]
+    if let Some(layout) = units::host_layout() {
+        let trust_dir = trust_state::trust_state_dir();
+        let host = units::Host {
+            root: std::path::Path::new("/"),
+            trust_dir: &trust_dir,
+            layout,
+            systemd: &units::Systemctl,
+        };
+        let plan = units::stale(&host).context("update: check systemd units")?;
+        if !plan.is_current() {
+            let files: Vec<_> = plan
+                .files
+                .iter()
+                .map(|f| f.path.display().to_string())
+                .collect();
+            warn!(
+                ?files,
+                trust_dir_missing = plan.trust_dir_missing,
+                "update: systemd units are stale; repairing them before applying anything"
+            );
+            let exe = std::env::current_exe().context("update: locate running binary")?;
+            units::spawn_repair(&exe)?;
+            return Ok(());
+        }
     }
     // The helper runs from, and trusts files in, the staging directory.
     #[cfg(windows)]
@@ -364,6 +530,15 @@ pub fn run_apply_helper() -> Result<()> {
         .project_id
         .as_deref()
         .and_then(|project| crate::sigv2::init(&agent_id, project));
+    if has_trust_request {
+        process_trust_requests(&paths, &agent_id, v2.as_deref());
+    }
+    if !has_offer {
+        // A crash after an update's completion may have left its floors
+        // unraised; with an offer, `apply_staged` does the same first.
+        apply::finalize_settled_trust(&paths, Some(&trust_state::TrustState::open()))?;
+        return Ok(());
+    }
     let release_key = crate::prevention::commands::load_verifying_key(&release_pubkey_path())?;
     let command_key =
         crate::prevention::commands::load_verifying_key(&crate::prevention::command_pubkey_path())?;
@@ -387,6 +562,12 @@ pub fn run_apply_helper() -> Result<()> {
     let ebpf_target: Option<std::path::PathBuf> = None;
 
     let baseline = crate::selfprotect::binary_integrity::hash_store_path();
+    let trust = trust_state::TrustState::open();
+    // Finalize a pending trust state before the floors are read: the offer
+    // must be verified against the raised ones. (With a recovery journal it is
+    // deferred, and `apply_staged` then resumes or recovers without verifying.)
+    apply::finalize_settled_trust(&paths, Some(&trust))?;
+    let chain = trust_state::load_release_chain().context("update: release trust state")?;
 
     let ctx = ApplyContext {
         verify: VerifyContext {
@@ -399,7 +580,9 @@ pub fn run_apply_helper() -> Result<()> {
             last_issued_at: 0,
             v2: v2.as_deref(),
             now: chrono::Utc::now().timestamp(),
+            chain: Some(&chain),
         },
+        trust: Some(&trust),
         target: &target,
         ebpf_target: ebpf_target.as_deref(),
         baseline: Some(&baseline),
@@ -420,6 +603,61 @@ pub fn run_apply_helper() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex P2: an offer-less wake (empty offer, the only trigger a 0.7.14
+    /// path unit watches) is consumed by the helper and never treated as a
+    /// staged update, by the helper or by the agent's poll.
+    /// Live test 2026-12-06: the first start after a self-update found its own
+    /// staged offer and skipped the wake, so stale units stayed until the next
+    /// restart. The start now waits for the helper to clear the offer.
+    #[tokio::test]
+    async fn wake_waits_for_the_update_in_flight_to_clear() {
+        let paths = StagingPaths {
+            dir: std::env::temp_dir().join(format!("trapd-idle-{}", uuid::Uuid::new_v4())),
+        };
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let step = Duration::from_millis(10);
+        assert!(wait_until_idle(&paths, step, 0).await, "nothing staged");
+
+        std::fs::write(paths.offer(), b"{}").unwrap();
+        assert!(
+            !wait_until_idle(&paths, step, 3).await,
+            "offer never cleared"
+        );
+        let offer = paths.offer();
+        let clear = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::fs::remove_file(offer).unwrap();
+        });
+        assert!(
+            wait_until_idle(&paths, step, 500).await,
+            "offer cleared by the helper"
+        );
+        clear.await.unwrap();
+
+        std::fs::write(paths.recovery(), b"{}").unwrap();
+        assert!(!wait_until_idle(&paths, step, 3).await, "recovery pending");
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[test]
+    fn empty_offer_is_a_wake_marker_not_an_update() {
+        let paths = StagingPaths {
+            dir: std::env::temp_dir().join(format!("trapd-wake-{}", uuid::Uuid::new_v4())),
+        };
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        assert!(!take_wake_marker(&paths), "no marker");
+        std::fs::write(paths.offer(), b"").unwrap();
+        assert!(!staged_within(&paths, STAGED_RETRY_AFTER));
+        assert!(take_wake_marker(&paths));
+        assert!(!paths.offer().exists());
+        // A real offer is left alone.
+        std::fs::write(paths.offer(), b"{}").unwrap();
+        assert!(!take_wake_marker(&paths));
+        assert!(paths.offer().exists());
+        assert!(staged_within(&paths, STAGED_RETRY_AFTER));
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
 
     #[test]
     fn pending_windows_recovery_is_checked_at_grace_expiry_instead_of_next_hour() {

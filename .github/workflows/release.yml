@@ -117,6 +117,44 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Standalone release verifier (crates/trapd-verify-release) that installers
+  # download by pinned digest to check v2 bundles. Linux builds are fully
+  # static (musl) on a native runner per architecture; Windows uses MSVC.
+  verify-release-build:
+    needs: ci-gate
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: trapd-verify-release-linux-x86_64, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, asset: trapd-verify-release-linux-aarch64, arch: aarch64 }
+          - { os: windows-latest, asset: trapd-verify-release-windows-x86_64.exe, arch: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static Linux verifier
+        if: matrix.arch != 'windows'
+        run: |
+          scripts/build-verify-release.sh "${{ matrix.arch }}"
+          mkdir out && cp "target/verify-release/${{ matrix.arch }}/trapd-verify-release" "out/${{ matrix.asset }}"
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.arch == 'windows'
+      - name: Build Windows verifier
+        if: matrix.arch == 'windows'
+        shell: bash
+        run: |
+          cargo build --release --locked -p trapd-verify-release
+          mkdir out && cp target/release/trapd-verify-release.exe "out/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+          retention-days: 1
+          if-no-files-found: error
+
   sbom-audit:
     needs: ci-gate
     runs-on: ubuntu-latest
@@ -176,7 +214,7 @@ jobs:
   # signing key and the publish token; it compiles nothing except the xtask
   # signer.
   release:
-    needs: [windows-msi, linux-build, sbom-audit]
+    needs: [windows-msi, linux-build, sbom-audit, verify-release-build]
     runs-on: ubuntu-latest
     # RELEASE_SIGNING_KEY, TRAPD_BACKEND_URL and TRAPD_RELEASE_PUBLISH_TOKEN are
     # environment secrets of `release` (required reviewer, deployment refs `v*`
@@ -232,10 +270,24 @@ jobs:
           name: trapd-windows-release
           path: .
 
+      - name: Download release verifier binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: trapd-verify-release-*
+          merge-multiple: true
+          path: .
+      - name: Restore verifier executable bits
+        run: chmod 0755 trapd-verify-release-linux-x86_64 trapd-verify-release-linux-aarch64
+
       - name: Check standalone bootstrap verification
+        # The v2 installer tests run the verifier built for this release
+        # against dev keys generated per run by xtask.
         run: |
           python3 deploy/embed-release-verifier.py --check
-          python3 deploy/test-release-verification.py
+          cargo build --release --locked -q -p xtask
+          TRAPD_TEST_XTASK="$PWD/target/release/xtask" \
+            TRAPD_TEST_VERIFY_RELEASE="$PWD/trapd-verify-release-linux-x86_64" \
+            python3 deploy/test-release-verification.py
 
       - name: Stage release assets
         run: |
@@ -296,6 +348,9 @@ jobs:
           sha256sum trapd-agent-exec               > trapd-agent-exec.sha256
           sha256sum trapd-update.sh                > trapd-update.sh.sha256
           sha256sum trapd-agent-windows-install.ps1 > trapd-agent-windows-install.ps1.sha256
+          for v in trapd-verify-release-linux-x86_64 trapd-verify-release-linux-aarch64 trapd-verify-release-windows-x86_64.exe; do
+            sha256sum "$v" > "$v.sha256"
+          done
           extra=()
           if [ "${{ steps.deb.outputs.built }}" = "true" ]; then
             sha256sum trapd-agent-linux-amd64.deb > trapd-agent-linux-amd64.deb.sha256
@@ -308,6 +363,9 @@ jobs:
             trapd-agent-exec \
             trapd-update.sh \
             trapd-agent-windows-install.ps1 \
+            trapd-verify-release-linux-x86_64 \
+            trapd-verify-release-linux-aarch64 \
+            trapd-verify-release-windows-x86_64.exe \
             "${extra[@]}" \
             sbom-trapd-agent.cdx.json \
             sbom-trapd-agent-ebpf.cdx.json > SHA256SUMS
@@ -351,6 +409,19 @@ jobs:
             --tag "${GITHUB_REF_NAME}" \
             --asset-name trapd-update.sh --file trapd-update.sh \
             > release-updater.json
+          # The release verifier, signed the same way and likewise kept out of
+          # backend rollout records. Installers pin its digest; this statement
+          # lets anyone check a downloaded verifier against the release key.
+          : > release-verifier.json
+          for spec in linux:x86_64:trapd-verify-release-linux-x86_64 \
+                      linux:aarch64:trapd-verify-release-linux-aarch64 \
+                      windows:x86_64:trapd-verify-release-windows-x86_64.exe; do
+            IFS=: read -r os arch asset <<<"${spec}"
+            BINARY_SIGNING_KEY='' cargo run --release -q -p xtask -- sign-release \
+              --version "${version}" --os "${os}" --arch "${arch}" \
+              --tag "${GITHUB_REF_NAME}" \
+              --asset-name "${asset}" --file "${asset}" >> release-verifier.json
+          done
           wc -l release-statements.ndjson
 
       - name: Verify the statements against the pinned release key
@@ -383,12 +454,60 @@ jobs:
               exit 1
             fi
             n=$((n + 1))
-          done < release-statements.ndjson
+          done < <(cat release-statements.ndjson release-verifier.json)
           if [ "${n}" -eq 0 ]; then
             echo "::error::no release statements to verify"
             exit 1
           fi
           echo "${n} release statements verify against the pinned release key."
+
+      - name: Sign v2 release bundles (opt-in)
+        # Installers treat published bundles as mandatory and need a pinned
+        # verifier for them, so bundles are published only once
+        # vars.TRAPD_PUBLISH_V2_BUNDLES is "true" (RELEASE-RUNBOOK.md, trust
+        # chain v2). Each bundle is checked with the verifier built above and
+        # the compiled root set before anything is published; an empty root
+        # set fails the release instead of shipping unverifiable bundles.
+        if: vars.TRAPD_PUBLISH_V2_BUNDLES == 'true'
+        env:
+          RELEASE_SIGNING_KEY_V2: ${{ secrets.RELEASE_SIGNING_KEY_V2 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY_V2}" ]; then
+            echo "::error::TRAPD_PUBLISH_V2_BUNDLES is true but RELEASE_SIGNING_KEY_V2 is not set"
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          curl -fsS --proto '=https' --max-time 60 --max-filesize 1048576 \
+            https://updates.trapd.de/agent/delegation/global.json -o delegation.json
+          common=(--v2 --delegation delegation.json --version "${version}" --os linux --arch x86_64 --tag "${GITHUB_REF_NAME}")
+          cargo run --release -q -p xtask -- sign-release "${common[@]}" \
+            --asset-name trapd-agent-linux-x86_64 --file trapd-agent-linux-x86_64 \
+            --ebpf-asset-name trapd-agent-exec --ebpf-file trapd-agent-exec \
+            > release-linux.bundle.json
+          cargo run --release -q -p xtask -- sign-release "${common[@]}" \
+            --asset-name trapd-update.sh --file trapd-update.sh \
+            > release-updater.bundle.json
+          rm delegation.json
+          check=(--expect-version "${version}" --expect-os linux --expect-arch x86_64)
+          ./trapd-verify-release-linux-x86_64 --bundle release-linux.bundle.json "${check[@]}" \
+            --expect-asset-name trapd-agent-linux-x86_64 --artifact trapd-agent-linux-x86_64 \
+            --expect-ebpf-asset-name trapd-agent-exec --ebpf-artifact trapd-agent-exec
+          ./trapd-verify-release-linux-x86_64 --bundle release-updater.bundle.json "${check[@]}" \
+            --expect-asset-name trapd-update.sh --artifact trapd-update.sh
+
+      - name: Report the release verifier pin
+        # Values for the pin block in deploy/release-verification.sh, committed
+        # after this release is published (RELEASE-RUNBOOK.md).
+        run: |
+          {
+            echo "### Release verifier pin (deploy/release-verification.sh)"
+            echo '```sh'
+            echo "TRAPD_VERIFIER_TAG=\"${GITHUB_REF_NAME}\""
+            echo "TRAPD_VERIFIER_SHA256_X86_64=\"$(sha256sum trapd-verify-release-linux-x86_64 | awk '{print $1}')\""
+            echo "TRAPD_VERIFIER_SHA256_AARCH64=\"$(sha256sum trapd-verify-release-linux-aarch64 | awk '{print $1}')\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -416,6 +535,15 @@ jobs:
             release-statements.ndjson
             release-linux.json
             release-updater.json
+            release-verifier.json
+            release-linux.bundle.json
+            release-updater.bundle.json
+            trapd-verify-release-linux-x86_64
+            trapd-verify-release-linux-x86_64.sha256
+            trapd-verify-release-linux-aarch64
+            trapd-verify-release-linux-aarch64.sha256
+            trapd-verify-release-windows-x86_64.exe
+            trapd-verify-release-windows-x86_64.exe.sha256
           generate_release_notes: true
           # Every release starts as beta. Only promote-release.yml marks it as
           # a full, latest release, so anything that follows GitHub's "latest"

@@ -21,3 +21,9 @@ PrivateTmp=true
 # The helper swaps the running binary (std::env::current_exe, i.e. /usr/bin) and
 # the eBPF object next to it, so exactly those two directories are writable.
 ReadWritePaths=/usr/bin /usr/lib/trapd-agent /var/lib/trapd /etc/trapd
+# Tamper-protected trust state of the update chain (delegation / release /
+# signature policy epoch floors, cached release delegation). Only this root
+# helper writes it; the agent unit does not list it in ReadWritePaths, so
+# under ProtectSystem=strict a compromised agent cannot lower a floor.
+StateDirectory=trapd-trust
+StateDirectoryMode=0700

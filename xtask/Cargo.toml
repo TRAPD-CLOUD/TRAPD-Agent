@@ -17,4 +17,10 @@ sha2          = "0.10"
 base64        = "0.22"
 hex           = "0.4"
 serde_json    = "1"
+serde         = { version = "1", features = ["derive"] }
 getrandom     = "0.3"
+# v2 release bundles, delegation ceremony helpers, verify-release. SLH-DSA
+# signing is only used for dev roots (`dev-root`), never for production roots.
+trapd-sig     = { path = "../crates/trapd-sig", features = ["slh-dsa-sign"] }
+# `verify-release` shares its implementation with the installers' verifier binary.
+trapd-verify-release = { path = "../crates/trapd-verify-release" }

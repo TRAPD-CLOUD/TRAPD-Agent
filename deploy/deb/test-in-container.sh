@@ -168,20 +168,31 @@ install -m 644 /work/release_signing.pub /etc/trapd-release/release_signing.pub
 head -c 64 /dev/zero > /etc/trapd/binary.sig
 cat > "$STUB/curl" <<'CURLEOF'
 #!/bin/bash
-out= url=
+out= url= wfmt=
 while (( $# )); do
     case "$1" in
         -o) out="$2"; shift 2 ;;
+        -w) wfmt="$2"; shift 2 ;;
         -*) shift ;;
         *) url="$1"; shift ;;
     esac
 done
 # The fixture assets include the channel pointers (stable.json, beta.json).
 artifact="${url##*/}"
-cp "/work/assets/$artifact" "$out" || exit 22
+src="/work/assets/$artifact"
+# /work is read-only; per-case extra assets live in /tmp/extra-assets.
+[[ -e "/tmp/extra-assets/$artifact" ]] && src="/tmp/extra-assets/$artifact"
+# Like real curl without -f: with -w the status is printed and a 404 is not a
+# transport error (install.sh treats an absent v2 bundle as the v1 path).
+if [[ ! -e "$src" ]]; then
+    [[ -n "$wfmt" ]] && { printf 404; exit 0; }
+    exit 22
+fi
+cp "$src" "$out" || exit 22
 if [[ "$artifact" == trapd-agent-linux-x86_64 && -n "${TRAPD_INSTALL_TEST_BAD_CHECKSUM:-}" ]]; then
     printf 'tampered binary\n' > "$out"
 fi
+if [[ -n "$wfmt" ]]; then printf 200; fi
 CURLEOF
 chmod +x "$STUB/curl"
 PATH="$STUB:$PATH" bash /work/install.sh >/tmp/script-install.log 2>&1 \
@@ -190,6 +201,15 @@ check "script replaces the binary" cmp /work/assets/trapd-agent-linux-x86_64 /us
 check "script refreshes binary baseline" \
     bash -c '[ "$(cat /etc/trapd/binary.sha256)" = "sha256:$(sha256sum /usr/local/bin/trapd-agent | cut -d" " -f1)" ]'
 check "script removes prior self-update signature" test ! -e /etc/trapd/binary.sig
+# A published v2 bundle is mandatory: this installer pins no verifier, so it must refuse.
+mkdir -p /tmp/extra-assets && echo '{}' > /tmp/extra-assets/release-linux.bundle.json && echo '{}' > /tmp/extra-assets/release-updater.bundle.json
+if PATH="$STUB:$PATH" bash /work/install.sh >/tmp/script-bundle.log 2>&1; then
+    fail "script install with a bundle but no pinned verifier"; cat /tmp/script-bundle.log
+else
+    grep -q "pins no release verifier" /tmp/script-bundle.log && ok "bundle without pinned verifier refused" \
+        || { fail "bundle refusal reason"; cat /tmp/script-bundle.log; }
+fi
+rm -rf /tmp/extra-assets
 check "script preserves release verification key" cmp /work/release_signing.pub /etc/trapd-release/release_signing.pub
 check "script preserves operator config" grep -qx '# operator config' /etc/trapd/agent.env
 check "script preserves device identity" grep -qx 'identity' /var/lib/trapd/device_id

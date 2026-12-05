@@ -53,6 +53,11 @@ struct HeartbeatPayload {
     /// The backend signs v2 only for agents that report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     sig_envelope: Option<u8>,
+    /// Present (`true`) when hybrid Ed25519 + ML-DSA-65 keys are pinned for
+    /// every control channel; the backend then signs this agent's control
+    /// messages hybrid (plan phase 5.1).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sig_hybrid: bool,
     /// Delivery accounting since process start, to verify loss after outages.
     pipeline: PipelineCounters,
     /// What the sensors can currently see (empty object when unknown).
@@ -325,6 +330,7 @@ impl Heartbeat {
             previous_shutdown: life.previous_shutdown(),
             host_shutdown,
             sig_envelope: crate::sigv2::get().map(|_| trapd_sig::ENVELOPE_VERSION as u8),
+            sig_hybrid: crate::sigv2::hybrid_ready(),
             pipeline: PipelineCounters::from_snapshot(
                 &crate::telemetry::metrics::metrics().snapshot(),
             ),
@@ -555,6 +561,8 @@ mod tests {
         // Omitted = legacy v1 only; the backend keeps signing v1 for this agent.
         assert!(beat_with(false, None).get("sig_envelope").is_none());
         assert_eq!(beat_with(false, Some(2))["sig_envelope"], 2);
+        assert!(beat_with(false, Some(2)).get("sig_hybrid").is_none());
+        assert_eq!(beat_with(true, Some(2))["sig_hybrid"], true);
     }
 
     fn beat_with(flag: bool, sig_envelope: Option<u8>) -> serde_json::Value {
@@ -570,6 +578,7 @@ mod tests {
                 previous_shutdown: lifecycle::PreviousShutdown::Clean,
                 host_shutdown: flag,
                 sig_envelope,
+                sig_hybrid: sig_envelope.is_some() && flag,
                 pipeline: PipelineCounters::from_snapshot(&MetricsSnapshot::default()),
                 coverage: Default::default(),
                 shadow_hits: Default::default(),

@@ -101,6 +101,49 @@ impl PartSigner for MlDsaSigner {
 /// A composite (hybrid) signing key: one [`PartSigner`] per algorithm, all
 /// signing the same message. Its id is the [`key_id_for`] of the public keys,
 /// so the verifier's [`TrustedKey`] gets the same id.
+/// SLH-DSA-SHAKE-192s signer for **dev/test roots and interop checks only**
+/// (feature `slh-dsa-sign`). Production root keys never touch this code: they
+/// sign offline with OpenSSL >= 3.5 (`deploy/ROOT-CEREMONY.md`). Pure
+/// SLH-DSA with an empty context string, matching the verifier and OpenSSL's
+/// default.
+#[cfg(feature = "slh-dsa-sign")]
+pub struct SlhDsaSigner(slh_dsa::SigningKey<slh_dsa::Shake192s>);
+
+#[cfg(feature = "slh-dsa-sign")]
+impl SlhDsaSigner {
+    /// Deterministic key from three 24-byte seeds (FIPS 205 `slh_keygen_internal`).
+    pub fn from_seeds(sk_seed: &[u8; 24], sk_prf: &[u8; 24], pk_seed: &[u8; 24]) -> Self {
+        SlhDsaSigner(slh_dsa::SigningKey::slh_keygen_internal(
+            sk_seed, sk_prf, pk_seed,
+        ))
+    }
+
+    /// Raw FIPS 205 private key (`SK.seed || SK.prf || PK.seed || PK.root`,
+    /// 96 bytes), the same layout OpenSSL exports as the raw private key.
+    pub fn from_raw_private(raw: &[u8]) -> Result<Self, Error> {
+        slh_dsa::SigningKey::try_from(raw)
+            .map(SlhDsaSigner)
+            .map_err(|_| Error::Key("SLH-DSA private key"))
+    }
+}
+
+#[cfg(feature = "slh-dsa-sign")]
+impl PartSigner for SlhDsaSigner {
+    fn alg(&self) -> SigAlg {
+        SigAlg::SlhDsaShake192s
+    }
+    fn public_key(&self) -> Vec<u8> {
+        let vk: &slh_dsa::VerifyingKey<slh_dsa::Shake192s> = self.0.as_ref();
+        vk.to_bytes().to_vec()
+    }
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0
+            .try_sign_with_context(msg, b"", None)
+            .map(|s| s.to_bytes().to_vec())
+            .map_err(|_| Error::Key("SLH-DSA sign"))
+    }
+}
+
 pub struct CompositeSigner {
     key_id: String,
     parts: Vec<Box<dyn PartSigner>>,
