@@ -52,6 +52,9 @@ const RELEASE_EPOCH_FILE: &str = "release_epoch";
 const DELEGATION_FILE: &str = "release-delegation.json";
 /// Delegation of an update that is installed but not yet confirmed healthy.
 const PENDING_DELEGATION_FILE: &str = "release-delegation.pending.json";
+/// Committed delegation replaced by an update whose completion is not yet
+/// durably recorded; keeps the rollback binary authorized until then.
+const PREVIOUS_DELEGATION_FILE: &str = "release-delegation.previous.json";
 
 /// Directory of the tamper-protected trust state (see module docs).
 ///
@@ -155,14 +158,44 @@ impl TrustState {
     }
 
     /// Raise the floors after a v2 release was verified (privileged helper
-    /// only). Never lowers a value. Also caches the delegation, which the
-    /// startup binary check uses to find the delegated release keys.
+    /// only) and cache its delegation, in one step. The apply helper uses the
+    /// split [`Self::commit_delegation`] / [`Self::finalize_delegation`].
     pub fn record_delegation(
         &self,
         delegation: &SignedEnvelope,
         epoch: u64,
         release_policy_epoch: u64,
     ) -> Result<()> {
+        self.commit_delegation(delegation)?;
+        self.finalize_delegation(epoch, release_policy_epoch)
+    }
+
+    /// Make `delegation` the committed one after a healthy start. The one it
+    /// replaces is kept as "previous" (still trusted, floors unchanged) until
+    /// [`Self::finalize_delegation`], so a crash before the update's completion
+    /// is durable cannot strand a rollback binary signed by the old key.
+    pub fn commit_delegation(&self, delegation: &SignedEnvelope) -> Result<()> {
+        self.ensure_dir()?;
+        let current = self.dir.join(DELEGATION_FILE);
+        let previous = self.dir.join(PREVIOUS_DELEGATION_FILE);
+        // Never overwrite an existing "previous": it belongs to an earlier
+        // update that was not finalized and may still be the installed key.
+        if !previous.exists() {
+            match std::fs::rename(&current, &previous) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("trust state: cannot keep previous delegation"),
+            }
+        }
+        let json = serde_json::to_vec(delegation).context("serialize delegation")?;
+        crate::paths::write_atomic(&current, &json, 0o600)
+            .context("trust state: cannot cache delegation")?;
+        self.discard_pending_delegation()
+    }
+
+    /// After the update's completion is durably recorded: raise the floors
+    /// (never lowers a value) and retire the previous delegation.
+    pub fn finalize_delegation(&self, epoch: u64, release_policy_epoch: u64) -> Result<()> {
         self.ensure_dir()?;
         for (name, value) in [
             (DELEGATION_EPOCH_FILE, epoch),
@@ -178,10 +211,16 @@ impl TrustState {
                     .with_context(|| format!("trust state: cannot persist {name}"))?;
             }
         }
-        let json = serde_json::to_vec(delegation).context("serialize delegation")?;
-        crate::paths::write_atomic(&self.dir.join(DELEGATION_FILE), &json, 0o600)
-            .context("trust state: cannot cache delegation")?;
-        self.discard_pending_delegation()
+        match std::fs::remove_file(self.dir.join(PREVIOUS_DELEGATION_FILE)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("trust state: cannot retire previous delegation"),
+        }
+    }
+
+    /// The delegation kept by [`Self::commit_delegation`], if any (unverified).
+    pub fn previous_delegation(&self) -> Option<SignedEnvelope> {
+        Self::read_delegation(&self.dir.join(PREVIOUS_DELEGATION_FILE))
     }
 
     /// The cached release delegation, if any (unverified: callers verify it
@@ -237,10 +276,10 @@ impl TrustState {
     }
 }
 
-/// Ed25519 halves of the release keys in the committed and the staged
-/// delegation, each verified against the root set. Both are needed while an
-/// update is in flight: the new binary is signed by a staged key, the rollback
-/// binary by a committed one. A delegation is checked at the time it claims to
+/// Ed25519 halves of the release keys in the committed, staged and previous
+/// delegations, each verified against the root set. All are needed while an
+/// update is in flight: the new binary is signed by a staged (later committed)
+/// key, the rollback binary by the committed (later previous) one. A delegation is checked at the time it claims to
 /// have been issued, not now: it was already accepted when the binary was
 /// installed, and the binary's signature does not stop being valid when the
 /// delegation expires. Its epoch must still meet the stored floor.
@@ -253,9 +292,13 @@ pub fn delegated_release_ed25519_keys(
         .load()
         .unwrap_or(u64::MAX);
     let mut keys = Vec::new();
-    for env in [state.cached_delegation(), state.pending_delegation()]
-        .into_iter()
-        .flatten()
+    for env in [
+        state.cached_delegation(),
+        state.pending_delegation(),
+        state.previous_delegation(),
+    ]
+    .into_iter()
+    .flatten()
     {
         let Some(issued_at) = trapd_sig::claimed_issued_at(&env) else {
             continue;

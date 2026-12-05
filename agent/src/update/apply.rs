@@ -1007,7 +1007,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         // staged delegation keeps the running binary authorized, and the next
         // verified update records the same state again.
         if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
-            if let Err(e) = trust.record_delegation(&d.envelope, d.epoch, d.release_policy_epoch) {
+            if let Err(e) = trust.commit_delegation(&d.envelope) {
                 tracing::error!(error = %format!("{e:#}"), "update: cannot persist release trust state");
             }
         }
@@ -1017,6 +1017,13 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
                 version: verified.version,
             },
         )?;
+        // Only once completion is durable: a crash before this point may still
+        // recover to the old binary, which the previous delegation authorizes.
+        if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
+            if let Err(e) = trust.finalize_delegation(d.epoch, d.release_policy_epoch) {
+                tracing::error!(error = %format!("{e:#}"), "update: cannot finalize release trust state");
+            }
+        }
         clear_absence_evidence(&recovery.installed)?;
         Ok(outcome)
     } else {
@@ -2749,6 +2756,59 @@ mod tests {
             assert!(!delegated_release_ed25519_keys(&t, &root).contains(&new_key));
         }
 
+        /// Codex P2: a crash after the trust commit but before completion is
+        /// durable can still recover to the old binary; its key must stay
+        /// trusted until the update is finalized.
+        #[test]
+        fn old_key_stays_trusted_until_completion_is_finalized() {
+            let env = setup(b"NEW BINARY", None);
+            let t = trust(&env);
+            let root = chain().root;
+            let old_key = SigningKey::from_bytes(&[1; 32]).verifying_key();
+            // Installed binary: committed delegation A (epoch 3, old key).
+            t.record_delegation(&delegation(3), 3, 0).unwrap();
+            // Rotation to B (epoch 7, a different release key).
+            let b = self::root()
+                .sign(
+                    Context::Delegation,
+                    Scope::global(),
+                    T,
+                    Some(T + 86_400),
+                    &Delegation {
+                        cell: None,
+                        epoch: 7,
+                        release_policy_epoch: 0,
+                        keys: vec![DelegatedKey {
+                            role: Role::Release,
+                            parts: vec![PublicKeyPart::new(
+                                SigAlg::Ed25519,
+                                SigningKey::from_bytes(&[5; 32]).verifying_key().as_bytes(),
+                            )],
+                            not_after: T + 86_400,
+                        }],
+                    },
+                )
+                .unwrap();
+            t.stage_delegation(&b).unwrap();
+            t.commit_delegation(&b).unwrap();
+            // Crash here: finish_update never ran, recovery may restore A's binary.
+            let keys = delegated_release_ed25519_keys(&t, &root);
+            assert!(
+                keys.contains(&old_key),
+                "rollback binary must stay authorized"
+            );
+            assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 3);
+            // A repeated commit (e.g. helper retry) must not lose A either.
+            t.commit_delegation(&b).unwrap();
+            assert!(delegated_release_ed25519_keys(&t, &root).contains(&old_key));
+
+            t.finalize_delegation(7, 0).unwrap();
+            let keys = delegated_release_ed25519_keys(&t, &root);
+            assert!(!keys.contains(&old_key));
+            assert!(t.previous_delegation().is_none());
+            assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
+        }
+
         #[test]
         fn healthy_v2_update_commits_trust_state() {
             let env = setup(b"NEW BINARY", None);
@@ -2767,6 +2827,10 @@ mod tests {
             assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
             assert!(t.cached_delegation().is_some());
             assert!(t.pending_delegation().is_none());
+            assert!(
+                t.previous_delegation().is_none(),
+                "finalized after completion"
+            );
             let root = chain().root;
             assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
         }
