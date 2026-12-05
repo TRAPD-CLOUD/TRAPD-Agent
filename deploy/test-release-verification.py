@@ -14,7 +14,9 @@ PREFIX = "https://github.com/trapd-cloud/trapd-agent/releases/download/v9.8.7/"
 CDN_PREFIX = "https://updates.trapd.de/agent/releases/v9.8.7/"
 
 
-class ReleaseVerification(unittest.TestCase):
+class Harness(unittest.TestCase):
+    """Fake host, CDN and tools; no tests of its own."""
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -53,8 +55,12 @@ args=sys.argv[1:]
 url=next(a for a in args if a.startswith("https://"))
 with open(os.environ["CURL_LOG"], "a") as log: log.write(url + "\\n")
 source=pathlib.Path(os.environ["ASSETS"])/url.rsplit("/",1)[-1]
-if not source.exists(): sys.exit(22)
+# Like the CDN (no ListBucket): a missing object is 403, not 404.
+if not source.exists():
+    if "-w" in args: print("403", end=""); sys.exit(0)
+    sys.exit(22)
 shutil.copyfile(source,args[args.index("-o")+1])
+if "-w" in args: print("200", end="")
 ''')
         self.fake("systemctl", '#!/bin/sh\necho "$*" >> "$SERVICE_MARKER"\n')
         # Filesystem effects remain real; only root ownership is unavailable in CI.
@@ -95,8 +101,8 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
             signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(self.key), "-in", str(raw)])
             (self.assets / filename).write_text(json.dumps(dict(payload=payload, signature=base64.b64encode(signature).decode())))
 
-    def run_script(self, name, cwd=None):
-        text = (HERE / name).read_text()
+    def run_script(self, name, cwd=None, text=None):
+        text = (HERE / name).read_text() if text is None else text
         # Redirect all deployment paths; bypass only the entrypoint root check.
         for prefix in ["/usr/local/bin", "/usr/lib/trapd-agent", "/usr/lib/systemd/system-sleep", "/etc", "/var/log", "/var/lib"]:
             text = text.replace(prefix, str(self.host) + prefix)
@@ -112,6 +118,11 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
         self.assertFalse((self.root / "services").exists())
         self.assertFalse((self.root / "refreshed").exists())
 
+    def fetched_urls(self):
+        return (self.root / "curl.log").read_text().split()
+
+
+class ReleaseVerification(Harness):
     def test_missing_trust_key_refuses_both_paths_before_changes(self):
         self.trust.unlink()
         for name in ["install.sh", "trapd-update.sh"]:
@@ -249,9 +260,6 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
             self.assertFalse(marker.exists(), name + ": planted module was imported")
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
-    def fetched_urls(self):
-        return (self.root / "curl.log").read_text().split()
-
     def test_downloads_only_from_release_cdn_stable_pointer(self):
         for name in ["install.sh", "trapd-update.sh"]:
             with self.subTest(name=name):
@@ -339,6 +347,125 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
         result = self.run_script("install.sh")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.agent.read_bytes(), (self.assets / "trapd-agent-linux-x86_64").read_bytes())
+
+
+# Real v2 chain with dev keys generated per run by xtask, checked by the real
+# trapd-verify-release binary. Both binaries come from the environment (CI
+# builds them); without them these tests are skipped, never faked.
+XTASK = os.environ.get("TRAPD_XTASK_BIN")
+VERIFIER = os.environ.get("TRAPD_VERIFY_RELEASE_BIN")
+
+
+@unittest.skipUnless(XTASK and VERIFIER, "set TRAPD_XTASK_BIN and TRAPD_VERIFY_RELEASE_BIN")
+class ReleaseVerificationV2(Harness):
+    def setUp(self):
+        super().setUp()
+        dev = self.root / "dev"
+        subprocess.run([XTASK, "dev-root", "--out", str(dev)], check=True, capture_output=True)
+        keygen = subprocess.check_output([XTASK, "release-keygen-v2"], text=True)
+        values = dict(line.split(" = ", 1) for line in keygen.splitlines() if " = " in line)
+        self.release_key = next(v for k, v in values.items() if k.startswith("RELEASE_SIGNING_KEY_V2"))
+        (dev / "release.pub").write_text(next(v for k, v in values.items() if k.startswith("release public parts")))
+        delegation = subprocess.check_output([XTASK, "dev-delegation", "--root-secret", str(dev / "dev-root-secret.json"), "--release-pub", str(dev / "release.pub"), "--epoch", "1"])
+        self.delegation = dev / "delegation.json"
+        self.delegation.write_bytes(delegation)
+        (self.host / "etc/trapd-release/root-set.json").write_bytes((dev / "root-set.json").read_bytes())
+        self.sign_v2()
+        verifier = (self.assets / "trapd-verify-release-linux-x86_64")
+        verifier.write_bytes(Path(VERIFIER).read_bytes())
+        self.pin = hashlib.sha256(verifier.read_bytes()).hexdigest()
+
+    def sign_v2(self, version="9.8.7"):
+        env = dict(os.environ, RELEASE_SIGNING_KEY_V2=self.release_key)
+        common = ["sign-release", "--v2", "--delegation", str(self.delegation), "--version", version, "--os", "linux", "--arch", "x86_64", "--tag", "v" + version]
+        linux = subprocess.check_output([XTASK, *common, "--asset-name", "trapd-agent-linux-x86_64", "--file", str(self.assets / "trapd-agent-linux-x86_64"), "--ebpf-asset-name", "trapd-agent-exec", "--ebpf-file", str(self.assets / "trapd-agent-exec")], env=env)
+        (self.assets / "release-linux.bundle.json").write_bytes(linux)
+        updater = subprocess.check_output([XTASK, *common, "--asset-name", "trapd-update.sh", "--file", str(self.assets / "trapd-update.sh")], env=env)
+        (self.assets / "release-updater.bundle.json").write_bytes(updater)
+
+    def run_script(self, name, cwd=None, pin=None, tag="v9.8.6"):
+        # Pin the verifier the way a committed pin block would.
+        original = (HERE / name).read_text()
+        pinned = original.replace('TRAPD_VERIFIER_TAG=""', f'TRAPD_VERIFIER_TAG="{tag}"').replace('TRAPD_VERIFIER_SHA256_X86_64=""', f'TRAPD_VERIFIER_SHA256_X86_64="{self.pin if pin is None else pin}"')
+        self.assertNotEqual(pinned, original)
+        return super().run_script(name, cwd, text=pinned)
+
+    def test_v2_bundle_installs_without_v1_statements(self):
+        for name in ["release-linux.json", "release-updater.json"]:
+            (self.assets / name).unlink()
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                (self.root / "curl.log").unlink(missing_ok=True)
+                result = self.run_script(name)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(self.agent.read_bytes(), (self.assets / "trapd-agent-linux-x86_64").read_bytes())
+                urls = self.fetched_urls()
+                self.assertIn("https://updates.trapd.de/agent/releases/v9.8.6/trapd-verify-release-linux-x86_64", urls)
+                self.assertFalse(any(u.endswith("/release-linux.json") for u in urls))
+
+    def test_tampered_bundle_fails_closed_even_with_valid_v1(self):
+        # Change the signed digest inside the statement to that of other bytes
+        # (signatures untouched); the v1 statements on the CDN stay valid.
+        bundle = json.loads((self.assets / "release-linux.bundle.json").read_text())
+        protected = bundle["statement"]["protected"]
+        urlsafe = "-" in protected or "_" in protected
+        decode = base64.urlsafe_b64decode if urlsafe else base64.b64decode
+        encode = base64.urlsafe_b64encode if urlsafe else base64.b64encode
+        body = decode(protected + "=" * (-len(protected) % 4)).decode()
+        digest = hashlib.sha256((self.assets / "trapd-agent-linux-x86_64").read_bytes()).hexdigest()
+        self.assertIn(digest, body)
+        evil = b"evil agent"
+        (self.assets / "trapd-agent-linux-x86_64").write_bytes(evil)
+        body = body.replace(digest, hashlib.sha256(evil).hexdigest()).replace('"size":' + str(len(b'#!/bin/sh\necho "trapd-agent v9.8.7"\n')), '"size":' + str(len(evil)))
+        encoded = encode(body.encode()).decode()
+        bundle["statement"]["protected"] = encoded if protected.endswith("=") else encoded.rstrip("=")
+        (self.assets / "release-linux.bundle.json").write_text(json.dumps(bundle))
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                result = self.run_script(name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("v2 release verification failed", result.stderr)
+                self.assert_untouched()
+
+    def test_tampered_artifact_fails_v2(self):
+        (self.assets / "trapd-agent-exec").write_bytes(b"bad ebpf")
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                self.assertNotEqual(self.run_script(name).returncode, 0)
+                self.assert_untouched()
+
+    def test_verifier_digest_mismatch_fails_closed(self):
+        for pin in ["0" * 64, ""]:
+            for name in ["install.sh", "trapd-update.sh"]:
+                with self.subTest(name=name, pin=pin):
+                    result = self.run_script(name, pin=pin)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("verifier", result.stderr)
+                    self.assert_untouched()
+
+    def test_tampered_verifier_binary_fails_closed(self):
+        verifier = self.assets / "trapd-verify-release-linux-x86_64"
+        verifier.write_text('#!/bin/sh\necho \'{"result":"ok"}\'\n')
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                result = self.run_script(name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("pinned digest", result.stderr)
+                self.assert_untouched()
+
+    def test_partial_bundle_set_fails_closed(self):
+        (self.assets / "release-updater.bundle.json").unlink()
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                self.assertNotEqual(self.run_script(name).returncode, 0)
+                self.assert_untouched()
+
+    def test_v2_bundle_for_other_version_refused(self):
+        self.sign_v2(version="9.8.8")
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                self.assertNotEqual(self.run_script(name).returncode, 0)
+                self.assert_untouched()
 
 
 if __name__ == "__main__":
