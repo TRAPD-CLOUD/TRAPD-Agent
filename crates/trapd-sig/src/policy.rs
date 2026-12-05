@@ -16,6 +16,19 @@ pub const MAX_CONFIG_PROTECTED_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
 /// characters plus breadcrumbs); the console bounds a whole command to this.
 pub const MAX_COMMAND_PROTECTED_BYTES: usize = 2 * 1024 * 1024;
 
+/// The control channels the operator's online keys sign (phase 5).
+pub const CONTROL_CONTEXTS: [Context; 4] = [
+    Context::Command,
+    Context::Config,
+    Context::UpdateDirective,
+    Context::Maintenance,
+];
+
+/// The epoch at which agents require hybrid signatures on [`CONTROL_CONTEXTS`]
+/// ([`VerifierPolicy::hybrid_control`]). Off unless the control plane
+/// delivers it; see `docs/pq-control-epoch.md` for the rollout order.
+pub const CONTROL_HYBRID_EPOCH: u64 = 1;
+
 fn max_protected_bytes_for(c: Context) -> usize {
     match c {
         Context::Config => MAX_CONFIG_PROTECTED_BYTES,
@@ -125,7 +138,50 @@ impl VerifierPolicy {
         })
     }
 
+    /// Control-channel hybrid policy (plan phase 5.3): commands, configs,
+    /// update directives and maintenance tokens need Ed25519 **and**
+    /// ML-DSA-65 and legacy v1 is refused; every other context keeps the
+    /// [`Self::production_default`] rules, so release and delegation
+    /// verification (phase 4) are not changed by switching this on.
+    pub fn hybrid_control(epoch: u64) -> Self {
+        Self::with(epoch, false, |c| {
+            if CONTROL_CONTEXTS.contains(&c) {
+                vec![SigAlg::Ed25519, SigAlg::MlDsa65]
+            } else {
+                vec![SigAlg::Ed25519]
+            }
+        })
+    }
+
     pub fn context(&self, c: Context) -> Option<&ContextPolicy> {
         self.contexts.get(&c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_control_only_tightens_control_contexts() {
+        let p = VerifierPolicy::hybrid_control(CONTROL_HYBRID_EPOCH);
+        let base = VerifierPolicy::production_default();
+        assert!(!p.accept_legacy_v1);
+        for c in Context::ALL {
+            let got = &p.context(c).unwrap().required_algs;
+            if CONTROL_CONTEXTS.contains(&c) {
+                assert_eq!(
+                    got,
+                    &[SigAlg::Ed25519, SigAlg::MlDsa65].into_iter().collect()
+                );
+            } else {
+                assert_eq!(got, &base.context(c).unwrap().required_algs, "{c:?}");
+            }
+            // Limits and scope rules are unchanged by the epoch.
+            assert_eq!(
+                p.context(c).unwrap().max_protected_bytes,
+                base.context(c).unwrap().max_protected_bytes
+            );
+        }
     }
 }

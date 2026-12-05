@@ -43,6 +43,9 @@ mod scope;
 mod sign;
 mod trust;
 
+#[cfg(test)]
+mod differential_tests;
+
 pub use alg::SigAlg;
 pub use delegation::{
     claimed_issued_at, release_policy, verify_delegation, verify_release_bundle, DelegatedKey,
@@ -56,8 +59,8 @@ pub use envelope::{
 pub use epoch::{admit_policy, EpochStore, FileEpochStore, MemoryEpochStore};
 pub use error::Error;
 pub use policy::{
-    ContextPolicy, ScopeRule, VerifierPolicy, DEFAULT_MAX_PROTECTED_BYTES,
-    MAX_COMMAND_PROTECTED_BYTES, MAX_CONFIG_PROTECTED_BYTES,
+    ContextPolicy, ScopeRule, VerifierPolicy, CONTROL_CONTEXTS, CONTROL_HYBRID_EPOCH,
+    DEFAULT_MAX_PROTECTED_BYTES, MAX_COMMAND_PROTECTED_BYTES, MAX_CONFIG_PROTECTED_BYTES,
 };
 pub use scope::{Identity, Scope, Target};
 #[cfg(feature = "slh-dsa-sign")]

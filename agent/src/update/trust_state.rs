@@ -43,15 +43,25 @@ const COMPILED_ROOT_SET: &str = include_str!("../../trust/root-set.json");
 pub const BUILD_RELEASE_EPOCH: u64 = 0;
 
 pub const SIG_POLICY_EPOCH_FILE: &str = "sig_policy_epoch";
+/// Control-channel epoch (plan phase 5.3), raised only by the privileged
+/// helper after it re-verified a hybrid-signed request
+/// ([`super::trust_request`]). Separate from the other floors.
+pub const SIG_CONTROL_EPOCH_FILE: &str = "sig_control_epoch";
 const DELEGATION_EPOCH_FILE: &str = "delegation_epoch";
 const RELEASE_EPOCH_FILE: &str = "release_epoch";
 const DELEGATION_FILE: &str = "release-delegation.json";
 
-/// Directory of the tamper-protected trust state (see module docs). Override
-/// with `TRAPD_TRUST_STATE_DIR` (tests, non-standard layouts).
+/// Directory of the tamper-protected trust state (see module docs).
+///
+/// `TRAPD_TRUST_STATE_DIR` overrides it in debug builds only. Release builds
+/// ignore it: the agent unit reads `/etc/trapd/agent.env`, which the agent
+/// itself can write, so an override there would let a compromised agent point
+/// its floors at a directory it controls.
 pub fn trust_state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TRAPD_TRUST_STATE_DIR") {
-        return PathBuf::from(dir);
+    if cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os("TRAPD_TRUST_STATE_DIR") {
+            return PathBuf::from(dir);
+        }
     }
     if cfg!(target_os = "linux") {
         PathBuf::from("/var/lib/trapd-trust")
@@ -114,6 +124,10 @@ impl TrustState {
         FileEpochStore::new(self.dir.join(SIG_POLICY_EPOCH_FILE))
     }
 
+    pub fn sig_control_epochs(&self) -> FileEpochStore {
+        FileEpochStore::new(self.dir.join(SIG_CONTROL_EPOCH_FILE))
+    }
+
     fn store(&self, name: &str) -> FileEpochStore {
         FileEpochStore::new(self.dir.join(name))
     }
@@ -174,7 +188,7 @@ impl TrustState {
         serde_json::from_slice(&bytes).ok()
     }
 
-    fn ensure_dir(&self) -> Result<()> {
+    pub(crate) fn ensure_dir(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             crate::paths::private_directory(&self.dir)
@@ -248,6 +262,39 @@ mod tests {
         #[cfg(not(unix))]
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// The agent and guard units must never be able to write the trust state
+    /// or the release key dir (which holds the root-set fallback): both rely
+    /// on `ProtectSystem=strict` plus `ReadWritePaths` not covering them.
+    #[test]
+    fn agent_units_cannot_write_trust_state_or_release_keys() {
+        let protected = [Path::new("/var/lib/trapd-trust"), Path::new("/etc/trapd-release")];
+        for (name, unit) in [
+            ("trapd-agent.service", include_str!("../../../deploy/trapd-agent.service")),
+            ("trapd-guard.service", include_str!("../../../deploy/trapd-guard.service")),
+        ] {
+            assert!(
+                unit.lines().any(|l| l.trim() == "ProtectSystem=strict"),
+                "{name} must use ProtectSystem=strict"
+            );
+            for line in unit.lines().map(str::trim) {
+                let Some(paths) = line.strip_prefix("ReadWritePaths=") else {
+                    continue;
+                };
+                for p in paths.split_whitespace() {
+                    let p = Path::new(p.trim_start_matches(['-', '+']));
+                    for prot in protected {
+                        assert!(
+                            !prot.starts_with(p),
+                            "{name}: ReadWritePaths {} covers {}",
+                            p.display(),
+                            prot.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

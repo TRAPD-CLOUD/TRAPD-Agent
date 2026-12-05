@@ -929,6 +929,7 @@ mod tests {
             issued_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             agent_id: "agent-1".into(),
             config: crate::config::AgentConfig::default(),
+            sig_control_epoch: None,
         };
         serde_json::to_vec(&env).unwrap()
     }

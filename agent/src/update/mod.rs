@@ -10,6 +10,7 @@
 pub mod apply;
 pub mod download;
 pub mod manifest;
+pub mod trust_request;
 pub mod trust_state;
 #[cfg(windows)]
 pub mod windows;
@@ -66,7 +67,11 @@ fn next_check_delay(paths: &StagingPaths, normal: Duration, windows: bool) -> Du
 /// needs the real release key. Override with `TRAPD_RELEASE_KEY_DIR` (tests,
 /// non-standard layouts).
 pub(crate) fn release_key_dir() -> std::path::PathBuf {
+    // Debug builds only: the agent unit's EnvironmentFile (/etc/trapd/agent.env)
+    // is agent-writable, and this directory holds the release key and the
+    // root-set fallback, which must stay out of the agent's reach.
     std::env::var_os("TRAPD_RELEASE_KEY_DIR")
+        .filter(|_| cfg!(debug_assertions))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             if cfg!(target_os = "linux") {
@@ -338,6 +343,41 @@ impl Platform for SystemdPlatform {
     }
 }
 
+/// Verify and apply a spooled control-epoch request (see [`trust_request`]).
+/// Errors are logged, never fatal for the update that may follow.
+fn process_trust_requests(
+    paths: &StagingPaths,
+    agent_id: &str,
+    v2: Option<&trapd_sig::Verifier>,
+) {
+    match trust_request::process_pending(
+        paths,
+        agent_id,
+        v2,
+        crate::sigv2::hybrid_ready(),
+        &trust_state::TrustState::open(),
+        chrono::Utc::now().timestamp(),
+    ) {
+        Ok(Some(epoch)) => info!(epoch, "trust: control epoch raised"),
+        Ok(None) => {}
+        Err(e) => warn!(error = %e, "trust: control epoch request refused"),
+    }
+}
+
+/// Windows / non-Linux: no separate privileged helper watches the spool; the
+/// agent (SYSTEM) runs the same verification in-process.
+#[cfg(not(target_os = "linux"))]
+fn process_trust_requests_in_process(paths: &StagingPaths) {
+    let Some(creds) = std::fs::read(crate::paths::credentials_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CredentialsFile>(&b).ok())
+    else {
+        warn!("trust: cannot read agent credentials; control epoch request left for the helper");
+        return;
+    };
+    process_trust_requests(paths, &creds.agent_id, crate::sigv2::get().as_deref());
+}
+
 #[derive(Deserialize)]
 struct CredentialsFile {
     agent_id: String,
@@ -351,7 +391,9 @@ struct CredentialsFile {
 /// service (Windows). Applies the staged update, or rolls it back.
 pub fn run_apply_helper() -> Result<()> {
     let paths = staging();
-    if !paths.offer().exists() {
+    let has_offer = paths.offer().exists();
+    let has_trust_request = trust_request::request_path(&paths).exists();
+    if !has_offer && !has_trust_request {
         info!("update: nothing staged");
         return Ok(());
     }
@@ -367,6 +409,12 @@ pub fn run_apply_helper() -> Result<()> {
         .project_id
         .as_deref()
         .and_then(|project| crate::sigv2::init(&agent_id, project));
+    if has_trust_request {
+        process_trust_requests(&paths, &agent_id, v2.as_deref());
+    }
+    if !has_offer {
+        return Ok(());
+    }
     let release_key = crate::prevention::commands::load_verifying_key(&release_pubkey_path())?;
     let command_key =
         crate::prevention::commands::load_verifying_key(&crate::prevention::command_pubkey_path())?;

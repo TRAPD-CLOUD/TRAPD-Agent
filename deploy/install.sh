@@ -497,6 +497,9 @@ ProtectSystem=full
 ProtectHome=false
 # Merged with the base unit's CapabilityBoundingSet.
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+# ProtectSystem=full leaves /var writable: keep the update chain's trust state
+# (epoch floors) read-only for the agent, as under the base unit.
+ReadOnlyPaths=-/var/lib/trapd-trust
 EOF
     chmod 644 "$DECEPTION_DROPIN_FILE"
     echo "Honeytoken drop-in installed (${DECEPTION_DROPIN_FILE})."
@@ -592,6 +595,9 @@ Description=Watch for a staged TRAPD Agent update
 
 [Path]
 PathChanged=/var/lib/trapd/update/staged.offer.json
+# Control-epoch raise request spooled by the agent (plan phase 5.3); the
+# helper re-verifies its hybrid signature before touching /var/lib/trapd-trust.
+PathChanged=/var/lib/trapd/update/control-epoch.request.json
 Unit=trapd-agent-update.service
 
 [Install]

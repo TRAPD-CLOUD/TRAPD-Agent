@@ -5,6 +5,9 @@ Description=Watch for a staged TRAPD Agent update
 
 [Path]
 PathChanged=/var/lib/trapd/update/staged.offer.json
+# Control-epoch raise request spooled by the agent (plan phase 5.3); the
+# helper re-verifies its hybrid signature before touching /var/lib/trapd-trust.
+PathChanged=/var/lib/trapd/update/control-epoch.request.json
 Unit=trapd-agent-update.service
 
 [Install]
