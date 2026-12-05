@@ -306,9 +306,11 @@ exists yet.
 **Creating the v2 release key** (once, like the v1 key):
 
 ```sh
-cargo xtask release-keygen-v2
-# secret line -> GitHub secret RELEASE_SIGNING_KEY_V2 in the `release` environment
-# public line -> release.pub.json, input for `delegation-request --release-pub`
+umask 077
+cargo xtask release-keygen-v2 --secret-out release-v2.secret.json > release.pub.json
+# release-v2.secret.json (0600, never printed) -> GitHub secret
+#   RELEASE_SIGNING_KEY_V2 in the `release` environment, then shred it
+# release.pub.json -> input for `delegation-request --release-pub`
 ```
 
 **Signing a v2 bundle** (CI, once the secret and the delegation exist):

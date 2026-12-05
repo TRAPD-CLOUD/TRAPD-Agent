@@ -362,10 +362,11 @@ class ReleaseVerificationV2(Harness):
         super().setUp()
         dev = self.root / "dev"
         subprocess.run([XTASK, "dev-root", "--out", str(dev)], check=True, capture_output=True)
-        keygen = subprocess.check_output([XTASK, "release-keygen-v2"], text=True)
-        values = dict(line.split(" = ", 1) for line in keygen.splitlines() if " = " in line)
-        self.release_key = next(v for k, v in values.items() if k.startswith("RELEASE_SIGNING_KEY_V2"))
-        (dev / "release.pub").write_text(next(v for k, v in values.items() if k.startswith("release public parts")))
+        secret = dev / "release.secret.json"
+        public = subprocess.check_output([XTASK, "release-keygen-v2", "--secret-out", str(secret)], text=True)
+        self.release_key = secret.read_text()
+        assert self.release_key not in public and (secret.stat().st_mode & 0o777) == 0o600
+        (dev / "release.pub").write_text(public.strip())
         delegation = subprocess.check_output([XTASK, "dev-delegation", "--root-secret", str(dev / "dev-root-secret.json"), "--release-pub", str(dev / "release.pub"), "--epoch", "1"])
         self.delegation = dev / "delegation.json"
         self.delegation.write_bytes(delegation)

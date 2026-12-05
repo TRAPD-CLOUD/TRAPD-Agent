@@ -25,7 +25,7 @@ openssl pkey -in slh.pem -pubout -outform DER -out slh.pub.der
 openssl pkey -in ed.pem -pubout -outform DER -out ed.pub.der
 KID="$("$XT" root-set --slh-pub slh.pub.der --ed25519-pub ed.pub.der --out root-set.json)"
 [ -n "$KID" ] || { echo "root-set printed no key id"; exit 1; }
-"$XT" release-keygen-v2 | sed -n 's/^release public parts (for --release-pub) = //p' > release.pub.json
+"$XT" release-keygen-v2 --secret-out release.secret.json > release.pub.json
 "$XT" delegation-request --root-set root-set.json --root-key-id "$KID" \
   --release-pub release.pub.json --epoch 1 --days 30 --out req
 openssl pkeyutl -sign -rawin -inkey slh.pem -in req/signing-input.bin -out slh.sig

@@ -118,11 +118,14 @@ fn root_set(args: &[String]) -> Result<RootSet, String> {
 
 pub fn run(cmd: &str, args: &[String]) -> ExitCode {
     finish(match cmd {
-        "release-keygen-v2" => chain::keygen_v2().map(|(secret, public)| {
-            format!(
-                "RELEASE_SIGNING_KEY_V2 (secret) = {secret}\nrelease public parts (for --release-pub) = {public}"
-            )
-        }),
+        // The secret never goes to stdout (terminal scrollback, CI logs): it is
+        // written to a new 0600 file; stdout carries only the public parts.
+        "release-keygen-v2" => (|| {
+            let out = Path::new(need(args, "--secret-out")?);
+            let (secret, public) = chain::keygen_v2()?;
+            write_private(out, secret.as_bytes())?;
+            Ok(public)
+        })(),
         "root-set" => (|| {
             // Build a root set from the ceremony's public keys (SPKI DER as
             // written by `openssl pkey -pubout -outform DER`).
@@ -198,9 +201,7 @@ pub fn run(cmd: &str, args: &[String]) -> ExitCode {
             let bundle: ReleaseBundle = serde_json::from_slice(&read(need(args, "--bundle")?)?)
                 .map_err(|e| format!("bundle: {e}"))?;
             let delegation: Option<SignedEnvelope> = get(args, "--delegation")
-                .map(|p| {
-                    serde_json::from_slice(&read(p)?).map_err(|e| format!("delegation: {e}"))
-                })
+                .map(|p| serde_json::from_slice(&read(p)?).map_err(|e| format!("delegation: {e}")))
                 .transpose()?;
             let report = trapd_verify_release::verify(&trapd_verify_release::Request {
                 root: &root,
