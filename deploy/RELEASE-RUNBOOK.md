@@ -372,9 +372,19 @@ thumbprint; no Windows v2 bundle exists yet, so it is unchanged.
 
 1. Release N (transition release, `BUILD_RELEASE_EPOCH = 0`): accepts v1 blobs
    and v2 bundles. It is signed v1 as before. Its root set is pinned.
-2. Once release N is installed everywhere: publish releases as v2 bundles. A v2
-   update records the delegation epoch and release policy epoch in the trust
-   state.
+   Self-update replaces only the binary, not the systemd units. Hosts that
+   self-update from an older `.deb` keep a `trapd-agent-update.service`
+   without `StateDirectory=trapd-trust` and a `.path` unit without the
+   control-epoch trigger. On those hosts the helper cannot create
+   `/var/lib/trapd-trust` (read-only under `ProtectSystem=strict`). The first
+   v2 update fails closed with `persist release trust state: Read-only file
+   system` and the old version keeps running. Control-epoch requests are never
+   picked up.
+2. Once release N **and its units** are installed everywhere (`.deb`/`install.sh`
+   upgrade, not self-update), publish releases as v2 bundles. Check a host with
+   `systemctl cat trapd-agent-update.service | grep StateDirectory=trapd-trust`.
+   A v2 update records the delegation epoch and release policy epoch in the
+   trust state.
 3. Release N+1 sets `BUILD_RELEASE_EPOCH = 1`, and new delegations carry
    `--release-policy-epoch 1`. From then on, v1 blobs are refused (no downgrade
    to v1 signatures).
