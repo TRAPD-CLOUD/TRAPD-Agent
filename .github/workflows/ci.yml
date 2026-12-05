@@ -131,6 +131,13 @@ jobs:
         run: |
           cargo build --locked -p xtask
           TRAPD_TEST_XTASK="$PWD/target/debug/xtask" python3 deploy/test-release-verification.py ReleaseVerification.test_rust_release_signer_output_is_accepted_by_bootstrap
+      - name: Installer v2 bundle path with the real release verifier
+        # Release builds: SLH-DSA dev-root signing is slow unoptimised.
+        run: |
+          cargo build --release --locked -p xtask -p trapd-verify-release
+          TRAPD_TEST_XTASK="$PWD/target/release/xtask" \
+            TRAPD_TEST_VERIFY_RELEASE="$PWD/target/release/trapd-verify-release" \
+            python3 deploy/test-release-verification.py ReleaseVerificationV2
 
       # Telemetry-pipeline acceptance gate. The unit and integration suites
       # above already cover the loss-transparency contract (stable event ids,

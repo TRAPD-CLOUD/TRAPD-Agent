@@ -352,11 +352,11 @@ class ReleaseVerification(Harness):
 # Real v2 chain with dev keys generated per run by xtask, checked by the real
 # trapd-verify-release binary. Both binaries come from the environment (CI
 # builds them); without them these tests are skipped, never faked.
-XTASK = os.environ.get("TRAPD_XTASK_BIN")
-VERIFIER = os.environ.get("TRAPD_VERIFY_RELEASE_BIN")
+XTASK = os.environ.get("TRAPD_TEST_XTASK")
+VERIFIER = os.environ.get("TRAPD_TEST_VERIFY_RELEASE")
 
 
-@unittest.skipUnless(XTASK and VERIFIER, "set TRAPD_XTASK_BIN and TRAPD_VERIFY_RELEASE_BIN")
+@unittest.skipUnless(XTASK and VERIFIER, "set TRAPD_TEST_XTASK and TRAPD_TEST_VERIFY_RELEASE")
 class ReleaseVerificationV2(Harness):
     def setUp(self):
         super().setUp()
