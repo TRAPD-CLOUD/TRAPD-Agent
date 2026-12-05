@@ -51,7 +51,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context as _, Result};
 use tracing::{error, info, warn};
 use trapd_sig::{
-    admit_policy, Context, EpochStore, Identity, SignedEnvelope, SigAlg, TrustStore, TrustedKey,
+    admit_policy, Context, EpochStore, Identity, SigAlg, SignedEnvelope, TrustStore, TrustedKey,
     Verifier, VerifierPolicy, CONTROL_CONTEXTS, CONTROL_HYBRID_EPOCH,
 };
 
@@ -394,15 +394,9 @@ mod tests {
         write_key(&d.join("command_signing.pub"), &cmd);
         write_key(&d.join("release_signing.pub"), &rel);
         write_key(&d.join("maintenance_signing.pub"), &maint);
-        let v = build(
-            "a1",
-            "p1",
-            &d.join("command_signing.pub"),
-            &d,
-            &ep(0, 0),
-        )
-        .unwrap()
-        .0;
+        let v = build("a1", "p1", &d.join("command_signing.pub"), &d, &ep(0, 0))
+            .unwrap()
+            .0;
         let now = chrono::Utc::now().timestamp();
         let sign = |s: &CompositeSigner, ctx, scope| {
             s.sign(ctx, scope, now, Some(now + 60), &serde_json::json!({}))
@@ -454,25 +448,11 @@ mod tests {
     #[test]
     fn missing_command_key_disables_v2_and_shared_keys_are_refused() {
         let d = dir("missing");
-        assert!(build(
-            "a",
-            "p",
-            &d.join("command_signing.pub"),
-            &d,
-            &ep(0, 0)
-        )
-        .is_err());
+        assert!(build("a", "p", &d.join("command_signing.pub"), &d, &ep(0, 0)).is_err());
         let s = signer(1);
         write_key(&d.join("command_signing.pub"), &s);
         write_key(&d.join("release_signing.pub"), &s);
-        assert!(build(
-            "a",
-            "p",
-            &d.join("command_signing.pub"),
-            &d,
-            &ep(0, 0)
-        )
-        .is_err());
+        assert!(build("a", "p", &d.join("command_signing.pub"), &d, &ep(0, 0)).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -480,15 +460,9 @@ mod tests {
     fn higher_stored_epoch_locks_down_instead_of_downgrading() {
         let d = dir("epoch");
         write_key(&d.join("command_signing.pub"), &signer(1));
-        let v = build(
-            "a",
-            "p",
-            &d.join("command_signing.pub"),
-            &d,
-            &ep(7, 0),
-        )
-        .unwrap()
-        .0;
+        let v = build("a", "p", &d.join("command_signing.pub"), &d, &ep(7, 0))
+            .unwrap()
+            .0;
         assert!(!v.policy().accept_legacy_v1);
         assert!(v.policy().epoch >= 7);
         // Corrupt epoch file: also lockdown, never back to epoch 0.
@@ -539,14 +513,7 @@ mod tests {
     fn hybrid_keys_verify_hybrid_control_messages_alongside_ed25519() {
         let d = dir("hybrid");
         let (cmd, _) = pin_all(&d, true);
-        let (v, hybrid) = build(
-            "a1",
-            "p1",
-            &d.join("command_signing.pub"),
-            &d,
-            &ep(0, 0),
-        )
-        .unwrap();
+        let (v, hybrid) = build("a1", "p1", &d.join("command_signing.pub"), &d, &ep(0, 0)).unwrap();
         assert!(hybrid);
         // Epoch 0: both the hybrid and the Ed25519-only key are trusted.
         assert!(v.policy().accept_legacy_v1);
@@ -581,15 +548,9 @@ mod tests {
         let (cmd, _) = pin_all(&d, false);
         write_ml(&d.join(COMMAND_MLDSA), &cmd);
         let b = |d: &Path| {
-            build(
-                "a",
-                "p",
-                &d.join("command_signing.pub"),
-                d,
-                &ep(0, 0),
-            )
-            .unwrap()
-            .1
+            build("a", "p", &d.join("command_signing.pub"), d, &ep(0, 0))
+                .unwrap()
+                .1
         };
         // Maintenance has no ML-DSA half: not all control contexts covered.
         assert!(!b(&d));
@@ -663,7 +624,11 @@ mod tests {
         let both = [SigAlg::Ed25519, SigAlg::MlDsa65];
         let store = MemoryEpochStore::new(0);
         assert!(check_control_epoch(&store, CONTROL_HYBRID_EPOCH, &both, true).unwrap());
-        assert_eq!(store.load().unwrap(), 0, "the agent-side check must not write");
+        assert_eq!(
+            store.load().unwrap(),
+            0,
+            "the agent-side check must not write"
+        );
 
         let d = dir("ctlunknown");
         pin_all(&d, true);

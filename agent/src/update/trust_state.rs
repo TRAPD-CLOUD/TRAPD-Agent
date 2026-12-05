@@ -269,10 +269,19 @@ mod tests {
     /// on `ProtectSystem=strict` plus `ReadWritePaths` not covering them.
     #[test]
     fn agent_units_cannot_write_trust_state_or_release_keys() {
-        let protected = [Path::new("/var/lib/trapd-trust"), Path::new("/etc/trapd-release")];
+        let protected = [
+            Path::new("/var/lib/trapd-trust"),
+            Path::new("/etc/trapd-release"),
+        ];
         for (name, unit) in [
-            ("trapd-agent.service", include_str!("../../../deploy/trapd-agent.service")),
-            ("trapd-guard.service", include_str!("../../../deploy/trapd-guard.service")),
+            (
+                "trapd-agent.service",
+                include_str!("../../../deploy/trapd-agent.service"),
+            ),
+            (
+                "trapd-guard.service",
+                include_str!("../../../deploy/trapd-guard.service"),
+            ),
         ] {
             assert!(
                 unit.lines().any(|l| l.trim() == "ProtectSystem=strict"),

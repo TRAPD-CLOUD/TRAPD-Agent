@@ -186,6 +186,11 @@ impl Updater {
                 ("os", std::env::consts::OS),
                 ("arch", std::env::consts::ARCH),
             ]);
+        if trust_state::root_set().is_ok_and(|r| !r.is_empty()) {
+            // Only with a pinned root set can this host verify v2 release
+            // bundles; without the flag the backend keeps sending v1 blobs.
+            req = req.query(&[("release_format", "2")]);
+        }
         if let Some(bad) = &state.blocked_version {
             // Lets the backend pause a rollout that fails on real hosts.
             req = req.query(&[("last_failed", bad.as_str())]);
@@ -345,11 +350,7 @@ impl Platform for SystemdPlatform {
 
 /// Verify and apply a spooled control-epoch request (see [`trust_request`]).
 /// Errors are logged, never fatal for the update that may follow.
-fn process_trust_requests(
-    paths: &StagingPaths,
-    agent_id: &str,
-    v2: Option<&trapd_sig::Verifier>,
-) {
+fn process_trust_requests(paths: &StagingPaths, agent_id: &str, v2: Option<&trapd_sig::Verifier>) {
     match trust_request::process_pending(
         paths,
         agent_id,

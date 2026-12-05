@@ -56,13 +56,11 @@ pub fn submit(signed: &SignedEnvelope) {
         return;
     }
     let paths = super::staging();
-    match spool(&paths, signed) {
-        Ok(()) => info!("control epoch raise requested; the update helper re-verifies and stores it"),
-        Err(e) => {
-            warn!(error = %e, "control epoch request could not be spooled");
-            return;
-        }
+    if let Err(e) = spool(&paths, signed) {
+        warn!(error = %e, "control epoch request could not be spooled");
+        return;
     }
+    info!("control epoch raise requested; the update helper re-verifies and stores it");
     #[cfg(not(target_os = "linux"))]
     super::process_trust_requests_in_process(&paths);
 }
@@ -260,12 +258,20 @@ mod tests {
     #[test]
     fn hybrid_request_is_reverified_and_raises_the_trust_state_once() {
         let f = fixture();
-        spool(&f.paths, &config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH))).unwrap();
+        spool(
+            &f.paths,
+            &config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH)),
+        )
+        .unwrap();
         assert_eq!(run(&f, true).unwrap(), Some(CONTROL_HYBRID_EPOCH));
         assert_eq!(stored(&f), CONTROL_HYBRID_EPOCH);
         assert!(!request_path(&f.paths).exists(), "request consumed");
         // Replay: monotone, nothing changes.
-        spool(&f.paths, &config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH))).unwrap();
+        spool(
+            &f.paths,
+            &config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH)),
+        )
+        .unwrap();
         assert_eq!(run(&f, true).unwrap(), None);
         assert_eq!(stored(&f), CONTROL_HYBRID_EPOCH);
         // The other floors are separate files and untouched.
@@ -284,8 +290,7 @@ mod tests {
         let cases: Vec<(&str, Vec<u8>, bool)> = vec![
             (
                 "ed25519-only",
-                serde_json::to_vec(&config(&classic(), AGENT, Some(CONTROL_HYBRID_EPOCH)))
-                    .unwrap(),
+                serde_json::to_vec(&config(&classic(), AGENT, Some(CONTROL_HYBRID_EPOCH))).unwrap(),
                 true,
             ),
             (
@@ -301,8 +306,7 @@ mod tests {
             ),
             (
                 "hybrid pins missing",
-                serde_json::to_vec(&config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH)))
-                    .unwrap(),
+                serde_json::to_vec(&config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH))).unwrap(),
                 false,
             ),
             ("garbage", b"{not json".to_vec(), true),
@@ -327,8 +331,8 @@ mod tests {
     #[test]
     fn tampered_request_fails_signature_check() {
         let f = fixture();
-        let mut v = serde_json::to_value(config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH)))
-            .unwrap();
+        let mut v =
+            serde_json::to_value(config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH))).unwrap();
         let p = v["protected"].as_str().unwrap().to_string();
         let mut chars: Vec<char> = p.chars().collect();
         let i = chars.len() / 2;
@@ -357,7 +361,11 @@ mod tests {
     #[test]
     fn no_verifier_refuses() {
         let f = fixture();
-        spool(&f.paths, &config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH))).unwrap();
+        spool(
+            &f.paths,
+            &config(&hybrid(), AGENT, Some(CONTROL_HYBRID_EPOCH)),
+        )
+        .unwrap();
         let r = process_pending(&f.paths, AGENT, None, true, &f.trust, 0);
         assert!(r.is_err());
         assert_eq!(stored(&f), 0);
