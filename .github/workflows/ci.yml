@@ -141,6 +141,22 @@ jobs:
   # The shipped Linux binary, built like release.yml does: glibc 2.28 floor,
   # only glibc/libgcc as shared libraries, smoke-tested on every supported
   # distribution.
+  # Root ceremony path against OpenSSL 3.5 (alpine:3.22): OpenSSL-made
+  # SLH-DSA-SHAKE-192s + Ed25519 root signatures must verify in trapd-sig.
+  slh-dsa-openssl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build xtask
+        run: cargo build -p xtask
+      - name: Cross-check the ceremony with OpenSSL 3.5
+        run: deploy/ci/slh-dsa-openssl-crosscheck.sh target/debug/xtask
+
   linux-portable:
     runs-on: ubuntu-latest
     timeout-minutes: 30

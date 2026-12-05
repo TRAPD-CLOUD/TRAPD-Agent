@@ -296,3 +296,47 @@ follow-up.
    incident in `SECURITY.md` follow-up notes.
 4. If the command key may also be affected, treat it as a fleet incident: both
    keys together allow arbitrary code on every host.
+
+## Trust chain v2 (root → delegation → release), transition
+
+See `ROOT-CEREMONY.md` for the root and delegations. Code status: everything
+below is built and tested, but no production root, delegation or v2 release key
+exists yet.
+
+**Creating the v2 release key** (once, like the v1 key):
+
+```sh
+cargo xtask release-keygen-v2
+# secret line -> GitHub secret RELEASE_SIGNING_KEY_V2 in the `release` environment
+# public line -> release.pub.json, input for `delegation-request --release-pub`
+```
+
+**Signing a v2 bundle** (CI, once the secret and the delegation exist):
+
+```sh
+curl -fsS https://updates.trapd.de/agent/delegation/global.json > delegation.json
+RELEASE_SIGNING_KEY_V2=… cargo xtask sign-release --v2 --delegation delegation.json \
+  --file … --version … --os … --arch … --tag … --asset-name …
+```
+
+It prints one `{"delegation":…,"statement":…}` line. The agent accepts it in
+the `release` field of an update directive wherever a v1 blob used to be. The
+backend still stores and serves v1 blobs only; storing v2 bundles is open work.
+
+**Transition:**
+
+1. Release N (transition release, `BUILD_RELEASE_EPOCH = 0`): accepts v1 blobs
+   and v2 bundles. It is signed v1 as before. Its root set is pinned.
+2. Once release N is installed everywhere: publish releases as v2 bundles. A v2
+   update records the delegation epoch and release policy epoch in the trust
+   state.
+3. Release N+1 sets `BUILD_RELEASE_EPOCH = 1`, and new delegations carry
+   `--release-policy-epoch 1`. From then on, v1 blobs are refused (no downgrade
+   to v1 signatures).
+
+**Customer verification:**
+
+```sh
+cargo xtask verify-release --root-set agent/trust/root-set.json \
+  --bundle bundle.json --artifact trapd-agent
+```
