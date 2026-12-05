@@ -602,6 +602,11 @@ pub struct ConfigEnvelope {
     pub agent_id: String,
     /// The delivered configuration.
     pub config: AgentConfig,
+    /// Control epoch the backend asks for (plan phase 5.3); only honoured on
+    /// a hybrid-verified v2 config, see [`crate::sigv2::request_control_epoch`].
+    /// Absent unless the operator enabled it. Older agents ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_control_epoch: Option<u64>,
 }
 
 /// A config response in either wire format: v1 [`SignedConfig`] or an
@@ -653,6 +658,14 @@ impl ConfigVerifier {
     /// Signature (v1 or v2) and recipient check only; returns the
     /// authenticated envelope. No state is touched.
     fn authenticate(&self, wire: &WireConfig) -> std::result::Result<ConfigEnvelope, String> {
+        self.authenticate_with_algs(wire).map(|(e, _)| e)
+    }
+
+    /// [`Self::authenticate`] plus the algorithms that verified (empty for v1).
+    fn authenticate_with_algs(
+        &self,
+        wire: &WireConfig,
+    ) -> std::result::Result<(ConfigEnvelope, Vec<trapd_sig::SigAlg>), String> {
         match wire {
             WireConfig::V1(signed) => {
                 if self
@@ -663,7 +676,7 @@ impl ConfigVerifier {
                     return Err("legacy v1 config refused by signature policy".into());
                 }
                 verify_canonical(&self.key, &signed.envelope, &signed.signature)?;
-                Ok(signed.envelope.clone())
+                Ok((signed.envelope.clone(), Vec::new()))
             }
             WireConfig::V2(env) => {
                 let v2 = self
@@ -682,15 +695,19 @@ impl ConfigVerifier {
                 if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
                     return Err("v2 config scope and envelope name different agents".into());
                 }
-                Ok(envelope)
+                Ok((envelope, verified.algorithms))
             }
         }
     }
 
     /// Verify a config in either wire format and advance the watermark.
     pub fn verify_wire(&mut self, wire: &WireConfig) -> std::result::Result<AgentConfig, String> {
-        let envelope = self.authenticate(wire)?;
-        self.accept(&envelope)
+        let (envelope, algs) = self.authenticate_with_algs(wire)?;
+        let config = self.accept(&envelope)?;
+        if let Some(epoch) = envelope.sig_control_epoch {
+            crate::sigv2::request_control_epoch(epoch, &algs);
+        }
+        Ok(config)
     }
 
     /// Verify a signed config end-to-end. Returns the inner `AgentConfig` only
@@ -1229,6 +1246,7 @@ mod signed_config_tests {
             issued_at,
             agent_id: agent_id.into(),
             config: AgentConfig::default(),
+            sig_control_epoch: None,
         };
         let canonical = serde_json::to_vec(&envelope).unwrap();
         let signature =
@@ -1307,6 +1325,7 @@ mod signed_config_tests {
             issued_at: now,
             agent_id: "agent-1".into(),
             config: AgentConfig::default(),
+            sig_control_epoch: None,
         };
         other.config.poll_interval_secs = 1;
         let signature = {
@@ -2063,6 +2082,7 @@ mod signed_config_v2_tests {
             issued_at,
             agent_id: AGENT.into(),
             config: AgentConfig::default(),
+            sig_control_epoch: None,
         };
         let env = s
             .sign(
@@ -2117,6 +2137,7 @@ mod signed_config_v2_tests {
             issued_at: Utc::now(),
             agent_id: AGENT.into(),
             config: AgentConfig::default(),
+            sig_control_epoch: None,
         };
         let sig = {
             use base64::Engine as _;
