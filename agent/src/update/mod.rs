@@ -12,6 +12,8 @@ pub mod download;
 pub mod manifest;
 pub mod trust_request;
 pub mod trust_state;
+#[cfg(target_os = "linux")]
+pub mod units;
 #[cfg(windows)]
 pub mod windows;
 
@@ -397,6 +399,35 @@ pub fn run_apply_helper() -> Result<()> {
     if !has_offer && !has_trust_request {
         info!("update: nothing staged");
         return Ok(());
+    }
+    // Units first: the v2 chain needs the newer helper unit (trust directory,
+    // epoch-request path). Nothing is applied and no trust state is written
+    // until they are current; see `units`.
+    #[cfg(target_os = "linux")]
+    if let Some(layout) = units::host_layout() {
+        let trust_dir = trust_state::trust_state_dir();
+        let host = units::Host {
+            root: std::path::Path::new("/"),
+            trust_dir: &trust_dir,
+            layout,
+            systemd: &units::Systemctl,
+        };
+        let plan = units::stale(&host).context("update: check systemd units")?;
+        if !plan.is_current() {
+            let files: Vec<_> = plan
+                .files
+                .iter()
+                .map(|f| f.path.display().to_string())
+                .collect();
+            warn!(
+                ?files,
+                trust_dir_missing = plan.trust_dir_missing,
+                "update: systemd units are stale; repairing them before applying anything"
+            );
+            let exe = std::env::current_exe().context("update: locate running binary")?;
+            units::spawn_repair(&exe)?;
+            return Ok(());
+        }
     }
     // The helper runs from, and trusts files in, the staging directory.
     #[cfg(windows)]
