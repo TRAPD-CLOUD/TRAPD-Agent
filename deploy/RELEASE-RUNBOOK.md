@@ -332,13 +332,41 @@ bundle: the chain anchors in the offline root set, which only agents and
 `release_format=2` and receive the bundle; agents without one (0.7.12-0.7.14)
 receive the v1 blob, and a v2-only release is never offered to them.
 
-**Installers** (`install.sh`, `trapd-update.sh`, the console installer) still
-verify the Ed25519 v1 blob only and do not read a bundle yet. Re-implementing
-the root -> delegation -> hybrid chain (expiry clamps, roles, epochs) in the
-embedded Python verifier would duplicate `trapd-sig` in a second language; the
-planned route is a standalone `verify-release` binary pinned by digest in the
-installer. Until then a v2-only release must not be published to the channel
-pointers that installers read.
+**Installers** (`install.sh`, `trapd-update.sh`) verify v2 bundles with the
+standalone verifier `trapd-verify-release` (crate `crates/trapd-verify-release`,
+the same library as `cargo xtask verify-release`). Rules:
+
+- If a release publishes `release-linux.bundle.json` and
+  `release-updater.bundle.json`, v2 verification is mandatory and the v1
+  statements are ignored. Only a release with no bundle at all uses the v1
+  Ed25519 path. A single bundle, a failed probe (anything but 200/403/404), an
+  empty pin or a digest mismatch fails closed.
+- The verifier comes from the release named by the committed pin block in
+  `deploy/release-verification.sh` (`TRAPD_VERIFIER_TAG`,
+  `TRAPD_VERIFIER_SHA256_X86_64`, `TRAPD_VERIFIER_SHA256_AARCH64`), never from
+  the release being installed, and its SHA-256 is checked before it runs.
+- Root set: the verifier's compiled set, else `/etc/trapd-release/root-set.json`.
+- The installers keep no delegation epoch floor (`--min-delegation-epoch` 0);
+  the agent's trust state enforces floors after install.
+
+**Enabling v2 bundles for installers** (in this order; skipping a step breaks
+installs, it never weakens them):
+
+1. Release N publishes `trapd-verify-release-*` and `release-verifier.json`
+   (every release does). The job summary shows the pin values.
+2. Commit the pin values into `deploy/release-verification.sh`, run
+   `python3 deploy/embed-release-verifier.py`, re-vendor `install.sh` into the
+   console (`frontend/config/agent-install/install.sh` in the TRAPD repo) and
+   deploy it.
+3. Only then set `vars.TRAPD_PUBLISH_V2_BUNDLES=true`. The release job then
+   signs both bundles, checks them with the freshly built verifier against the
+   compiled root set (an empty root set fails the release) and publishes them.
+
+Until step 2 is deployed a release must not carry bundles, and v2-only
+releases (no v1 statements) must not be pointed at by the channels installers
+read: installers pinned before step 2 only understand v1. The Windows
+installer (`install.ps1`) verifies the MSI by SHA-256 and Authenticode
+thumbprint; no Windows v2 bundle exists yet, so it is unchanged.
 
 **Transition:**
 
@@ -354,6 +382,15 @@ pointers that installers read.
 **Customer verification:**
 
 ```sh
+# Standalone binary from the release (check it against release-verifier.json
+# or SHA256SUMS first); prints one JSON line, exit 0 only if everything holds.
+./trapd-verify-release-linux-x86_64 --root-set root-set.json \
+  --bundle release-linux.bundle.json --artifact trapd-agent-linux-x86_64 \
+  --expect-version X.Y.Z --expect-os linux --expect-arch x86_64
+# Same check from a source checkout:
 cargo xtask verify-release --root-set agent/trust/root-set.json \
   --bundle bundle.json --artifact trapd-agent
 ```
+
+Exit codes: 0 ok, 2 usage, 3 unreadable input, 4 no root set, 10 chain
+(signature, expiry, epoch), 11 statement mismatch, 12 artifact mismatch.
