@@ -20,6 +20,10 @@ debug = false
 # runs fast without touching the release profile.
 [profile.dev.package.slh-dsa]
 opt-level = 3
+# slh-dsa is generic over its parameter set, so its code is monomorphised in
+# trapd-sig, not in slh-dsa: that crate needs the optimisation too.
+[profile.dev.package.trapd-sig]
+opt-level = 3
 [profile.dev.package.shake]
 opt-level = 3
 [profile.dev.package.keccak]

@@ -34,6 +34,7 @@
 //! in without touching the envelope code.
 
 mod alg;
+mod delegation;
 mod envelope;
 mod epoch;
 mod error;
@@ -43,8 +44,14 @@ mod sign;
 mod trust;
 
 pub use alg::SigAlg;
+pub use delegation::{
+    claimed_issued_at, release_policy, verify_delegation, verify_release_bundle, DelegatedKey,
+    Delegation, PublicKeyPart, ReleaseBundle, Role, RootSet, VerifiedDelegation,
+    MAX_DELEGATION_LIFETIME_SECS, RELEASE_ALGS, RELEASE_EPOCH_V2_ONLY, ROOT_ALGS, ROOT_SET_FORMAT,
+};
 pub use envelope::{
-    Context, Protected, SigPart, SignedEnvelope, Verified, Verifier, ENVELOPE_VERSION,
+    signing_input, Context, Protected, SigPart, SignedEnvelope, Verified, Verifier,
+    ENVELOPE_VERSION,
 };
 pub use epoch::{admit_policy, EpochStore, FileEpochStore, MemoryEpochStore};
 pub use error::Error;
@@ -53,6 +60,8 @@ pub use policy::{
     MAX_COMMAND_PROTECTED_BYTES, MAX_CONFIG_PROTECTED_BYTES,
 };
 pub use scope::{Identity, Scope, Target};
+#[cfg(feature = "slh-dsa-sign")]
+pub use sign::SlhDsaSigner;
 pub use sign::{CompositeSigner, Ed25519Signer, MlDsaSigner, PartSigner};
 pub use trust::{key_id_for, TrustStore, TrustedKey};
 

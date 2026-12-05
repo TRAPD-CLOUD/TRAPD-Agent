@@ -144,7 +144,21 @@ pub(crate) fn signed_message(context: Context, key_id: &str, protected: &[u8]) -
     m
 }
 
+/// The exact byte string every signature part of an envelope covers. Public
+/// for offline signing (root ceremony: OpenSSL signs these bytes) and interop
+/// tests; normal callers use [`crate::CompositeSigner`].
+pub fn signing_input(context: Context, key_id: &str, protected: &[u8]) -> Vec<u8> {
+    signed_message(context, key_id, protected)
+}
+
 impl SignedEnvelope {
+    /// Assemble an envelope from detached signatures made elsewhere (offline
+    /// root ceremony). Nothing is verified here; verify the result with a
+    /// [`Verifier`] before publishing it.
+    pub fn from_detached(key_id: String, protected: &[u8], sigs: Vec<(SigAlg, Vec<u8>)>) -> Self {
+        Self::assemble(key_id, protected, sigs)
+    }
+
     /// Build an envelope from already-produced parts (used by the signer).
     pub(crate) fn assemble(key_id: String, protected: &[u8], sigs: Vec<(SigAlg, Vec<u8>)>) -> Self {
         SignedEnvelope {
