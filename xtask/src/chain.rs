@@ -1,17 +1,15 @@
 //! Phase-4 release chain tooling: v2 release bundles, the offline delegation
 //! ceremony (`delegation-request` / `delegation-assemble`), dev roots for test
-//! environments, and `verify-release`, the customer-side verifier.
+//! environments. `verify-release` lives in the `trapd-verify-release` crate,
+//! shared with the installers' verifier binary.
 //!
 //! Production root private keys never touch this code: the ceremony signs the
 //! bytes `delegation-request` writes with OpenSSL >= 3.5 on an air-gapped
 //! machine (deploy/ROOT-CEREMONY.md), and `delegation-assemble` only joins the
 //! detached signatures and verifies the result.
 
-use std::path::Path;
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use trapd_sig::{
     CompositeSigner, Context, DelegatedKey, Delegation, Ed25519Signer, MlDsaSigner, Protected,
     PublicKeyPart, ReleaseBundle, Role, RootSet, Scope, SigAlg, SignedEnvelope, SlhDsaSigner,
@@ -238,49 +236,6 @@ pub fn dev_delegation(s: &DevRootSecret, spec: &DelegationSpec) -> Result<Signed
     Ok(env)
 }
 
-/// Report of `verify-release`.
-#[derive(Debug, Serialize)]
-pub struct VerifyReport {
-    pub root_key_id: String,
-    pub delegation_epoch: u64,
-    pub delegation_expires_at: i64,
-    pub release_policy_epoch: u64,
-    pub release_key_id: String,
-    pub statement: serde_json::Value,
-    pub artifact_sha256_ok: Option<bool>,
-}
-
-/// Customer-side verification: root set -> delegation -> release statement,
-/// and optionally the artifact's SHA-256 and size against the statement.
-pub fn verify_release(
-    root: &RootSet,
-    bundle: &ReleaseBundle,
-    now: i64,
-    artifact: Option<&Path>,
-) -> Result<VerifyReport, String> {
-    let (v, d) = trapd_sig::verify_release_bundle(bundle, root, now, 0)
-        .map_err(|e| format!("release chain does not verify: {e} ({})", e.code()))?;
-    let artifact_sha256_ok = match artifact {
-        None => None,
-        Some(p) => {
-            let bytes = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            Some(
-                v.payload["sha256"].as_str() == Some(&hex::encode(Sha256::digest(&bytes)))
-                    && v.payload["size"].as_u64() == Some(bytes.len() as u64),
-            )
-        }
-    };
-    Ok(VerifyReport {
-        root_key_id: d.root_key_id.clone(),
-        delegation_epoch: d.delegation.epoch,
-        delegation_expires_at: d.expires_at,
-        release_policy_epoch: d.delegation.release_policy_epoch,
-        release_key_id: v.key_id.clone(),
-        statement: v.payload.clone(),
-        artifact_sha256_ok,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,11 +288,11 @@ mod tests {
             NOW,
         )
         .unwrap();
-        let r = verify_release(&root, &bundle, NOW + 10, None).unwrap();
-        assert_eq!(r.statement["version"], "0.9.0");
-        assert_eq!(r.delegation_epoch, 1);
-        // After the delegation expired the customer verifier refuses it.
-        assert!(verify_release(&root, &bundle, NOW + 400 * 86_400, None).is_err());
+        let (v, d) = trapd_sig::verify_release_bundle(&bundle, &root, NOW + 10, 0).unwrap();
+        assert_eq!(v.payload["version"], "0.9.0");
+        assert_eq!(d.delegation.epoch, 1);
+        // After the delegation expired the chain is refused.
+        assert!(trapd_sig::verify_release_bundle(&bundle, &root, NOW + 400 * 86_400, 0).is_err());
     }
 
     #[test]
@@ -379,26 +334,5 @@ mod tests {
         assert!(delegation_protected(&s, "k1-00").is_err());
         s.days = 0;
         assert!(delegation_protected(&s, "k1-00").is_err());
-    }
-
-    #[test]
-    fn artifact_digest_is_checked() {
-        let key = release_key();
-        let root_secret = fixed_dev_root();
-        let root = root_set_of(&dev_root_signer(&root_secret).unwrap()).unwrap();
-        let deleg = dev_delegation(&root_secret, &spec(&key)).unwrap();
-        let art = std::env::temp_dir().join(format!("xtask-art-{}", std::process::id()));
-        std::fs::write(&art, b"binary").unwrap();
-        let st = serde_json::json!({
-            "sha256": hex::encode(Sha256::digest(b"binary")), "size": 6, "version": "1.0.0"
-        })
-        .to_string();
-        let bundle = sign_bundle(&key, &st, deleg, NOW).unwrap();
-        let ok = verify_release(&root, &bundle, NOW, Some(&art)).unwrap();
-        assert_eq!(ok.artifact_sha256_ok, Some(true));
-        std::fs::write(&art, b"tampered").unwrap();
-        let bad = verify_release(&root, &bundle, NOW, Some(&art)).unwrap();
-        assert_eq!(bad.artifact_sha256_ok, Some(false));
-        let _ = std::fs::remove_file(&art);
     }
 }

@@ -1,0 +1,27 @@
+[package]
+name = "trapd-verify-release"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Offline verifier for TRAPD v2 release bundles (root set -> delegation -> release statement -> artifact), used by the installers and by customers"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "trapd-verify-release"
+path = "src/main.rs"
+
+# Verification only: trapd-sig without its signing features, no network, no
+# agent code. Keep this list short; every crate here ships inside the binary
+# the installers download and run as root.
+[dependencies]
+trapd-sig  = { path = "../trapd-sig" }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2       = "0.10"
+hex        = "0.4"
+
+[dev-dependencies]
+trapd-sig = { path = "../trapd-sig", features = ["slh-dsa-sign"] }

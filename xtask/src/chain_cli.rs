@@ -192,19 +192,30 @@ pub fn run(cmd: &str, args: &[String]) -> ExitCode {
             serde_json::to_string(&env).map_err(|e| e.to_string())
         })(),
         "verify-release" => (|| {
+            // Same library function as the installers' `trapd-verify-release`
+            // binary; only the argument handling differs.
             let root = root_set(args)?;
             let bundle: ReleaseBundle = serde_json::from_slice(&read(need(args, "--bundle")?)?)
                 .map_err(|e| format!("bundle: {e}"))?;
-            let report = chain::verify_release(
-                &root,
-                &bundle,
-                num(args, "--now", Some(now()))?,
-                get(args, "--artifact").map(Path::new),
-            )?;
-            if report.artifact_sha256_ok == Some(false) {
-                return Err("artifact does not match the signed SHA-256 / size".into());
-            }
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+            let delegation: Option<SignedEnvelope> = get(args, "--delegation")
+                .map(|p| {
+                    serde_json::from_slice(&read(p)?).map_err(|e| format!("delegation: {e}"))
+                })
+                .transpose()?;
+            let report = trapd_verify_release::verify(&trapd_verify_release::Request {
+                root: &root,
+                bundle: &bundle,
+                delegation: delegation.as_ref(),
+                now: num(args, "--now", Some(now()))?,
+                min_delegation_epoch: num(args, "--min-delegation-epoch", Some(0))?,
+                artifact: get(args, "--artifact").map(Path::new),
+                ebpf_artifact: get(args, "--ebpf-artifact").map(Path::new),
+                expect: trapd_verify_release::Expect::default(),
+            })
+            .map_err(|e| format!("{e} ({})", e.code()))?;
+            let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            out["statement"] = report.statement.clone();
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
         })(),
         _ => Err(format!("unknown command {cmd}")),
     })
