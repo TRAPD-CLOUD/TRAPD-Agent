@@ -35,6 +35,13 @@ const STAGED_RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
 /// How long the helper waits for the new version's first good heartbeat.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RECOVERY_GRACE: Duration = Duration::from_secs(300);
+/// Agent start: how often and how long to wait for an update in flight (its
+/// staged offer or recovery) to finish before waking the helper. Covers the
+/// helper's health wait plus a restart.
+#[cfg(target_os = "linux")]
+const WAKE_IDLE_STEP: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const WAKE_IDLE_ROUNDS: u32 = 60;
 
 fn next_check_delay(paths: &StagingPaths, normal: Duration, windows: bool) -> Duration {
     if !windows {
@@ -134,8 +141,14 @@ impl Updater {
         // Units written by an older installer, and a trust finalization a
         // crash left pending, are only fixed by the root helper; start it
         // once per agent start instead of waiting for the next release.
+        // Right after a self-update the staged offer is still in place (the
+        // old helper removes it only once this process reported healthy), so
+        // wait for the staging area to settle first; until then `wake_helper`
+        // would skip and stale units would stay until the next restart.
         #[cfg(target_os = "linux")]
-        wake_helper(&self.paths);
+        if wait_until_idle(&self.paths, WAKE_IDLE_STEP, WAKE_IDLE_ROUNDS).await {
+            wake_helper(&self.paths);
+        }
         // Stagger fleets so every agent does not poll on the hour.
         let jitter = Duration::from_secs(u64::from(rand_u32() % 300));
         tokio::time::sleep(jitter).await;
@@ -414,6 +427,21 @@ fn take_wake_marker(paths: &StagingPaths) -> bool {
     }
 }
 
+/// Whether the staging area holds no offer (not even a wake marker) and no
+/// recovery, polling up to `rounds` more times `step` apart.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+async fn wait_until_idle(paths: &StagingPaths, step: Duration, rounds: u32) -> bool {
+    for round in 0..=rounds {
+        if !paths.offer().exists() && !paths.recovery().exists() {
+            return true;
+        }
+        if round < rounds {
+            tokio::time::sleep(step).await;
+        }
+    }
+    false
+}
+
 /// Agent side: start the root apply helper without staging anything, so it
 /// repairs stale units, processes a spooled trust request and retries a
 /// pending trust finalization. Only on managed systemd hosts with the path
@@ -579,6 +607,39 @@ mod tests {
     /// Codex P2: an offer-less wake (empty offer, the only trigger a 0.7.14
     /// path unit watches) is consumed by the helper and never treated as a
     /// staged update, by the helper or by the agent's poll.
+    /// Live test 2026-12-06: the first start after a self-update found its own
+    /// staged offer and skipped the wake, so stale units stayed until the next
+    /// restart. The start now waits for the helper to clear the offer.
+    #[tokio::test]
+    async fn wake_waits_for_the_update_in_flight_to_clear() {
+        let paths = StagingPaths {
+            dir: std::env::temp_dir().join(format!("trapd-idle-{}", uuid::Uuid::new_v4())),
+        };
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let step = Duration::from_millis(10);
+        assert!(wait_until_idle(&paths, step, 0).await, "nothing staged");
+
+        std::fs::write(paths.offer(), b"{}").unwrap();
+        assert!(
+            !wait_until_idle(&paths, step, 3).await,
+            "offer never cleared"
+        );
+        let offer = paths.offer();
+        let clear = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::fs::remove_file(offer).unwrap();
+        });
+        assert!(
+            wait_until_idle(&paths, step, 500).await,
+            "offer cleared by the helper"
+        );
+        clear.await.unwrap();
+
+        std::fs::write(paths.recovery(), b"{}").unwrap();
+        assert!(!wait_until_idle(&paths, step, 3).await, "recovery pending");
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
     #[test]
     fn empty_offer_is_a_wake_marker_not_an_update() {
         let paths = StagingPaths {
