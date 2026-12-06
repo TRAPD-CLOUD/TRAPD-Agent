@@ -31,4 +31,6 @@ for f in "$HERE/trapd-agent.service"; do
         && ! grep -q 'CAP_DAC_OVERRIDE' <(grep -v '^[[:space:]]*#' "$f") \
         && echo "ok   base unit stays hardened" || { echo "FAIL: base unit lost its hardening" >&2; exit 1; }
 done
+grep -q '^ReadOnlyPaths=-/var/lib/trapd-trust$' "$CONF" \
+    && echo "ok   drop-in keeps the trust state read-only" || { echo "FAIL: drop-in makes /var/lib/trapd-trust writable" >&2; exit 1; }
 bash -n "$INSTALL" && echo "ok   bash -n install.sh"

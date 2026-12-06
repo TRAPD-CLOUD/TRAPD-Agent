@@ -53,6 +53,23 @@ jobs:
 
   # Builds the Debian package from dummy binaries and installs / upgrades /
   # purges it in ubuntu and debian containers (needs Docker on the runner).
+  # Plan phase 5.4: trapd-sig primitives against Wycheproof vectors and an
+  # independent implementation (OpenSSL >= 3.5 from Debian trixie; the
+  # ubuntu-latest system OpenSSL is 3.0 and has no ML-DSA).
+  sig-differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL 3.5
+        run: apt-get update && apt-get install -y --no-install-recommends openssl cmake clang && openssl version
+      - name: Differential tests
+        env:
+          TRAPD_OPENSSL: /usr/bin/openssl
+          TRAPD_REQUIRE_OPENSSL: "1"
+        run: cargo test -p trapd-sig --lib differential_tests -- --nocapture
+
   deb-package:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -114,6 +131,13 @@ jobs:
         run: |
           cargo build --locked -p xtask
           TRAPD_TEST_XTASK="$PWD/target/debug/xtask" python3 deploy/test-release-verification.py ReleaseVerification.test_rust_release_signer_output_is_accepted_by_bootstrap
+      - name: Installer v2 bundle path with the real release verifier
+        # Release builds: SLH-DSA dev-root signing is slow unoptimised.
+        run: |
+          cargo build --release --locked -p xtask -p trapd-verify-release
+          TRAPD_TEST_XTASK="$PWD/target/release/xtask" \
+            TRAPD_TEST_VERIFY_RELEASE="$PWD/target/release/trapd-verify-release" \
+            python3 deploy/test-release-verification.py ReleaseVerificationV2
 
       # Telemetry-pipeline acceptance gate. The unit and integration suites
       # above already cover the loss-transparency contract (stable event ids,
@@ -141,6 +165,22 @@ jobs:
   # The shipped Linux binary, built like release.yml does: glibc 2.28 floor,
   # only glibc/libgcc as shared libraries, smoke-tested on every supported
   # distribution.
+  # Root ceremony path against OpenSSL 3.5 (alpine:3.22): OpenSSL-made
+  # SLH-DSA-SHAKE-192s + Ed25519 root signatures must verify in trapd-sig.
+  slh-dsa-openssl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build xtask
+        run: cargo build -p xtask
+      - name: Cross-check the ceremony with OpenSSL 3.5
+        run: deploy/ci/slh-dsa-openssl-crosscheck.sh target/debug/xtask
+
   linux-portable:
     runs-on: ubuntu-latest
     timeout-minutes: 30

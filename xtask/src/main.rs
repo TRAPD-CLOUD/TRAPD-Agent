@@ -11,6 +11,8 @@
 //! `trapd-agent-ebpf/rust-toolchain.toml` and installed automatically by
 //! rustup when the eBPF crate is built.
 
+mod chain;
+mod chain_cli;
 mod module_deps;
 mod release;
 
@@ -29,6 +31,15 @@ fn main() -> ExitCode {
         }
         Some("sign-release") => sign_release(&args[2..]),
         Some("release-keygen") => release_keygen(),
+        Some(
+            cmd @ ("release-keygen-v2"
+            | "root-set"
+            | "dev-root"
+            | "delegation-request"
+            | "delegation-assemble"
+            | "dev-delegation"
+            | "verify-release"),
+        ) => chain_cli::run(cmd, &args[2..]),
         Some("module-deps") => module_deps::run(&args[2..]),
         _ => usage(),
     }
@@ -56,6 +67,9 @@ fn sign_release(args: &[String]) -> ExitCode {
     ) else {
         return usage();
     };
+    if args.iter().any(|a| a == "--v2") {
+        return chain_cli::sign_release_v2(args);
+    }
     let result = (|| -> Result<String, String> {
         let seed = env::var("RELEASE_SIGNING_KEY")
             .map_err(|_| "RELEASE_SIGNING_KEY is not set".to_string())?;
@@ -124,7 +138,10 @@ fn usage() -> ExitCode {
          cargo xtask sign-release --version V --os O --arch A --tag T \\\n    \
            --asset-name N --file PATH [--ebpf-asset-name N --ebpf-file PATH]\n    \
            (key in $RELEASE_SIGNING_KEY)\n  \
-         cargo xtask release-keygen\n\n\
+         cargo xtask release-keygen\n  \
+         cargo xtask sign-release --v2 --delegation FILE … (key in $RELEASE_SIGNING_KEY_V2)\n  \
+         cargo xtask release-keygen-v2 | root-set | dev-root | delegation-request |\n    \
+           delegation-assemble | dev-delegation | verify-release   (see deploy/ROOT-CEREMONY.md)\n\n\
          Requirements:\n  \
            cargo binstall bpf-linker\n  \
          The pinned nightly toolchain + rust-src component are installed\n  \

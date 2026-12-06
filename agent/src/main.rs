@@ -123,6 +123,13 @@ async fn main() -> Result<()> {
         return update::run_apply_helper();
     }
 
+    // `trapd-agent --repair-units` — transient root unit started by the apply
+    // helper when the installed systemd units are older than this binary.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--repair-units") {
+        return update::units::run_repair_cli();
+    }
+
     // `trapd-agent uninstall` — remove every host artifact the agent planted.
     // On Windows that is the honeytoken decoy files + the registry decoys;
     // Linux honeytokens are deployed/revoked over the signed command channel,

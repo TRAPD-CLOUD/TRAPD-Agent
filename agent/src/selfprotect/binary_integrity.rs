@@ -175,28 +175,44 @@ pub fn check() -> Result<()> {
     info!(binary = %exe.display(), hash = %hash_str, "Binary integrity check started");
 
     let key = resolve_signing_key(&crate::update::release_key_dir(), paths::config_dir());
+    // Release keys delegated by the offline root (v2 releases sign binary.sig
+    // with the Ed25519 half of a delegated release key).
+    let delegated = match crate::update::trust_state::root_set() {
+        Ok(root) if !root.is_empty() => crate::update::trust_state::delegated_release_ed25519_keys(
+            &crate::update::trust_state::TrustState::open(),
+            &root,
+        ),
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            warn!(error = %e, "root set unavailable; delegated release keys ignored");
+            Vec::new()
+        }
+    };
     run_check(
         &exe,
         &hash_str,
         &hash_bytes,
         key.as_deref(),
+        &delegated,
         &sig_path(),
         &hash_store_path(),
         &guard_path(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_check(
     exe: &Path,
     hash_str: &str,
     hash_bytes: &[u8],
     key: Option<&Path>,
+    delegated: &[ed25519_dalek::VerifyingKey],
     sig: &Path,
     baseline: &Path,
     guard: &Path,
 ) -> Result<()> {
     // A failed signature must never leave a new trusted baseline behind.
-    let status = match verify_ed25519_signature(hash_bytes, key, sig) {
+    let status = match verify_ed25519_signature(hash_bytes, key, delegated, sig) {
         Ok(status) => status,
         Err(e) => return Err(violation(guard, hash_str, format!("{e:#}"))),
     };
@@ -372,17 +388,18 @@ fn write_baseline(hash_file: &Path, hash_str: &str) -> Result<()> {
 fn verify_ed25519_signature(
     hash_bytes: &[u8],
     key: Option<&Path>,
+    delegated: &[ed25519_dalek::VerifyingKey],
     sig_path: &Path,
 ) -> Result<SignatureStatus> {
     use ed25519_dalek::Signature;
 
-    let Some(key_path) = key else {
+    if key.is_none() && delegated.is_empty() {
         warn!(
             "No Ed25519 verification key (release_signing.pub) found - \
              binary signature verification skipped; only the hash baseline applies."
         );
         return Ok(SignatureStatus::NotChecked);
-    };
+    }
     if !sig_path.exists() {
         warn!(
             "Verification key present but no signature at {} - \
@@ -392,7 +409,10 @@ fn verify_ed25519_signature(
         return Ok(SignatureStatus::NotChecked);
     }
 
-    let verifying_key = load_signing_key(key_path)?;
+    let mut keys = delegated.to_vec();
+    if let Some(key_path) = key {
+        keys.insert(0, load_signing_key(key_path)?);
+    }
     let sig_bytes = std::fs::read(sig_path)
         .with_context(|| format!("Cannot read Ed25519 signature from {}", sig_path.display()))?;
     let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
@@ -401,11 +421,14 @@ fn verify_ed25519_signature(
     let signature = Signature::from_bytes(&sig_arr);
 
     // The signature covers the 32-byte raw SHA256 digest of the binary.
-    verifying_key
-        .verify_strict(hash_bytes, &signature)
-        .context(
-        "Ed25519 signature verification FAILED - binary may have been replaced or tampered with",
-    )?;
+    if !keys
+        .iter()
+        .any(|k| k.verify_strict(hash_bytes, &signature).is_ok())
+    {
+        anyhow::bail!(
+            "Ed25519 signature verification FAILED - binary may have been replaced or tampered with"
+        );
+    }
 
     info!("Ed25519 signature ok");
     Ok(SignatureStatus::Verified)
@@ -451,6 +474,7 @@ mod tests {
 
     struct Fx {
         root: PathBuf,
+        delegated: Vec<ed25519_dalek::VerifyingKey>,
     }
     impl Fx {
         fn new() -> Self {
@@ -458,7 +482,10 @@ mod tests {
                 std::env::temp_dir().join(format!("trapd-integrity-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(root.join("config")).unwrap();
             std::fs::create_dir_all(root.join("release")).unwrap();
-            Fx { root }
+            Fx {
+                root,
+                delegated: Vec::new(),
+            }
         }
         fn baseline(&self) -> PathBuf {
             self.root.join("config/binary.sha256")
@@ -479,6 +506,7 @@ mod tests {
                 &baseline_line(&hex::encode(digest)),
                 &digest,
                 key,
+                &self.delegated,
                 &self.sig(),
                 &self.baseline(),
                 &self.guard(),
@@ -606,6 +634,29 @@ mod tests {
             std::fs::read_to_string(fx.baseline()).unwrap(),
             line(b"old")
         );
+    }
+
+    #[test]
+    fn delegated_release_key_verifies_a_new_baseline() {
+        // v2 release: binary.sig is made by a delegated release key that is
+        // not the pinned legacy key; the cached delegation supplies it.
+        let mut fx = Fx::new();
+        let pinned = SigningKey::from_bytes(&[9; 32]);
+        let delegated = SigningKey::from_bytes(&[5; 32]);
+        std::fs::write(fx.key_file(), pinned.verifying_key().to_bytes()).unwrap();
+        std::fs::write(fx.baseline(), line(b"old")).unwrap();
+        std::fs::write(fx.sig(), delegated.sign(&Sha256::digest(b"new")).to_bytes()).unwrap();
+        assert!(fx.run(b"new", Some(&fx.key_file())).is_err());
+        std::fs::write(fx.baseline(), line(b"old")).unwrap();
+        fx.delegated = vec![delegated.verifying_key()];
+        fx.run(b"new", Some(&fx.key_file())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fx.baseline()).unwrap(),
+            line(b"new")
+        );
+        // Without any pinned key file the delegated key alone suffices.
+        std::fs::write(fx.baseline(), line(b"old")).unwrap();
+        fx.run(b"new", None).unwrap();
     }
 
     #[test]

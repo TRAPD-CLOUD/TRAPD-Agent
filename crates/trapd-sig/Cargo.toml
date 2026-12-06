@@ -11,6 +11,10 @@ default = ["slh-dsa"]
 # has no SLH-DSA, so this pure-Rust crate is used for *verification only*
 # (the release root is signed offline with OpenSSL >= 3.5).
 slh-dsa = ["dep:slh-dsa"]
+# SLH-DSA *signing* for dev/test roots and the OpenSSL cross-check only
+# (tests, xtask). Production root signatures are made offline with OpenSSL
+# (deploy/ROOT-CEREMONY.md); the agent never enables this.
+slh-dsa-sign = ["slh-dsa"]
 
 [dependencies]
 # Single primary implementation for ML-DSA (FIPS 204). Only the C build of

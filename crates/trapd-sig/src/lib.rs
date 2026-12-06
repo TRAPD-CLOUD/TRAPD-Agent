@@ -34,6 +34,7 @@
 //! in without touching the envelope code.
 
 mod alg;
+mod delegation;
 mod envelope;
 mod epoch;
 mod error;
@@ -42,17 +43,28 @@ mod scope;
 mod sign;
 mod trust;
 
+#[cfg(test)]
+mod differential_tests;
+
 pub use alg::SigAlg;
+pub use delegation::{
+    claimed_issued_at, release_policy, verify_delegation, verify_release_bundle, DelegatedKey,
+    Delegation, PublicKeyPart, ReleaseBundle, Role, RootSet, VerifiedDelegation,
+    MAX_DELEGATION_LIFETIME_SECS, RELEASE_ALGS, RELEASE_EPOCH_V2_ONLY, ROOT_ALGS, ROOT_SET_FORMAT,
+};
 pub use envelope::{
-    Context, Protected, SigPart, SignedEnvelope, Verified, Verifier, ENVELOPE_VERSION,
+    signing_input, Context, Protected, SigPart, SignedEnvelope, Verified, Verifier,
+    ENVELOPE_VERSION,
 };
 pub use epoch::{admit_policy, EpochStore, FileEpochStore, MemoryEpochStore};
 pub use error::Error;
 pub use policy::{
-    ContextPolicy, ScopeRule, VerifierPolicy, DEFAULT_MAX_PROTECTED_BYTES,
-    MAX_COMMAND_PROTECTED_BYTES, MAX_CONFIG_PROTECTED_BYTES,
+    ContextPolicy, ScopeRule, VerifierPolicy, CONTROL_CONTEXTS, CONTROL_HYBRID_EPOCH,
+    DEFAULT_MAX_PROTECTED_BYTES, MAX_COMMAND_PROTECTED_BYTES, MAX_CONFIG_PROTECTED_BYTES,
 };
 pub use scope::{Identity, Scope, Target};
+#[cfg(feature = "slh-dsa-sign")]
+pub use sign::SlhDsaSigner;
 pub use sign::{CompositeSigner, Ed25519Signer, MlDsaSigner, PartSigner};
 pub use trust::{key_id_for, TrustStore, TrustedKey};
 

@@ -101,6 +101,10 @@ impl UpdateState {
 
 pub struct ApplyContext<'a> {
     pub verify: VerifyContext<'a>,
+    /// Tamper-protected trust state. When set, a release verified through a
+    /// v2 bundle raises the stored delegation / release-policy floors and
+    /// caches the delegation before any file is replaced.
+    pub trust: Option<&'a super::trust_state::TrustState>,
     /// Install path of the running binary.
     pub target: &'a Path,
     /// Install path of the eBPF object (Linux). Required when the update ships
@@ -691,8 +695,48 @@ fn write_self_update_marker(ctx: &ApplyContext<'_>, from_version: &str, to_versi
 /// Undo a failed file installation before any restart of the new service.
 fn abort_update(ctx: &ApplyContext<'_>, installed: &[Installed], version: &str) -> Result<()> {
     restore_files(installed)?;
+    discard_staged_trust(ctx)?;
     finish_rollback(ctx, version)?;
     clear_absence_evidence(installed)
+}
+
+/// The restored binary is authorized by the committed delegation; the staged
+/// one must not linger and keep the failed release's keys trusted. Runs
+/// before the rollback's completion is recorded: a finalization record that
+/// outlived the journal would later raise the floors of the failed release.
+fn discard_staged_trust(ctx: &ApplyContext<'_>) -> Result<()> {
+    let Some(trust) = ctx.trust else {
+        return Ok(());
+    };
+    if let Err(e) = trust.discard_pending_delegation() {
+        tracing::warn!(error = %format!("{e:#}"), "update: cannot discard staged delegation");
+    }
+    trust
+        .discard_finalization()
+        .context("update: rollback cannot drop the trust finalization; recovery retained")
+}
+
+/// Raise the floors of a committed delegation once no update is in flight
+/// (no recovery journal: completion was recorded, or the rollback already
+/// dropped the record). Idempotent; run at every helper start and after an
+/// update completes, so a crash right after completion only delays it.
+pub(super) fn finalize_settled_trust(
+    paths: &StagingPaths,
+    trust: Option<&super::trust_state::TrustState>,
+) -> Result<()> {
+    let Some(trust) = trust else {
+        return Ok(());
+    };
+    if paths.recovery().exists() {
+        return Ok(());
+    }
+    if trust
+        .finalize_pending()
+        .context("update: finalize release trust state")?
+    {
+        tracing::info!("update: release trust state finalized");
+    }
+    Ok(())
 }
 
 /// Rollback stops the (new) service on purpose: mark it as a planned
@@ -722,6 +766,7 @@ fn recover_update_unmarked(
     platform
         .restart_service()
         .context("update: restored service could not restart; recovery retained")?;
+    discard_staged_trust(ctx)?;
     finish_rollback(ctx, &recovery.version)?;
     clear_absence_evidence(&recovery.installed)?;
     Ok(Outcome::RolledBack {
@@ -765,7 +810,9 @@ pub fn apply_staged(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Result<O
 }
 
 fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Result<Outcome> {
-    if let Some(outcome) = resume_completed_staging(ctx.paths)? {
+    let resumed = resume_completed_staging(ctx.paths)?;
+    finalize_settled_trust(ctx.paths, ctx.trust)?;
+    if let Some(outcome) = resumed {
         return Ok(outcome);
     }
     let offer_bytes = std::fs::read(ctx.paths.offer()).context("update: read staged offer")?;
@@ -835,23 +882,41 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     // never remove an old signature to bypass the startup integrity check.
     // Same key resolution as the startup check (`release_signing.pub`, then
     // the legacy `signing.pub`), so update and startup can never disagree.
-    let signature_install = match ctx.baseline.and_then(Path::parent).and_then(|config| {
+    //
+    // A release that came as a v2 bundle is checked against the Ed25519 halves
+    // of the delegated release keys instead: the delegation, not the pinned
+    // legacy key, authorizes it (and the startup check accepts the same keys
+    // through the cached delegation).
+    let config_dir = ctx.baseline.and_then(Path::parent);
+    let pinned = config_dir.and_then(|config| {
         crate::selfprotect::binary_integrity::resolve_signing_key(
             &crate::update::release_key_dir(),
             config,
         )
-        .map(|key| (config, key))
-    }) {
-        Some((config, key_path)) => {
+    });
+    let delegated: &[ed25519_dalek::VerifyingKey] = verified
+        .delegation
+        .as_ref()
+        .map_or(&[], |d| d.release_ed25519.as_slice());
+    let signature_install = match config_dir {
+        Some(config) if pinned.is_some() || !delegated.is_empty() => {
             let target = config.join("binary.sig");
             match verified.binary_signature {
                 Some(bytes) => {
-                    let key = crate::selfprotect::binary_integrity::load_signing_key(&key_path)?;
-                    key.verify_strict(
-                        &verified.sha256,
-                        &ed25519_dalek::Signature::from_bytes(&bytes),
-                    )
-                    .context("update: invalid binary signature")?;
+                    let sig = ed25519_dalek::Signature::from_bytes(&bytes);
+                    let ok = if verified.delegation.is_some() {
+                        delegated
+                            .iter()
+                            .any(|k| k.verify_strict(&verified.sha256, &sig).is_ok())
+                    } else {
+                        let key_path = pinned.as_deref().context("update: no release key")?;
+                        crate::selfprotect::binary_integrity::load_signing_key(key_path)?
+                            .verify_strict(&verified.sha256, &sig)
+                            .is_ok()
+                    };
+                    if !ok {
+                        bail!("update: invalid binary signature");
+                    }
                     Some((target, bytes))
                 }
                 None if target.exists() => {
@@ -901,6 +966,15 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         installed: Vec::new(),
         signed_directive_sha256: hex::encode(Sha256::digest(offer.directive_bytes())),
     };
+    // The new binary's startup integrity check needs its delegated release
+    // key before it runs; stage it without moving any floor or the committed
+    // delegation, which keeps authorizing the rollback binary. Fail before
+    // touching any file: a new binary without its key would only roll back.
+    if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
+        trust
+            .stage_delegation(&d.envelope)
+            .context("update: stage release delegation")?;
+    }
     // The restart below is planned and signature-verified: mark it so the
     // agent reports an authorized stop (with from/to version for the backend to
     // correlate) instead of a tamper finding. Best effort, never fatal.
@@ -956,12 +1030,30 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     }
 
     if wait_for_healthy(ctx.paths, &verified.version, ctx.health_timeout) {
+        // Commit the trust state last: the committed delegation and the
+        // monotone floors (delegation epoch, release policy epoch) move only
+        // once the new binary is installed and healthy. Raising them earlier
+        // would leave a failed rotation (delegation A -> B) rolled back to a
+        // binary whose delegation no longer authorizes it. Not fatal here: the
+        // staged delegation keeps the running binary authorized, and the next
+        // verified update records the same state again.
+        if let (Some(trust), Some(d)) = (ctx.trust, &verified.delegation) {
+            if let Err(e) = trust.commit_delegation(&d.envelope, d.epoch, d.release_policy_epoch) {
+                tracing::error!(error = %format!("{e:#}"), "update: cannot persist release trust state");
+            }
+        }
         let outcome = finish_update(
             ctx.paths,
             Outcome::Applied {
                 version: verified.version,
             },
         )?;
+        // Only once completion is durable: a crash before this point may still
+        // recover to the old binary, which the previous delegation authorizes.
+        // A failure here is retried at the next helper start.
+        if let Err(e) = finalize_settled_trust(ctx.paths, ctx.trust) {
+            tracing::error!(error = %format!("{e:#}"), "update: cannot finalize release trust state");
+        }
         clear_absence_evidence(&recovery.installed)?;
         Ok(outcome)
     } else {
@@ -981,6 +1073,7 @@ fn clone_ctx<'a>(c: &VerifyContext<'a>) -> VerifyContext<'a> {
         last_issued_at: c.last_issued_at,
         v2: c.v2,
         now: c.now,
+        chain: c.chain,
     }
 }
 
@@ -2040,6 +2133,30 @@ mod tests {
         current_version: &str,
         os: &str,
     ) -> Result<Outcome> {
+        run_with_trust(
+            env,
+            platform,
+            timeout_ms,
+            baseline,
+            current_version,
+            os,
+            None,
+        )
+    }
+
+    fn run_with_trust(
+        env: &Env,
+        platform: &dyn Platform,
+        timeout_ms: u64,
+        baseline: Option<&Path>,
+        current_version: &str,
+        os: &str,
+        trust: Option<(
+            &super::super::trust_state::TrustState,
+            &super::super::trust_state::ReleaseChain,
+            i64,
+        )>,
+    ) -> Result<Outcome> {
         let (rk, ck) = (env.release.verifying_key(), env.command.verifying_key());
         let ctx = ApplyContext {
             verify: VerifyContext {
@@ -2051,8 +2168,10 @@ mod tests {
                 arch: "x86_64",
                 last_issued_at: 0,
                 v2: None,
-                now: 0,
+                now: trust.map_or(0, |t| t.2),
+                chain: trust.map(|t| t.1),
             },
+            trust: trust.map(|t| t.0),
             target: &env.target,
             ebpf_target: Some(&env.ebpf_target),
             baseline,
@@ -2494,5 +2613,286 @@ mod tests {
                 .as_deref(),
             Some("0.5.0")
         );
+    }
+
+    /// Codex P1: the delegation cache and its epoch floors are trust state of
+    /// the *installed* binary. A v2 update that rolls back must leave them as
+    /// they were, so the restored binary stays authorized; only a healthy
+    /// update commits them.
+    mod trust_commit {
+        use super::*;
+        use crate::update::trust_state::{
+            delegated_release_ed25519_keys, ReleaseChain, TrustState,
+        };
+        use trapd_sig::{
+            CompositeSigner, Context, DelegatedKey, Delegation, Ed25519Signer, MlDsaSigner,
+            PublicKeyPart, ReleaseBundle, Role, RootSet, Scope, SigAlg, SignedEnvelope,
+            SlhDsaSigner,
+        };
+
+        const T: i64 = 1_765_000_000;
+
+        fn root() -> CompositeSigner {
+            CompositeSigner::new(vec![
+                Box::new(SlhDsaSigner::from_seeds(&[1; 24], &[2; 24], &[3; 24])),
+                Box::new(Ed25519Signer::from_seed(&[4; 32])),
+            ])
+            .unwrap()
+        }
+
+        fn parts(s: &CompositeSigner, ctx: Context) -> Vec<(SigAlg, Vec<u8>)> {
+            let k = s.trusted_key([ctx], None).unwrap();
+            k.algorithms()
+                .map(|a| (a, k.public_key(a).unwrap().to_vec()))
+                .collect()
+        }
+
+        fn release_signer() -> CompositeSigner {
+            CompositeSigner::new(vec![
+                Box::new(Ed25519Signer::from_seed(&[1; 32])),
+                Box::new(MlDsaSigner::from_seed(SigAlg::MlDsa65, &[9; 32]).unwrap()),
+            ])
+            .unwrap()
+        }
+
+        /// Root-signed delegation at `epoch` to the release key (Ed25519 half
+        /// = the fixture's v1 release key).
+        fn delegation(epoch: u64) -> SignedEnvelope {
+            root()
+                .sign(
+                    Context::Delegation,
+                    Scope::global(),
+                    T,
+                    Some(T + 86_400),
+                    &Delegation {
+                        cell: None,
+                        epoch,
+                        release_policy_epoch: 0,
+                        keys: vec![DelegatedKey {
+                            role: Role::Release,
+                            parts: parts(&release_signer(), Context::Release)
+                                .into_iter()
+                                .map(|(a, pk)| PublicKeyPart::new(a, &pk))
+                                .collect(),
+                            not_after: T + 86_400,
+                        }],
+                    },
+                )
+                .unwrap()
+        }
+
+        /// Replace the staged v1 release by a v2 bundle of the same statement.
+        fn restage_v2(env: &Env, epoch: u64) {
+            let rel = release_signer();
+            let delegation = delegation(epoch);
+            let offer: UpdateOffer =
+                serde_json::from_slice(&std::fs::read(env.paths.offer()).unwrap()).unwrap();
+            let UpdateOffer::V1(offer) = offer else {
+                panic!("expected a v1 offer")
+            };
+            let mut directive: serde_json::Value = serde_json::from_str(&offer.payload).unwrap();
+            let statement: serde_json::Value =
+                serde_json::from_str(directive["release"]["payload"].as_str().unwrap()).unwrap();
+            let statement = rel
+                .sign(Context::Release, Scope::global(), T, None, &statement)
+                .unwrap();
+            directive["release"] = serde_json::to_value(ReleaseBundle {
+                delegation,
+                statement,
+            })
+            .unwrap();
+            let payload = directive.to_string();
+            let signed = serde_json::json!({
+                "payload": payload,
+                "signature": STANDARD.encode(env.command.sign(payload.as_bytes()).to_bytes()),
+            });
+            std::fs::write(env.paths.offer(), signed.to_string()).unwrap();
+        }
+
+        fn chain() -> ReleaseChain {
+            ReleaseChain {
+                root: RootSet::from_keys(vec![parts(&root(), Context::Delegation)]).unwrap(),
+                min_delegation_epoch: 0,
+                release_epoch_floor: 0,
+            }
+        }
+
+        fn trust(env: &Env) -> TrustState {
+            // The trust dir must sit under trusted ancestors, as on a real host
+            // (the test root inherits the umask, which may be group-writable).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&env._root, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let parent = env._root.join("private");
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(&parent)
+                .unwrap();
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(&parent).unwrap();
+            TrustState::new(parent.join("trust"))
+        }
+
+        #[test]
+        fn rolled_back_v2_update_leaves_trust_state_untouched() {
+            let env = setup(b"NEW BINARY", None);
+            restage_v2(&env, 7);
+            let (t, c) = (trust(&env), chain());
+            let outcome = run_with_trust(
+                &env,
+                &platform(&env, None, false),
+                0,
+                Some(&env.baseline),
+                "0.4.4",
+                "linux",
+                Some((&t, &c, T)),
+            )
+            .unwrap();
+            assert!(matches!(outcome, Outcome::RolledBack { .. }), "{outcome:?}");
+            assert_eq!(std::fs::read(&env.target).unwrap(), b"OLD BINARY");
+            assert!(t.cached_delegation().is_none());
+            assert!(
+                t.pending_delegation().is_none(),
+                "failed release keys must not linger"
+            );
+            let root = chain().root;
+            assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 0);
+        }
+
+        /// Codex P1 (follow-up): the new binary's startup integrity check runs
+        /// before it can report healthy, so its delegated key must be trusted
+        /// while the committed delegation still authorizes the rollback binary.
+        #[test]
+        fn staged_delegation_is_trusted_alongside_the_committed_one() {
+            let env = setup(b"NEW BINARY", None);
+            let t = trust(&env);
+            let root = chain().root;
+            let new_key = SigningKey::from_bytes(&[1; 32]).verifying_key();
+            assert!(!delegated_release_ed25519_keys(&t, &root).contains(&new_key));
+
+            t.stage_delegation(&delegation(7)).unwrap();
+            assert!(delegated_release_ed25519_keys(&t, &root).contains(&new_key));
+            assert_eq!(
+                t.chain(root.clone()).unwrap().min_delegation_epoch,
+                0,
+                "staging moves no floor"
+            );
+            assert!(t.cached_delegation().is_none());
+
+            t.discard_pending_delegation().unwrap();
+            assert!(!delegated_release_ed25519_keys(&t, &root).contains(&new_key));
+        }
+
+        /// Codex P2: a crash after the trust commit but before completion is
+        /// durable can still recover to the old binary; its key must stay
+        /// trusted until the update is finalized.
+        #[test]
+        fn old_key_stays_trusted_until_completion_is_finalized() {
+            let env = setup(b"NEW BINARY", None);
+            let t = trust(&env);
+            let root = chain().root;
+            let old_key = SigningKey::from_bytes(&[1; 32]).verifying_key();
+            // Installed binary: committed delegation A (epoch 3, old key).
+            t.record_delegation(&delegation(3), 3, 0).unwrap();
+            // Rotation to B (epoch 7, a different release key).
+            let b = self::root()
+                .sign(
+                    Context::Delegation,
+                    Scope::global(),
+                    T,
+                    Some(T + 86_400),
+                    &Delegation {
+                        cell: None,
+                        epoch: 7,
+                        release_policy_epoch: 0,
+                        keys: vec![DelegatedKey {
+                            role: Role::Release,
+                            parts: vec![PublicKeyPart::new(
+                                SigAlg::Ed25519,
+                                SigningKey::from_bytes(&[5; 32]).verifying_key().as_bytes(),
+                            )],
+                            not_after: T + 86_400,
+                        }],
+                    },
+                )
+                .unwrap();
+            t.stage_delegation(&b).unwrap();
+            t.commit_delegation(&b, 7, 0).unwrap();
+            // Crash here: finish_update never ran, recovery may restore A's binary.
+            let keys = delegated_release_ed25519_keys(&t, &root);
+            assert!(
+                keys.contains(&old_key),
+                "rollback binary must stay authorized"
+            );
+            assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 3);
+            // A repeated commit (e.g. helper retry) must not lose A either.
+            t.commit_delegation(&b, 7, 0).unwrap();
+            assert!(delegated_release_ed25519_keys(&t, &root).contains(&old_key));
+
+            assert!(t.finalize_pending().unwrap());
+            assert!(!t.finalize_pending().unwrap(), "idempotent");
+            let keys = delegated_release_ed25519_keys(&t, &root);
+            assert!(!keys.contains(&old_key));
+            assert!(t.previous_delegation().is_none());
+            assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
+        }
+
+        #[test]
+        fn healthy_v2_update_commits_trust_state() {
+            let env = setup(b"NEW BINARY", None);
+            restage_v2(&env, 7);
+            let (t, c) = (trust(&env), chain());
+            let outcome = run_with_trust(
+                &env,
+                &platform(&env, Some("0.5.0"), false),
+                5_000,
+                Some(&env.baseline),
+                "0.4.4",
+                "linux",
+                Some((&t, &c, T)),
+            )
+            .unwrap();
+            assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+            assert!(t.cached_delegation().is_some());
+            assert!(t.pending_delegation().is_none());
+            assert!(
+                t.previous_delegation().is_none(),
+                "finalized after completion"
+            );
+            let root = chain().root;
+            assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
+            assert!(!t.has_pending_finalization());
+        }
+
+        /// Codex P2: a crash (or I/O error) after `finish_update` but before
+        /// finalization must not leave the floors behind forever. The next
+        /// helper start finalizes from the record, offer or not.
+        #[test]
+        fn finalization_survives_a_crash_after_completion() {
+            let env = setup(b"NEW BINARY", None);
+            let t = trust(&env);
+            let root = chain().root;
+            t.stage_delegation(&delegation(7)).unwrap();
+            t.commit_delegation(&delegation(7), 7, 1).unwrap();
+            // Update still in flight (journal present): nothing is finalized.
+            std::fs::write(env.paths.recovery(), b"{}").unwrap();
+            finalize_settled_trust(&env.paths, Some(&t)).unwrap();
+            assert!(t.has_pending_finalization());
+            assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 0);
+            // finish_update removed journal and offer, then the helper died.
+            std::fs::remove_file(env.paths.recovery()).unwrap();
+            let _ = std::fs::remove_file(env.paths.offer());
+            finalize_settled_trust(&env.paths, Some(&t)).unwrap();
+            let c = t.chain(root.clone()).unwrap();
+            assert_eq!(c.min_delegation_epoch, 7);
+            assert_eq!(c.release_epoch_floor, 1);
+            assert!(!t.has_pending_finalization());
+            // Repeat start: no-op.
+            finalize_settled_trust(&env.paths, Some(&t)).unwrap();
+            assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
+        }
     }
 }

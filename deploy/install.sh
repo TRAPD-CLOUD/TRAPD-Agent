@@ -201,7 +201,7 @@ TRAPD_VERIFY_PY
 }
 
 prepare_release_verification() {
-    for cmd in python3 openssl curl sha256sum; do
+    for cmd in python3 openssl curl sha256sum sort; do
         command -v "$cmd" >/dev/null || { echo "ERROR: $cmd is required for signed releases." >&2; return 1; }
     done
     # Ed25519 pkeyutl -rawin needs OpenSSL 3 or newer. Verification also fails
@@ -230,16 +230,99 @@ resolve_release_tag() {
     LATEST_TAG="$(release_verifier channel "$RELEASE_KEY_FILE" "$RELEASE_STAGE" "$channel")"
 }
 
+# Pinned standalone v2 verifier (crates/trapd-verify-release), published by an
+# earlier release. Committed here rather than taken from the release being
+# installed, so a compromised release cannot bring its own verifier. Empty
+# until the first release that ships the verifier: while empty, a release that
+# carries a v2 bundle is refused (fail closed), never silently checked as v1.
+TRAPD_VERIFIER_TAG=""
+TRAPD_VERIFIER_SHA256_X86_64=""
+TRAPD_VERIFIER_SHA256_AARCH64=""
+# Out-of-band root set, used only while the verifier's compiled root set is
+# empty (same rule as the agent).
+RELEASE_ROOT_SET_FILE="/etc/trapd-release/root-set.json"
+
+# Fetch an optional release asset. Returns 0 if present, 1 if absent, 2 on any
+# other failure. The CDN answers a missing key with 403 (no ListBucket).
+fetch_optional_asset() {
+    local code
+    code="$(curl -sS --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 65536 -o "$2" -w '%{http_code}' "$1")" || return 2
+    case "$code" in
+        200) return 0 ;;
+        403|404) rm -f "$2"; return 1 ;;
+        *) rm -f "$2"; return 2 ;;
+    esac
+}
+
+# Download the pinned verifier and check its digest before it ever runs.
+stage_pinned_verifier() {
+    local pin name
+    case "$(uname -m)" in
+        x86_64) pin="$TRAPD_VERIFIER_SHA256_X86_64"; name="trapd-verify-release-linux-x86_64" ;;
+        aarch64) pin="$TRAPD_VERIFIER_SHA256_AARCH64"; name="trapd-verify-release-linux-aarch64" ;;
+        *) echo "ERROR: no pinned release verifier for $(uname -m)." >&2; return 1 ;;
+    esac
+    if [[ -z "$TRAPD_VERIFIER_TAG" || ! "$pin" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: release carries a v2 bundle but this installer pins no release verifier; refusing." >&2
+        return 1
+    fi
+    [[ "$TRAPD_VERIFIER_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid pinned verifier tag." >&2; return 1; }
+    curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 33554432 \
+        "${RELEASE_CDN}/releases/${TRAPD_VERIFIER_TAG}/${name}" -o "$RELEASE_STAGE/trapd-verify-release"
+    if [[ "$(sha256sum "$RELEASE_STAGE/trapd-verify-release" | awk '{print $1}')" != "$pin" ]]; then
+        echo "ERROR: release verifier digest differs from the pinned digest; refusing." >&2
+        rm -f "$RELEASE_STAGE/trapd-verify-release"
+        return 1
+    fi
+    chmod 0700 "$RELEASE_STAGE/trapd-verify-release"
+}
+
+# Verify one v2 bundle with the pinned verifier. Extra args are passed through.
+verify_v2_bundle() {
+    local bundle="$1" asset="$2" out
+    shift 2
+    if ! out="$("$RELEASE_STAGE/trapd-verify-release" --bundle "$RELEASE_STAGE/$bundle" \
+        --root-set-fallback "$RELEASE_ROOT_SET_FILE" \
+        --expect-version "${LATEST_TAG#v}" --expect-os linux --expect-arch x86_64 \
+        --expect-asset-name "$asset" --artifact "$RELEASE_STAGE/$asset" "$@")"; then
+        echo "ERROR: v2 release verification failed for $asset: $out" >&2
+        return 1
+    fi
+    [[ "$out" == *'"result":"ok"'* ]] || { echo "ERROR: unexpected verifier output: $out" >&2; return 1; }
+}
+
 stage_verified_release() {
-    local name base="${RELEASE_CDN}/releases/${LATEST_TAG}"
+    local name base="${RELEASE_CDN}/releases/${LATEST_TAG}" linux_bundle=1 updater_bundle=1 rc
     [[ "$LATEST_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid release tag." >&2; return 1; }
-    for name in release-linux.json release-updater.json; do
-        curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 65536 "$base/$name" -o "$RELEASE_STAGE/$name"
-    done
+    # A v2 bundle, when published, is mandatory: it replaces the v1 statement.
+    fetch_optional_asset "$base/release-linux.bundle.json" "$RELEASE_STAGE/release-linux.bundle.json" || { rc=$?; [[ $rc -eq 1 ]] || { echo "ERROR: cannot fetch release bundle." >&2; return 1; }; linux_bundle=0; }
+    fetch_optional_asset "$base/release-updater.bundle.json" "$RELEASE_STAGE/release-updater.bundle.json" || { rc=$?; [[ $rc -eq 1 ]] || { echo "ERROR: cannot fetch release bundle." >&2; return 1; }; updater_bundle=0; }
+    if [[ $linux_bundle -ne $updater_bundle ]]; then
+        echo "ERROR: release publishes only part of its v2 bundles; refusing." >&2
+        return 1
+    fi
+    if [[ $linux_bundle -eq 0 ]]; then
+        for name in release-linux.json release-updater.json; do
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 --max-filesize 65536 "$base/$name" -o "$RELEASE_STAGE/$name"
+        done
+    else
+        stage_pinned_verifier
+    fi
     for name in "$BINARY_NAME" "$EBPF_BINARY_NAME" trapd-update.sh; do
         curl -fsSL --proto '=https' --proto-redir '=https' --max-time 300 --max-filesize 209715200 "$base/$name" -o "$RELEASE_STAGE/$name"
     done
-    release_verifier verify "$RELEASE_KEY_FILE" "$RELEASE_STAGE" "$LATEST_TAG" "$CURRENT_VERSION"
+    if [[ $linux_bundle -eq 0 ]]; then
+        release_verifier verify "$RELEASE_KEY_FILE" "$RELEASE_STAGE" "$LATEST_TAG" "$CURRENT_VERSION"
+        return
+    fi
+    # Same downgrade rule as the v1 path.
+    if [[ -n "$CURRENT_VERSION" && "$(printf '%s\n%s\n' "$CURRENT_VERSION" "${LATEST_TAG#v}" | sort -V | head -n1)" != "$CURRENT_VERSION" ]]; then
+        echo "ERROR: refusing release downgrade." >&2
+        return 1
+    fi
+    verify_v2_bundle release-linux.bundle.json "$BINARY_NAME" \
+        --expect-ebpf-asset-name "$EBPF_BINARY_NAME" --ebpf-artifact "$RELEASE_STAGE/$EBPF_BINARY_NAME"
+    verify_v2_bundle release-updater.bundle.json trapd-update.sh
 }
 # END GENERATED RELEASE VERIFIER
 
@@ -497,6 +580,9 @@ ProtectSystem=full
 ProtectHome=false
 # Merged with the base unit's CapabilityBoundingSet.
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+# ProtectSystem=full leaves /var writable: keep the update chain's trust state
+# (epoch floors) read-only for the agent, as under the base unit.
+ReadOnlyPaths=-/var/lib/trapd-trust
 EOF
     chmod 644 "$DECEPTION_DROPIN_FILE"
     echo "Honeytoken drop-in installed (${DECEPTION_DROPIN_FILE})."
@@ -578,6 +664,12 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/usr/local/bin /usr/lib/trapd-agent /var/lib/trapd /etc/trapd
+# Tamper-protected trust state of the update chain (delegation / release /
+# signature policy epoch floors, cached release delegation). Only this root
+# helper writes it; the agent unit does not list it in ReadWritePaths, so
+# under ProtectSystem=strict a compromised agent cannot lower a floor.
+StateDirectory=trapd-trust
+StateDirectoryMode=0700
 EOF
 
 cat > "$APPLY_PATH_FILE" <<'EOF'
@@ -586,6 +678,9 @@ Description=Watch for a staged TRAPD Agent update
 
 [Path]
 PathChanged=/var/lib/trapd/update/staged.offer.json
+# Control-epoch raise request spooled by the agent (plan phase 5.3); the
+# helper re-verifies its hybrid signature before touching /var/lib/trapd-trust.
+PathChanged=/var/lib/trapd/update/control-epoch.request.json
 Unit=trapd-agent-update.service
 
 [Install]

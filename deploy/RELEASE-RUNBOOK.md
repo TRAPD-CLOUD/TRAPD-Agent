@@ -296,3 +296,127 @@ follow-up.
    incident in `SECURITY.md` follow-up notes.
 4. If the command key may also be affected, treat it as a fleet incident: both
    keys together allow arbitrary code on every host.
+
+## Trust chain v2 (root → delegation → release), transition
+
+See `ROOT-CEREMONY.md` for the root and delegations. Code status: everything
+below is built and tested, but no production root, delegation or v2 release key
+exists yet.
+
+**Creating the v2 release key** (once, like the v1 key):
+
+```sh
+umask 077
+cargo xtask release-keygen-v2 --secret-out release-v2.secret.json > release.pub.json
+# release-v2.secret.json (0600, never printed) -> GitHub secret
+#   RELEASE_SIGNING_KEY_V2 in the `release` environment, then shred it
+# release.pub.json -> input for `delegation-request --release-pub`
+```
+
+**Signing a v2 bundle** (CI, once the secret and the delegation exist):
+
+```sh
+curl -fsS https://updates.trapd.de/agent/delegation/global.json > delegation.json
+RELEASE_SIGNING_KEY_V2=… cargo xtask sign-release --v2 --delegation delegation.json \
+  --file … --version … --os … --arch … --tag … --asset-name …
+```
+
+It prints one `{"delegation":…,"statement":…}` line. The agent accepts it in
+the `release` field of an update directive wherever a v1 blob used to be.
+
+**Registering in the backend:** `POST /api/v1/agent-releases` takes
+`{payload, signature}` (v1), `{bundle}` (v2-only) or both (transition release;
+v1 and bundle must name the same version/os/arch/sha256). The backend checks the
+v1 signature against `TRAPD_RELEASE_SIGNING_PUBKEY` but only shape-checks the
+bundle: the chain anchors in the offline root set, which only agents and
+`verify-release` pin. The delegation is stored once per document and served at
+`GET /api/v1/release-delegations`. Agents that pin a root set poll with
+`release_format=2` and receive the bundle; agents without one (0.7.12-0.7.14)
+receive the v1 blob, and a v2-only release is never offered to them.
+
+**Installers** (`install.sh`, `trapd-update.sh`) verify v2 bundles with the
+standalone verifier `trapd-verify-release` (crate `crates/trapd-verify-release`,
+the same library as `cargo xtask verify-release`). Rules:
+
+- If a release publishes `release-linux.bundle.json` and
+  `release-updater.bundle.json`, v2 verification is mandatory and the v1
+  statements are ignored. Only a release with no bundle at all uses the v1
+  Ed25519 path. A single bundle, a failed probe (anything but 200/403/404), an
+  empty pin or a digest mismatch fails closed.
+- The verifier comes from the release named by the committed pin block in
+  `deploy/release-verification.sh` (`TRAPD_VERIFIER_TAG`,
+  `TRAPD_VERIFIER_SHA256_X86_64`, `TRAPD_VERIFIER_SHA256_AARCH64`), never from
+  the release being installed, and its SHA-256 is checked before it runs.
+- Root set: the verifier's compiled set, else `/etc/trapd-release/root-set.json`.
+- The installers keep no delegation epoch floor (`--min-delegation-epoch` 0);
+  the agent's trust state enforces floors after install.
+
+**Enabling v2 bundles for installers** (in this order; skipping a step breaks
+installs, it never weakens them):
+
+1. Release N publishes `trapd-verify-release-*` and `release-verifier.json`
+   (every release does). The job summary shows the pin values.
+2. Commit the pin values into `deploy/release-verification.sh`, run
+   `python3 deploy/embed-release-verifier.py`, re-vendor `install.sh` into the
+   console (`frontend/config/agent-install/install.sh` in the TRAPD repo) and
+   deploy it.
+3. Only then set `vars.TRAPD_PUBLISH_V2_BUNDLES=true`. The release job then
+   signs both bundles, checks them with the freshly built verifier against the
+   compiled root set (an empty root set fails the release) and publishes them.
+
+Until step 2 is deployed a release must not carry bundles, and v2-only
+releases (no v1 statements) must not be pointed at by the channels installers
+read: installers pinned before step 2 only understand v1. The Windows
+installer (`install.ps1`) verifies the MSI by SHA-256 and Authenticode
+thumbprint; no Windows v2 bundle exists yet, so it is unchanged.
+
+**Transition:**
+
+1. Release N (transition release, `BUILD_RELEASE_EPOCH = 0`): accepts v1 blobs
+   and v2 bundles. It is signed v1 as before. Its root set is pinned.
+   Self-update replaces only the binary. Hosts that self-update from 0.7.14
+   or older keep a `trapd-agent-update.service` without
+   `StateDirectory=trapd-trust`, a `.path` unit without the control-epoch
+   trigger and (if enabled) a honeytoken drop-in without
+   `ReadOnlyPaths=-/var/lib/trapd-trust`. Release N repairs them itself: the
+   expected unit content is compiled into the binary (so it is covered by the
+   binary's signed release statement), and the first time its apply helper
+   runs (next staged offer), it compares the installed units by directive.
+   If they are stale, it applies nothing, asks systemd for a transient root
+   unit `trapd-agent-unit-repair` (`trapd-agent --repair-units`), and exits.
+   The repair rewrites the stale files atomically (0644 root), creates
+   `/var/lib/trapd-trust` (0700 root), reloads systemd, restarts the `.path`
+   unit (and the agent if the drop-in changed), re-checks, and only then
+   starts the apply helper again under the new unit. Any error stops the
+   repair, keeps the running binary, and leaves the staged offer for the next
+   trigger. Only `trapd-agent-update.service`, `trapd-agent-update.path` and
+   an existing `/etc/systemd/system/trapd-agent.service.d/deception.conf` are
+   managed; a unit loaded from outside `/etc/systemd/system`,
+   `/usr/lib/systemd/system` or `/lib/systemd/system` makes the helper fail
+   closed. Tested under a real systemd by `deploy/test-unit-repair-systemd.sh
+   <binary>` (0.7.14 units + new binary, privileged container).
+2. Once release N is installed everywhere: publish releases as v2 bundles.
+   The first v2 offer on a host triggers the unit repair above before it is
+   applied, so it lands one helper run later. Check a host with
+   `systemctl cat trapd-agent-update.service | grep StateDirectory=trapd-trust`
+   and `journalctl -u trapd-agent-unit-repair`. A v2 update records the
+   delegation epoch and release policy epoch in the trust state.
+3. Release N+1 sets `BUILD_RELEASE_EPOCH = 1`, and new delegations carry
+   `--release-policy-epoch 1`. From then on, v1 blobs are refused (no downgrade
+   to v1 signatures).
+
+**Customer verification:**
+
+```sh
+# Standalone binary from the release (check it against release-verifier.json
+# or SHA256SUMS first); prints one JSON line, exit 0 only if everything holds.
+./trapd-verify-release-linux-x86_64 --root-set root-set.json \
+  --bundle release-linux.bundle.json --artifact trapd-agent-linux-x86_64 \
+  --expect-version X.Y.Z --expect-os linux --expect-arch x86_64
+# Same check from a source checkout:
+cargo xtask verify-release --root-set agent/trust/root-set.json \
+  --bundle bundle.json --artifact trapd-agent
+```
+
+Exit codes: 0 ok, 2 usage, 3 unreadable input, 4 no root set, 10 chain
+(signature, expiry, epoch), 11 statement mismatch, 12 artifact mismatch.
