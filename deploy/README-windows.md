@@ -230,8 +230,24 @@ To bake the hosted anchors locally, put `ca.crt` (PEM), `command_signing.pub`
 (raw 32 bytes) and `backend_url` (plain https URL) into a directory and pass
 `-TrustDir <dir>` to `build-msi.ps1`; it rejects anything else (private keys,
 stray text, non-https or oddly quoted URLs). `verify-baked-msi.ps1` checks a
-built package without installing it. The Windows agent does not use a release
-key (the signed self-updater is Linux-only), so none is packaged.
+built package without installing it. Add `release_signing.pub` (raw 32 bytes,
+from `TRAPD_HOSTED_RELEASE_PUBKEY`) to bake the release key: the Windows agent
+self-updates like the Linux one and installs only releases whose signed
+statement verifies against `C:\ProgramData\TRAPD\config\release_signing.pub`
+(without it the updater does not start). Agents with a compiled root set
+verify v2 bundles (`release-windows.bundle.json`: root, delegation, release
+statement) instead; see `RELEASE-RUNBOOK.md`, trust chain v2.
+
+The v2 trust state (cached delegations, delegation and release epoch floors,
+pending finalization) lives in `C:\ProgramData\TRAPD\config\trust`. It inherits
+the config folder's ACL: SYSTEM full control, Administrators read only. Unlike
+Linux there is no privilege split: on Linux the agent service has
+read-only access to `/var/lib/trapd-trust` and only the root apply helper
+writes it; on Windows the service and the apply helper it spawns both run as
+SYSTEM, so a compromised agent process can also write the trust state. At
+agent start the service retries a trust finalization that a crash left
+pending, but only when no update is staged and no rollback is unfinished
+(Linux wakes the root helper for the same retry).
 
 `.github/workflows/windows-package.yml` builds and tests on a native Windows
 runner. The acceptance test runs on the generic MSI (it asserts that an install

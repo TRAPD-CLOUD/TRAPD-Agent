@@ -333,6 +333,9 @@ bundle: the chain anchors in the offline root set, which only agents and
 `GET /api/v1/release-delegations`. Agents that pin a root set poll with
 `release_format=2` and receive the bundle; agents without one (0.7.12-0.7.14)
 receive the v1 blob, and a v2-only release is never offered to them.
+`release.yml` registers each agent artifact (Linux and Windows) in one request
+carrying its v1 statement and, when bundles were signed,
+`release-<os>.bundle.json`; the updater bundle is never registered.
 
 **Installers** (`install.sh`, `trapd-update.sh`) verify v2 bundles with the
 standalone verifier `trapd-verify-release` (crate `crates/trapd-verify-release`,
@@ -361,14 +364,25 @@ installs, it never weakens them):
    console (`frontend/config/agent-install/install.sh` in the TRAPD repo) and
    deploy it.
 3. Only then set `vars.TRAPD_PUBLISH_V2_BUNDLES=true`. The release job then
-   signs both bundles, checks them with the freshly built verifier against the
-   compiled root set (an empty root set fails the release) and publishes them.
+   signs `release-linux.bundle.json`, `release-updater.bundle.json` and
+   `release-windows.bundle.json` (`trapd-agent-windows-x86_64.exe`), checks
+   each with the freshly built verifier against the compiled root set (an
+   empty root set fails the release), publishes them and registers the Linux
+   and Windows agent bundles with the backend. `scripts/release-cdn.sh`
+   uploads all three or none.
 
 Until step 2 is deployed a release must not carry bundles, and v2-only
 releases (no v1 statements) must not be pointed at by the channels installers
 read: installers pinned before step 2 only understand v1. The Windows
 installer (`install.ps1`) verifies the MSI by SHA-256 and Authenticode
-thumbprint; no Windows v2 bundle exists yet, so it is unchanged.
+thumbprint and is unchanged; the Windows bundle is consumed only by the
+agent's self-update (via the backend directive).
+
+**Fail-closed epoch guard:** a build with `BUILD_RELEASE_EPOCH >= 1` refuses
+v1 statements, so its successors reach Linux and Windows hosts only as v2
+bundles. The release job reads the constant from
+`agent/src/update/trust_state.rs` and refuses to publish such a build unless
+all three bundles were signed (`vars.TRAPD_PUBLISH_V2_BUNDLES=true`).
 
 **Transition:**
 

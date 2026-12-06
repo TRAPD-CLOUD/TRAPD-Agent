@@ -739,6 +739,26 @@ pub(super) fn finalize_settled_trust(
     Ok(())
 }
 
+/// Agent start on hosts without a separate root helper to wake (Windows: the
+/// service and its helper both run as SYSTEM, so the agent may write the
+/// trust directory itself). Retries a finalization a crash left pending, but
+/// only when no update is in flight: a staged offer means the helper still
+/// owns the transaction (it may yet roll back and drop the record), and a
+/// recovery journal means a rollback is unfinished. Without either, the
+/// record belongs to a completed update, because a rollback drops it before
+/// it removes the journal. Returns whether a record was applied.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn finalize_trust_when_idle(
+    paths: &StagingPaths,
+    trust: &super::trust_state::TrustState,
+) -> Result<bool> {
+    if paths.offer().exists() || paths.recovery().exists() || !trust.has_pending_finalization() {
+        return Ok(false);
+    }
+    finalize_settled_trust(paths, Some(trust))?;
+    Ok(!trust.has_pending_finalization())
+}
+
 /// Rollback stops the (new) service on purpose: mark it as a planned
 /// self-update stop so the rollback does not raise the high finding. A stop
 /// that does not happen (service already down) must not leave the marker
@@ -2893,6 +2913,52 @@ mod tests {
             // Repeat start: no-op.
             finalize_settled_trust(&env.paths, Some(&t)).unwrap();
             assert_eq!(t.chain(root).unwrap().min_delegation_epoch, 7);
+        }
+
+        /// Windows has no root helper to wake at agent start, so the agent
+        /// retries a pending finalization itself, but never while the helper
+        /// still owns an update (offer staged) or a rollback is unfinished.
+        #[test]
+        fn agent_start_finalizes_only_when_no_update_is_in_flight() {
+            let env = setup(b"NEW BINARY", None);
+            let t = trust(&env);
+            let root = chain().root;
+            assert!(
+                !finalize_trust_when_idle(&env.paths, &t).unwrap(),
+                "no record"
+            );
+            t.stage_delegation(&delegation(7)).unwrap();
+            t.commit_delegation(&delegation(7), 7, 1).unwrap();
+
+            // Staged offer: the helper may still roll back and drop the record.
+            assert!(env.paths.offer().exists());
+            assert!(!finalize_trust_when_idle(&env.paths, &t).unwrap());
+            assert!(t.has_pending_finalization());
+            std::fs::remove_file(env.paths.offer()).unwrap();
+
+            // Unfinished rollback.
+            std::fs::write(env.paths.recovery(), b"{}").unwrap();
+            assert!(!finalize_trust_when_idle(&env.paths, &t).unwrap());
+            assert!(t.has_pending_finalization());
+            assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 0);
+
+            // A rollback drops the record before the journal: nothing to raise.
+            t.discard_finalization().unwrap();
+            std::fs::remove_file(env.paths.recovery()).unwrap();
+            assert!(!finalize_trust_when_idle(&env.paths, &t).unwrap());
+            assert_eq!(t.chain(root.clone()).unwrap().min_delegation_epoch, 0);
+
+            // Completed update whose finalization a crash interrupted.
+            t.commit_delegation(&delegation(7), 7, 1).unwrap();
+            assert!(finalize_trust_when_idle(&env.paths, &t).unwrap());
+            let c = t.chain(root).unwrap();
+            assert_eq!(c.min_delegation_epoch, 7);
+            assert_eq!(c.release_epoch_floor, 1);
+            assert!(!t.has_pending_finalization());
+            assert!(
+                !finalize_trust_when_idle(&env.paths, &t).unwrap(),
+                "idempotent"
+            );
         }
     }
 }

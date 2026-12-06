@@ -176,19 +176,28 @@ class ReleaseCdn(unittest.TestCase):
                 (self.assets / name).write_bytes(data)
 
     def test_v2_bundles_go_after_artifacts_and_before_v1_statements(self):
-        for name in ("release-linux.bundle.json", "release-updater.bundle.json", "release-verifier.json"):
+        names = ["release-linux.bundle.json", "release-updater.bundle.json", "release-windows.bundle.json",
+                 "release-verifier.json"]
+        for name in names:
             (self.assets / name).write_bytes(b"{}")
         self.publish()
         keys = [p["key"].removeprefix(f"agent/releases/{TAG}/") for p in self.puts()]
-        self.assertEqual(keys[-7:-4], ["release-linux.bundle.json", "release-updater.bundle.json", "release-verifier.json"])
+        self.assertEqual(sorted(keys[-8:-4]), sorted(names))
         self.assertEqual(keys[-4:-1], ["release-statements.ndjson", "release-linux.json", "release-updater.json"])
 
-    def test_partial_v2_bundle_pair_uploads_nothing(self):
-        (self.assets / "release-linux.bundle.json").write_bytes(b"{}")
-        result = self.run_cdn("publish", TAG, str(self.assets))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("pair", result.stderr)
-        self.assertEqual(self.puts(), [])
+    def test_partial_v2_bundle_set_uploads_nothing(self):
+        # Linux pair without the Windows bundle (and the other partial sets).
+        bundles = ["release-linux.bundle.json", "release-updater.bundle.json", "release-windows.bundle.json"]
+        for present in (bundles[:1], bundles[:2], bundles[2:]):
+            with self.subTest(present=present):
+                for name in bundles:
+                    (self.assets / name).unlink(missing_ok=True)
+                for name in present:
+                    (self.assets / name).write_bytes(b"{}")
+                result = self.run_cdn("publish", TAG, str(self.assets))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("complete set", result.stderr)
+                self.assertEqual(self.puts(), [])
 
     def test_invalid_tags_and_channels_rejected(self):
         for args in (("publish", "v9.8.7-beta.1", str(self.assets)), ("publish", "../v9.8.7", str(self.assets)),
