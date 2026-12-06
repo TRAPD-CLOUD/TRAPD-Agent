@@ -311,3 +311,25 @@ jobs:
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
           bash agent/tests/native_linux_honeytokens.sh fallback
+
+  # Records the exact tree this run tested (for pull_request runs: the merge
+  # result GitHub checked out), once every job above is green. release.yml's
+  # ci-gate accepts a release whose tagged tree has such a record, so a merge
+  # commit with the PR's tested tree needs no second CI round.
+  tested-tree:
+    needs: [telemetry-fuzz, windows-msi, sig-differential, deb-package, audit, build, slh-dsa-openssl, linux-portable, windows, ebpf]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Name the tested tree
+        id: tree
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "tree=${tree}" >> "$GITHUB_OUTPUT"
+          printf '%s %s\n' "$(git rev-parse HEAD)" "${tree}" > tested-tree.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-tested-tree-${{ steps.tree.outputs.tree }}
+          path: tested-tree.txt
+          retention-days: 90
