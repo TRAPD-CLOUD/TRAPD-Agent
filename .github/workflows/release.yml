@@ -280,14 +280,29 @@ jobs:
         run: chmod 0755 trapd-verify-release-linux-x86_64 trapd-verify-release-linux-aarch64
 
       - name: Check standalone bootstrap verification
-        # The v2 installer tests run the verifier built for this release
-        # against dev keys generated per run by xtask.
+        # The v2 installer tests sign with a dev root generated per run by
+        # xtask. The verifier shipped with this release has the production
+        # root compiled in and (correctly) ignores the dev root, so the tests
+        # use a verifier built from an empty root set; the shipped verifier
+        # must reject the same dev chain.
         run: |
           python3 deploy/embed-release-verifier.py --check
-          cargo build --release --locked -q -p xtask
+          cp agent/trust/root-set.json "$RUNNER_TEMP/root-set.json"
+          trap 'cp "$RUNNER_TEMP/root-set.json" agent/trust/root-set.json' EXIT
+          printf '{\n  "format": "trapd/root-set/v1",\n  "keys": []\n}\n' > agent/trust/root-set.json
+          cargo build --release --locked -q -p xtask -p trapd-verify-release
           TRAPD_TEST_XTASK="$PWD/target/release/xtask" \
-            TRAPD_TEST_VERIFY_RELEASE="$PWD/trapd-verify-release-linux-x86_64" \
+            TRAPD_TEST_VERIFY_RELEASE="$PWD/target/release/trapd-verify-release" \
             python3 deploy/test-release-verification.py
+          if [ "$(jq -r '.keys | length' "$RUNNER_TEMP/root-set.json")" -gt 0 ]; then
+            if TRAPD_TEST_XTASK="$PWD/target/release/xtask" \
+                TRAPD_TEST_VERIFY_RELEASE="$PWD/trapd-verify-release-linux-x86_64" \
+                python3 deploy/test-release-verification.py \
+                ReleaseVerificationV2.test_v2_bundle_installs_without_v1_statements >/dev/null 2>&1; then
+              echo "::error::the shipped verifier accepted a dev-root chain; is the production root compiled in?"
+              exit 1
+            fi
+          fi
 
       - name: Stage release assets
         run: |
