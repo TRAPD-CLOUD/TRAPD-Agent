@@ -23,22 +23,40 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Require a successful CI run for the tagged commit
+      - name: Require a successful CI run for the tagged tree
+        # Accepts a green CI run on the tagged commit itself, or a green CI run
+        # of this repository that recorded the tagged tree as the tree it
+        # tested (ci.yml job tested-tree; for a pull_request run that is the
+        # merge result GitHub checked out). Equal trees mean CI ran on exactly
+        # the released files, workflow files included, so the merge commit of
+        # an up-to-date release PR needs no second CI round. Fork runs never
+        # count.
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          runs="$(gh api --paginate "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
-            --jq '.workflow_runs[] | select(.head_sha == env.SHA) | "\(.id) \(.status) \(.conclusion // "-") \(.event)"')"
-          echo "CI runs for ${SHA}:"
-          echo "${runs:-<none>}"
-          if printf '%s\n' "${runs}" | awk '$2 == "completed" && $3 == "success" { found = 1 } END { exit !found }'; then
-            echo "CI is green for ${SHA}."
-          else
-            echo "::error::No successful CI run for commit ${SHA}. Wait for or (re-)run the CI workflow on exactly this commit (a cancelled or failed run does not count), then re-push the tag."
-            exit 1
+          exact="$(gh api --paginate "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
+            --jq '.workflow_runs[] | select(.head_sha == env.SHA and .status == "completed" and .conclusion == "success") | .id')"
+          if [ -n "${exact}" ]; then
+            echo "CI is green for ${SHA} itself (run $(echo "${exact}" | head -1))."
+            exit 0
           fi
+          tree="$(gh api "repos/${REPO}/git/commits/${SHA}" --jq '.tree.sha')"
+          echo "No green run on ${SHA}; looking for a green CI run that tested tree ${tree}."
+          run_ids="$(gh api --paginate "repos/${REPO}/actions/artifacts?name=ci-tested-tree-${tree}&per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | .workflow_run.id')"
+          for id in ${run_ids}; do
+            ok="$(gh api "repos/${REPO}/actions/runs/${id}" --jq \
+              'select(.path == ".github/workflows/ci.yml" and .status == "completed" and .conclusion == "success"
+                and .head_repository.full_name == env.REPO) | "\(.event) \(.head_sha)"' 2>/dev/null || true)"
+            if [ -n "${ok}" ]; then
+              echo "CI run ${id} (${ok}) is green and tested the identical tree ${tree}."
+              exit 0
+            fi
+          done
+          echo "::error::No successful CI run for commit ${SHA} or for its tree ${tree}. Wait for or (re-)run the CI workflow, then re-push the tag."
+          exit 1
 
   windows-msi:
     needs: ci-gate
