@@ -133,7 +133,13 @@ jobs:
           TRAPD_TEST_XTASK="$PWD/target/debug/xtask" python3 deploy/test-release-verification.py ReleaseVerification.test_rust_release_signer_output_is_accepted_by_bootstrap
       - name: Installer v2 bundle path with the real release verifier
         # Release builds: SLH-DSA dev-root signing is slow unoptimised.
+        # The test signs with a throwaway dev root, so build this verifier with
+        # an empty compiled root set: only then does it honour the dev
+        # --root-set-fallback. A verifier with the pinned production root
+        # correctly rejects dev-signed bundles.
         run: |
+          trap 'git checkout -- agent/trust/root-set.json' EXIT
+          printf '{\n  "format": "trapd/root-set/v1",\n  "keys": []\n}\n' > agent/trust/root-set.json
           cargo build --release --locked -p xtask -p trapd-verify-release
           TRAPD_TEST_XTASK="$PWD/target/release/xtask" \
             TRAPD_TEST_VERIFY_RELEASE="$PWD/target/release/trapd-verify-release" \
