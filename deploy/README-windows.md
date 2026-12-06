@@ -239,8 +239,15 @@ verify v2 bundles (`release-windows.bundle.json`: root, delegation, release
 statement) instead; see `RELEASE-RUNBOOK.md`, trust chain v2.
 
 The v2 trust state (cached delegations, delegation and release epoch floors,
-pending finalization) lives in `C:\ProgramData\TRAPD\config\trust`. It inherits
-the config folder's ACL: SYSTEM full control, Administrators read only. Unlike
+pending finalization) lives in `C:\ProgramData\TRAPD\config\trust`. The
+service gives it its own protected ACL, independent of the config folder and of
+`TRAPD_LEGACY_ACLS`: owner SYSTEM, SYSTEM full control, Administrators read and
+execute, inheritance from the parent disabled. It is applied at service start
+(when the folder exists) and before every trust state write, and every file in
+the folder is reset to the same access; links in it are removed and a subfolder
+is refused. If the ACL cannot be applied, the trust state is not written and the
+update fails. Hosts installed by older MSIs, whose config folder grants
+Administrators full control, are corrected this way. Unlike
 Linux there is no privilege split: on Linux the agent service has
 read-only access to `/var/lib/trapd-trust` and only the root apply helper
 writes it; on Windows the service and the apply helper it spawns both run as

@@ -150,6 +150,12 @@ impl Updater {
         if wait_until_idle(&self.paths, WAKE_IDLE_STEP, WAKE_IDLE_ROUNDS).await {
             wake_helper(&self.paths);
         }
+        // Re-lock a trust directory created under an older, inherited ACL
+        // (Administrators full control on hosts from older MSIs).
+        #[cfg(windows)]
+        if let Err(e) = trust_state::TrustState::open().secure_existing_dir() {
+            tracing::error!(error = %format!("{e:#}"), "update: cannot secure the trust state dir; trust state writes will be refused");
+        }
         // Windows has no privilege split and no path unit to wake: the
         // service is SYSTEM like its helper, so it retries a pending trust
         // finalization itself, under the same in-flight rules as the helper.
