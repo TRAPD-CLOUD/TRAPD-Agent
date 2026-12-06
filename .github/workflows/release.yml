@@ -480,6 +480,17 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           curl -fsS --proto '=https' --max-time 60 --max-filesize 1048576 \
             https://updates.trapd.de/agent/delegation/global.json -o delegation.json
+          # The backend refuses to register a bundle whose delegation expires
+          # within 14 days (MIN_DELEGATION_REMAINING_SECS in TRAPD
+          # frontend/lib/api/agent-update.ts). Registration runs after the
+          # GitHub Release is created, so check here, before anything is
+          # published, instead of leaving a half-published release.
+          expires_at="$(jq -er '.protected' delegation.json | base64 -d | jq -er '.expires_at')"
+          remaining=$(( expires_at - $(date +%s) ))
+          if [ "${remaining}" -lt $(( 14 * 24 * 60 * 60 )) ]; then
+            echo "::error::delegation expires in $(( remaining / 86400 )) days (< 14); issue a new delegation before releasing (ROOT-CEREMONY.md)"
+            exit 1
+          fi
           common=(--v2 --delegation delegation.json --version "${version}" --os linux --arch x86_64 --tag "${GITHUB_REF_NAME}")
           cargo run --release -q -p xtask -- sign-release "${common[@]}" \
             --asset-name trapd-agent-linux-x86_64 --file trapd-agent-linux-x86_64 \
