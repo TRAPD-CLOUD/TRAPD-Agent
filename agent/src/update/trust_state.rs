@@ -321,6 +321,16 @@ impl TrustState {
         }
     }
 
+    /// Apply the trust directory's descriptor if the directory exists
+    /// (Windows service start); never creates it.
+    #[cfg(windows)]
+    pub fn secure_existing_dir(&self) -> Result<()> {
+        if self.dir.exists() {
+            secure_windows_trust_dir(&self.dir)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_dir(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -332,9 +342,74 @@ impl TrustState {
             std::fs::create_dir_all(&self.dir)
                 .with_context(|| format!("trust state dir {}", self.dir.display()))?;
             crate::paths::secure_data_tree();
+            #[cfg(windows)]
+            secure_windows_trust_dir(&self.dir)?;
         }
         Ok(())
     }
+}
+
+/// Owner SYSTEM, protected DACL: SYSTEM full control, Administrators read and
+/// execute, `OWNER RIGHTS` read-control only (the data-directory descriptor,
+/// `DIR_SDDL`). Its ACEs are inheritable, so files written later get the same
+/// access.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trust_dir_sddl() -> String {
+    format!("O:SY{}", crate::paths::acl_sddl::DIR_SDDL)
+}
+
+/// Descriptor re-applied to every file already in the trust directory.
+#[cfg_attr(not(windows), allow(dead_code))]
+const TRUST_FILE_SDDL: &str = "O:SYD:P(A;;FA;;;SY)(A;;FRFX;;;BA)(A;;RC;;;OW)";
+
+/// Lock the trust directory to SYSTEM (finding from a live test): on hosts
+/// installed by older MSIs the config folder grants Administrators full
+/// control, and the trust directory used to inherit it, so an administrator
+/// could lower the epoch floors. The directory therefore gets its own
+/// protected descriptor, independent of the parent and of the legacy-ACL
+/// switch, and every file in it is reset as well.
+///
+/// Only the SYSTEM service applies it (an elevated console run would lock
+/// itself out). For the service it fails closed: the floors are not written
+/// into a directory an administrator could change.
+#[cfg(windows)]
+fn secure_windows_trust_dir(dir: &Path) -> Result<()> {
+    if !crate::winacl::is_local_system() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(dir)
+        .with_context(|| format!("trust state dir {}", dir.display()))?
+        .file_type()
+        .is_symlink()
+    {
+        anyhow::bail!("trust state dir {} is a reparse point", dir.display());
+    }
+    crate::winacl::set_file_security(dir, &trust_dir_sddl())
+        .with_context(|| format!("cannot secure trust state dir {}", dir.display()))?;
+    for entry in std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            // A planted link could redirect a floor write; remove the link
+            // itself (never its target).
+            tracing::warn!(path = %path.display(), "removing a reparse point from the trust state dir");
+            std::fs::remove_file(&path)
+                .or_else(|_| std::fs::remove_dir(&path))
+                .with_context(|| format!("remove {}", path.display()))?;
+            continue;
+        }
+        if kind.is_dir() {
+            // The trust state is flat: refuse rather than guess.
+            anyhow::bail!(
+                "unexpected folder {} in the trust state dir",
+                path.display()
+            );
+        }
+        crate::winacl::set_file_security(&path, TRUST_FILE_SDDL)
+            .with_context(|| format!("cannot secure trust state file {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Ed25519 halves of the release keys in the committed, staged and previous
@@ -392,6 +467,23 @@ pub fn ed25519_release_keys(d: &trapd_sig::VerifiedDelegation) -> Vec<ed25519_da
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the Windows trust directory must not inherit an
+    /// Administrators-writable parent ACL.
+    #[test]
+    fn windows_trust_dir_descriptor_is_protected_and_admin_read_only() {
+        let dir = trust_dir_sddl();
+        assert!(dir.starts_with("O:SYD:P("), "{dir}");
+        assert!(dir.contains("(A;OICI;FA;;;SY)"));
+        assert!(dir.contains("(A;OICI;FRFX;;;BA)"));
+        assert!(dir.contains("(A;OICI;RC;;;OW)"));
+        assert!(!dir.contains(";FA;;;BA)"));
+        assert!(TRUST_FILE_SDDL.starts_with("O:SYD:P("));
+        assert!(TRUST_FILE_SDDL.contains("(A;;FA;;;SY)"));
+        assert!(TRUST_FILE_SDDL.contains("(A;;FRFX;;;BA)"));
+        assert!(!TRUST_FILE_SDDL.contains(";FA;;;BA)"));
+        assert!(!TRUST_FILE_SDDL.contains("OICI"));
+    }
 
     fn tmp() -> PathBuf {
         // 0700 like the real state dir: private_directory refuses
