@@ -1,0 +1,514 @@
+#!/bin/bash
+# TRAPD offline root ceremony (see deploy/ROOT-CEREMONY.md).
+#
+# Runs only on the offline live image built by deploy/ceremony/build-image.sh.
+#
+#   trapd-root-ceremony generate          create the root keys (once)
+#   trapd-root-ceremony sign-delegation   sign req/ from stick 1 with the root
+#
+# Media (both FAT32 or exFAT, both on USB, chosen by label only):
+#   TRAPD-PUB    stick 1 (boot stick, Rufus ISO mode): public output, req/,
+#                and a copy of the encrypted key archive
+#   TRAPD-SHARE  stick 2: share 1 + a copy of the encrypted key archive
+#
+# Secrets (PEMs, passphrase, shares) live only in a private tmpfs. Nothing
+# secret is written to any medium except share 1 (stick 2) and the
+# age-encrypted archive, which is useless without two shares.
+set -euo pipefail
+umask 077
+export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly PUB_LABEL=TRAPD-PUB SHARE_LABEL=TRAPD-SHARE
+readonly PUB_MNT=/mnt/trapd-pub SHARE_MNT=/mnt/trapd-share
+readonly WORK=/run/trapd-ceremony
+readonly INFO=/usr/local/share/trapd-ceremony/BUILD-INFO
+readonly XTASK=/usr/local/bin/xtask
+readonly PUB_DIR=TRAPD-ROOT            # on stick 1
+readonly SHARE_DIR=TRAPD-ROOT-SHARE    # on stick 2
+readonly ARCHIVE=root-keys.tar.age
+
+TTY=/dev/tty
+LOG=""
+MOUNTED=()
+
+# ---------------------------------------------------------------- output ---
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+say() { printf '%s\n' "$*"; [ -z "$LOG" ] || printf '%s\n' "$*" >>"$LOG"; }
+logonly() { [ -z "$LOG" ] || printf '%s\n' "$*" >>"$LOG"; }
+die() {
+  printf '\n\033[1;7m ABBRUCH \033[0m %s\n' "$*" >&2
+  logonly "ABORT: $*"
+  exit 1
+}
+ask() { # ask VAR "prompt"
+  local __v
+  printf '%s ' "$2" >"$TTY"
+  IFS= read -r __v <"$TTY" || die "keine Eingabe"
+  printf -v "$1" '%s' "$__v"
+}
+confirm() { # confirm "question" -> requires typing JA
+  local a
+  ask a "$1 [JA eingeben]:"
+  [ "$a" = JA ] || die "nicht bestätigt"
+}
+pause() { local _; ask _ "${1:-Weiter mit Enter.}"; }
+clear_screen() { printf '\033[2J\033[3J\033[H' >"$TTY"; }
+# 64 hex chars -> two indented bold lines of eight 4-char groups (paper log).
+big_hex() {
+  local h=$1 i line
+  for ((i = 0; i < ${#h}; i += 32)); do
+    line=$(printf '%s' "${h:i:32}" | sed 's/..../& /g')
+    printf '   \033[1m%s\033[0m\n' "${line% }"
+  done
+}
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# --------------------------------------------------------------- cleanup ---
+cleanup() {
+  local rc=$?
+  set +e
+  cd /
+  if [ -d "$WORK" ]; then
+    find "$WORK" -type f -exec shred -u -z -n 1 {} + 2>/dev/null
+    umount "$WORK" 2>/dev/null
+    rmdir "$WORK" 2>/dev/null
+  fi
+  sync
+  local m
+  for m in "${MOUNTED[@]}"; do umount "$m" 2>/dev/null; done
+  if [ "$rc" -ne 0 ]; then
+    printf '\nGeheimes Material im RAM wurde gelöscht. Nichts wurde übernommen.\n' >&2
+  fi
+}
+trap cleanup EXIT
+trap 'die "unterbrochen"' INT TERM HUP
+
+# -------------------------------------------------------------- preflight ---
+preflight() {
+  [ "$(id -u)" -eq 0 ] || die "muss als root laufen"
+  [ -r "$INFO" ] && [ -x "$XTASK" ] || die "nicht das TRAPD-Zeremonie-Image"
+  [ -t 0 ] || [ -c "$TTY" ] || die "kein Terminal"
+
+  # Network: nothing but loopback may exist at all (drivers are removed from
+  # the image; this catches a modified image or an unexpected device).
+  local ifs
+  ifs=$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n')
+  [ "$ifs" = lo ] || die "Netzwerkschnittstelle vorhanden: $(echo "$ifs" | tr '\n' ' ')"
+  [ -z "$(swapon --noheadings --show 2>/dev/null)" ] || die "Swap ist aktiv"
+
+  local v
+  v=$(openssl version | awk '{print $2}')
+  case "$v" in
+    3.[5-9].* | 3.[1-9][0-9].* | [4-9].*) ;;
+    *) die "OpenSSL $v < 3.5" ;;
+  esac
+  grep -qi 'SLH-DSA-SHAKE-192s' <<<"$(openssl list -signature-algorithms 2>/dev/null)" ||
+    die "OpenSSL kennt SLH-DSA-SHAKE-192s nicht"
+
+  local want
+  want=$(sed -n 's/^xtask_sha256=//p' "$INFO")
+  [ -n "$want" ] && [ "$(sha "$XTASK")" = "$want" ] || die "xtask-Hash passt nicht zu BUILD-INFO"
+
+  mkdir -p "$WORK"
+  mountpoint -q "$WORK" || mount -t tmpfs -o size=64m,mode=0700,nodev,nosuid,noexec tmpfs "$WORK"
+  LOG="$WORK/ceremony.log"
+  : >"$LOG"
+}
+
+sb_state() {
+  local f
+  f=$(find /sys/firmware/efi/efivars -maxdepth 1 -name 'SecureBoot-*' 2>/dev/null | head -n1 || true)
+  if [ -z "$f" ]; then echo "unbekannt (kein UEFI)"; return; fi
+  case "$(od -An -tu1 -j4 -N1 "$f" | tr -d ' ')" in
+    1) echo "AN" ;;
+    *) echo "AUS" ;;
+  esac
+}
+
+log_environment() {
+  say "== TRAPD Root-Zeremonie: $1"
+  say "Datum (Systemuhr, evtl. Ortszeit): $(date -u '+%Y-%m-%d %H:%M:%S')"
+  say "Secure Boot: $(sb_state)"
+  say "Kernel: $(uname -r)"
+  say "Netzwerk-Schnittstellen: $(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f ')"
+  say "--- Image (BUILD-INFO)"
+  while IFS= read -r l; do say "  $l"; done <"$INFO"
+  say "--- Werkzeuge"
+  say "  $(openssl version)"
+  say "  age $(age --version)"
+  local b
+  for b in openssl age ssss-split ssss-combine qrencode "$XTASK"; do
+    b=$(command -v "$b")
+    say "  sha256 $(sha "$b")  $b"
+  done
+}
+
+# ---------------------------------------------------------------- media ---
+# Prints the device of the one partition with this label on a USB disk.
+find_usb_label() {
+  local label=$1 dev parent tran n=0 found=""
+  while IFS= read -r dev; do
+    [ -n "$dev" ] || continue
+    parent=$(lsblk -no PKNAME "$dev" | head -n1)
+    tran=$(lsblk -dno TRAN "/dev/${parent:-${dev#/dev/}}" 2>/dev/null | tr -d ' ')
+    [ "$tran" = usb ] || die "Label $label liegt nicht auf einem USB-Gerät ($dev), Abbruch"
+    found=$dev
+    n=$((n + 1))
+  done < <(blkid -c /dev/null -t "LABEL=$label" -o device 2>/dev/null || true)
+  [ "$n" -eq 1 ] || return 1
+  printf '%s\n' "$found"
+}
+
+mount_label() { # mount_label LABEL MNT
+  local dev fstype
+  dev=$(find_usb_label "$1") || die "genau ein USB-Datenträger mit Bezeichnung $1 erwartet"
+  fstype=$(blkid -o value -s TYPE "$dev")
+  case "$fstype" in vfat | exfat) ;; *) die "$1 ist $fstype, erwartet FAT32/exFAT" ;; esac
+  # live-boot may still hold the boot stick read-only (Rufus ISO mode).
+  if findmnt -rno TARGET -S "$dev" >/dev/null 2>&1; then
+    local t
+    for t in $(findmnt -rno TARGET -S "$dev"); do umount "$t" || die "$dev ist belegt ($t)"; done
+  fi
+  mkdir -p "$2"
+  local opts=rw,nodev,nosuid,noexec,uid=0,gid=0,umask=077
+  [ "$fstype" = vfat ] && opts+=,flush
+  mount -t "$fstype" -o "$opts" "$dev" "$2" ||
+    die "kann $1 nicht einhängen"
+  MOUNTED+=("$2")
+  say "Datenträger $1: $dev ($fstype) -> $2"
+}
+
+copy_verified() { # copy_verified SRC DST
+  cp "$1" "$2"
+  sync
+  echo 3 >/proc/sys/vm/drop_caches
+  [ "$(sha "$1")" = "$(sha "$2")" ] || die "Kopie nach $2 fehlerhaft"
+}
+
+# --------------------------------------------------------------- shares ---
+# Canonical share form: N-<64 lowercase hex>. Accepts spaces, any case.
+normalize_share() {
+  local s
+  s=$(printf '%s' "$1" | tr -d ' \t\r' | tr 'A-F' 'a-f')
+  [[ "$s" =~ ^[1-3]-[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$s"
+}
+share_check() { printf '%s' "$1" | sha256sum | cut -c1-8; }
+
+combine() { # combine SHARE_A SHARE_B -> passphrase on stdout
+  local out
+  out=$(printf '%s\n%s\n' "$1" "$2" | ssss-combine -t 2 -x -Q 2>&1 >/dev/null) || return 1
+  out=$(printf '%s' "$out" | tr -d ' \r\n')
+  [[ "$out" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# age only reads passphrases from a terminal: feed it through a private pty.
+# The pty echo goes to /dev/null, never to the screen or a file.
+age_encrypt() { # age_encrypt PASS IN OUT
+  printf '%s\n%s\n' "$1" "$1" | script -qec "age -p -o '$3' '$2'" /dev/null >/dev/null 2>&1
+}
+age_decrypt() { # age_decrypt PASS IN OUT
+  printf '%s\n' "$1" | script -qec "age -d -o '$3' '$2'" /dev/null >/dev/null 2>&1
+}
+
+show_share() { # show_share N SHARE
+  local n=$1 s=$2 t=ANSIUTF8 a
+  while :; do
+    clear_screen
+    bold "ANTEIL $n VON 3  (zwei beliebige Anteile stellen den Schlüssel wieder her)"
+    echo
+    echo "Auf Papier abschreiben (Ziffer 0 / Buchstabe o gibt es nicht; nur 0-9 a-f):"
+    echo
+    printf '   \033[1m%s-\033[0m\n' "${s%%-*}"
+    big_hex "${s#*-}"
+    echo "   Prüfsumme (mit aufschreiben): $(share_check "$s")"
+    echo
+    qrencode -t "$t" -m 2 -l M "$s"
+    echo
+    echo "QR-Code NICHT mit einem Telefon oder vernetzten Gerät fotografieren."
+    ask a "Fertig abgeschrieben? Enter = weiter, a = andere QR-Darstellung:"
+    if [ "$a" = a ]; then
+      [ "$t" = ANSIUTF8 ] && t=ANSI || t=ANSIUTF8
+      continue
+    fi
+    break
+  done
+  clear_screen
+}
+
+read_share() { # read_share VAR "prompt"
+  local in s
+  while :; do
+    ask in "$2"
+    if s=$(normalize_share "$in"); then
+      printf -v "$1" '%s' "$s"
+      return 0
+    fi
+    echo "Format: Ziffer, Bindestrich, 64 Zeichen 0-9 a-f (Leerzeichen erlaubt). Nochmal."
+  done
+}
+
+# ------------------------------------------------------------- generate ---
+cmd_generate() {
+  preflight
+  log_environment generate
+  echo
+  bold "Schritt 1: Datenträger"
+  mount_label "$PUB_LABEL" "$PUB_MNT"
+  mount_label "$SHARE_LABEL" "$SHARE_MNT"
+  local pub="$PUB_MNT/$PUB_DIR" shr="$SHARE_MNT/$SHARE_DIR"
+  [ ! -e "$pub/public/root-set.json" ] || die "$PUB_LABEL enthält schon $PUB_DIR/public/root-set.json"
+  [ ! -e "$shr" ] || die "$SHARE_LABEL enthält schon $SHARE_DIR/"
+  mkdir -p "$pub/public" "$shr"
+
+  bold "Schritt 2: Schlüssel erzeugen (SLH-DSA-SHAKE-192s + Ed25519)"
+  cd "$WORK"
+  openssl genpkey -algorithm SLH-DSA-SHAKE-192s -out root-slh.pem
+  openssl genpkey -algorithm ED25519 -out root-ed.pem
+  openssl pkey -in root-slh.pem -pubout -outform DER -out root-slh.pub.der
+  openssl pkey -in root-ed.pem -pubout -outform DER -out root-ed.pub.der
+  local kid h_slh h_ed
+  kid=$("$XTASK" root-set --slh-pub root-slh.pub.der --ed25519-pub root-ed.pub.der --out root-set.json)
+  [[ "$kid" =~ ^k1-[A-Za-z0-9_-]+$ ]] || die "xtask root-set lieferte keine Key-ID"
+  h_slh=$(sha root-slh.pub.der)
+  h_ed=$(sha root-ed.pub.der)
+  say "root-slh.pub.der sha256 $h_slh"
+  say "root-ed.pub.der  sha256 $h_ed"
+  say "key id $kid"
+  say "root-set.json    sha256 $(sha root-set.json)"
+  clear_screen
+  bold "IN DAS PROTOKOLL SCHREIBEN UND LAUT VORLESEN"
+  echo
+  echo "Key-ID:"
+  printf '   \033[1m%s\033[0m\n\n' "$kid"
+  echo "SHA-256 root-slh.pub.der (SLH-DSA):"
+  big_hex "$h_slh"
+  echo
+  echo "SHA-256 root-ed.pub.der (Ed25519):"
+  big_hex "$h_ed"
+  echo
+  pause "Alles notiert? Enter."
+
+  bold "Schritt 3: Verschlüsseln"
+  local pass
+  pass=$(openssl rand -hex 32)
+  [[ "$pass" =~ ^[0-9a-f]{64}$ ]] || die "Zufallszahl fehlerhaft"
+  tar --owner=0 --group=0 --mtime=@0 -cf root-keys.tar root-slh.pem root-ed.pem
+  local tar_sha
+  tar_sha=$(sha root-keys.tar)
+  age_encrypt "$pass" root-keys.tar "$ARCHIVE" || die "age-Verschlüsselung fehlgeschlagen"
+  age_decrypt "$pass" "$ARCHIVE" check.tar || die "Probe-Entschlüsselung fehlgeschlagen"
+  [ "$(sha check.tar)" = "$tar_sha" ] || die "Probe-Entschlüsselung ergibt anderes Archiv"
+  shred -u check.tar
+  local arch_sha
+  arch_sha=$(sha "$ARCHIVE")
+  say "$ARCHIVE sha256 $arch_sha"
+
+  bold "Schritt 4: Passphrase in 3 Anteile teilen (2 von 3)"
+  local -a sh
+  mapfile -t sh < <(printf '%s\n' "$pass" | ssss-split -t 2 -n 3 -x -Q -s 256 2>/dev/null)
+  [ "${#sh[@]}" -eq 3 ] || die "ssss-split lieferte ${#sh[@]} Anteile"
+  local i
+  for i in 0 1 2; do
+    sh[i]=$(normalize_share "${sh[i]}") || die "Anteil $((i + 1)) hat unerwartetes Format"
+    [ "${sh[i]%%-*}" = $((i + 1)) ] || die "Anteil-Reihenfolge unerwartet"
+  done
+
+  bold "Schritt 5: Anteil 1 + Archiv auf $SHARE_LABEL, Archiv-Kopie auf $PUB_LABEL"
+  printf '%s\n' "${sh[0]}" >share-1.txt
+  copy_verified share-1.txt "$shr/share-1.txt"
+  copy_verified "$ARCHIVE" "$shr/$ARCHIVE"
+  copy_verified "$ARCHIVE" "$pub/$ARCHIVE"
+  printf '%s  %s\n' "$arch_sha" "$ARCHIVE" >"$shr/$ARCHIVE.sha256"
+  printf '%s  %s\n' "$arch_sha" "$ARCHIVE" >"$pub/$ARCHIVE.sha256"
+  say "Anteil 1 Prüfsumme $(share_check "${sh[0]}") (nur die Prüfsumme wird protokolliert)"
+
+  bold "Schritt 6: Anteile 2 und 3 auf Papier"
+  echo "Gleich erscheint jeweils ein Anteil. Je ein eigenes Blatt, klar beschriften"
+  echo "(\"TRAPD Root Anteil 2\" / \"Anteil 3\"), nichts anderes auf dasselbe Blatt."
+  pause
+  local -a paper=(2 3)
+  show_share 2 "${sh[1]}"
+  show_share 3 "${sh[2]}"
+  local a1
+  ask a1 "Anteil 1 zusätzlich auf Papier (empfohlen, lagert bei Stick 2)? [j/n]:"
+  if [ "$a1" = j ]; then
+    show_share 1 "${sh[0]}"
+    paper=(1 2 3)
+  fi
+  say "Anteil 2 Prüfsumme $(share_check "${sh[1]}")"
+  say "Anteil 3 Prüfsumme $(share_check "${sh[2]}")"
+
+  bold "Schritt 7: Abschrift prüfen"
+  echo "Tippe die Anteile VON PAPIER ab (nicht vom Bildschirm, der ist leer)."
+  local e2="" e3="" n want got
+  for n in "${paper[@]}"; do
+    want=${sh[n - 1]}
+    while :; do
+      read_share got "Anteil $n vom Papier:"
+      [ "$got" != "$want" ] || break
+      echo "Anteil $n weicht ab. Papier korrigieren; Anteil wird erneut angezeigt."
+      pause
+      show_share "$n" "$want"
+    done
+    echo "Anteil $n stimmt."
+    say "Anteil $n: Papierabschrift geprüft"
+    case $n in 2) e2=$got ;; 3) e3=$got ;; esac
+  done
+
+  bold "Schritt 8: Wiederherstellung mit jedem Paar beweisen"
+  local s1 pa a b p
+  s1=$(normalize_share "$(cat "$shr/share-1.txt")") || die "Anteil 1 auf $SHARE_LABEL unlesbar"
+  for pa in "1 2" "1 3" "2 3"; do
+    read -r a b <<<"$pa"
+    local -A by=([1]="$s1" [2]="$e2" [3]="$e3")
+    p=$(combine "${by[$a]}" "${by[$b]}") || die "Paar $a+$b: Kombination fehlgeschlagen"
+    local src
+    for src in "$shr/$ARCHIVE" "$pub/$ARCHIVE"; do
+      age_decrypt "$p" "$src" check.tar || die "Paar $a+$b: $src lässt sich nicht entschlüsseln"
+      [ "$(sha check.tar)" = "$tar_sha" ] || die "Paar $a+$b: falscher Inhalt"
+      shred -u check.tar
+    done
+    say "Paar $a+$b: OK (beide Archiv-Kopien entschlüsselt, Inhalt identisch)"
+  done
+  p=""
+  pass=""
+
+  bold "Schritt 9: Öffentliche Ausgabe auf $PUB_LABEL"
+  local f
+  for f in root-set.json root-slh.pub.der root-ed.pub.der; do copy_verified "$f" "$pub/public/$f"; done
+  (cd "$pub/public" && sha256sum root-set.json root-slh.pub.der root-ed.pub.der >SHA256SUMS)
+  say "Ausgabe: $PUB_LABEL:/$PUB_DIR/public/ und /$PUB_DIR/$ARCHIVE"
+
+  bold "Schritt 10: Geheimnisse löschen"
+  for f in root-slh.pem root-ed.pem root-keys.tar share-1.txt; do shred -u -z "$f"; done
+  sh=()
+  e2="" e3="" s1=""
+  say "PEM-Dateien, Archiv-Klartext und Anteile im RAM gelöscht."
+  finish_log "$pub/public" generate
+  echo
+  bold "FERTIG. Key-ID $kid"
+  echo "Anteil 1: Stick $SHARE_LABEL. Anteile 2+3: Papier. Archiv: beide Sticks."
+  poweroff_prompt
+}
+
+# ------------------------------------------------------ sign-delegation ---
+cmd_sign() {
+  preflight
+  log_environment sign-delegation
+  mount_label "$PUB_LABEL" "$PUB_MNT"
+  local pub="$PUB_MNT/$PUB_DIR"
+  local rs="$pub/public/root-set.json" req="$pub/req" out="$pub/out"
+  [ -f "$rs" ] || die "$PUB_DIR/public/root-set.json fehlt auf $PUB_LABEL"
+  [ -f "$req/protected.json" ] && [ -f "$req/signing-input.bin" ] ||
+    die "$PUB_DIR/req/protected.json und signing-input.bin fehlen auf $PUB_LABEL"
+  [ ! -e "$out" ] || die "$PUB_DIR/out/ existiert schon; vorher wegräumen"
+  (cd "$pub/public" && sha256sum -c --quiet SHA256SUMS) || die "public/SHA256SUMS passt nicht"
+
+  local have_share=0
+  if find_usb_label "$SHARE_LABEL" >/dev/null 2>&1; then
+    mount_label "$SHARE_LABEL" "$SHARE_MNT"
+    have_share=1
+  fi
+
+  cd "$WORK"
+  cp "$req/protected.json" protected.json
+  cp "$req/signing-input.bin" signing-input.bin
+  cp "$rs" root-set.json
+  local want_arch src=""
+  want_arch=$(cut -d' ' -f1 "$pub/$ARCHIVE.sha256")
+  local c
+  for c in "$pub/$ARCHIVE" "$SHARE_MNT/$SHARE_DIR/$ARCHIVE"; do
+    if [ -f "$c" ] && [ "$(sha "$c")" = "$want_arch" ]; then src=$c; break; fi
+  done
+  [ -n "$src" ] || die "kein unverändertes $ARCHIVE gefunden"
+  cp "$src" "$ARCHIVE"
+  say "Archiv: $src (sha256 $want_arch)"
+
+  bold "Zu signierende Delegation"
+  if command -v jq >/dev/null; then jq . protected.json; else cat protected.json; echo; fi
+  local si
+  si=$(sha signing-input.bin)
+  say "signing-input sha256 $si"
+  echo
+  echo "Mit dem online ausgegebenen Wert von xtask delegation-request vergleichen:"
+  big_hex "$si"
+  confirm "Stimmen Inhalt und Hash überein?"
+
+  bold "Zwei Anteile eingeben"
+  local s_a s_b
+  if [ "$have_share" = 1 ] && [ -f "$SHARE_MNT/$SHARE_DIR/share-1.txt" ]; then
+    local use
+    ask use "Anteil 1 von $SHARE_LABEL verwenden? [j/n]:"
+    if [ "$use" = j ]; then
+      s_a=$(normalize_share "$(cat "$SHARE_MNT/$SHARE_DIR/share-1.txt")") || die "Anteil 1 unlesbar"
+    fi
+  fi
+  [ -n "${s_a:-}" ] || read_share s_a "Erster Anteil:"
+  read_share s_b "Zweiter Anteil:"
+  [ "${s_a%%-*}" != "${s_b%%-*}" ] || die "zweimal derselbe Anteil"
+  local p
+  p=$(combine "$s_a" "$s_b") || die "Anteile lassen sich nicht kombinieren"
+  s_a="" s_b=""
+  age_decrypt "$p" "$ARCHIVE" root-keys.tar || die "Entschlüsselung fehlgeschlagen (falscher Anteil?)"
+  p=""
+  tar -xf root-keys.tar root-slh.pem root-ed.pem
+  shred -u root-keys.tar
+
+  # The decrypted keys must be the keys of this root set.
+  openssl pkey -in root-slh.pem -pubout -outform DER -out slh.pub.der
+  openssl pkey -in root-ed.pem -pubout -outform DER -out ed.pub.der
+  local kid
+  kid=$("$XTASK" root-set --slh-pub slh.pub.der --ed25519-pub ed.pub.der --out check-root-set.json)
+  cmp -s check-root-set.json root-set.json || die "entschlüsselte Schlüssel gehören nicht zu root-set.json"
+  say "Root-Schlüssel $kid entschlüsselt und geprüft"
+
+  openssl pkeyutl -sign -rawin -inkey root-slh.pem -in signing-input.bin -out slh.sig
+  openssl pkeyutl -sign -rawin -inkey root-ed.pem -in signing-input.bin -out ed.sig
+  shred -u -z root-slh.pem root-ed.pem
+  # Assemble offline as well: refuses anything that does not verify.
+  "$XTASK" delegation-assemble --root-set root-set.json --protected protected.json \
+    --slh-sig slh.sig --ed25519-sig ed.sig >delegation.json || die "Signatur prüft nicht"
+  mkdir -p "$out"
+  local f
+  for f in slh.sig ed.sig delegation.json; do copy_verified "$f" "$out/$f"; done
+  (cd "$out" && sha256sum slh.sig ed.sig delegation.json >SHA256SUMS)
+  while IFS= read -r l; do say "out: $l"; done <"$out/SHA256SUMS"
+  finish_log "$out" sign-delegation
+  bold "FERTIG. Signaturen in $PUB_LABEL:/$PUB_DIR/out/"
+  poweroff_prompt
+}
+
+finish_log() { # finish_log DIR MODE
+  local name
+  name="ceremony-$2-$(date -u +%Y%m%dT%H%M%SZ).log"
+  cp "$LOG" "$1/$name"
+  sync
+  bold "Protokoll: $name  sha256 $(sha "$1/$name")"
+  echo "(Diesen Hash ins Papierprotokoll schreiben.)"
+}
+
+poweroff_prompt() {
+  cleanup_now
+  echo
+  local a
+  ask a "Sticks sind ausgehängt. Enter = ausschalten (RAM wird gelöscht), n = Shell:"
+  [ "$a" = n ] && return 0
+  systemctl poweroff
+}
+cleanup_now() {
+  trap - EXIT
+  LOG=""
+  cleanup
+  cd /
+}
+
+case "${1:-}" in
+  generate) cmd_generate ;;
+  sign-delegation) cmd_sign ;;
+  *)
+    echo "Aufruf: trapd-root-ceremony generate | sign-delegation" >&2
+    exit 2
+    ;;
+esac

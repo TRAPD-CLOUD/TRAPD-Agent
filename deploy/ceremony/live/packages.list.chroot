@@ -1,0 +1,18 @@
+# Ceremony tools
+openssl
+age
+ssss
+qrencode
+jq
+# Console, German keyboard
+console-setup
+keyboard-configuration
+kbd
+locales
+# Media handling and wiping (blkid/lsblk/findmnt/script/shred are in essential packages)
+util-linux
+bsdutils
+coreutils
+tar
+rfkill
+less

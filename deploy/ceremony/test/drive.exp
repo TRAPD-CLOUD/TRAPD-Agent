@@ -1,0 +1,125 @@
+#!/usr/bin/expect -f
+# Drives the ceremony image over the QEMU serial console (test only).
+#   drive.exp MODE STATEFILE -- qemu args...
+# MODE: generate | sign | negative
+# STATEFILE: generate writes the paper shares (2, 3) there; sign reads them.
+# Throwaway test keys only: the state file is shredded by qemu-test-run.sh.
+set mode [lindex $argv 0]
+set state [lindex $argv 1]
+set qemu [lrange $argv 3 end]
+set timeout 1800
+log_user 1
+# The guest is slow under TCG; give the tty a moment before answering a prompt.
+proc answer {txt} { after 300; send -- "$txt\r" }
+proc fail {msg} { puts "\n### TEST FAIL: $msg"; exit 1 }
+proc strip {s} { regsub -all {\x1b\[[0-9;?]*[A-Za-z]} $s {} s; regsub -all {\r} $s {} s; return $s }
+proc shell_ready {} {
+  expect {
+    -re {:~# $} {}
+    timeout { fail "no shell prompt" }
+    eof { fail "qemu exited" }
+  }
+}
+proc run {cmd} { send -- "$cmd\r"; shell_ready }
+proc grab_share {} {
+  expect {
+    -re {Fertig abgeschrieben\?[^\n]*:} {}
+    timeout { fail "share not shown" }
+  }
+  set b [strip $expect_out(buffer)]
+  if {![regexp {([1-3])-\s*\n\s*((?:[0-9a-f]{4} ){7}[0-9a-f]{4})\s*\n\s*((?:[0-9a-f]{4} ){7}[0-9a-f]{4})} $b -> n l1 l2]} {
+    fail "cannot parse share"
+  }
+  return "$n-[string map {{ } {}} "$l1$l2"]"
+}
+
+spawn {*}$qemu
+expect {
+  -re {TRAPD Root-Zeremonie \(offline\)} {}
+  timeout { fail "no banner" }
+  eof { fail "qemu exited before login" }
+}
+shell_ready
+run {stty cols 160 rows 60}
+run {echo "EVID SB=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d ' ')"}
+run {echo "EVID LOCKDOWN=$(cat /sys/kernel/security/lockdown)"}
+run {echo "EVID NET=[$(ls /sys/class/net | tr '\n' ' ')]"}
+run {echo "EVID SWAP=[$(swapon --show --noheadings)]"}
+run {echo "EVID BLOCKMOUNTS=[$(grep -E '^/dev/(sd|vd|nvme|hd)' /proc/mounts | tr '\n' ';')]"}
+run {for d in /sys/bus/pci/devices/*; do [ "$(cat $d/class)" = 0x020000 ] && echo "EVID NIC $(cat $d/vendor):$(cat $d/device) driver=$(basename "$(readlink $d/driver 2>/dev/null)" 2>/dev/null)"; done; true}
+run {echo "EVID MODPROBE_E1000=$(modprobe e1000 >/dev/null 2>&1 && echo loaded || echo refused)"}
+run {echo "EVID NETDRV_DIR=$(ls -d /lib/modules/*/kernel/drivers/net 2>/dev/null || echo absent)"}
+run {echo "EVID NETPKG=[$(dpkg -l ifupdown network-manager wpasupplicant isc-dhcp-client 2>/dev/null | grep ^ii)]"}
+run {echo "EVID OPENSSL=$(openssl version)"}
+run {echo "EVID KEYMAP=$(grep XKBLAYOUT /etc/default/keyboard)"}
+
+if {$mode eq "generate"} {
+  send "trapd-root-ceremony generate\r"
+  expect -re {Alles notiert\? Enter\.} {} timeout { fail "no key summary" }
+  answer ""
+  expect -re {Weiter mit Enter\.} {} timeout { fail "no share intro" }
+  answer ""
+  set s2 [grab_share]; answer ""
+  set s3 [grab_share]; answer ""
+  expect -re {Anteil 1 zus[^\n]*\[j/n\]:} {} timeout { fail "no share-1 paper offer" }
+  answer "j"
+  set s1 [grab_share]; answer ""
+  if {![string match "1-*" $s1]} { fail "share 1 paper" }
+  expect -re {Anteil 1 vom Papier:} {} timeout { fail "no share-1 re-entry" }
+  answer "$s1"
+  if {![string match "2-*" $s2] || ![string match "3-*" $s3]} { fail "share order" }
+  set f [open $state w]; puts $f $s2; puts $f $s3; close $f
+  # A transcription error must be caught and the share shown again.
+  set bad [string replace $s2 5 5 [expr {[string index $s2 5] eq "0" ? "1" : "0"}]]
+  expect -re {Anteil 2 vom Papier:} {} timeout { fail "no re-entry prompt" }
+  answer "$bad"
+  expect -re {weicht ab} {} timeout { fail "typo not detected" }
+  expect -re {Weiter mit Enter\.} {} timeout { fail "timeout waiting for {Weiter mit Enter\.}" }
+  answer ""
+  grab_share; answer ""
+  expect -re {Anteil 2 vom Papier:} {} timeout { fail "no second re-entry prompt" }
+  # Spaces and upper case must be accepted (paper transcription).
+  set pretty "[string range $s2 0 1] [string toupper [regsub -all {(.{4})} [string range $s2 2 end] {\1 }]]"
+  answer "$pretty"
+  expect -re {Anteil 3 vom Papier:} {} timeout { fail "share 2 not accepted" }
+  answer "$s3"
+  foreach p {{1\+2} {1\+3} {2\+3}} {
+    expect -re "Paar $p: OK" {} -re {ABBRUCH} { fail "abort during pair check" } timeout { fail "pair $p" }
+  }
+  expect -re {FERTIG\. Key-ID (k1-[0-9a-f]{32})} { puts "\nEVID KEYID=$expect_out(1,string)" } timeout { fail "no finish" }
+  expect -re {n = Shell:} {} timeout { fail "timeout waiting for {n = Shell:}" }
+  answer "n"
+  shell_ready
+  run {echo "EVID AFTER_WORKDIR=$(ls -A /run/trapd-ceremony 2>&1 | head -1)"}
+  run {echo "EVID AFTER_MOUNTS=[$(findmnt -rn -o TARGET | grep trapd | tr '\n' ' ')]"}
+  run {echo "EVID AFTER_PEM=[$(find / -xdev \( -name 'root-*.pem' -o -name 'root-keys.tar' -o -name 'share-*.txt' \) 2>/dev/null | tr '\n' ' ')]"}
+}
+if {$mode eq "sign"} {
+  set f [open $state r]; set s2 [gets $f]; set s3 [gets $f]; close $f
+  set want [lindex [split [string trim [exec cat $state.si]]] 0]
+  send "trapd-root-ceremony sign-delegation\r"
+  expect -re {signing-input sha256 ([0-9a-f]{64})} { set got $expect_out(1,string) } -re {ABBRUCH} { fail "abort" } timeout { fail "no signing input" }
+  if {$got ne $want} { fail "signing-input hash $got != $want" }
+  puts "\nEVID SIGNING_INPUT_MATCH=$got"
+  expect -re {\[JA eingeben\]:} {} timeout { fail "timeout waiting for {\[JA eingeben\]:}" }
+  answer "JA"
+  expect -re {verwenden\? \[j/n\]:} {} timeout { fail "share stick not offered" }
+  answer "j"
+  expect -re {Zweiter Anteil:} {} timeout { fail "timeout waiting for {Zweiter Anteil:}" }
+  answer "$s3"
+  expect -re {FERTIG\. Signaturen} {} -re {ABBRUCH[^\n]*} { fail "sign aborted" } timeout { fail "no sign finish" }
+  expect -re {n = Shell:} {} timeout { fail "timeout waiting for {n = Shell:}" }
+  answer "n"
+  shell_ready
+  run {echo "EVID AFTER_PEM=[$(find / -xdev \( -name 'root-*.pem' -o -name 'root-keys.tar' \) 2>/dev/null | tr '\n' ' ')]"}
+}
+if {$mode eq "negative"} {
+  # A disk with the right label that is not on USB must be refused.
+  send "trapd-root-ceremony generate\r"
+  expect -re {ABBRUCH[^\n]*nicht auf einem USB} { puts "\nEVID NEGATIVE_NON_USB_REFUSED" } -re {Alles notiert} { fail "non-USB medium accepted" } timeout { fail "negative timeout" }
+  shell_ready
+}
+send "systemctl poweroff\r"
+expect eof {} timeout { fail "no poweroff" }
+puts "\n### TEST PASS $mode"
+exit 0
