@@ -56,6 +56,14 @@ owner (not in this repository). No two shares may be kept in the same place.
   later** (new root, new delegation, old root retired via the root set) once
   such hardware exists.
 * Stick 1 (`TRAPD-PUB`, ≥ 8 GB): the image (Rufus ISO mode) plus public output.
+  Stick 1 is writable and goes back to the online PC, so after every session
+  its image counts as untrusted: Secure Boot authenticates shim, grub and the
+  kernel, but not `live/filesystem.squashfs` or the initrd, and the in-image
+  xtask hash check cannot detect a replaced squashfs. **Before every session
+  that touches shares, rewrite stick 1 with Rufus from an ISO whose sha256
+  matches the value in the paper log of the first session**, then copy
+  `req/` onto it. Never boot a stick 1 that has been used online since it was
+  last written.
 * Stick 2 (`TRAPD-SHARE`): share 1 and an archive copy.
 * Paper for shares 2 and 3 and a printed or handwritten ceremony log.
 
@@ -100,7 +108,11 @@ cargo xtask delegation-request --root-set agent/trust/root-set.json \
 # prints sha256 of signing-input.bin
 ```
 
-Offline: copy `req/` to stick 1 as `TRAPD-ROOT/req/`, boot the image and run
+Offline: rewrite stick 1 from the hash-checked ISO (see Equipment; this
+removes any change an online host made to the image), copy back the `TRAPD-ROOT/`
+folder saved after generation (`public/`, `root-keys.tar.age`,
+`root-keys.tar.age.sha256`; all public or encrypted) and `req/` as
+`TRAPD-ROOT/req/`, boot the image and run
 `trapd-root-ceremony sign-delegation`. It shows the delegation and the
 signing-input hash (compare aloud with the online output), takes two shares
 (share 1 from stick 2 or typed), decrypts, checks the keys against

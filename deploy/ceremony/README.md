@@ -66,6 +66,9 @@ newer Debian shim; do not switch Secure Boot off for the ceremony.
   internal disk. `toram` copies the system into RAM. No fstab, no automounter,
   swap masked. The script mounts only partitions with the labels `TRAPD-PUB`
   and `TRAPD-SHARE`, only if they sit on a USB disk, and refuses otherwise.
+* Stick 1 is writable and returns to the online PC; Secure Boot does not
+  cover the squashfs/initrd. Rewrite it from the hash-checked ISO before
+  every session that touches shares (see `ROOT-CEREMONY.md`).
 * Secrets live in a private tmpfs that is shredded and unmounted at the end;
   power off clears RAM.
 
