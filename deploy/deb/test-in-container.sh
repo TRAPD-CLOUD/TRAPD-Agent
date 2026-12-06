@@ -201,14 +201,25 @@ check "script replaces the binary" cmp /work/assets/trapd-agent-linux-x86_64 /us
 check "script refreshes binary baseline" \
     bash -c '[ "$(cat /etc/trapd/binary.sha256)" = "sha256:$(sha256sum /usr/local/bin/trapd-agent | cut -d" " -f1)" ]'
 check "script removes prior self-update signature" test ! -e /etc/trapd/binary.sig
-# A published v2 bundle is mandatory: this installer pins no verifier, so it must refuse.
+# A published v2 bundle is mandatory: an installer without a pinned verifier
+# must refuse it, and so must the pinned one when the verifier or the bundle
+# does not check out (here: no verifier among the fixtures, bundle is junk).
 mkdir -p /tmp/extra-assets && echo '{}' > /tmp/extra-assets/release-linux.bundle.json && echo '{}' > /tmp/extra-assets/release-updater.bundle.json
-if PATH="$STUB:$PATH" bash /work/install.sh >/tmp/script-bundle.log 2>&1; then
+sed -e 's/^TRAPD_VERIFIER_TAG="[^"]*"$/TRAPD_VERIFIER_TAG=""/' /work/install.sh > /tmp/install-unpinned.sh
+if PATH="$STUB:$PATH" bash /tmp/install-unpinned.sh >/tmp/script-bundle.log 2>&1; then
     fail "script install with a bundle but no pinned verifier"; cat /tmp/script-bundle.log
 else
     grep -q "pins no release verifier" /tmp/script-bundle.log && ok "bundle without pinned verifier refused" \
         || { fail "bundle refusal reason"; cat /tmp/script-bundle.log; }
 fi
+if PATH="$STUB:$PATH" bash /work/install.sh >/tmp/script-bundle.log 2>&1; then
+    fail "script install with an unverifiable bundle"; cat /tmp/script-bundle.log
+else
+    grep -q "could not download the pinned release verifier" /tmp/script-bundle.log \
+        && ok "unverifiable bundle refused by the pinned installer" \
+        || { fail "pinned bundle refusal reason"; cat /tmp/script-bundle.log; }
+fi
+rm -f /tmp/install-unpinned.sh
 rm -rf /tmp/extra-assets
 check "script preserves release verification key" cmp /work/release_signing.pub /etc/trapd-release/release_signing.pub
 check "script preserves operator config" grep -qx '# operator config' /etc/trapd/agent.env

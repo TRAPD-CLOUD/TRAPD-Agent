@@ -242,7 +242,8 @@ stage_pinned_verifier() {
     fi
     [[ "$TRAPD_VERIFIER_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid pinned verifier tag." >&2; return 1; }
     curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 33554432 \
-        "${RELEASE_CDN}/releases/${TRAPD_VERIFIER_TAG}/${name}" -o "$RELEASE_STAGE/trapd-verify-release"
+        "${RELEASE_CDN}/releases/${TRAPD_VERIFIER_TAG}/${name}" -o "$RELEASE_STAGE/trapd-verify-release" \
+        || { echo "ERROR: could not download the pinned release verifier ${TRAPD_VERIFIER_TAG}; refusing." >&2; rm -f "$RELEASE_STAGE/trapd-verify-release"; return 1; }
     if [[ "$(sha256sum "$RELEASE_STAGE/trapd-verify-release" | awk '{print $1}')" != "$pin" ]]; then
         echo "ERROR: release verifier digest differs from the pinned digest; refusing." >&2
         rm -f "$RELEASE_STAGE/trapd-verify-release"
