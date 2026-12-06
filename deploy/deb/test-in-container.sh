@@ -64,6 +64,10 @@ head -c 64 /dev/zero > /etc/trapd/binary.sig
 dpkg -i "$V1" >/dev/null 2>&1 && ok "reinstall succeeds" || fail "reinstall"
 check "agent.env edit preserved" grep -qx '# local edit' /etc/trapd/agent.env
 check "reinstall removes prior self-update signature" test ! -e /etc/trapd/binary.sig
+chmod 0777 /var/lib/trapd-trust
+dpkg -i "$V1" >/dev/null 2>&1
+check "package keeps the trust dir root-only (resets a loosened mode)" \
+    bash -c '[ "$(stat -c "%a %U:%G" /var/lib/trapd-trust)" = "700 root:root" ]'
 
 echo "== policy-rc.d denial: units are enabled but never started"
 mkdir -p /run/systemd/system
@@ -201,6 +205,8 @@ check "script replaces the binary" cmp /work/assets/trapd-agent-linux-x86_64 /us
 check "script refreshes binary baseline" \
     bash -c '[ "$(cat /etc/trapd/binary.sha256)" = "sha256:$(sha256sum /usr/local/bin/trapd-agent | cut -d" " -f1)" ]'
 check "script removes prior self-update signature" test ! -e /etc/trapd/binary.sig
+check "script creates the trust dir root-only before start" \
+    bash -c '[ "$(stat -c "%a %U:%G" /var/lib/trapd-trust)" = "700 root:root" ]'
 # A published v2 bundle is mandatory: an installer without a pinned verifier
 # must refuse it, and so must the pinned one when the verifier or the bundle
 # does not check out (here: no verifier among the fixtures, bundle is junk).

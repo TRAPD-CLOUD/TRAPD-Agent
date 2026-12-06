@@ -707,6 +707,13 @@ EOF
 "$INSTALL_BIN" perf-sysctl apply \
     || echo "⚠️  Could not adjust kernel.perf_event_paranoid; eBPF telemetry may be unavailable."
 
+# ── Update-chain trust state ─────────────────────────────────────────────────
+# Root-only home of the epoch floors and cached delegation. Created before the
+# agent's first start: ReadOnlyPaths=-/var/lib/trapd-trust (honeytoken drop-in)
+# is skipped for an absent path and does not apply retroactively once the
+# update helper's StateDirectory= creates it. Also resets a pre-existing dir.
+install -d -m 0700 -o root -g root /var/lib/trapd-trust
+
 # ── Enable services ───────────────────────────────────────────────────────────
 systemctl daemon-reload
 systemctl enable --now trapd-agent trapd-guard
