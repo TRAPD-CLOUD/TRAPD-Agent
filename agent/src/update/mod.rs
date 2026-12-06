@@ -37,10 +37,11 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 const RECOVERY_GRACE: Duration = Duration::from_secs(300);
 /// Agent start: how often and how long to wait for an update in flight (its
 /// staged offer or recovery) to finish before waking the helper. Covers the
-/// helper's health wait plus a restart.
-#[cfg(target_os = "linux")]
+/// helper's health wait plus a restart. Windows waits the same way before it
+/// retries a pending trust finalization in-process.
+#[cfg(any(target_os = "linux", windows))]
 const WAKE_IDLE_STEP: Duration = Duration::from_secs(10);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const WAKE_IDLE_ROUNDS: u32 = 60;
 
 fn next_check_delay(paths: &StagingPaths, normal: Duration, windows: bool) -> Duration {
@@ -148,6 +149,19 @@ impl Updater {
         #[cfg(target_os = "linux")]
         if wait_until_idle(&self.paths, WAKE_IDLE_STEP, WAKE_IDLE_ROUNDS).await {
             wake_helper(&self.paths);
+        }
+        // Windows has no privilege split and no path unit to wake: the
+        // service is SYSTEM like its helper, so it retries a pending trust
+        // finalization itself, under the same in-flight rules as the helper.
+        #[cfg(windows)]
+        if wait_until_idle(&self.paths, WAKE_IDLE_STEP, WAKE_IDLE_ROUNDS).await {
+            match apply::finalize_trust_when_idle(&self.paths, &trust_state::TrustState::open()) {
+                Ok(true) => info!("update: pending release trust finalization applied"),
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(error = %format!("{e:#}"), "update: trust finalization retry failed")
+                }
+            }
         }
         // Stagger fleets so every agent does not poll on the hour.
         let jitter = Duration::from_secs(u64::from(rand_u32() % 300));
@@ -429,7 +443,7 @@ fn take_wake_marker(paths: &StagingPaths) -> bool {
 
 /// Whether the staging area holds no offer (not even a wake marker) and no
 /// recovery, polling up to `rounds` more times `step` apart.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 async fn wait_until_idle(paths: &StagingPaths, step: Duration, rounds: u32) -> bool {
     for round in 0..=rounds {
         if !paths.offer().exists() && !paths.recovery().exists() {

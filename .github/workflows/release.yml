@@ -480,6 +480,17 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           curl -fsS --proto '=https' --max-time 60 --max-filesize 1048576 \
             https://updates.trapd.de/agent/delegation/global.json -o delegation.json
+          # The backend refuses to register a bundle whose delegation expires
+          # within 14 days (MIN_DELEGATION_REMAINING_SECS in TRAPD
+          # frontend/lib/api/agent-update.ts). Registration runs after the
+          # GitHub Release is created, so check here, before anything is
+          # published, instead of leaving a half-published release.
+          expires_at="$(jq -er '.protected' delegation.json | base64 -d | jq -er '.expires_at')"
+          remaining=$(( expires_at - $(date +%s) ))
+          if [ "${remaining}" -lt $(( 14 * 24 * 60 * 60 )) ]; then
+            echo "::error::delegation expires in $(( remaining / 86400 )) days (< 14); issue a new delegation before releasing (ROOT-CEREMONY.md)"
+            exit 1
+          fi
           common=(--v2 --delegation delegation.json --version "${version}" --os linux --arch x86_64 --tag "${GITHUB_REF_NAME}")
           cargo run --release -q -p xtask -- sign-release "${common[@]}" \
             --asset-name trapd-agent-linux-x86_64 --file trapd-agent-linux-x86_64 \
@@ -488,7 +499,16 @@ jobs:
           cargo run --release -q -p xtask -- sign-release "${common[@]}" \
             --asset-name trapd-update.sh --file trapd-update.sh \
             > release-updater.bundle.json
+          # Windows self-updates through the backend like Linux; once agents
+          # refuse v1 (BUILD_RELEASE_EPOCH >= 1) this bundle is its only path.
+          cargo run --release -q -p xtask -- sign-release --v2 --delegation delegation.json \
+            --version "${version}" --os windows --arch x86_64 --tag "${GITHUB_REF_NAME}" \
+            --asset-name trapd-agent-windows-x86_64.exe --file trapd-agent-windows-x86_64.exe \
+            > release-windows.bundle.json
           rm delegation.json
+          ./trapd-verify-release-linux-x86_64 --bundle release-windows.bundle.json \
+            --expect-version "${version}" --expect-os windows --expect-arch x86_64 \
+            --expect-asset-name trapd-agent-windows-x86_64.exe --artifact trapd-agent-windows-x86_64.exe
           check=(--expect-version "${version}" --expect-os linux --expect-arch x86_64)
           ./trapd-verify-release-linux-x86_64 --bundle release-linux.bundle.json "${check[@]}" \
             --expect-asset-name trapd-agent-linux-x86_64 --artifact trapd-agent-linux-x86_64 \
@@ -508,6 +528,29 @@ jobs:
             echo "TRAPD_VERIFIER_SHA256_AARCH64=\"$(sha256sum trapd-verify-release-linux-aarch64 | awk '{print $1}')\""
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require v2 bundles from release epoch 1
+        # A build with BUILD_RELEASE_EPOCH >= 1 refuses v1 statements once
+        # installed, so its successors reach Linux and Windows hosts only as v2
+        # bundles. Publishing such a build without them would strand the fleet
+        # (Windows included) on it; fail before anything is published.
+        run: |
+          set -euo pipefail
+          epoch="$(sed -n 's/^pub const BUILD_RELEASE_EPOCH: u64 = \([0-9][0-9]*\);$/\1/p' agent/src/update/trust_state.rs)"
+          if [ -z "${epoch}" ]; then
+            echo "::error::cannot read BUILD_RELEASE_EPOCH from agent/src/update/trust_state.rs"
+            exit 1
+          fi
+          if [ "${epoch}" -eq 0 ]; then
+            echo "BUILD_RELEASE_EPOCH is 0: v2 bundles optional."
+            exit 0
+          fi
+          for b in release-linux.bundle.json release-updater.bundle.json release-windows.bundle.json; do
+            if [ ! -s "${b}" ]; then
+              echo "::error::BUILD_RELEASE_EPOCH is ${epoch} but ${b} was not signed (vars.TRAPD_PUBLISH_V2_BUNDLES must be true)"
+              exit 1
+            fi
+          done
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -538,6 +581,7 @@ jobs:
             release-verifier.json
             release-linux.bundle.json
             release-updater.bundle.json
+            release-windows.bundle.json
             trapd-verify-release-linux-x86_64
             trapd-verify-release-linux-x86_64.sha256
             trapd-verify-release-linux-aarch64
@@ -572,8 +616,20 @@ jobs:
           # timeout) must not look like success. Backends that are only reachable
           # inside a private network are registered by hand from
           # release-statements.ndjson instead; leave TRAPD_BACKEND_URL unset then.
+          # A transition release registers v1 statement and v2 bundle of the
+          # same artifact in ONE request (the backend checks they match); a
+          # second request for the same version/os/arch would only get a 409.
           while read -r line; do
-            body="$(printf '%s' "${line}" | jq -c --arg channel "${CHANNEL}" '. + {channel: $channel}')"
+            os="$(printf '%s' "${line}" | jq -r '.payload | fromjson | .os')"
+            case "${os}" in
+              linux|windows) ;;
+              *) echo "::error::unexpected os '${os}' in release-statements.ndjson"; exit 1 ;;
+            esac
+            if [ -s "release-${os}.bundle.json" ]; then
+              body="$(printf '%s' "${line}" | jq -c --arg channel "${CHANNEL}" --slurpfile b "release-${os}.bundle.json" '. + {channel: $channel, bundle: $b[0]}')"
+            else
+              body="$(printf '%s' "${line}" | jq -c --arg channel "${CHANNEL}" '. + {channel: $channel}')"
+            fi
             code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST "${TRAPD_BACKEND_URL%/}/api/v1/agent-releases" \
               -H "Authorization: Bearer ${TRAPD_RELEASE_PUBLISH_TOKEN}" \
               -H "Content-Type: application/json" \

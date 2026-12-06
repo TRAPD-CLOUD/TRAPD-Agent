@@ -31,8 +31,9 @@ NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 # Written last, in this order: a release is complete once SHA256SUMS exists.
 STATEMENTS=(release-statements.ndjson release-linux.json release-updater.json)
 # Optional, uploaded after the artifacts and before STATEMENTS. Installers treat
-# published v2 bundles as mandatory, so they come as a pair or not at all.
-OPTIONAL_STATEMENTS=(release-linux.bundle.json release-updater.bundle.json release-verifier.json)
+# published v2 bundles as mandatory, so the bundles come as a set or not at all.
+V2_BUNDLES=(release-linux.bundle.json release-updater.bundle.json release-windows.bundle.json)
+OPTIONAL_STATEMENTS=("${V2_BUNDLES[@]}" release-verifier.json)
 COMPLETION_MARKER="SHA256SUMS"
 
 die() { echo "::error::$*" >&2; exit 1; }
@@ -112,9 +113,12 @@ cmd_publish() {
         [[ -f "$dir/$name" ]] || die "release is missing ${name}"
     done
 
-    if [[ -f "$dir/release-linux.bundle.json" ]]; then local has_linux=1; else local has_linux=0; fi
-    if [[ -f "$dir/release-updater.bundle.json" ]]; then local has_updater=1; else local has_updater=0; fi
-    [[ "$has_linux" == "$has_updater" ]] || die "v2 bundles must be published as a pair (installers refuse a partial set)"
+    local bundles=0
+    for name in "${V2_BUNDLES[@]}"; do
+        [[ -f "$dir/$name" ]] && bundles=$((bundles + 1))
+    done
+    [[ "$bundles" -eq 0 || "$bundles" -eq "${#V2_BUNDLES[@]}" ]] \
+        || die "v2 bundles must be published as a complete set (${V2_BUNDLES[*]}); installers refuse a partial set"
 
     # Never publish what does not match its own checksums.
     while read -r _ listed; do
