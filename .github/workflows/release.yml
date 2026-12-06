@@ -23,22 +23,52 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Require a successful CI run for the tagged commit
+      - name: Require a successful CI run for the tagged tree
+        # Accepts a green CI run on the tagged commit itself, or on a commit of
+        # this repository with the byte-identical tree (typically the head of
+        # the release PR, when the merge commit only adds a parent). Equal tree
+        # hashes mean CI ran on exactly the files that are released, workflow
+        # files included, so the extra CI round on main after merging is not
+        # needed. Fork runs never count.
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          runs="$(gh api --paginate "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=100" \
-            --jq '.workflow_runs[] | select(.head_sha == env.SHA) | "\(.id) \(.status) \(.conclusion // "-") \(.event)"')"
-          echo "CI runs for ${SHA}:"
-          echo "${runs:-<none>}"
-          if printf '%s\n' "${runs}" | awk '$2 == "completed" && $3 == "success" { found = 1 } END { exit !found }'; then
-            echo "CI is green for ${SHA}."
-          else
-            echo "::error::No successful CI run for commit ${SHA}. Wait for or (re-)run the CI workflow on exactly this commit (a cancelled or failed run does not count), then re-push the tag."
-            exit 1
-          fi
+          tree="$(gh api "repos/${REPO}/git/commits/${SHA}" --jq '.tree.sha')"
+          echo "Tagged commit ${SHA}, tree ${tree}"
+          runs="$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?status=success&per_page=100" \
+            --jq '.workflow_runs[]
+              | select(.status == "completed" and .conclusion == "success")
+              | select(.head_repository.full_name == env.REPO)
+              | select(.event == "push" or .event == "pull_request" or .event == "workflow_dispatch")
+              | "\(.id) \(.head_sha) \(.event)"')"
+          while read -r id head event; do
+            [ -n "${id}" ] || continue
+            if [ "${head}" = "${SHA}" ]; then
+              echo "CI run ${id} (${event}) is green for ${SHA} itself."
+              exit 0
+            fi
+            head_tree="$(gh api "repos/${REPO}/git/commits/${head}" --jq '.tree.sha' 2>/dev/null || true)"
+            if [ "${head_tree}" = "${tree}" ] && [ "${event}" = "pull_request" ]; then
+              # A PR run tests head merged into the base branch as it was then.
+              # That equals head only if the base was already contained in
+              # head; require the tagged commit's first parent (main before
+              # the merge, which contains that base) to be an ancestor of head.
+              base="$(gh api "repos/${REPO}/git/commits/${SHA}" --jq '.parents[0].sha // empty')"
+              status="$(gh api "repos/${REPO}/compare/${base}...${head}" --jq '.status' 2>/dev/null || true)"
+              if [ -z "${base}" ] || { [ "${status}" != "ahead" ] && [ "${status}" != "identical" ]; }; then
+                echo "Skipping PR run ${id}: ${head} was not up to date with ${base:-<none>} (${status:-unknown})."
+                continue
+              fi
+            fi
+            if [ "${head_tree}" = "${tree}" ]; then
+              echo "CI run ${id} (${event}) is green for ${head}, which has the identical tree ${tree}."
+              exit 0
+            fi
+          done <<< "${runs}"
+          echo "::error::No successful CI run for commit ${SHA} or a commit with the identical tree ${tree}. Wait for or (re-)run the CI workflow, then re-push the tag."
+          exit 1
 
   windows-msi:
     needs: ci-gate
