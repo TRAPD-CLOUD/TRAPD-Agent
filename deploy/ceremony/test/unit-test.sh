@@ -1,19 +1,21 @@
 #!/bin/bash
+# shellcheck disable=SC2015,SC2034,SC1091,SC2329 # test assertions, stubs, TTY read by sourced code
 # Unit tests for the share-entry and stale-run logic of trapd-root-ceremony.
 # Runs on any Linux host with bash + coreutils; no image or QEMU needed.
 #   deploy/ceremony/test/unit-test.sh
 set -uo pipefail
-# shellcheck disable=SC2015,SC2034  # test assertions; TTY is read by the sourced code
 HERE=$(cd "$(dirname "$0")" && pwd)
 export LC_ALL=C.UTF-8
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 # Load the functions only (everything before the command dispatch).
 sed '/^case "\${1:-}" in/,$d' "$HERE/../trapd-root-ceremony" >"$T/lib.sh"
-# shellcheck disable=SC1091
 set +e; source "$T/lib.sh"; set +e; trap - EXIT INT TERM HUP; trap 'rm -rf "$T"' EXIT
 clear_screen() { :; }
 bold() { printf '%s\n' "$*"; }
+# Same as the script's ask, but the prompt goes to stderr: writing it to
+# /dev/fd/3 (a pipe here) would feed it back as input.
+ask() { local __v; printf '%s ' "$2" >&2; IFS= read -r __v <"$TTY" || die "keine Eingabe"; printf -v "$1" '%s' "$__v"; }
 
 fails=0
 ok() { printf 'ok   %s\n' "$1"; }
@@ -85,7 +87,29 @@ mk; echo '{}' >"$T/pub/TRAPD-ROOT/public/root-set.json"; exec 3< <(printf 'JA\n'
 [ $rc -ne 0 ] && [ -e "$T/pub/TRAPD-ROOT/public/root-set.json" ] && ok "finished ceremony never deleted" || nok "finished ceremony deleted"
 rm -rf "$T/pub" "$T/shr"; mkdir -p "$T/pub" "$T/shr"
 ( clear_stale_run "$T/pub/TRAPD-ROOT" "$T/shr/TRAPD-ROOT-SHARE" ) </dev/null >/dev/null 2>&1 && ok "clean sticks: no question" || nok "clean sticks"
-  awk '/^cmd_generate/,/^}/' "$T/lib.sh" | grep -n 'root-set.json" \] || die\|clear_stale_run' | head -2 | awk -F: 'NR==1{a=$1} NR==2{b=$1} END{exit !(a<b)}' && ok "generate checks root-set.json before cleanup" || nok "order in cmd_generate"
+  awk '/^cmd_generate/,/^}/' "$T/lib.sh" | grep -n 'ROOT_SET" \] || die\|clear_stale_run' | head -2 | awk -F: 'NR==1{a=$1} NR==2{b=$1} END{exit !(a<b)}' && ok "generate checks root-set.json before cleanup" || nok "order in cmd_generate"
+
+# USB-only check: generate refuses a non-USB disk, uebung accepts it.
+blkid() { echo /dev/sdb1; }
+lsblk() { case "$*" in *PKNAME*) echo sdb ;; *TRAN*) echo "$FAKE_TRAN" ;; esac; }
+FAKE_TRAN=sata PRACTICE=0
+if ( find_usb_label TRAPD-PUB ) >/dev/null 2>"$T/err"; then nok "generate accepted non-USB disk"
+elif grep -q 'nicht auf einem USB' "$T/err"; then ok "generate refuses non-USB disk"; else nok "generate non-USB msg: $(cat "$T/err")"; fi
+FAKE_TRAN=usb
+[ "$(find_usb_label TRAPD-PUB)" = /dev/sdb1 ] && ok "generate accepts USB disk" || nok "generate USB"
+FAKE_TRAN=sata
+[ "$( set_practice; find_usb_label TRAPD-PUB 2>/dev/null)" = /dev/sdb1 ] && ok "uebung accepts non-USB disk" || nok "uebung non-USB"
+unset -f blkid lsblk
+( set_practice; [ "$PUB_DIR" = TRAPD-ROOT-UEBUNG ] && [ "$SHARE_DIR" = TRAPD-ROOT-SHARE-UEBUNG ] && [ "$ROOT_SET" = root-set.UEBUNG.json ] ) &&
+  ok "uebung output names" || nok "uebung names"
+[ "$PRACTICE" = 0 ] && [ "$PUB_DIR" = TRAPD-ROOT ] && [ "$ROOT_SET" = root-set.json ] && ok "default is real mode" || nok "default mode"
+disp=$(sed -n '/^case "\${1:-}" in/,$p' "$HERE/../trapd-root-ceremony")
+grep -qx '  generate) cmd_generate ;;' <<<"$disp" && grep -qx '  uebung) set_practice; cmd_generate ;;' <<<"$disp" &&
+  [ "$(grep -c set_practice <<<"$disp")" = 1 ] && ok "only uebung enables practice mode" || nok "dispatch"
+# Practice stale cleanup only touches *-UEBUNG folders.
+( set_practice; mkdir -p "$T/p/TRAPD-ROOT" "$T/p/$PUB_DIR"; exec 3< <(printf 'JA\n'); TTY=/dev/fd/3
+  clear_stale_run "$T/p/$PUB_DIR" "$T/p/$SHARE_DIR" ) >/dev/null 2>&1
+[ -d "$T/p/TRAPD-ROOT" ] && [ ! -e "$T/p/TRAPD-ROOT-UEBUNG" ] && ok "uebung cleanup leaves real folder alone" || nok "uebung cleanup"
 
 # ssss round trip with the canonical form (if ssss is installed).
 if command -v ssss-split >/dev/null; then

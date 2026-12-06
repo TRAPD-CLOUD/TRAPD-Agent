@@ -5,6 +5,8 @@
 #
 #   trapd-root-ceremony generate          create the root keys (once)
 #   trapd-root-ceremony sign-delegation   sign req/ from stick 1 with the root
+#   trapd-root-ceremony uebung            rehearsal of generate: accepts
+#                                         non-USB disks, writes *-UEBUNG names
 #
 # Media (both FAT32 or exFAT, both on USB, chosen by label only):
 #   TRAPD-PUB    stick 1 (boot stick, Rufus ISO mode): public output, req/,
@@ -23,8 +25,12 @@ readonly PUB_MNT=/mnt/trapd-pub SHARE_MNT=/mnt/trapd-share
 readonly WORK=/run/trapd-ceremony
 readonly INFO=/usr/local/share/trapd-ceremony/BUILD-INFO
 readonly XTASK=/usr/local/bin/xtask
-readonly PUB_DIR=TRAPD-ROOT            # on stick 1
-readonly SHARE_DIR=TRAPD-ROOT-SHARE    # on stick 2
+# Practice mode (uebung) changes only these three names and allows non-USB
+# disks (Hyper-V VHDX); see set_practice.
+PUB_DIR=TRAPD-ROOT            # on stick 1
+SHARE_DIR=TRAPD-ROOT-SHARE    # on stick 2
+ROOT_SET=root-set.json        # in $PUB_DIR/public
+PRACTICE=0
 readonly ARCHIVE=root-keys.tar.age
 
 TTY=/dev/tty
@@ -172,7 +178,7 @@ find_usb_label() {
     [ -n "$dev" ] || continue
     parent=$(lsblk -no PKNAME "$dev" | head -n1)
     tran=$(lsblk -dno TRAN "/dev/${parent:-${dev#/dev/}}" 2>/dev/null | tr -d ' ')
-    [ "$tran" = usb ] || die "Label $label liegt nicht auf einem USB-Gerät ($dev), Abbruch"
+    [ "$tran" = usb ] || [ "$PRACTICE" = 1 ] || die "Label $label liegt nicht auf einem USB-Gerät ($dev), Abbruch"
     found=$dev
     n=$((n + 1))
   done < <(blkid -c /dev/null -t "LABEL=$label" -o device 2>/dev/null || true)
@@ -343,6 +349,21 @@ read_any_share() {
 }
 
 # ------------------------------------------------------------- generate ---
+set_practice() {
+  PRACTICE=1
+  PUB_DIR=TRAPD-ROOT-UEBUNG
+  SHARE_DIR=TRAPD-ROOT-SHARE-UEBUNG
+  ROOT_SET=root-set.UEBUNG.json
+}
+practice_banner() {
+  [ "$PRACTICE" = 1 ] || return 0
+  printf '\n\033[1;7m%s\033[0m\n' \
+    "  ##############################################################  " \
+    "  ###   U E B U N G   -   NUR PROBE, KEINE ECHTEN SCHLUESSEL  ###  " \
+    "  ###   Papier-Anteile danach vernichten.                     ###  " \
+    "  ##############################################################  "
+  echo
+}
 # A previous generate run that aborted before public/root-set.json was
 # written leaves TRAPD-ROOT and/or TRAPD-ROOT-SHARE behind. Its keys only
 # ever existed in RAM and are gone, so the leftovers are worthless; offer to
@@ -351,7 +372,7 @@ clear_stale_run() { # clear_stale_run PUBDIR SHAREDIR
   local d stale=()
   for d in "$1" "$2"; do [ ! -e "$d" ] || stale+=("$d"); done
   [ "${#stale[@]}" -gt 0 ] || return 0
-  [ ! -e "$1/public/root-set.json" ] || die "interner Fehler: fertige Zeremonie"
+  [ ! -e "$1/public/$ROOT_SET" ] || die "interner Fehler: fertige Zeremonie"
   echo
   bold "Reste eines abgebrochenen Laufs gefunden:"
   for d in "${stale[@]}"; do echo "   $d"; done
@@ -370,13 +391,16 @@ clear_stale_run() { # clear_stale_run PUBDIR SHAREDIR
 
 cmd_generate() {
   preflight
-  log_environment generate
+  local mode=generate
+  [ "$PRACTICE" = 0 ] || mode=uebung
+  log_environment "$mode"
+  practice_banner
   echo
   bold "Schritt 1: Datenträger"
   mount_label "$PUB_LABEL" "$PUB_MNT"
   mount_label "$SHARE_LABEL" "$SHARE_MNT"
   local pub="$PUB_MNT/$PUB_DIR" shr="$SHARE_MNT/$SHARE_DIR"
-  [ ! -e "$pub/public/root-set.json" ] || die "$PUB_LABEL enthält schon $PUB_DIR/public/root-set.json (fertige Zeremonie, nichts wird gelöscht)"
+  [ ! -e "$pub/public/$ROOT_SET" ] || die "$PUB_LABEL enthält schon $PUB_DIR/public/$ROOT_SET (fertige Zeremonie, nichts wird gelöscht)"
   clear_stale_run "$pub" "$shr"
   mkdir -p "$pub/public" "$shr"
 
@@ -496,8 +520,9 @@ cmd_generate() {
 
   bold "Schritt 9: Öffentliche Ausgabe auf $PUB_LABEL"
   local f
-  for f in root-set.json root-slh.pub.der root-ed.pub.der; do copy_verified "$f" "$pub/public/$f"; done
-  (cd "$pub/public" && sha256sum root-set.json root-slh.pub.der root-ed.pub.der >SHA256SUMS)
+  copy_verified root-set.json "$pub/public/$ROOT_SET"
+  for f in root-slh.pub.der root-ed.pub.der; do copy_verified "$f" "$pub/public/$f"; done
+  (cd "$pub/public" && sha256sum "$ROOT_SET" root-slh.pub.der root-ed.pub.der >SHA256SUMS)
   say "Ausgabe: $PUB_LABEL:/$PUB_DIR/public/ und /$PUB_DIR/$ARCHIVE"
 
   bold "Schritt 10: Geheimnisse löschen"
@@ -505,8 +530,9 @@ cmd_generate() {
   sh=()
   e2="" e3="" s1=""
   say "PEM-Dateien, Archiv-Klartext und Anteile im RAM gelöscht."
-  finish_log "$pub/public" generate
+  finish_log "$pub/public" "$mode"
   echo
+  practice_banner
   bold "FERTIG. Key-ID $kid"
   echo "Anteil 1: Stick $SHARE_LABEL. Anteile 2+3: Papier. Archiv: beide Sticks."
   poweroff_prompt
@@ -518,8 +544,8 @@ cmd_sign() {
   log_environment sign-delegation
   mount_label "$PUB_LABEL" "$PUB_MNT"
   local pub="$PUB_MNT/$PUB_DIR"
-  local rs="$pub/public/root-set.json" req="$pub/req" out="$pub/out"
-  [ -f "$rs" ] || die "$PUB_DIR/public/root-set.json fehlt auf $PUB_LABEL"
+  local rs="$pub/public/$ROOT_SET" req="$pub/req" out="$pub/out"
+  [ -f "$rs" ] || die "$PUB_DIR/public/$ROOT_SET fehlt auf $PUB_LABEL"
   [ -f "$req/protected.json" ] && [ -f "$req/signing-input.bin" ] ||
     die "$PUB_DIR/req/protected.json und signing-input.bin fehlen auf $PUB_LABEL"
   [ ! -e "$out" ] || die "$PUB_DIR/out/ existiert schon; vorher wegräumen"
@@ -626,8 +652,9 @@ cleanup_now() {
 case "${1:-}" in
   generate) cmd_generate ;;
   sign-delegation) cmd_sign ;;
+  uebung) set_practice; cmd_generate ;;
   *)
-    echo "Aufruf: trapd-root-ceremony generate | sign-delegation" >&2
+    echo "Aufruf: trapd-root-ceremony generate | sign-delegation | uebung" >&2
     exit 2
     ;;
 esac
