@@ -12,6 +12,7 @@ Offline, Secure-Boot-capable live image for the procedure in
 | `live/includes/` | Root autologin, German keymap, module blocklist, rfkill unit, login banner |
 | `trapd-root-ceremony` | The ceremony script (`generate`, `sign-delegation`) |
 | `test/qemu-test.sh` | End-to-end test in QEMU + OVMF with Secure Boot and Microsoft keys |
+| `test/unit-test.sh` | Share entry, error messages and stale-run cleanup of the script, without an image |
 
 ## Build
 

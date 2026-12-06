@@ -29,6 +29,7 @@ readonly ARCHIVE=root-keys.tar.age
 
 TTY=/dev/tty
 LOG=""
+KEYMAP_STATE=""
 MOUNTED=()
 
 # ---------------------------------------------------------------- output ---
@@ -63,6 +64,24 @@ big_hex() {
 }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
+# German keymap + NumLock on the local VT. Share entry needs only 0-9 a-f,
+# which sit on the same keys in every Latin layout, so a failure here is
+# logged but not fatal. Prints what happened (for the log).
+set_keymap() {
+  local how="keine Tastaturbelegung geladen"
+  if loadkeys -q de-latin1-nodeadkeys 2>/dev/null; then how="loadkeys de-latin1-nodeadkeys"
+  elif loadkeys -q de 2>/dev/null; then how="loadkeys de"
+  else
+    local k
+    for k in /etc/console-setup/cached_*.kmap.gz; do
+      [ -f "$k" ] && loadkeys -q "$k" 2>/dev/null && { how="loadkeys $k"; break; }
+    done
+  fi
+  # Numeric keypad: without NumLock the Linux console sends cursor keys.
+  setleds -D +num <"$TTY" >/dev/null 2>&1 && how+=", NumLock an"
+  printf '%s\n' "$how"
+}
+
 # --------------------------------------------------------------- cleanup ---
 cleanup() {
   local rc=$?
@@ -88,6 +107,7 @@ preflight() {
   [ "$(id -u)" -eq 0 ] || die "muss als root laufen"
   [ -r "$INFO" ] && [ -x "$XTASK" ] || die "nicht das TRAPD-Zeremonie-Image"
   [ -t 0 ] || [ -c "$TTY" ] || die "kein Terminal"
+  KEYMAP_STATE=$(set_keymap)
 
   # Network: nothing but loopback may exist at all (drivers are removed from
   # the image; this catches a modified image or an unexpected device).
@@ -130,6 +150,7 @@ log_environment() {
   say "Datum (Systemuhr, evtl. Ortszeit): $(date -u '+%Y-%m-%d %H:%M:%S')"
   say "Secure Boot: $(sb_state)"
   say "Kernel: $(uname -r)"
+  say "Tastatur: ${KEYMAP_STATE:-unbekannt}"
   say "Netzwerk-Schnittstellen: $(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f ')"
   say "--- Image (BUILD-INFO)"
   while IFS= read -r l; do say "  $l"; done <"$INFO"
@@ -218,10 +239,11 @@ show_share() { # show_share N SHARE
     clear_screen
     bold "ANTEIL $n VON 3  (zwei beliebige Anteile stellen den Schlüssel wieder her)"
     echo
-    echo "Auf Papier abschreiben (Ziffer 0 / Buchstabe o gibt es nicht; nur 0-9 a-f):"
+    echo "Oben auf das Blatt: \"TRAPD Root Anteil $n\". Darunter die 16 Gruppen"
+    echo "abschreiben (nur Ziffern 0-9 und Buchstaben a-f; es gibt kein o, kein l):"
     echo
-    printf '   \033[1m%s-\033[0m\n' "${s%%-*}"
-    big_hex "${s#*-}"
+    numbered_groups "${s#*-}"
+    echo
     echo "   Prüfsumme (mit aufschreiben): $(share_check "$s")"
     echo
     qrencode -t "$t" -m 2 -l M "$s"
@@ -237,19 +259,115 @@ show_share() { # show_share N SHARE
   clear_screen
 }
 
-read_share() { # read_share VAR "prompt"
-  local in s
-  while :; do
-    ask in "$2"
-    if s=$(normalize_share "$in"); then
-      printf -v "$1" '%s' "$s"
-      return 0
-    fi
-    echo "Format: Ziffer, Bindestrich, 64 Zeichen 0-9 a-f (Leerzeichen erlaubt). Nochmal."
+# 64 hex chars -> 16 numbered groups of 4, four per line.
+numbered_groups() {
+  local h=$1 g line=""
+  for ((g = 0; g < 16; g++)); do
+    line+=$(printf '%2d: \033[1m%s\033[0m    ' "$((g + 1))" "${h:g*4:4}")
+    if (((g + 1) % 4 == 0)); then printf '   %s\n' "${line%    }"; line=""; fi
   done
 }
 
+# parse_share N INPUT: the user types only the 64 hex characters of share N.
+# Whitespace and case are ignored; an optional leading "N" plus one separator
+# (any non-hex character, e.g. "-", "/", "ß") or "N" directly followed by the
+# 64 characters is stripped. Prints N-<hex> on success, a German error
+# message on stderr otherwise.
+parse_share() {
+  local n=$1 s bad
+  # shellcheck disable=SC2018,SC2019 # ASCII only on purpose
+  s=$(printf '%s' "$2" | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+  if [ "${s:0:1}" = "$n" ]; then
+    local rest=${s:1}
+    if [ "${#rest}" -gt 0 ] && [[ ! "${rest:0:1}" =~ [0-9a-f] ]]; then
+      # strip one separator character (may be multi-byte, e.g. ß)
+      s=$(printf '%s' "$rest" | sed 's/^.//')
+    elif [ "${#s}" -eq 65 ]; then
+      s=$rest
+    fi
+  fi
+  bad=${s//[0-9a-f]/}
+  if [ -n "$bad" ]; then
+    local c shown="" i
+    for ((i = 0; i < ${#bad}; i++)); do
+      c=${bad:i:1}
+      shown+="$(printf '%s' "$c" | cat -v) "
+    done
+    printf 'Ungültige Zeichen: %s\n' "${shown% }" >&2
+    printf '  Erlaubt sind nur 0-9 und a-f (o -> 0, l/i -> 1).\n' >&2
+    case "$bad" in *$'\e'*) printf '  (Pfeil-/Sondertaste gedrückt? Ziffernblock: NumLock einschalten.)\n' >&2 ;; esac
+    s=${s//[^0-9a-f]/}
+    printf '  Gültige Zeichen gezählt: %d von 64.\n' "${#s}" >&2
+    return 1
+  fi
+  if [ "${#s}" -ne 64 ]; then
+    printf 'Du hast %d Zeichen eingegeben, nötig sind genau 64 (16 Gruppen à 4).\n' "${#s}" >&2
+    [ "${#s}" -lt 64 ] && printf '  Es fehlen %d Zeichen.\n' "$((64 - ${#s}))" >&2
+    [ "${#s}" -gt 64 ] && printf '  Es sind %d Zeichen zu viel.\n' "$((${#s} - 64))" >&2
+    return 1
+  fi
+  printf '%s-%s\n' "$n" "$s"
+}
+
+# diff_groups A B (canonical shares) -> numbers of differing 4-char groups.
+diff_groups() {
+  local a=${1#*-} b=${2#*-} g out=""
+  for ((g = 0; g < 16; g++)); do
+    [ "${a:g*4:4}" = "${b:g*4:4}" ] || out+="$((g + 1)) "
+  done
+  printf '%s\n' "${out% }"
+}
+
+read_share() { # read_share VAR N "prompt"
+  local in s
+  while :; do
+    ask in "$3"
+    if s=$(parse_share "$2" "$in"); then
+      printf -v "$1" '%s' "$s"
+      return 0
+    fi
+    echo "Nochmal: nur die 64 Zeichen von Blatt $2 tippen (Leerzeichen egal)."
+  done
+}
+
+# read_any_share VAR "label": asks for the share number, then its 64 chars.
+read_any_share() {
+  local n
+  while :; do
+    ask n "$2: Nummer des Anteils (1, 2 oder 3):"
+    n=$(printf '%s' "$n" | tr -d ' \t\r')
+    [[ "$n" =~ ^[1-3]$ ]] && break
+    echo "Bitte nur 1, 2 oder 3 eingeben."
+  done
+  read_share "$1" "$n" "Anteil $n, die 64 Zeichen:"
+}
+
 # ------------------------------------------------------------- generate ---
+# A previous generate run that aborted before public/root-set.json was
+# written leaves TRAPD-ROOT and/or TRAPD-ROOT-SHARE behind. Its keys only
+# ever existed in RAM and are gone, so the leftovers are worthless; offer to
+# delete them. Callers must have checked that root-set.json does not exist.
+clear_stale_run() { # clear_stale_run PUBDIR SHAREDIR
+  local d stale=()
+  for d in "$1" "$2"; do [ ! -e "$d" ] || stale+=("$d"); done
+  [ "${#stale[@]}" -gt 0 ] || return 0
+  [ ! -e "$1/public/root-set.json" ] || die "interner Fehler: fertige Zeremonie"
+  echo
+  bold "Reste eines abgebrochenen Laufs gefunden:"
+  for d in "${stale[@]}"; do echo "   $d"; done
+  echo "Sie stammen aus einem Lauf, der vor dem Ende abgebrochen wurde. Dessen"
+  echo "Schlüssel gibt es nicht mehr; Papier-Anteile aus diesem Lauf sind wertlos"
+  echo "und sollten vernichtet werden."
+  confirm "Diese Ordner löschen und neu beginnen?"
+  for d in "${stale[@]}"; do
+    find "$d" -type f -exec shred -u -n 1 {} + 2>/dev/null || true
+    rm -rf -- "$d"
+    [ ! -e "$d" ] || die "kann $d nicht löschen"
+    say "Rest eines abgebrochenen Laufs gelöscht: $d"
+  done
+  sync
+}
+
 cmd_generate() {
   preflight
   log_environment generate
@@ -258,8 +376,8 @@ cmd_generate() {
   mount_label "$PUB_LABEL" "$PUB_MNT"
   mount_label "$SHARE_LABEL" "$SHARE_MNT"
   local pub="$PUB_MNT/$PUB_DIR" shr="$SHARE_MNT/$SHARE_DIR"
-  [ ! -e "$pub/public/root-set.json" ] || die "$PUB_LABEL enthält schon $PUB_DIR/public/root-set.json"
-  [ ! -e "$shr" ] || die "$SHARE_LABEL enthält schon $SHARE_DIR/"
+  [ ! -e "$pub/public/root-set.json" ] || die "$PUB_LABEL enthält schon $PUB_DIR/public/root-set.json (fertige Zeremonie, nichts wird gelöscht)"
+  clear_stale_run "$pub" "$shr"
   mkdir -p "$pub/public" "$shr"
 
   bold "Schritt 2: Schlüssel erzeugen (SLH-DSA-SHAKE-192s + Ed25519)"
@@ -346,9 +464,10 @@ cmd_generate() {
   for n in "${paper[@]}"; do
     want=${sh[n - 1]}
     while :; do
-      read_share got "Anteil $n vom Papier:"
+      read_share got "$n" "Anteil $n vom Papier (nur die 64 Zeichen von Blatt $n):"
       [ "$got" != "$want" ] || break
-      echo "Anteil $n weicht ab. Papier korrigieren; Anteil wird erneut angezeigt."
+      echo "Anteil $n weicht ab in Gruppe(n): $(diff_groups "$want" "$got")"
+      echo "Diese Gruppen auf dem Papier korrigieren; der Anteil wird erneut angezeigt."
       pause
       show_share "$n" "$want"
     done
@@ -445,8 +564,8 @@ cmd_sign() {
       s_a=$(normalize_share "$(cat "$SHARE_MNT/$SHARE_DIR/share-1.txt")") || die "Anteil 1 unlesbar"
     fi
   fi
-  [ -n "${s_a:-}" ] || read_share s_a "Erster Anteil:"
-  read_share s_b "Zweiter Anteil:"
+  [ -n "${s_a:-}" ] || read_any_share s_a "Erster Anteil"
+  read_any_share s_b "Zweiter Anteil"
   [ "${s_a%%-*}" != "${s_b%%-*}" ] || die "zweimal derselbe Anteil"
   local p
   p=$(combine "$s_a" "$s_b") || die "Anteile lassen sich nicht kombinieren"
