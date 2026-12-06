@@ -68,6 +68,11 @@ configure)
     "$BIN" perf-sysctl apply \
         || warn "could not adjust kernel.perf_event_paranoid; eBPF telemetry may be unavailable"
 
+    # Update-chain trust state, root-only. Must exist before the agent starts so
+    # an operator-installed honeytoken drop-in (ReadOnlyPaths=-/var/lib/trapd-trust)
+    # takes effect; the update helper's StateDirectory= would create it too late.
+    install -d -m 0700 -o root -g root /var/lib/trapd-trust
+
     if systemd_active; then
         systemctl daemon-reload || warn "systemctl daemon-reload failed"
         systemctl enable trapd-agent.service trapd-guard.service trapd-agent-update.path >/dev/null 2>&1 \
