@@ -1,4 +1,17 @@
 {
   "format": "trapd/root-set/v1",
-  "keys": []
+  "keys": [
+    {
+      "parts": [
+        {
+          "alg": 1,
+          "pk": "RpFDFlHM/heIF0cWHeUdxdp3jxMhO93v7dJ4lxi39g8="
+        },
+        {
+          "alg": 4,
+          "pk": "yohpJmxl651B7A/6TrRyGkzUyUFKOlXDDFbaABSzfy7Vp3ZwPxnL9hPIONuYJeGU"
+        }
+      ]
+    }
+  ]
 }
