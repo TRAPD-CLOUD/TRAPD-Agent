@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -387,7 +388,9 @@ class ReleaseVerificationV2(Harness):
     def run_script(self, name, cwd=None, pin=None, tag="v9.8.6"):
         # Pin the verifier the way a committed pin block would.
         original = (HERE / name).read_text()
-        pinned = original.replace('TRAPD_VERIFIER_TAG=""', f'TRAPD_VERIFIER_TAG="{tag}"').replace('TRAPD_VERIFIER_SHA256_X86_64=""', f'TRAPD_VERIFIER_SHA256_X86_64="{self.pin if pin is None else pin}"')
+        # Replaces whatever the committed pin block holds (empty or pinned).
+        pinned = re.sub(r'^TRAPD_VERIFIER_TAG="[^"]*"$', f'TRAPD_VERIFIER_TAG="{tag}"', original, count=1, flags=re.M)
+        pinned = re.sub(r'^TRAPD_VERIFIER_SHA256_X86_64="[^"]*"$', f'TRAPD_VERIFIER_SHA256_X86_64="{self.pin if pin is None else pin}"', pinned, count=1, flags=re.M)
         self.assertNotEqual(pinned, original)
         return super().run_script(name, cwd, text=pinned)
 

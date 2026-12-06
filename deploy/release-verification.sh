@@ -180,9 +180,9 @@ resolve_release_tag() {
 # installed, so a compromised release cannot bring its own verifier. Empty
 # until the first release that ships the verifier: while empty, a release that
 # carries a v2 bundle is refused (fail closed), never silently checked as v1.
-TRAPD_VERIFIER_TAG=""
-TRAPD_VERIFIER_SHA256_X86_64=""
-TRAPD_VERIFIER_SHA256_AARCH64=""
+TRAPD_VERIFIER_TAG="v0.7.16"
+TRAPD_VERIFIER_SHA256_X86_64="1d56a74f81906568a9141a19b854e540c7f39f21416ff3d1ba89fe263d3defb0"
+TRAPD_VERIFIER_SHA256_AARCH64="238cc2083dbd92b91863856697c05395405040662842710c23de038aa59e86e2"
 # Out-of-band root set, used only while the verifier's compiled root set is
 # empty (same rule as the agent).
 RELEASE_ROOT_SET_FILE="/etc/trapd-release/root-set.json"
