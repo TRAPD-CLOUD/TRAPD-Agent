@@ -116,6 +116,15 @@ pub struct Coverage {
     pub ebpf_honeytoken_programs: BTreeMap<String, bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ebpf_honeytoken_inode: Option<bool>,
+    /// Exec command lines are read from the new process image (needs kernel
+    /// BTF). `false`: they are captured at execve entry, which loses the argv
+    /// of concurrent short-lived execs on current kernels (issue #260).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_argv_from_image: Option<bool>,
+    /// Exec events that reached the pipeline without any command line
+    /// (cumulative since start).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub exec_cmdline_missing: u64,
     /// Sensitive credential-file read sensor (inode gate) is armed and consuming.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ebpf_sensitive_file_read: Option<bool>,
@@ -322,6 +331,26 @@ pub fn restore_shadow_hits(hits: BTreeMap<String, u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_argv_coverage_serializes_only_when_known() {
+        let quiet = serde_json::to_value(Coverage::default()).unwrap();
+        assert!(quiet.get("exec_argv_from_image").is_none());
+        assert!(quiet.get("exec_cmdline_missing").is_none());
+
+        let mut c = Coverage {
+            exec_argv_from_image: Some(false),
+            exec_cmdline_missing: 3,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["exec_argv_from_image"], false);
+        assert_eq!(v["exec_cmdline_missing"], 3);
+
+        // The syscall sensor stopping says nothing about the exec tracer.
+        c.clear_ebpf_attachments();
+        assert_eq!(c.exec_argv_from_image, Some(false));
+    }
 
     #[test]
     fn failed_or_stopped_ebpf_sensor_cannot_keep_attachment_claims() {

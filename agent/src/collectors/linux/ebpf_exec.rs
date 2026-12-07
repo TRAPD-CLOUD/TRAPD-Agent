@@ -186,6 +186,20 @@ fn choose_cmdline(
 
 // ── Collector ─────────────────────────────────────────────────────────────────
 
+/// Publishes the exec argv source for exactly as long as the exec tracer runs.
+struct ExecArgvCoverage;
+impl ExecArgvCoverage {
+    fn publish(from_image: bool) -> Self {
+        crate::telemetry::coverage::update(|c| c.exec_argv_from_image = Some(from_image));
+        Self
+    }
+}
+impl Drop for ExecArgvCoverage {
+    fn drop(&mut self) {
+        crate::telemetry::coverage::update(|c| c.exec_argv_from_image = None);
+    }
+}
+
 /// eBPF exec tracer.
 ///
 /// Call [`EbpfExecCollector::is_available`] before spawning to check whether
@@ -437,6 +451,8 @@ impl Collector for EbpfExecCollector {
         } else {
             warn!("kernel BTF layout for exec argv unavailable; command lines are captured at execve entry");
         }
+        // Owned by this collector: cleared when run() returns, attach failures included.
+        let _argv_coverage = ExecArgvCoverage::publish(argv_from_image);
 
         // Load + attach sched_process_exec (fires after successful exec)
         {
@@ -604,6 +620,11 @@ impl Collector for EbpfExecCollector {
                         String::new()
                     }
                 };
+                if cmdline.is_empty() {
+                    crate::telemetry::coverage::update(|c| {
+                        c.exec_cmdline_missing = c.exec_cmdline_missing.saturating_add(1)
+                    });
+                }
 
                 let cwd = match proc_cwd(pid) {
                     Ok(v) => v,
