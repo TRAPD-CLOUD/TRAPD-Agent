@@ -437,6 +437,7 @@ impl Collector for EbpfExecCollector {
         } else {
             warn!("kernel BTF layout for exec argv unavailable; command lines are captured at execve entry");
         }
+        crate::telemetry::coverage::update(|c| c.exec_argv_from_image = Some(argv_from_image));
 
         // Load + attach sched_process_exec (fires after successful exec)
         {
@@ -604,6 +605,11 @@ impl Collector for EbpfExecCollector {
                         String::new()
                     }
                 };
+                if cmdline.is_empty() {
+                    crate::telemetry::coverage::update(|c| {
+                        c.exec_cmdline_missing = c.exec_cmdline_missing.saturating_add(1)
+                    });
+                }
 
                 let cwd = match proc_cwd(pid) {
                     Ok(v) => v,
