@@ -26,6 +26,12 @@ const BACKUP_PATHS: &[&str] = &["/backup", "/var/backup", "/var/backups"];
 /// Agent-owned config paths — any change is severity: critical.
 const AGENT_CONFIG_PATHS: &[&str] = &["/etc/trapd"];
 
+/// Scheduled-job spools outside every other root (issue #222): crontabs and
+/// at jobs land here (`/var/spool/cron/{crontabs,atjobs}` on Debian/Ubuntu,
+/// `/var/spool/cron` and `/var/spool/at` on RHEL/SUSE). Watched in real time
+/// only; absent ones are skipped.
+const SCHEDULER_SPOOL_PATHS: &[&str] = &["/var/spool/cron", "/var/spool/at"];
+
 /// Entropy reads (up to 8 MiB each) per path and overall, as on Windows.
 const ENTROPY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const ENTROPY_CHECKS_PER_SEC: usize = 8;
@@ -147,6 +153,7 @@ fn run_sync(
             .iter()
             .chain(BACKUP_PATHS.iter())
             .chain(AGENT_CONFIG_PATHS.iter())
+            .chain(SCHEDULER_SPOOL_PATHS.iter())
             .map(|path| (*path).to_string()),
     );
 
@@ -420,6 +427,11 @@ fn is_security_critical_path(path: &str) -> bool {
         || path.starts_with("/usr/lib/systemd/system/")
         || path.starts_with("/etc/cron")
         || path.starts_with("/var/spool/cron/")
+        || path.starts_with("/var/spool/at/")
+        || path.starts_with("/etc/pam.d/")
+        || path.starts_with("/etc/sudoers.d/")
+        || path.starts_with("/etc/udev/rules.d/")
+        || path == "/etc/ld.so.preload"
         || path.starts_with("/usr/bin/")
         || path.starts_with("/usr/sbin/")
         || path.starts_with("/etc/trapd/")
@@ -912,6 +924,19 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_spools_are_watch_roots() {
+        // Not below /etc or any other root, so they need their own (#222).
+        for spool in SCHEDULER_SPOOL_PATHS {
+            assert!(!RANSOM_WATCH_PATHS
+                .iter()
+                .chain(BACKUP_PATHS)
+                .chain(AGENT_CONFIG_PATHS)
+                .any(|r| under_root(spool, r)));
+            assert!(is_security_critical_path(&format!("{spool}/x")));
+        }
+    }
+
+    #[test]
     fn critical_paths_are_never_coalesced_or_ignored() {
         let now = Instant::now();
         let mut recent = Coalescer::default();
@@ -921,6 +946,12 @@ mod tests {
             "/home/alice/.ssh/authorized_keys",
             "/etc/systemd/system/persist.service",
             "/var/spool/cron/root",
+            "/var/spool/cron/atjobs/a0000101b3c4d5",
+            "/var/spool/at/a0000101b3c4d5",
+            "/etc/pam.d/common-auth",
+            "/etc/sudoers.d/90-backdoor",
+            "/etc/udev/rules.d/99-persist.rules",
+            "/etc/ld.so.preload",
             "/usr/bin/sudo",
         ] {
             assert!(!suppress_generic_event(
