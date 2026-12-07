@@ -22,4 +22,5 @@ pub mod rootkit;
 pub mod sensitive_files;
 
 mod honeytoken_layout;
+mod kernel_btf;
 mod tls_flow;

@@ -51,8 +51,9 @@ docker run --rm --name "$container" --privileged --pid host --network none -e MO
 diagnose() {
   echo "--- kernel $(uname -r)"
   local sudo=(); [[ $EUID -eq 0 ]] || sudo=(sudo -n)
-  for tp in sys_enter_statx sys_enter_renameat2 sys_enter_linkat; do
-    "${sudo[@]}" cat "/sys/kernel/tracing/events/syscalls/$tp/format" 2>/dev/null | grep -E "^name|field:" | grep -v common_ || echo "($tp format unreadable)"
+  for tp in syscalls/sys_enter_statx syscalls/sys_enter_renameat2 syscalls/sys_enter_linkat \
+    syscalls/sys_enter_execve syscalls/sys_enter_execveat sched/sched_process_exec; do
+    "${sudo[@]}" cat "/sys/kernel/tracing/events/$tp/format" 2>/dev/null | grep -E "^name|field:" | grep -v common_ || echo "($tp format unreadable)"
   done
   echo "--- agent warnings/errors"
   grep -E "WARN|ERROR|SIGTERM|Shutdown|Consumer|honeytoken" "$dir/agent.log" | grep -v "/proc/net/" | sed 's/\x1b\[[0-9;]*m//g' | tail -40
@@ -94,8 +95,21 @@ for line in (p/'events.ndjson').read_text().splitlines():
   hits.append({'data':d})
 assert hits,'no Honeytoken data'
 # Short-lived processes keep their command line (issue #218).
-for i in range(1,31):
- assert f'/bin/true trapd-argv-probe {i} two words' in argv_cmds,('argv lost',i,sum(1 for c in argv_cmds if not c),len(argv_cmds))
+probes=[f'/bin/true trapd-argv-probe {i} two words' for i in range(1,31)]
+burst=[f'/bin/true trapd-argv-burst {i}' for i in range(1,101)]
+# Every command line that arrived is complete: not empty, cut short or swapped.
+# Exception: without BTF the capture at execve entry cannot fault in user
+# pages, and on current kernels concurrent execs then lose their argv; the
+# burst may arrive empty there, never cut or swapped (known limit, #260).
+wrong=[c for c in argv_cmds if (c=='' and mode=='inode') or (c.startswith('/bin/true trapd-argv') and c not in probes+burst)]
+assert not wrong,('argv wrong',wrong[:5],len(wrong),'events',len(argv_cmds),'probes ok',sum(c in argv_cmds for c in probes),'burst ok',sum(c in argv_cmds for c in burst))
+# Sequential short-lived execs keep their command line in both modes.
+missing=[c for c in probes if c not in argv_cmds]
+assert not missing,('argv lost',missing[:5],len(missing),'events',len(argv_cmds))
+# A concurrent burst may meet the pipeline's counted load shedding; an exec
+# event missing without such a drop is lost.
+lost=len(probes)+len(burst)-len(argv_cmds)
+assert lost<=0 or 'userspace_channel_full' in (p/'agent.log').read_text(),('exec events lost without a counted drop',lost)
 assert not any(e['data']['token_id'].startswith('33333333-') and e['data']['access_kind'] in ['exec','open'] for e in hits),'failed exec became content access'
 assert not any(e['data'].get('accessor',{}).get('pid')==pid for e in hits),'agent self access leaked'
 # File telemetry of the same actions (write opens, rename) must arrive too.
@@ -112,6 +126,9 @@ if mode=='inode':
 else:assert counts['mmap','alert']==0,counts
 log=(p/'agent.log').read_text()
 assert 'Shutdown complete' in log,'agent did not shut down cleanly'
+# With kernel BTF argv comes from the new process image; without it the
+# execve-entry capture (with failed-exec cleanup) has to hold up on its own.
+assert ('read from the new process image' in log)==(mode=='inode'),'exec argv source'
 assert ('attached with verified kernel BTF' if mode=='inode' else 'kernel BTF layout unavailable') in log
 print(mode, 'PASS', json.dumps({kind+'/'+grade:n for (kind,grade),n in sorted(counts.items())}))
 PY
