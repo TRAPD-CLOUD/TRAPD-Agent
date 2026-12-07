@@ -186,16 +186,6 @@ fn choose_cmdline(
 
 // ── Collector ─────────────────────────────────────────────────────────────────
 
-/// eBPF exec tracer.
-///
-/// Call [`EbpfExecCollector::is_available`] before spawning to check whether
-/// the eBPF binary has been installed. The binary is searched in order:
-///
-/// 1. `$TRAPD_EBPF_PATH` (env override)
-/// 2. `/usr/lib/trapd-agent/trapd-agent-exec` (system install)
-/// 3. `/usr/local/lib/trapd-agent/trapd-agent-exec`
-/// 4. Next to the agent binary (`trapd-agent-exec` sibling)
-/// 5. `../../target/bpfel-unknown-none/release/trapd-agent-exec` (dev workspace)
 /// Publishes the exec argv source for exactly as long as the exec tracer runs.
 struct ExecArgvCoverage;
 impl ExecArgvCoverage {
@@ -210,6 +200,16 @@ impl Drop for ExecArgvCoverage {
     }
 }
 
+/// eBPF exec tracer.
+///
+/// Call [`EbpfExecCollector::is_available`] before spawning to check whether
+/// the eBPF binary has been installed. The binary is searched in order:
+///
+/// 1. `$TRAPD_EBPF_PATH` (env override)
+/// 2. `/usr/lib/trapd-agent/trapd-agent-exec` (system install)
+/// 3. `/usr/local/lib/trapd-agent/trapd-agent-exec`
+/// 4. Next to the agent binary (`trapd-agent-exec` sibling)
+/// 5. `../../target/bpfel-unknown-none/release/trapd-agent-exec` (dev workspace)
 pub struct EbpfExecCollector {
     ebpf_path: Option<String>,
 }
