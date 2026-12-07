@@ -441,8 +441,9 @@ impl PendingChanges {
         mut send: impl FnMut(AgentEvent) -> bool,
     ) -> bool {
         if self.queue.len() >= MAX_PENDING {
-            if let Some((seen, mut oldest)) = self.queue.pop_front() {
-                attach_writer(&mut oldest, seen, now);
+            // Sent before its window closed: the writer is not known to be
+            // unique yet, so the notification leaves unattributed.
+            if let Some((_, oldest)) = self.queue.pop_front() {
                 if send(oldest) {
                     return true;
                 }

@@ -12,7 +12,7 @@
 //! Linux stamps are taken at syscall entry, before the kernel decides whether
 //! the call succeeds, so [`attribute`](FileActors::attribute) is stricter: it
 //! only names a writer whose operation matches the change, whose stamp is
-//! fresh relative to the notification, and who is the only such candidate. A
+//! fresh relative to the notification, and which is the only such stamp. A
 //! failed attempt next to a real change therefore makes the change ambiguous
 //! (no actor) instead of attributing it to the wrong process.
 //!
@@ -212,10 +212,11 @@ impl FileActors {
             if s.seen < from || s.seen > until || !s.op.is_some_and(|op| ops.contains(&op)) {
                 continue;
             }
-            match found {
-                None => found = Some(&s.actor),
-                Some(a) if same_process(a, &s.actor) => {}
-                Some(_) => return None,
+            // Two stamps are never merged: without a verified process
+            // generation a recycled pid with the same uid and comm would
+            // look like the same writer.
+            if found.replace(&s.actor).is_some() {
+                return None;
             }
         }
         found.cloned()
@@ -228,10 +229,6 @@ impl FileActors {
     pub fn is_empty(&self) -> bool {
         self.by_path.is_empty()
     }
-}
-
-fn same_process(a: &ProcessLineage, b: &ProcessLineage) -> bool {
-    a.pid == b.pid && a.uid == b.uid && a.comm == b.comm
 }
 
 fn global() -> &'static Mutex<FileActors> {
@@ -339,11 +336,9 @@ mod tests {
         assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
         c.record_op(p, Some(Open), actor(2), s(5_100));
         assert_eq!(c.attribute(p, &[Open], s(5_000), s(5_200)).unwrap().pid, 2);
-        // The same process twice is still one candidate.
+        // A second stamp in the window, even with the same pid (which may be
+        // recycled), makes it ambiguous.
         c.record_op(p, Some(Open), actor(2), s(5_110));
-        assert_eq!(c.attribute(p, &[Open], s(5_000), s(5_200)).unwrap().pid, 2);
-        // A second process in the window (e.g. a failed attempt) makes it ambiguous.
-        c.record_op(p, Some(Open), actor(3), s(5_120));
         assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
         // A stamp of another kind does not explain the change.
         let q = "/etc/cron.d/other";
@@ -388,7 +383,7 @@ mod tests {
         }
         assert!(c.attribute("/p", &[Open], s(0), s(200)).is_none());
         // A window entirely after the dropped stamp is decided normally.
-        assert_eq!(c.attribute("/p", &[Open], s(15), s(200)).unwrap().pid, 2);
+        assert_eq!(c.attribute("/p", &[Open], s(23), s(23)).unwrap().pid, 2);
     }
 
     #[test]
