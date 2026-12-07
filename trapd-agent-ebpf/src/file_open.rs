@@ -17,9 +17,6 @@ pub struct FileOpenEvent {
     pub pid:          u32,
     pub uid:          u32,
     pub gid:          u32,
-    /// Directory a relative `filename` is resolved against: the `dfd`
-    /// argument, `AT_FDCWD` (-100) for the cwd-relative syscalls.
-    pub dfd:          i32,
     /// O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x40, O_TRUNC=0x200, …
     pub flags:        u64,
     pub comm:         [u8; COMM_LEN],
@@ -414,15 +411,14 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
 fn try_file_open(ctx: &TracePointContext) -> Result<(), i64> {
     let filename_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
     let flags: u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
-    let dfd: u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    open_enter(dfd as i32, filename_uptr, flags)
+    open_enter(filename_uptr, flags)
 }
 
 /// Shared by `sys_enter_openat` and the raw `sys_enter` dispatcher (which also
 /// routes open/openat2/creat here): honeytoken fd stash plus write-open
 /// telemetry.
 #[inline(always)]
-pub(crate) fn open_enter(dfd: i32, filename_uptr: u64, flags: u64) -> Result<(), i64> {
+pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     let _ = HT_INODE_PENDING.remove(&bpf_get_current_pid_tgid());
     let _ = HT_OPEN_PENDING.remove(&bpf_get_current_pid_tgid());
     if filename_uptr == 0 {
@@ -477,7 +473,6 @@ pub(crate) fn open_enter(dfd: i32, filename_uptr: u64, flags: u64) -> Result<(),
     ev.pid = pid;
     ev.uid = uid;
     ev.gid = gid;
-    ev.dfd = dfd;
     ev.flags = flags;
     ev.comm = comm;
     ev.filename = path;

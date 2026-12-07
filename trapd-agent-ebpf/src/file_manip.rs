@@ -17,8 +17,7 @@ pub struct FileUnlinkEvent {
     pub pid:      u32,
     pub uid:      u32,
     pub gid:      u32,
-    /// Directory a relative `path` is resolved against (`AT_FDCWD` = -100).
-    pub dfd:      i32,
+    pub _pad:     u32,
     pub comm:     [u8; COMM_LEN],
     pub path:     [u8; PATH_LEN],
     pub path_len: u32,
@@ -29,15 +28,12 @@ pub struct FileRenameEvent {
     pub pid:          u32,
     pub uid:          u32,
     pub gid:          u32,
-    /// Directory a relative `old_path` is resolved against (`AT_FDCWD` = -100).
-    pub old_dfd:      i32,
+    pub _pad:         u32,
     pub comm:         [u8; COMM_LEN],
     pub old_path:     [u8; PATH_LEN],
     pub old_path_len: u32,
     pub new_path:     [u8; PATH_LEN],
     pub new_path_len: u32,
-    /// Directory a relative `new_path` is resolved against (`AT_FDCWD` = -100).
-    pub new_dfd:      i32,
 }
 
 #[repr(C)]
@@ -140,14 +136,13 @@ pub fn sys_enter_fchownat(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_unlink(ctx: &TracePointContext) -> Result<(), i64> {
-    let dfd: u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
     let path_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    unlink_enter(dfd as i32, path_uptr)
+    unlink_enter(path_uptr)
 }
 
 /// Shared with the raw `sys_enter` dispatcher (unlink/unlinkat).
 #[inline(always)]
-pub(crate) fn unlink_enter(dfd: i32, path_uptr: u64) -> Result<(), i64> {
+pub(crate) fn unlink_enter(path_uptr: u64) -> Result<(), i64> {
     if path_uptr == 0 {
         return Ok(());
     }
@@ -168,7 +163,7 @@ pub(crate) fn unlink_enter(dfd: i32, path_uptr: u64) -> Result<(), i64> {
     ev.pid  = pid;
     ev.uid  = uid;
     ev.gid  = gid;
-    ev.dfd  = dfd;
+    ev._pad = 0;
     ev.comm = comm;
 
     let written = unsafe {
@@ -184,21 +179,14 @@ pub(crate) fn unlink_enter(dfd: i32, path_uptr: u64) -> Result<(), i64> {
 
 #[inline(always)]
 fn try_rename(ctx: &TracePointContext) -> Result<(), i64> {
-    let old_dfd: u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
     let old_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let new_dfd: u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
     let new_uptr: u64 = unsafe { ctx.read_at(40).map_err(|_| -1i64)? };
-    rename_enter(old_dfd as i32, old_uptr, new_dfd as i32, new_uptr)
+    rename_enter(old_uptr, new_uptr)
 }
 
 /// Shared with the raw `sys_enter` dispatcher (rename/renameat/renameat2).
 #[inline(always)]
-pub(crate) fn rename_enter(
-    old_dfd: i32,
-    old_uptr: u64,
-    new_dfd: i32,
-    new_uptr: u64,
-) -> Result<(), i64> {
+pub(crate) fn rename_enter(old_uptr: u64, new_uptr: u64) -> Result<(), i64> {
     if old_uptr == 0 || new_uptr == 0 {
         return Ok(());
     }
@@ -219,8 +207,7 @@ pub(crate) fn rename_enter(
     ev.pid  = pid;
     ev.uid  = uid;
     ev.gid  = gid;
-    ev.old_dfd = old_dfd;
-    ev.new_dfd = new_dfd;
+    ev._pad = 0;
     ev.comm = comm;
 
     let old_written = unsafe {

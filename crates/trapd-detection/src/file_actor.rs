@@ -45,6 +45,15 @@ pub enum WriteOp {
     Rename,
 }
 
+/// Stamps of one path, oldest first.
+struct PathStamps {
+    stamps: VecDeque<Stamp>,
+    /// When the newest stamp dropped to stay within
+    /// [`MAX_STAMPS_PER_PATH`] was taken: an attribution window reaching
+    /// back past it may have lost a candidate, so it stays undecided.
+    truncated: Option<Instant>,
+}
+
 struct Stamp {
     seen: Instant,
     op: Option<WriteOp>,
@@ -56,7 +65,7 @@ pub struct FileActors {
     /// POSIX paths compare byte for byte.
     windows_paths: bool,
     /// Oldest stamp first.
-    by_path: HashMap<String, VecDeque<Stamp>>,
+    by_path: HashMap<String, PathStamps>,
     order: VecDeque<String>,
     /// Stamps refused because the path exceeded [`MAX_PATH_BYTES`].
     pub rejected_long: u64,
@@ -126,17 +135,25 @@ impl FileActors {
             actor,
         };
         match self.by_path.get_mut(&key) {
-            Some(stamps) => {
-                stamps.push_back(stamp);
-                if stamps.len() > MAX_STAMPS_PER_PATH {
-                    stamps.pop_front();
+            Some(entry) => {
+                entry.stamps.push_back(stamp);
+                if entry.stamps.len() > MAX_STAMPS_PER_PATH {
+                    if let Some(dropped) = entry.stamps.pop_front() {
+                        entry.truncated = Some(dropped.seen);
+                    }
                 }
                 // The path keeps its place in the eviction order (first
                 // stamped, first evicted): reordering would cost O(MAX_PATHS)
                 // per write-open.
             }
             None => {
-                self.by_path.insert(key.clone(), VecDeque::from([stamp]));
+                self.by_path.insert(
+                    key.clone(),
+                    PathStamps {
+                        stamps: VecDeque::from([stamp]),
+                        truncated: None,
+                    },
+                );
                 self.order.push_back(key);
             }
         }
@@ -158,7 +175,8 @@ impl FileActors {
                     self.order.pop_front();
                 }
                 Some(s)
-                    if s.back()
+                    if s.stamps
+                        .back()
                         .is_none_or(|n| now.saturating_duration_since(n.seen) > WINDOW) =>
                 {
                     let key = self.order.pop_front().unwrap_or_default();
@@ -171,13 +189,13 @@ impl FileActors {
 
     /// Newest writer of `path` within [`WINDOW`] (Windows kernel stamps).
     pub fn find(&self, path: &str, now: Instant) -> Option<ProcessLineage> {
-        let s = self.by_path.get(&self.key(path))?.back()?;
+        let s = self.by_path.get(&self.key(path))?.stamps.back()?;
         (now.saturating_duration_since(s.seen) <= WINDOW).then(|| (*s.actor).clone())
     }
 
     /// The one process stamped on `path` with one of `ops` between `from`
     /// and `until`. `None` when there is no such stamp or more than one
-    /// process qualifies.
+    /// process qualifies, or when a stamp inside the window was dropped.
     pub fn attribute(
         &self,
         path: &str,
@@ -185,8 +203,12 @@ impl FileActors {
         from: Instant,
         until: Instant,
     ) -> Option<ProcessLineage> {
+        let entry = self.by_path.get(&self.key(path))?;
+        if entry.truncated.is_some_and(|t| t >= from) {
+            return None;
+        }
         let mut found: Option<&ProcessLineage> = None;
-        for s in self.by_path.get(&self.key(path))? {
+        for s in &entry.stamps {
             if s.seen < from || s.seen > until || !s.op.is_some_and(|op| ops.contains(&op)) {
                 continue;
             }
@@ -348,8 +370,25 @@ mod tests {
         for pid in 0..10 {
             c.record_op("/a", Some(WriteOp::Open), actor(pid), t0);
         }
-        assert_eq!(c.by_path["/a"].len(), MAX_STAMPS_PER_PATH);
+        assert_eq!(c.by_path["/a"].stamps.len(), MAX_STAMPS_PER_PATH);
         assert_eq!(c.find("/a", t0).unwrap().pid, 9);
+    }
+
+    #[test]
+    fn dropped_stamps_keep_the_window_undecided() {
+        use WriteOp::Open;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_millis(n);
+        // Process 1 writes, then process 2 floods matching stamps: 1's stamp
+        // is dropped, but 2 must not become the unique writer.
+        c.record_op("/p", Some(Open), actor(1), s(10));
+        for i in 0..MAX_STAMPS_PER_PATH as u64 {
+            c.record_op("/p", Some(Open), actor(2), s(20 + i));
+        }
+        assert!(c.attribute("/p", &[Open], s(0), s(200)).is_none());
+        // A window entirely after the dropped stamp is decided normally.
+        assert_eq!(c.attribute("/p", &[Open], s(15), s(200)).unwrap().pid, 2);
     }
 
     #[test]

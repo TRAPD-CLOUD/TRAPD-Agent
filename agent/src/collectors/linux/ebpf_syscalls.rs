@@ -116,7 +116,6 @@ struct RawFileOpenEvent {
     pid: u32,
     uid: u32,
     gid: u32,
-    dfd: i32,
     flags: u64,
     comm: [u8; COMM_LEN],
     filename: [u8; PATH_LEN],
@@ -150,7 +149,7 @@ struct RawFileUnlinkEvent {
     pid: u32,
     uid: u32,
     gid: u32,
-    dfd: i32,
+    _pad: u32,
     comm: [u8; COMM_LEN],
     path: [u8; PATH_LEN],
     path_len: u32,
@@ -161,13 +160,12 @@ struct RawFileRenameEvent {
     pid: u32,
     uid: u32,
     gid: u32,
-    old_dfd: i32,
+    _pad: u32,
     comm: [u8; COMM_LEN],
     old_path: [u8; PATH_LEN],
     old_path_len: u32,
     new_path: [u8; PATH_LEN],
     new_path_len: u32,
-    new_dfd: i32,
 }
 
 #[repr(C)]
@@ -727,35 +725,24 @@ fn protected_hardlinks() -> bool {
 /// kept: a relative one is resolved against a directory the event does not
 /// carry, and guessing it could name the wrong file. Process identity beyond
 /// what the kernel reported is added at lookup, for emitted changes only.
-#[allow(clippy::too_many_arguments)]
+/// Stamp `path` with the process that entered `op` on it. Only absolute
+/// paths: a relative one would have to be resolved against the caller's cwd
+/// or dirfd read from `/proc` after the fact, which the process may already
+/// have changed, so it could name a file the process never touched.
 fn stamp_writer(
     op: crate::detection::file_actor::WriteOp,
     path: &str,
-    dfd: i32,
     pid: u32,
     uid: u32,
     gid: u32,
     username: &str,
     comm: &str,
 ) {
-    let Some(path) = absolute_path(path, || {
-        let link = if dfd == AT_FDCWD {
-            format!("/proc/{pid}/cwd")
-        } else if dfd >= 0 {
-            format!("/proc/{pid}/fd/{dfd}")
-        } else {
-            return None;
-        };
-        std::fs::read_link(link)
-            .ok()?
-            .into_os_string()
-            .into_string()
-            .ok()
-    }) else {
+    if !path.starts_with('/') || path.split('/').any(|seg| seg == "." || seg == "..") {
         return;
-    };
+    }
     crate::detection::file_actor::record_op(
-        &path,
+        path,
         op,
         std::sync::Arc::new(crate::schema::ProcessLineage {
             pid: pid as i32,
@@ -769,28 +756,6 @@ fn stamp_writer(
             ancestors: Vec::new(),
         }),
     );
-}
-
-/// `AT_FDCWD`: relative paths resolve against the caller's working directory.
-const AT_FDCWD: i32 = -100;
-
-/// Absolute form of an eBPF-captured `path`. A relative path is joined onto the
-/// directory `base` yields (the caller's cwd or `dfd`, read from `/proc` after
-/// the fact, so best effort: `None` when the process or fd is gone). Paths with
-/// `.`/`..` segments are not normalised by the kernel here, so they are
-/// rejected rather than recorded under a key inotify never reports.
-fn absolute_path(path: &str, base: impl FnOnce() -> Option<String>) -> Option<String> {
-    if path.is_empty() || path.split('/').any(|seg| seg == "." || seg == "..") {
-        return None;
-    }
-    if path.starts_with('/') {
-        return Some(path.to_string());
-    }
-    let base = base()?;
-    if !base.starts_with('/') || base.ends_with(" (deleted)") {
-        return None;
-    }
-    Some(format!("{}/{}", base.trim_end_matches('/'), path))
 }
 
 /// Target pid of a writable `/proc/<pid>/mem` open, if `path` is one.
@@ -1680,7 +1645,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Open,
@@ -1783,7 +1748,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Unlink,
@@ -1814,8 +1779,8 @@ impl Collector for EbpfSyscallCollector {
                                        view.record_path(cstr(&ev.old_path), cstr(&ev.comm), "rename");
                                        view.record_path(cstr(&ev.new_path), cstr(&ev.comm), "rename");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.old_dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.new_dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Rename,
@@ -2330,37 +2295,5 @@ mod f26_tests {
         // With it, a hard link cannot disarm the decoy.
         assert!(armable_with(t, true).is_some());
         let _ = fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod writer_path_tests {
-    use super::absolute_path;
-
-    #[test]
-    fn absolute_paths_pass_through_without_reading_the_base() {
-        assert_eq!(
-            absolute_path("/etc/cron.d/x", || panic!("base read")).as_deref(),
-            Some("/etc/cron.d/x")
-        );
-    }
-
-    #[test]
-    fn relative_paths_join_the_directory_they_resolve_against() {
-        let base = || Some("/var/spool/cron/".to_string());
-        assert_eq!(
-            absolute_path("crontabs/root", base).as_deref(),
-            Some("/var/spool/cron/crontabs/root")
-        );
-    }
-
-    #[test]
-    fn unresolvable_or_dotted_paths_are_not_stamped() {
-        assert_eq!(absolute_path("x", || None), None);
-        assert_eq!(absolute_path("x", || Some("/gone (deleted)".into())), None);
-        assert_eq!(absolute_path("x", || Some("pipe:[1]".into())), None);
-        assert_eq!(absolute_path("../etc/x", || Some("/tmp".into())), None);
-        assert_eq!(absolute_path("/etc/./x", || None), None);
-        assert_eq!(absolute_path("", || Some("/tmp".into())), None);
     }
 }
