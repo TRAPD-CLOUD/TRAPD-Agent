@@ -741,6 +741,9 @@ fn stamp_writer(
     if !path.starts_with('/') || path.split('/').any(|seg| seg == "." || seg == "..") {
         return;
     }
+    if !shares_agent_mount_view(pid) {
+        return;
+    }
     crate::detection::file_actor::record_op(
         path,
         op,
@@ -756,6 +759,26 @@ fn stamp_writer(
             ancestors: Vec::new(),
         }),
     );
+}
+
+/// Whether `pid` resolves absolute paths like the agent does: same mount
+/// namespace and same root. A container or chrooted process names files of
+/// another tree, so its stamp would point at an unrelated host path. Read
+/// after the fact; a vanished process (or a reused pid in another view)
+/// simply is not stamped.
+fn shares_agent_mount_view(pid: u32) -> bool {
+    use std::sync::OnceLock;
+    static OWN: OnceLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = OnceLock::new();
+    let view = |p: &str| {
+        Some((
+            std::fs::read_link(format!("/proc/{p}/ns/mnt")).ok()?,
+            std::fs::read_link(format!("/proc/{p}/root")).ok()?,
+        ))
+    };
+    match (OWN.get_or_init(|| view("self")), view(&pid.to_string())) {
+        (Some(own), Some(other)) => *own == other,
+        _ => false,
+    }
 }
 
 /// Target pid of a writable `/proc/<pid>/mem` open, if `path` is one.
