@@ -413,14 +413,22 @@ const IDLE_WAIT_MS: i32 = 5_000;
 /// buffer reader can lag the inotify read by a scheduling slice.
 const ATTRIBUTION_WAIT: Duration = Duration::from_millis(150);
 
+/// How far back before the notification a writer stamp may lie: covers a
+/// write-open shortly before the write it enables, but not an earlier
+/// writer of the same path.
+const WRITER_FRESHNESS: Duration = Duration::from_secs(2);
+
 /// Notifications held at most; beyond, the oldest is sent without waiting.
 const MAX_PENDING: usize = 1024;
 
-/// Change notifications awaiting their writer, in arrival order. A
-/// notification leaves as soon as its writer is known or its wait is over;
-/// the queue is FIFO, so per-path order is kept.
+/// Change notifications awaiting their writer, in arrival order. Every
+/// notification is held for the full [`ATTRIBUTION_WAIT`], even when a stamp
+/// is already cached: that stamp could belong to an earlier writer while the
+/// current writer's record is still in flight, and only the complete window
+/// shows whether the writer is unambiguous. FIFO, so per-path order is kept.
 #[derive(Default)]
 struct PendingChanges {
+    /// (notification read at, event)
     queue: VecDeque<(Instant, AgentEvent)>,
 }
 
@@ -433,27 +441,29 @@ impl PendingChanges {
         mut send: impl FnMut(AgentEvent) -> bool,
     ) -> bool {
         if self.queue.len() >= MAX_PENDING {
-            if let Some((_, mut oldest)) = self.queue.pop_front() {
-                attach_writer(&mut oldest);
+            if let Some((seen, mut oldest)) = self.queue.pop_front() {
+                attach_writer(&mut oldest, seen, now);
                 if send(oldest) {
                     return true;
                 }
             }
         }
-        self.queue.push_back((now + ATTRIBUTION_WAIT, event));
+        self.queue.push_back((now, event));
         self.flush(now, send)
     }
 
-    /// Send queued notifications from the front while each either has its
-    /// writer or has waited long enough. True when the channel closed.
+    /// Send queued notifications whose wait is over, attributing each to its
+    /// writer where that is unambiguous. True when the channel closed.
     fn flush(&mut self, now: Instant, mut send: impl FnMut(AgentEvent) -> bool) -> bool {
-        while let Some((due, event)) = self.queue.front_mut() {
-            if !attach_writer(event) && *due > now {
-                break;
-            }
-            let Some((_, event)) = self.queue.pop_front() else {
+        while self
+            .queue
+            .front()
+            .is_some_and(|(seen, _)| *seen + ATTRIBUTION_WAIT <= now)
+        {
+            let Some((seen, mut event)) = self.queue.pop_front() else {
                 break;
             };
+            attach_writer(&mut event, seen, now);
             if send(event) {
                 return true;
             }
@@ -463,45 +473,38 @@ impl PendingChanges {
 
     /// Milliseconds until the front notification is due, if any.
     fn wait_ms(&self, now: Instant) -> Option<i32> {
-        let (due, _) = self.queue.front()?;
-        let ms = due.saturating_duration_since(now).as_millis();
+        let (seen, _) = self.queue.front()?;
+        let ms = (*seen + ATTRIBUTION_WAIT)
+            .saturating_duration_since(now)
+            .as_millis();
         Some(i32::try_from(ms).unwrap_or(i32::MAX).max(1))
     }
 }
 
-/// Name the process the kernel saw write the notified path. True when the
-/// event has a writer (now or already).
-fn attach_writer(event: &mut AgentEvent) -> bool {
+/// Name the one process the kernel saw perform the notified kind of change on
+/// the path around the time inotify reported it. Stamps carry pid, ids and
+/// comm only: nothing is read from `/proc` afterwards, because the pid may
+/// have been reused by then (no verified process generation).
+fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
+    use crate::detection::file_actor::WriteOp;
     let EventData::Filesystem(d) = &mut event.data else {
-        return true;
+        return;
     };
     if d.actor.is_some() {
-        return true;
-    }
-    let Some(mut writer) = crate::detection::file_actor::lookup(&d.path) else {
-        return false;
-    };
-    enrich_writer(&mut writer, &crate::detection_host::RealProc);
-    d.actor = Some(writer);
-    d.actor_evidence = Some(FileActorEvidence::Kernel);
-    true
-}
-
-/// Add the executable and command line of a still-running writer. The kernel
-/// stamp carries pid and comm only; a pid whose comm no longer matches was
-/// reused, so nothing is read from it. The process generation stays unset:
-/// it is read after the fact, and unverified identity never authorizes
-/// automatic response.
-fn enrich_writer(
-    writer: &mut crate::schema::ProcessLineage,
-    proc: &dyn crate::detection::honeytoken::ProcInfo,
-) {
-    // The kernel's comm is at most 15 bytes; /proc reports the same field.
-    if proc.comm(writer.pid).as_deref() != Some(writer.comm.as_str()) {
         return;
     }
-    writer.exe = proc.exe(writer.pid);
-    writer.cmdline = proc.cmdline(writer.pid);
+    let ops: &[WriteOp] = match d.operation {
+        FilesystemOperation::Created | FilesystemOperation::Modified => {
+            &[WriteOp::Open, WriteOp::Rename]
+        }
+        FilesystemOperation::Deleted => &[WriteOp::Unlink, WriteOp::Rename],
+    };
+    let from = seen.checked_sub(WRITER_FRESHNESS).unwrap_or(seen);
+    let until = now.min(seen + ATTRIBUTION_WAIT);
+    if let Some(writer) = crate::detection::file_actor::attribute(&d.path, ops, from, until) {
+        d.actor = Some(writer);
+        d.actor_evidence = Some(FileActorEvidence::Kernel);
+    }
 }
 
 /// Reduce low-value write amplification without touching security detections.
@@ -968,16 +971,17 @@ mod tests {
         }
     }
 
-    fn stamp(path: &str, pid: i32, comm: &str) {
-        crate::detection::file_actor::record(
+    fn stamp(path: &str, op: crate::detection::file_actor::WriteOp, pid: i32) {
+        crate::detection::file_actor::record_op(
             path,
+            op,
             Arc::new(crate::schema::ProcessLineage {
                 pid,
                 process_start_time: None,
                 uid: 0,
                 gid: 0,
                 username: "root".into(),
-                comm: comm.into(),
+                comm: "crontab".into(),
                 exe: None,
                 cmdline: None,
                 ancestors: vec![],
@@ -985,8 +989,16 @@ mod tests {
         );
     }
 
+    fn collect(sent: &mut Vec<AgentEvent>) -> impl FnMut(AgentEvent) -> bool + '_ {
+        |e| {
+            sent.push(e);
+            false
+        }
+    }
+
     #[test]
-    fn notification_waits_for_its_writer_and_keeps_order() {
+    fn notifications_wait_the_full_window_and_keep_order() {
+        use crate::detection::file_actor::WriteOp::Open;
         // Unique paths: the stamp cache is process-global.
         let first = "/var/spool/cron/crontabs/t-order-first";
         let second = "/var/spool/cron/crontabs/t-order-second";
@@ -994,26 +1006,17 @@ mod tests {
         let mut sent = Vec::new();
         let t0 = Instant::now();
 
-        // The writer of `first` is not known yet: it waits, and `second`
-        // (whose writer is known) queues behind it rather than overtaking.
-        stamp(second, 22, "crontab");
-        assert!(!pending.push(change(first), t0, |e| {
-            sent.push(e);
-            false
-        }));
-        assert!(!pending.push(change(second), t0, |e| {
-            sent.push(e);
-            false
-        }));
+        // A cached stamp does not release `second` early: an in-flight record
+        // of a different writer could still arrive.
+        stamp(second, Open, 22);
+        assert!(!pending.push(change(first), t0, collect(&mut sent)));
+        assert!(!pending.push(change(second), t0, collect(&mut sent)));
+        stamp(first, Open, 11);
+        assert!(!pending.flush(t0 + Duration::from_millis(5), collect(&mut sent)));
         assert!(sent.is_empty());
         assert_eq!(pending.wait_ms(t0), Some(150));
 
-        // The eBPF record arrives: both leave, in order, attributed.
-        stamp(first, 11, "crontab");
-        assert!(!pending.flush(t0 + Duration::from_millis(5), |e| {
-            sent.push(e);
-            false
-        }));
+        assert!(!pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent)));
         let got: Vec<_> = sent.iter().map(|e| (path_of(e), writer_of(e))).collect();
         assert_eq!(
             got,
@@ -1032,24 +1035,49 @@ mod tests {
     }
 
     #[test]
+    fn two_writers_in_the_window_leave_the_change_unattributed() {
+        use crate::detection::file_actor::WriteOp::Open;
+        let path = "/etc/t-two-writers";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        // An earlier writer is still cached when the current one's record
+        // arrives during the wait: neither is named.
+        stamp(path, Open, 1);
+        pending.push(change(path), t0, collect(&mut sent));
+        stamp(path, Open, 2);
+        pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(writer_of(&sent[0]), None);
+    }
+
+    #[test]
+    fn a_stamp_of_another_kind_does_not_explain_the_change() {
+        use crate::detection::file_actor::WriteOp::Unlink;
+        let path = "/etc/t-wrong-kind";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        // A (possibly failed) unlink attempt cannot be the writer of a create.
+        stamp(path, Unlink, 7);
+        pending.push(change(path), t0, collect(&mut sent));
+        pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
+        assert_eq!(writer_of(&sent[0]), None);
+    }
+
+    #[test]
     fn unattributed_notification_is_sent_after_the_wait() {
         let path = "/etc/t-unattributed";
         let mut pending = PendingChanges::default();
         let mut sent = Vec::new();
         let t0 = Instant::now();
-        pending.push(change(path), t0, |e| {
-            sent.push(e);
-            false
-        });
-        pending.flush(t0 + ATTRIBUTION_WAIT - Duration::from_millis(1), |e| {
-            sent.push(e);
-            false
-        });
+        pending.push(change(path), t0, collect(&mut sent));
+        pending.flush(
+            t0 + ATTRIBUTION_WAIT - Duration::from_millis(1),
+            collect(&mut sent),
+        );
         assert!(sent.is_empty());
-        pending.flush(t0 + ATTRIBUTION_WAIT, |e| {
-            sent.push(e);
-            false
-        });
+        pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
         assert_eq!(sent.len(), 1);
         assert_eq!(writer_of(&sent[0]), None);
     }
@@ -1068,56 +1096,6 @@ mod tests {
         assert_eq!(pending.queue.len(), MAX_PENDING);
         assert_eq!(sent, 3);
         assert!(pending.flush(t0 + ATTRIBUTION_WAIT, |_| true));
-    }
-
-    struct FakeProc {
-        comm: &'static str,
-    }
-
-    impl crate::detection::honeytoken::ProcInfo for FakeProc {
-        fn ppid(&self, _: i32) -> Option<i32> {
-            None
-        }
-        fn comm(&self, _: i32) -> Option<String> {
-            Some(self.comm.into())
-        }
-        fn exe(&self, _: i32) -> Option<String> {
-            Some("/usr/bin/crontab".into())
-        }
-        fn cmdline(&self, _: i32) -> Option<String> {
-            Some("crontab /tmp/x".into())
-        }
-        fn username(&self, _: u32) -> String {
-            String::new()
-        }
-        fn session(&self, _: i32) -> Option<crate::schema::SessionContext> {
-            None
-        }
-    }
-
-    #[test]
-    fn writer_is_enriched_only_while_its_pid_is_unchanged() {
-        let base = crate::schema::ProcessLineage {
-            pid: 5,
-            process_start_time: None,
-            uid: 0,
-            gid: 0,
-            username: "root".into(),
-            comm: "crontab".into(),
-            exe: None,
-            cmdline: None,
-            ancestors: vec![],
-        };
-        let mut same = base.clone();
-        enrich_writer(&mut same, &FakeProc { comm: "crontab" });
-        assert_eq!(same.exe.as_deref(), Some("/usr/bin/crontab"));
-        assert_eq!(same.cmdline.as_deref(), Some("crontab /tmp/x"));
-        assert_eq!(same.process_start_time, None);
-
-        let mut reused = base;
-        enrich_writer(&mut reused, &FakeProc { comm: "bash" });
-        assert_eq!(reused.exe, None);
-        assert_eq!(reused.cmdline, None);
     }
 
     #[test]

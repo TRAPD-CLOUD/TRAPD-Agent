@@ -8,8 +8,17 @@
 //! up here (on Windows before falling back to the command-line inference in
 //! [`crate::accessor_correlation`]).
 //!
-//! Bounds: at most [`MAX_PATHS`] paths, each stamp valid for [`WINDOW`]; the
-//! oldest stamp is evicted first. Only path, pid and process identity are
+//! Windows keeps the newest stamp per path ([`find`](FileActors::find)).
+//! Linux stamps are taken at syscall entry, before the kernel decides whether
+//! the call succeeds, so [`attribute`](FileActors::attribute) is stricter: it
+//! only names a writer whose operation matches the change, whose stamp is
+//! fresh relative to the notification, and who is the only such candidate. A
+//! failed attempt next to a real change therefore makes the change ambiguous
+//! (no actor) instead of attributing it to the wrong process.
+//!
+//! Bounds: at most [`MAX_PATHS`] paths with [`MAX_STAMPS_PER_PATH`] stamps
+//! each, every stamp valid for [`WINDOW`]; the earliest stamped path is evicted
+//! first. Only path, pid and process identity are
 //! kept, never file content. Nothing is persisted.
 
 use std::collections::{HashMap, VecDeque};
@@ -22,11 +31,23 @@ use trapd_schema::ProcessLineage;
 /// within milliseconds, the slack covers a busy collector.
 pub const WINDOW: Duration = Duration::from_secs(30);
 pub const MAX_PATHS: usize = 4096;
+/// Recent stamps kept per path, so concurrent writers stay visible.
+pub const MAX_STAMPS_PER_PATH: usize = 4;
 /// Longest path kept as a key; longer ones are not stamped (counted).
 const MAX_PATH_BYTES: usize = 1024;
 
+/// The kernel operation behind a Linux stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOp {
+    /// An open for writing, creating or truncating.
+    Open,
+    Unlink,
+    Rename,
+}
+
 struct Stamp {
     seen: Instant,
+    op: Option<WriteOp>,
     actor: Arc<ProcessLineage>,
 }
 
@@ -34,7 +55,8 @@ pub struct FileActors {
     /// Windows paths compare case-insensitively with either separator;
     /// POSIX paths compare byte for byte.
     windows_paths: bool,
-    by_path: HashMap<String, Stamp>,
+    /// Oldest stamp first.
+    by_path: HashMap<String, VecDeque<Stamp>>,
     order: VecDeque<String>,
     /// Stamps refused because the path exceeded [`MAX_PATH_BYTES`].
     pub rejected_long: u64,
@@ -82,18 +104,41 @@ impl FileActors {
     }
 
     pub fn record(&mut self, path: &str, actor: Arc<ProcessLineage>, now: Instant) {
+        self.record_op(path, None, actor, now);
+    }
+
+    pub fn record_op(
+        &mut self,
+        path: &str,
+        op: Option<WriteOp>,
+        actor: Arc<ProcessLineage>,
+        now: Instant,
+    ) {
         if path.len() > MAX_PATH_BYTES {
             self.rejected_long += 1;
             return;
         }
         self.expire(now);
         let key = self.key(path);
-        if self
-            .by_path
-            .insert(key.clone(), Stamp { seen: now, actor })
-            .is_none()
-        {
-            self.order.push_back(key);
+        let stamp = Stamp {
+            seen: now,
+            op,
+            actor,
+        };
+        match self.by_path.get_mut(&key) {
+            Some(stamps) => {
+                stamps.push_back(stamp);
+                if stamps.len() > MAX_STAMPS_PER_PATH {
+                    stamps.pop_front();
+                }
+                // The path keeps its place in the eviction order (first
+                // stamped, first evicted): reordering would cost O(MAX_PATHS)
+                // per write-open.
+            }
+            None => {
+                self.by_path.insert(key.clone(), VecDeque::from([stamp]));
+                self.order.push_back(key);
+            }
         }
         while self.by_path.len() > MAX_PATHS {
             if let Some(old) = self.order.pop_front() {
@@ -112,7 +157,10 @@ impl FileActors {
                 None => {
                     self.order.pop_front();
                 }
-                Some(s) if now.saturating_duration_since(s.seen) > WINDOW => {
+                Some(s)
+                    if s.back()
+                        .is_none_or(|n| now.saturating_duration_since(n.seen) > WINDOW) =>
+                {
                     let key = self.order.pop_front().unwrap_or_default();
                     self.by_path.remove(&key);
                 }
@@ -121,9 +169,34 @@ impl FileActors {
         }
     }
 
+    /// Newest writer of `path` within [`WINDOW`] (Windows kernel stamps).
     pub fn find(&self, path: &str, now: Instant) -> Option<ProcessLineage> {
-        let s = self.by_path.get(&self.key(path))?;
+        let s = self.by_path.get(&self.key(path))?.back()?;
         (now.saturating_duration_since(s.seen) <= WINDOW).then(|| (*s.actor).clone())
+    }
+
+    /// The one process stamped on `path` with one of `ops` between `from`
+    /// and `until`. `None` when there is no such stamp or more than one
+    /// process qualifies.
+    pub fn attribute(
+        &self,
+        path: &str,
+        ops: &[WriteOp],
+        from: Instant,
+        until: Instant,
+    ) -> Option<ProcessLineage> {
+        let mut found: Option<&ProcessLineage> = None;
+        for s in self.by_path.get(&self.key(path))? {
+            if s.seen < from || s.seen > until || !s.op.is_some_and(|op| ops.contains(&op)) {
+                continue;
+            }
+            match found {
+                None => found = Some(&s.actor),
+                Some(a) if same_process(a, &s.actor) => {}
+                Some(_) => return None,
+            }
+        }
+        found.cloned()
     }
 
     pub fn len(&self) -> usize {
@@ -133,6 +206,10 @@ impl FileActors {
     pub fn is_empty(&self) -> bool {
         self.by_path.is_empty()
     }
+}
+
+fn same_process(a: &ProcessLineage, b: &ProcessLineage) -> bool {
+    a.pid == b.pid && a.uid == b.uid && a.comm == b.comm
 }
 
 fn global() -> &'static Mutex<FileActors> {
@@ -145,6 +222,23 @@ pub fn record(path: &str, actor: Arc<ProcessLineage>) {
     if let Ok(mut g) = global().lock() {
         g.record(path, actor, Instant::now());
     }
+}
+
+/// Linux: stamp `path` with the process that entered `op` on it.
+pub fn record_op(path: &str, op: WriteOp, actor: Arc<ProcessLineage>) {
+    if let Ok(mut g) = global().lock() {
+        g.record_op(path, Some(op), actor, Instant::now());
+    }
+}
+
+/// See [`FileActors::attribute`].
+pub fn attribute(
+    path: &str,
+    ops: &[WriteOp],
+    from: Instant,
+    until: Instant,
+) -> Option<ProcessLineage> {
+    global().lock().ok()?.attribute(path, ops, from, until)
 }
 
 /// The process the kernel saw write `path` within [`WINDOW`], if any.
@@ -209,6 +303,53 @@ mod tests {
         // Expiry also reclaims memory.
         c.record("C:\\b.txt", actor(3), t0 + WINDOW + Duration::from_secs(60));
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn attribution_needs_a_unique_fresh_writer_of_the_matching_kind() {
+        use WriteOp::*;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_millis(n);
+        let p = "/etc/cron.d/job";
+        // An old writer outside the window is ignored.
+        c.record_op(p, Some(Open), actor(1), t0);
+        assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
+        c.record_op(p, Some(Open), actor(2), s(5_100));
+        assert_eq!(c.attribute(p, &[Open], s(5_000), s(5_200)).unwrap().pid, 2);
+        // The same process twice is still one candidate.
+        c.record_op(p, Some(Open), actor(2), s(5_110));
+        assert_eq!(c.attribute(p, &[Open], s(5_000), s(5_200)).unwrap().pid, 2);
+        // A second process in the window (e.g. a failed attempt) makes it ambiguous.
+        c.record_op(p, Some(Open), actor(3), s(5_120));
+        assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
+        // A stamp of another kind does not explain the change.
+        let q = "/etc/cron.d/other";
+        c.record_op(q, Some(Unlink), actor(4), s(5_100));
+        assert!(c
+            .attribute(q, &[Open, Rename], s(5_000), s(5_200))
+            .is_none());
+        assert_eq!(
+            c.attribute(q, &[Unlink], s(5_000), s(5_200)).unwrap().pid,
+            4
+        );
+        // Windows stamps carry no kind and never satisfy `attribute`.
+        let w = "/w";
+        c.record(w, actor(5), s(5_100));
+        assert!(c
+            .attribute(w, &[Open, Unlink, Rename], s(5_000), s(5_200))
+            .is_none());
+    }
+
+    #[test]
+    fn stamps_per_path_are_bounded() {
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        for pid in 0..10 {
+            c.record_op("/a", Some(WriteOp::Open), actor(pid), t0);
+        }
+        assert_eq!(c.by_path["/a"].len(), MAX_STAMPS_PER_PATH);
+        assert_eq!(c.find("/a", t0).unwrap().pid, 9);
     }
 
     #[test]

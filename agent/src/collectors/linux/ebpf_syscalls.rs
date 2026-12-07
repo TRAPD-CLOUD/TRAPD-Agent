@@ -728,7 +728,16 @@ fn protected_hardlinks() -> bool {
 /// carry, and guessing it could name the wrong file. Process identity beyond
 /// what the kernel reported is added at lookup, for emitted changes only.
 #[allow(clippy::too_many_arguments)]
-fn stamp_writer(path: &str, dfd: i32, pid: u32, uid: u32, gid: u32, username: &str, comm: &str) {
+fn stamp_writer(
+    op: crate::detection::file_actor::WriteOp,
+    path: &str,
+    dfd: i32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    username: &str,
+    comm: &str,
+) {
     let Some(path) = absolute_path(path, || {
         let link = if dfd == AT_FDCWD {
             format!("/proc/{pid}/cwd")
@@ -745,8 +754,9 @@ fn stamp_writer(path: &str, dfd: i32, pid: u32, uid: u32, gid: u32, username: &s
     }) else {
         return;
     };
-    crate::detection::file_actor::record(
+    crate::detection::file_actor::record_op(
         &path,
+        op,
         std::sync::Arc::new(crate::schema::ProcessLineage {
             pid: pid as i32,
             process_start_time: None,
@@ -1670,7 +1680,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(cstr(&ev.filename), ev.dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Open,
@@ -1773,7 +1783,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(cstr(&ev.path), ev.dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Unlink,
@@ -1804,8 +1814,8 @@ impl Collector for EbpfSyscallCollector {
                                        view.record_path(cstr(&ev.old_path), cstr(&ev.comm), "rename");
                                        view.record_path(cstr(&ev.new_path), cstr(&ev.comm), "rename");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(cstr(&ev.old_path), ev.old_dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
-                                       stamp_writer(cstr(&ev.new_path), ev.new_dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.old_dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.new_dfd, ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Rename,
