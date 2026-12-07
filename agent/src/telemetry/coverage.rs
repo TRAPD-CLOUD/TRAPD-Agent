@@ -173,8 +173,6 @@ impl Coverage {
             *active = false;
         }
         self.ebpf_honeytoken_inode = Some(false);
-        // No exec tracer running: no argv source to claim either way.
-        self.exec_argv_from_image = None;
         if self.ebpf_sensitive_file_read.is_some() {
             self.ebpf_sensitive_file_read = Some(false);
         }
@@ -349,8 +347,9 @@ mod tests {
         assert_eq!(v["exec_argv_from_image"], false);
         assert_eq!(v["exec_cmdline_missing"], 3);
 
+        // The syscall sensor stopping says nothing about the exec tracer.
         c.clear_ebpf_attachments();
-        assert_eq!(c.exec_argv_from_image, None);
+        assert_eq!(c.exec_argv_from_image, Some(false));
     }
 
     #[test]

@@ -196,6 +196,20 @@ fn choose_cmdline(
 /// 3. `/usr/local/lib/trapd-agent/trapd-agent-exec`
 /// 4. Next to the agent binary (`trapd-agent-exec` sibling)
 /// 5. `../../target/bpfel-unknown-none/release/trapd-agent-exec` (dev workspace)
+/// Publishes the exec argv source for exactly as long as the exec tracer runs.
+struct ExecArgvCoverage;
+impl ExecArgvCoverage {
+    fn publish(from_image: bool) -> Self {
+        crate::telemetry::coverage::update(|c| c.exec_argv_from_image = Some(from_image));
+        Self
+    }
+}
+impl Drop for ExecArgvCoverage {
+    fn drop(&mut self) {
+        crate::telemetry::coverage::update(|c| c.exec_argv_from_image = None);
+    }
+}
+
 pub struct EbpfExecCollector {
     ebpf_path: Option<String>,
 }
@@ -437,7 +451,8 @@ impl Collector for EbpfExecCollector {
         } else {
             warn!("kernel BTF layout for exec argv unavailable; command lines are captured at execve entry");
         }
-        crate::telemetry::coverage::update(|c| c.exec_argv_from_image = Some(argv_from_image));
+        // Owned by this collector: cleared when run() returns, attach failures included.
+        let _argv_coverage = ExecArgvCoverage::publish(argv_from_image);
 
         // Load + attach sched_process_exec (fires after successful exec)
         {
