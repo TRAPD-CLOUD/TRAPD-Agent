@@ -384,6 +384,7 @@ impl Collector for FimCollector {
                         actual_hash: (!ch.actual.is_empty()).then_some(ch.actual),
                         size_delta: Some(ch.size_delta),
                         actor: None,
+                        actor_evidence: None,
                         change_summary: None,
                     }),
                 );

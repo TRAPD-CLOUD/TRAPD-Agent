@@ -235,6 +235,7 @@ fn event(
             actual_hash: after.map(|f| f.sha256.clone()),
             size_delta: before.map(|f| after.map(|a| a.size as i64).unwrap_or(0) - f.size as i64),
             actor: None,
+            actor_evidence: None,
             change_summary: None,
         }),
     )
@@ -290,6 +291,7 @@ fn with_actor(mut ev: AgentEvent, path: &str) -> AgentEvent {
         (&mut ev.data, crate::detection::file_actor::lookup(path))
     {
         d.actor = Some(kernel);
+        d.actor_evidence = Some(crate::schema::FileActorEvidence::Kernel);
         return ev;
     }
     if let (EventData::Filesystem(d), Some(m)) = (
@@ -297,6 +299,7 @@ fn with_actor(mut ev: AgentEvent, path: &str) -> AgentEvent {
         crate::detection::accessor_correlation::attribute(path),
     ) {
         d.actor = Some(m.lineage);
+        d.actor_evidence = Some(crate::schema::FileActorEvidence::CommandLine);
     }
     ev
 }

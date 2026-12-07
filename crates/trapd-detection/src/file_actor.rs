@@ -1,18 +1,16 @@
-//! Kernel-evidenced "who wrote this file" cache (Windows ETW Kernel-File).
+//! Kernel-evidenced "who wrote this file" cache.
 //!
-//! `ReadDirectoryChangesW` reports that a path changed, never who changed it.
-//! A dedicated ETW session on Microsoft-Windows-Kernel-File does carry the
-//! process that issued the create/write. The ETW side feeds this cache with
-//! `(path, process)` stamps; the filesystem collector looks the changed path
-//! up here before falling back to the command-line inference in
-//! [`crate::accessor_correlation`].
+//! `ReadDirectoryChangesW` and inotify report that a path changed, never who
+//! changed it. The kernel sensors do see the process: on Windows a dedicated
+//! ETW session on Microsoft-Windows-Kernel-File, on Linux the eBPF syscall
+//! tracepoints for write opens, unlink and rename. They feed this cache with
+//! `(path, process)` stamps; the filesystem collectors look the changed path
+//! up here (on Windows before falling back to the command-line inference in
+//! [`crate::accessor_correlation`]).
 //!
 //! Bounds: at most [`MAX_PATHS`] paths, each stamp valid for [`WINDOW`]; the
 //! oldest stamp is evicted first. Only path, pid and process identity are
 //! kept, never file content. Nothing is persisted.
-
-// Fed only by the Windows ETW sensor; compiled and tested everywhere.
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,8 +30,10 @@ struct Stamp {
     actor: Arc<ProcessLineage>,
 }
 
-#[derive(Default)]
 pub struct FileActors {
+    /// Windows paths compare case-insensitively with either separator;
+    /// POSIX paths compare byte for byte.
+    windows_paths: bool,
     by_path: HashMap<String, Stamp>,
     order: VecDeque<String>,
     /// Stamps refused because the path exceeded [`MAX_PATH_BYTES`].
@@ -42,8 +42,14 @@ pub struct FileActors {
     pub evicted: u64,
 }
 
+impl Default for FileActors {
+    fn default() -> Self {
+        Self::new(cfg!(windows))
+    }
+}
+
 /// Case-insensitive, single-separator, verbatim-prefix-free comparison key.
-pub fn path_key(path: &str) -> String {
+pub fn windows_path_key(path: &str) -> String {
     let p = path.strip_prefix("\\\\?\\").unwrap_or(path);
     p.chars()
         .map(|c| {
@@ -57,13 +63,31 @@ pub fn path_key(path: &str) -> String {
 }
 
 impl FileActors {
+    pub fn new(windows_paths: bool) -> Self {
+        Self {
+            windows_paths,
+            by_path: HashMap::new(),
+            order: VecDeque::new(),
+            rejected_long: 0,
+            evicted: 0,
+        }
+    }
+
+    fn key(&self, path: &str) -> String {
+        if self.windows_paths {
+            windows_path_key(path)
+        } else {
+            path.to_string()
+        }
+    }
+
     pub fn record(&mut self, path: &str, actor: Arc<ProcessLineage>, now: Instant) {
         if path.len() > MAX_PATH_BYTES {
             self.rejected_long += 1;
             return;
         }
         self.expire(now);
-        let key = path_key(path);
+        let key = self.key(path);
         if self
             .by_path
             .insert(key.clone(), Stamp { seen: now, actor })
@@ -98,7 +122,7 @@ impl FileActors {
     }
 
     pub fn find(&self, path: &str, now: Instant) -> Option<ProcessLineage> {
-        let s = self.by_path.get(&path_key(path))?;
+        let s = self.by_path.get(&self.key(path))?;
         (now.saturating_duration_since(s.seen) <= WINDOW).then(|| (*s.actor).clone())
     }
 
@@ -148,7 +172,7 @@ mod tests {
 
     #[test]
     fn lookup_is_case_and_separator_insensitive_and_keeps_identity() {
-        let mut c = FileActors::default();
+        let mut c = FileActors::new(true);
         let t0 = Instant::now();
         c.record("C:\\Users\\A\\Doc.txt", actor(42), t0);
         let hit = c.find("\\\\?\\c:/users/a/doc.TXT", t0).unwrap();
@@ -158,8 +182,18 @@ mod tests {
     }
 
     #[test]
+    fn posix_paths_are_case_sensitive() {
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        c.record("/var/spool/cron/crontabs/root", actor(7), t0);
+        assert_eq!(c.find("/var/spool/cron/crontabs/root", t0).unwrap().pid, 7);
+        assert!(c.find("/var/spool/cron/crontabs/ROOT", t0).is_none());
+        assert!(c.find("\\var\\spool\\cron\\crontabs\\root", t0).is_none());
+    }
+
+    #[test]
     fn stamps_expire_and_the_newest_writer_wins() {
-        let mut c = FileActors::default();
+        let mut c = FileActors::new(true);
         let t0 = Instant::now();
         c.record("C:\\a.txt", actor(1), t0);
         c.record("C:\\a.txt", actor(2), t0 + Duration::from_secs(1));
@@ -179,7 +213,7 @@ mod tests {
 
     #[test]
     fn state_is_bounded_and_evictions_are_counted() {
-        let mut c = FileActors::default();
+        let mut c = FileActors::new(true);
         let t0 = Instant::now();
         for i in 0..(MAX_PATHS + 10) {
             c.record(&format!("C:\\f\\{i}.txt"), actor(1), t0);

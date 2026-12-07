@@ -394,13 +394,18 @@ fn arm(
 }
 
 pub(super) fn wait_readable(inotify: &Inotify) -> bool {
+    wait_readable_for(inotify, RESCAN_INTERVAL_MS)
+}
+
+/// Wait up to `timeout_ms` for `inotify` to become readable.
+pub(super) fn wait_readable_for(inotify: &Inotify, timeout_ms: i32) -> bool {
     let mut fd = libc::pollfd {
         fd: inotify.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: `fd` is a valid pollfd for the duration of the call.
-    unsafe { libc::poll(&mut fd, 1, RESCAN_INTERVAL_MS) > 0 }
+    unsafe { libc::poll(&mut fd, 1, timeout_ms) > 0 }
 }
 
 fn run_protect_sync(

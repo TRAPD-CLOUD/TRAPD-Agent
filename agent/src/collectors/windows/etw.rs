@@ -1307,6 +1307,9 @@ impl DecodeState {
             expected_hash: None,
             actual_hash: None,
             size_delta: None,
+            actor_evidence: actor
+                .is_some()
+                .then_some(crate::schema::FileActorEvidence::Kernel),
             actor,
             change_summary: None,
         })

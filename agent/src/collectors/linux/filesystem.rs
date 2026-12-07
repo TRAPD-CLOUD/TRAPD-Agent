@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use crate::collectors::Collector;
 use crate::config::AgentConfig;
 use crate::schema::{
     AgentEvent, AgentTamperData, DetectionData, EventAction, EventClass, EventData,
-    FilesystemEventData, FilesystemOperation, FilesystemSource, IntegrityStatus, Severity,
+    FileActorEvidence, FilesystemEventData, FilesystemOperation, FilesystemSource, IntegrityStatus,
+    Severity,
 };
 
 // ── Watched path groups ───────────────────────────────────────────────────────
@@ -193,13 +195,18 @@ fn run_sync(
         Instant::now(),
     );
     let mut coalescer = Coalescer::default();
+    let mut pending = PendingChanges::default();
 
     let mut buf = [0u8; 4096];
     loop {
         if tx.is_closed() {
             return;
         }
-        if !super::agent_protect::wait_readable(&inotify) {
+        if pending.flush(Instant::now(), |ev| send(&tx, ev)) {
+            return;
+        }
+        let timeout = pending.wait_ms(Instant::now()).unwrap_or(IDLE_WAIT_MS);
+        if !super::agent_protect::wait_readable_for(&inotify, timeout) {
             continue;
         }
         let events = match inotify.read_events(&mut buf) {
@@ -368,32 +375,133 @@ fn run_sync(
                     EventAction::Delete => FilesystemOperation::Deleted,
                     _ => unreachable!("mask_to_action only returns filesystem actions"),
                 };
-                if send(
-                    &tx,
-                    AgentEvent::new(
-                        agent_id.clone(),
-                        hostname.clone(),
-                        EventClass::Filesystem,
-                        action,
-                        Severity::Info,
-                        EventData::Filesystem(FilesystemEventData {
-                            path,
-                            operation,
-                            source: FilesystemSource::Realtime,
-                            integrity: IntegrityStatus::NotChecked,
-                            expected_hash: None,
-                            actual_hash: None,
-                            size_delta: None,
-                            actor: None,
-                            change_summary: None,
-                        }),
-                    ),
-                ) {
+                let event = AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    EventClass::Filesystem,
+                    action,
+                    Severity::Info,
+                    EventData::Filesystem(FilesystemEventData {
+                        path,
+                        operation,
+                        source: FilesystemSource::Realtime,
+                        integrity: IntegrityStatus::NotChecked,
+                        expected_hash: None,
+                        actual_hash: None,
+                        size_delta: None,
+                        actor: None,
+                        actor_evidence: None,
+                        change_summary: None,
+                    }),
+                );
+                if pending.push(event, Instant::now(), |ev| send(&tx, ev)) {
                     return;
                 }
             }
         }
     }
+}
+
+// ── Writer attribution ────────────────────────────────────────────────────────
+
+/// Poll timeout with nothing awaiting attribution (the protect loop's rescan
+/// cadence; only used to notice a closed channel).
+const IDLE_WAIT_MS: i32 = 5_000;
+
+/// How long a change notification waits for the eBPF sensor's record of its
+/// writer. Both see the same syscall, but on different threads: the ring
+/// buffer reader can lag the inotify read by a scheduling slice.
+const ATTRIBUTION_WAIT: Duration = Duration::from_millis(150);
+
+/// Notifications held at most; beyond, the oldest is sent without waiting.
+const MAX_PENDING: usize = 1024;
+
+/// Change notifications awaiting their writer, in arrival order. A
+/// notification leaves as soon as its writer is known or its wait is over;
+/// the queue is FIFO, so per-path order is kept.
+#[derive(Default)]
+struct PendingChanges {
+    queue: VecDeque<(Instant, AgentEvent)>,
+}
+
+impl PendingChanges {
+    /// Queue `event` and send what is ready. True when the channel closed.
+    fn push(
+        &mut self,
+        event: AgentEvent,
+        now: Instant,
+        mut send: impl FnMut(AgentEvent) -> bool,
+    ) -> bool {
+        if self.queue.len() >= MAX_PENDING {
+            if let Some((_, mut oldest)) = self.queue.pop_front() {
+                attach_writer(&mut oldest);
+                if send(oldest) {
+                    return true;
+                }
+            }
+        }
+        self.queue.push_back((now + ATTRIBUTION_WAIT, event));
+        self.flush(now, send)
+    }
+
+    /// Send queued notifications from the front while each either has its
+    /// writer or has waited long enough. True when the channel closed.
+    fn flush(&mut self, now: Instant, mut send: impl FnMut(AgentEvent) -> bool) -> bool {
+        while let Some((due, event)) = self.queue.front_mut() {
+            if !attach_writer(event) && *due > now {
+                break;
+            }
+            let Some((_, event)) = self.queue.pop_front() else {
+                break;
+            };
+            if send(event) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Milliseconds until the front notification is due, if any.
+    fn wait_ms(&self, now: Instant) -> Option<i32> {
+        let (due, _) = self.queue.front()?;
+        let ms = due.saturating_duration_since(now).as_millis();
+        Some(i32::try_from(ms).unwrap_or(i32::MAX).max(1))
+    }
+}
+
+/// Name the process the kernel saw write the notified path. True when the
+/// event has a writer (now or already).
+fn attach_writer(event: &mut AgentEvent) -> bool {
+    let EventData::Filesystem(d) = &mut event.data else {
+        return true;
+    };
+    if d.actor.is_some() {
+        return true;
+    }
+    let Some(mut writer) = crate::detection::file_actor::lookup(&d.path) else {
+        return false;
+    };
+    enrich_writer(&mut writer, &crate::detection_host::RealProc);
+    d.actor = Some(writer);
+    d.actor_evidence = Some(FileActorEvidence::Kernel);
+    true
+}
+
+/// Add the executable and command line of a still-running writer. The kernel
+/// stamp carries pid and comm only; a pid whose comm no longer matches was
+/// reused, so nothing is read from it. The process generation stays unset:
+/// it is read after the fact, and unverified identity never authorizes
+/// automatic response.
+fn enrich_writer(
+    writer: &mut crate::schema::ProcessLineage,
+    proc: &dyn crate::detection::honeytoken::ProcInfo,
+) {
+    // The kernel's comm is at most 15 bytes; /proc reports the same field.
+    if proc.comm(writer.pid).as_deref() != Some(writer.comm.as_str()) {
+        return;
+    }
+    writer.exe = proc.exe(writer.pid);
+    writer.cmdline = proc.cmdline(writer.pid);
 }
 
 /// Reduce low-value write amplification without touching security detections.
@@ -823,6 +931,194 @@ fn mask_to_action(mask: EventMask) -> Option<EventAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(path: &str) -> AgentEvent {
+        AgentEvent::new(
+            "agent".into(),
+            "host".into(),
+            EventClass::Filesystem,
+            EventAction::Create,
+            Severity::Info,
+            EventData::Filesystem(FilesystemEventData {
+                path: path.into(),
+                operation: FilesystemOperation::Created,
+                source: FilesystemSource::Realtime,
+                integrity: IntegrityStatus::NotChecked,
+                expected_hash: None,
+                actual_hash: None,
+                size_delta: None,
+                actor: None,
+                actor_evidence: None,
+                change_summary: None,
+            }),
+        )
+    }
+
+    fn writer_of(ev: &AgentEvent) -> Option<(i32, Option<FileActorEvidence>)> {
+        match &ev.data {
+            EventData::Filesystem(d) => d.actor.as_ref().map(|a| (a.pid, d.actor_evidence)),
+            _ => None,
+        }
+    }
+
+    fn path_of(ev: &AgentEvent) -> String {
+        match &ev.data {
+            EventData::Filesystem(d) => d.path.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn stamp(path: &str, pid: i32, comm: &str) {
+        crate::detection::file_actor::record(
+            path,
+            Arc::new(crate::schema::ProcessLineage {
+                pid,
+                process_start_time: None,
+                uid: 0,
+                gid: 0,
+                username: "root".into(),
+                comm: comm.into(),
+                exe: None,
+                cmdline: None,
+                ancestors: vec![],
+            }),
+        );
+    }
+
+    #[test]
+    fn notification_waits_for_its_writer_and_keeps_order() {
+        // Unique paths: the stamp cache is process-global.
+        let first = "/var/spool/cron/crontabs/t-order-first";
+        let second = "/var/spool/cron/crontabs/t-order-second";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+
+        // The writer of `first` is not known yet: it waits, and `second`
+        // (whose writer is known) queues behind it rather than overtaking.
+        stamp(second, 22, "crontab");
+        assert!(!pending.push(change(first), t0, |e| {
+            sent.push(e);
+            false
+        }));
+        assert!(!pending.push(change(second), t0, |e| {
+            sent.push(e);
+            false
+        }));
+        assert!(sent.is_empty());
+        assert_eq!(pending.wait_ms(t0), Some(150));
+
+        // The eBPF record arrives: both leave, in order, attributed.
+        stamp(first, 11, "crontab");
+        assert!(!pending.flush(t0 + Duration::from_millis(5), |e| {
+            sent.push(e);
+            false
+        }));
+        let got: Vec<_> = sent.iter().map(|e| (path_of(e), writer_of(e))).collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    first.to_string(),
+                    Some((11, Some(FileActorEvidence::Kernel)))
+                ),
+                (
+                    second.to_string(),
+                    Some((22, Some(FileActorEvidence::Kernel)))
+                ),
+            ]
+        );
+        assert_eq!(pending.wait_ms(t0), None);
+    }
+
+    #[test]
+    fn unattributed_notification_is_sent_after_the_wait() {
+        let path = "/etc/t-unattributed";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        pending.push(change(path), t0, |e| {
+            sent.push(e);
+            false
+        });
+        pending.flush(t0 + ATTRIBUTION_WAIT - Duration::from_millis(1), |e| {
+            sent.push(e);
+            false
+        });
+        assert!(sent.is_empty());
+        pending.flush(t0 + ATTRIBUTION_WAIT, |e| {
+            sent.push(e);
+            false
+        });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(writer_of(&sent[0]), None);
+    }
+
+    #[test]
+    fn pending_queue_is_bounded_and_reports_a_closed_channel() {
+        let mut pending = PendingChanges::default();
+        let mut sent = 0;
+        let t0 = Instant::now();
+        for i in 0..MAX_PENDING + 3 {
+            pending.push(change(&format!("/etc/t-bound-{i}")), t0, |_| {
+                sent += 1;
+                false
+            });
+        }
+        assert_eq!(pending.queue.len(), MAX_PENDING);
+        assert_eq!(sent, 3);
+        assert!(pending.flush(t0 + ATTRIBUTION_WAIT, |_| true));
+    }
+
+    struct FakeProc {
+        comm: &'static str,
+    }
+
+    impl crate::detection::honeytoken::ProcInfo for FakeProc {
+        fn ppid(&self, _: i32) -> Option<i32> {
+            None
+        }
+        fn comm(&self, _: i32) -> Option<String> {
+            Some(self.comm.into())
+        }
+        fn exe(&self, _: i32) -> Option<String> {
+            Some("/usr/bin/crontab".into())
+        }
+        fn cmdline(&self, _: i32) -> Option<String> {
+            Some("crontab /tmp/x".into())
+        }
+        fn username(&self, _: u32) -> String {
+            String::new()
+        }
+        fn session(&self, _: i32) -> Option<crate::schema::SessionContext> {
+            None
+        }
+    }
+
+    #[test]
+    fn writer_is_enriched_only_while_its_pid_is_unchanged() {
+        let base = crate::schema::ProcessLineage {
+            pid: 5,
+            process_start_time: None,
+            uid: 0,
+            gid: 0,
+            username: "root".into(),
+            comm: "crontab".into(),
+            exe: None,
+            cmdline: None,
+            ancestors: vec![],
+        };
+        let mut same = base.clone();
+        enrich_writer(&mut same, &FakeProc { comm: "crontab" });
+        assert_eq!(same.exe.as_deref(), Some("/usr/bin/crontab"));
+        assert_eq!(same.cmdline.as_deref(), Some("crontab /tmp/x"));
+        assert_eq!(same.process_start_time, None);
+
+        let mut reused = base;
+        enrich_writer(&mut reused, &FakeProc { comm: "bash" });
+        assert_eq!(reused.exe, None);
+        assert_eq!(reused.cmdline, None);
+    }
 
     #[test]
     fn f89_watches_are_recursive_and_follow_new_directories() {
