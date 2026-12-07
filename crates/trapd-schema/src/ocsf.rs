@@ -195,6 +195,18 @@ fn actor(data: &Value, parent: bool) -> Value {
     a
 }
 
+/// OCSF actor for a change notification whose writer the kernel reported
+/// (`data.actor` with `actor_evidence: kernel`). A writer inferred from a
+/// command line is a lead, not an actor: it stays in the extension only.
+fn kernel_file_actor(data: &Value) -> Option<Value> {
+    if data.get("actor_evidence").and_then(Value::as_str) != Some("kernel") {
+        return None;
+    }
+    let lineage = data.get("actor").filter(|a| a.is_object())?;
+    let a = actor(lineage, false);
+    a.as_object().is_some_and(|o| !o.is_empty()).then_some(a)
+}
+
 /// Map a legacy source event at the delivery boundary, never minting identity.
 pub fn to_ocsf(v: &Value) -> Result<Value, ContractError> {
     let uid = string(v, "event_id")?;
@@ -300,6 +312,11 @@ pub fn to_ocsf(v: &Value) -> Result<Value, ContractError> {
         }
         1001 => {
             out["actor"] = actor(data, false);
+            if out["actor"].as_object().is_some_and(|a| a.is_empty()) {
+                if let Some(a) = kernel_file_actor(data) {
+                    out["actor"] = a;
+                }
+            }
             let path = data
                 .get("path")
                 .or_else(|| data.get("old_path"))
@@ -810,6 +827,42 @@ mod tests {
             let mapped = to_ocsf(&src).unwrap();
             assert_eq!(mapped["class_uid"], 0);
             assert_eq!(from_ocsf(&mapped).unwrap(), src);
+        }
+    }
+    #[test]
+    fn change_notification_maps_only_a_kernel_evidenced_writer_as_actor() {
+        let writer = json!({"pid":4242,"uid":0,"gid":0,"username":"root","comm":"crontab","exe":"/usr/bin/crontab","ancestors":[]});
+        let notification = |extra: Value| {
+            let mut d = json!({"path":"/var/spool/cron/crontabs/root","operation":"created","source":"realtime","integrity":"not_checked"});
+            for (k, v) in extra.as_object().unwrap() {
+                d[k] = v.clone();
+            }
+            event("filesystem", "create", d)
+        };
+
+        let src = notification(json!({"actor":writer,"actor_evidence":"kernel"}));
+        let dst = to_ocsf(&src).unwrap();
+        assert_eq!(dst["class_uid"], 1001);
+        assert_eq!(dst["activity_id"], 1);
+        assert_eq!(dst["actor"]["process"]["pid"], 4242);
+        assert_eq!(dst["actor"]["process"]["name"], "crontab");
+        assert_eq!(dst["actor"]["process"]["file"]["path"], "/usr/bin/crontab");
+        assert_eq!(dst["actor"]["user"]["name"], "root");
+        assert_eq!(dst["file"]["path"], "/var/spool/cron/crontabs/root");
+        assert_eq!(from_ocsf(&dst).unwrap(), src);
+
+        // An inferred writer, a writer of unknown provenance and no writer
+        // never become an OCSF actor.
+        for extra in [
+            json!({"actor":writer,"actor_evidence":"command_line"}),
+            json!({"actor":writer}),
+            json!({}),
+            json!({"actor":{"pid":null,"comm":""},"actor_evidence":"kernel"}),
+        ] {
+            let src = notification(extra);
+            let dst = to_ocsf(&src).unwrap();
+            assert_eq!(dst["class_uid"], 0, "{src}");
+            assert_eq!(from_ocsf(&dst).unwrap(), src);
         }
     }
     #[test]

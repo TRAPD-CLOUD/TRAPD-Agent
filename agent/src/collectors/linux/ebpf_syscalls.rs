@@ -719,6 +719,73 @@ fn protected_hardlinks() -> bool {
     fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "1")
 }
 
+/// Remember the process the kernel saw writing, creating, deleting or renaming
+/// `path`, so the inotify collector can name it on the change notification
+/// that follows (inotify itself carries no writer). Only absolute paths are
+/// kept: a relative one is resolved against a directory the event does not
+/// carry, and guessing it could name the wrong file. Process identity beyond
+/// what the kernel reported is added at lookup, for emitted changes only.
+/// Stamp `path` with the process that entered `op` on it. Only absolute
+/// paths: a relative one would have to be resolved against the caller's cwd
+/// or dirfd read from `/proc` after the fact, which the process may already
+/// have changed, so it could name a file the process never touched.
+fn stamp_writer(
+    op: crate::detection::file_actor::WriteOp,
+    path: &str,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    username: &str,
+    comm: &str,
+) {
+    // A path filling the eBPF buffer may be a truncated prefix of a longer
+    // one, naming a different file.
+    if path.len() >= PATH_LEN - 1 {
+        return;
+    }
+    if !path.starts_with('/') || path.split('/').any(|seg| seg == "." || seg == "..") {
+        return;
+    }
+    if !shares_agent_mount_view(pid) {
+        return;
+    }
+    crate::detection::file_actor::record_op(
+        path,
+        op,
+        std::sync::Arc::new(crate::schema::ProcessLineage {
+            pid: pid as i32,
+            process_start_time: None,
+            uid,
+            gid,
+            username: username.to_string(),
+            comm: comm.to_string(),
+            exe: None,
+            cmdline: None,
+            ancestors: Vec::new(),
+        }),
+    );
+}
+
+/// Whether `pid` resolves absolute paths like the agent does: same mount
+/// namespace and same root. A container or chrooted process names files of
+/// another tree, so its stamp would point at an unrelated host path. Read
+/// after the fact; a vanished process (or a reused pid in another view)
+/// simply is not stamped.
+fn shares_agent_mount_view(pid: u32) -> bool {
+    use std::sync::OnceLock;
+    static OWN: OnceLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = OnceLock::new();
+    let view = |p: &str| {
+        Some((
+            std::fs::read_link(format!("/proc/{p}/ns/mnt")).ok()?,
+            std::fs::read_link(format!("/proc/{p}/root")).ok()?,
+        ))
+    };
+    match (OWN.get_or_init(|| view("self")), view(&pid.to_string())) {
+        (Some(own), Some(other)) => *own == other,
+        _ => false,
+    }
+}
+
 /// Target pid of a writable `/proc/<pid>/mem` open, if `path` is one.
 fn proc_mem_write_target(path: &str, flags: u64) -> Option<u32> {
     if !pa::writable(flags) {
@@ -1606,6 +1673,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Open,
@@ -1708,6 +1776,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Unlink,
@@ -1738,6 +1807,8 @@ impl Collector for EbpfSyscallCollector {
                                        view.record_path(cstr(&ev.old_path), cstr(&ev.comm), "rename");
                                        view.record_path(cstr(&ev.new_path), cstr(&ev.comm), "rename");
                                        let username = proc_username(ev.uid);
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Rename,

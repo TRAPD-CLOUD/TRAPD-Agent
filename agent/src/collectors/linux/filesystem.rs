@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use crate::collectors::Collector;
 use crate::config::AgentConfig;
 use crate::schema::{
     AgentEvent, AgentTamperData, DetectionData, EventAction, EventClass, EventData,
-    FilesystemEventData, FilesystemOperation, FilesystemSource, IntegrityStatus, Severity,
+    FileActorEvidence, FilesystemEventData, FilesystemOperation, FilesystemSource, IntegrityStatus,
+    Severity,
 };
 
 // ── Watched path groups ───────────────────────────────────────────────────────
@@ -193,13 +195,18 @@ fn run_sync(
         Instant::now(),
     );
     let mut coalescer = Coalescer::default();
+    let mut pending = PendingChanges::default();
 
     let mut buf = [0u8; 4096];
     loop {
         if tx.is_closed() {
             return;
         }
-        if !super::agent_protect::wait_readable(&inotify) {
+        if pending.flush(Instant::now(), |ev| send(&tx, ev)) {
+            return;
+        }
+        let timeout = pending.wait_ms(Instant::now()).unwrap_or(IDLE_WAIT_MS);
+        if !super::agent_protect::wait_readable_for(&inotify, timeout) {
             continue;
         }
         let events = match inotify.read_events(&mut buf) {
@@ -368,31 +375,136 @@ fn run_sync(
                     EventAction::Delete => FilesystemOperation::Deleted,
                     _ => unreachable!("mask_to_action only returns filesystem actions"),
                 };
-                if send(
-                    &tx,
-                    AgentEvent::new(
-                        agent_id.clone(),
-                        hostname.clone(),
-                        EventClass::Filesystem,
-                        action,
-                        Severity::Info,
-                        EventData::Filesystem(FilesystemEventData {
-                            path,
-                            operation,
-                            source: FilesystemSource::Realtime,
-                            integrity: IntegrityStatus::NotChecked,
-                            expected_hash: None,
-                            actual_hash: None,
-                            size_delta: None,
-                            actor: None,
-                            change_summary: None,
-                        }),
-                    ),
-                ) {
+                let event = AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    EventClass::Filesystem,
+                    action,
+                    Severity::Info,
+                    EventData::Filesystem(FilesystemEventData {
+                        path,
+                        operation,
+                        source: FilesystemSource::Realtime,
+                        integrity: IntegrityStatus::NotChecked,
+                        expected_hash: None,
+                        actual_hash: None,
+                        size_delta: None,
+                        actor: None,
+                        actor_evidence: None,
+                        change_summary: None,
+                    }),
+                );
+                if pending.push(event, Instant::now(), |ev| send(&tx, ev)) {
                     return;
                 }
             }
         }
+    }
+}
+
+// ── Writer attribution ────────────────────────────────────────────────────────
+
+/// Poll timeout with nothing awaiting attribution (the protect loop's rescan
+/// cadence; only used to notice a closed channel).
+const IDLE_WAIT_MS: i32 = 5_000;
+
+/// How long a change notification waits for the eBPF sensor's record of its
+/// writer. Both see the same syscall, but on different threads: the ring
+/// buffer reader can lag the inotify read by a scheduling slice.
+const ATTRIBUTION_WAIT: Duration = Duration::from_millis(150);
+
+/// How far back before the notification a writer stamp may lie: covers a
+/// write-open shortly before the write it enables, but not an earlier
+/// writer of the same path.
+const WRITER_FRESHNESS: Duration = Duration::from_secs(2);
+
+/// Notifications held at most; beyond, the oldest is sent without waiting.
+const MAX_PENDING: usize = 1024;
+
+/// Change notifications awaiting their writer, in arrival order. Every
+/// notification is held for the full [`ATTRIBUTION_WAIT`], even when a stamp
+/// is already cached: that stamp could belong to an earlier writer while the
+/// current writer's record is still in flight, and only the complete window
+/// shows whether the writer is unambiguous. FIFO, so per-path order is kept.
+#[derive(Default)]
+struct PendingChanges {
+    /// (notification read at, event)
+    queue: VecDeque<(Instant, AgentEvent)>,
+}
+
+impl PendingChanges {
+    /// Queue `event` and send what is ready. True when the channel closed.
+    fn push(
+        &mut self,
+        event: AgentEvent,
+        now: Instant,
+        mut send: impl FnMut(AgentEvent) -> bool,
+    ) -> bool {
+        if self.queue.len() >= MAX_PENDING {
+            // Sent before its window closed: the writer is not known to be
+            // unique yet, so the notification leaves unattributed.
+            if let Some((_, oldest)) = self.queue.pop_front() {
+                if send(oldest) {
+                    return true;
+                }
+            }
+        }
+        self.queue.push_back((now, event));
+        self.flush(now, send)
+    }
+
+    /// Send queued notifications whose wait is over, attributing each to its
+    /// writer where that is unambiguous. True when the channel closed.
+    fn flush(&mut self, now: Instant, mut send: impl FnMut(AgentEvent) -> bool) -> bool {
+        while self
+            .queue
+            .front()
+            .is_some_and(|(seen, _)| *seen + ATTRIBUTION_WAIT <= now)
+        {
+            let Some((seen, mut event)) = self.queue.pop_front() else {
+                break;
+            };
+            attach_writer(&mut event, seen, now);
+            if send(event) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Milliseconds until the front notification is due, if any.
+    fn wait_ms(&self, now: Instant) -> Option<i32> {
+        let (seen, _) = self.queue.front()?;
+        let ms = (*seen + ATTRIBUTION_WAIT)
+            .saturating_duration_since(now)
+            .as_millis();
+        Some(i32::try_from(ms).unwrap_or(i32::MAX).max(1))
+    }
+}
+
+/// Name the one process the kernel saw perform the notified kind of change on
+/// the path around the time inotify reported it. Stamps carry pid, ids and
+/// comm only: nothing is read from `/proc` afterwards, because the pid may
+/// have been reused by then (no verified process generation).
+fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
+    use crate::detection::file_actor::WriteOp;
+    let EventData::Filesystem(d) = &mut event.data else {
+        return;
+    };
+    if d.actor.is_some() {
+        return;
+    }
+    let ops: &[WriteOp] = match d.operation {
+        FilesystemOperation::Created | FilesystemOperation::Modified => {
+            &[WriteOp::Open, WriteOp::Rename]
+        }
+        FilesystemOperation::Deleted => &[WriteOp::Unlink, WriteOp::Rename],
+    };
+    let from = seen.checked_sub(WRITER_FRESHNESS).unwrap_or(seen);
+    let until = now.min(seen + ATTRIBUTION_WAIT);
+    if let Some(writer) = crate::detection::file_actor::attribute(&d.path, ops, from, until) {
+        d.actor = Some(writer);
+        d.actor_evidence = Some(FileActorEvidence::Kernel);
     }
 }
 
@@ -823,6 +935,169 @@ fn mask_to_action(mask: EventMask) -> Option<EventAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(path: &str) -> AgentEvent {
+        AgentEvent::new(
+            "agent".into(),
+            "host".into(),
+            EventClass::Filesystem,
+            EventAction::Create,
+            Severity::Info,
+            EventData::Filesystem(FilesystemEventData {
+                path: path.into(),
+                operation: FilesystemOperation::Created,
+                source: FilesystemSource::Realtime,
+                integrity: IntegrityStatus::NotChecked,
+                expected_hash: None,
+                actual_hash: None,
+                size_delta: None,
+                actor: None,
+                actor_evidence: None,
+                change_summary: None,
+            }),
+        )
+    }
+
+    fn writer_of(ev: &AgentEvent) -> Option<(i32, Option<FileActorEvidence>)> {
+        match &ev.data {
+            EventData::Filesystem(d) => d.actor.as_ref().map(|a| (a.pid, d.actor_evidence)),
+            _ => None,
+        }
+    }
+
+    fn path_of(ev: &AgentEvent) -> String {
+        match &ev.data {
+            EventData::Filesystem(d) => d.path.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn stamp(path: &str, op: crate::detection::file_actor::WriteOp, pid: i32) {
+        crate::detection::file_actor::record_op(
+            path,
+            op,
+            Arc::new(crate::schema::ProcessLineage {
+                pid,
+                process_start_time: None,
+                uid: 0,
+                gid: 0,
+                username: "root".into(),
+                comm: "crontab".into(),
+                exe: None,
+                cmdline: None,
+                ancestors: vec![],
+            }),
+        );
+    }
+
+    fn collect(sent: &mut Vec<AgentEvent>) -> impl FnMut(AgentEvent) -> bool + '_ {
+        |e| {
+            sent.push(e);
+            false
+        }
+    }
+
+    #[test]
+    fn notifications_wait_the_full_window_and_keep_order() {
+        use crate::detection::file_actor::WriteOp::Open;
+        // Unique paths: the stamp cache is process-global.
+        let first = "/var/spool/cron/crontabs/t-order-first";
+        let second = "/var/spool/cron/crontabs/t-order-second";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+
+        // A cached stamp does not release `second` early: an in-flight record
+        // of a different writer could still arrive.
+        stamp(second, Open, 22);
+        assert!(!pending.push(change(first), t0, collect(&mut sent)));
+        assert!(!pending.push(change(second), t0, collect(&mut sent)));
+        stamp(first, Open, 11);
+        assert!(!pending.flush(t0 + Duration::from_millis(5), collect(&mut sent)));
+        assert!(sent.is_empty());
+        assert_eq!(pending.wait_ms(t0), Some(150));
+
+        assert!(!pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent)));
+        let got: Vec<_> = sent.iter().map(|e| (path_of(e), writer_of(e))).collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    first.to_string(),
+                    Some((11, Some(FileActorEvidence::Kernel)))
+                ),
+                (
+                    second.to_string(),
+                    Some((22, Some(FileActorEvidence::Kernel)))
+                ),
+            ]
+        );
+        assert_eq!(pending.wait_ms(t0), None);
+    }
+
+    #[test]
+    fn two_writers_in_the_window_leave_the_change_unattributed() {
+        use crate::detection::file_actor::WriteOp::Open;
+        let path = "/etc/t-two-writers";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        // An earlier writer is still cached when the current one's record
+        // arrives during the wait: neither is named.
+        stamp(path, Open, 1);
+        pending.push(change(path), t0, collect(&mut sent));
+        stamp(path, Open, 2);
+        pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(writer_of(&sent[0]), None);
+    }
+
+    #[test]
+    fn a_stamp_of_another_kind_does_not_explain_the_change() {
+        use crate::detection::file_actor::WriteOp::Unlink;
+        let path = "/etc/t-wrong-kind";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        // A (possibly failed) unlink attempt cannot be the writer of a create.
+        stamp(path, Unlink, 7);
+        pending.push(change(path), t0, collect(&mut sent));
+        pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
+        assert_eq!(writer_of(&sent[0]), None);
+    }
+
+    #[test]
+    fn unattributed_notification_is_sent_after_the_wait() {
+        let path = "/etc/t-unattributed";
+        let mut pending = PendingChanges::default();
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        pending.push(change(path), t0, collect(&mut sent));
+        pending.flush(
+            t0 + ATTRIBUTION_WAIT - Duration::from_millis(1),
+            collect(&mut sent),
+        );
+        assert!(sent.is_empty());
+        pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(writer_of(&sent[0]), None);
+    }
+
+    #[test]
+    fn pending_queue_is_bounded_and_reports_a_closed_channel() {
+        let mut pending = PendingChanges::default();
+        let mut sent = 0;
+        let t0 = Instant::now();
+        for i in 0..MAX_PENDING + 3 {
+            pending.push(change(&format!("/etc/t-bound-{i}")), t0, |_| {
+                sent += 1;
+                false
+            });
+        }
+        assert_eq!(pending.queue.len(), MAX_PENDING);
+        assert_eq!(sent, 3);
+        assert!(pending.flush(t0 + ATTRIBUTION_WAIT, |_| true));
+    }
 
     #[test]
     fn f89_watches_are_recursive_and_follow_new_directories() {

@@ -644,6 +644,18 @@ pub enum FilesystemSource {
     PeriodicScan,
 }
 
+/// Provenance of [`FilesystemEventData::actor`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileActorEvidence {
+    /// The kernel reported this process writing, creating, deleting or
+    /// renaming the path (Linux eBPF syscall tracepoints, Windows ETW
+    /// Kernel-File) shortly before the change notification.
+    Kernel,
+    /// A recent process whose command line names the file: a lead, not proof.
+    CommandLine,
+}
+
 /// Operation observed for a filesystem object.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -679,11 +691,15 @@ pub struct FilesystemEventData {
     pub actual_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_delta: Option<i64>,
-    /// Best-effort process that likely made the change. `ReadDirectoryChangesW`
-    /// carries no actor, so on Windows this is a correlation with a recent
-    /// `process.create` whose command line names the file — a lead, not proof.
+    /// Process that made the change. inotify and `ReadDirectoryChangesW` carry
+    /// no actor, so it is correlated: see [`FileActorEvidence`] for how much it
+    /// can be trusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<ProcessLineage>,
+    /// How `actor` was obtained. Absent with an actor means unknown provenance
+    /// and is treated like [`FileActorEvidence::CommandLine`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_evidence: Option<FileActorEvidence>,
     /// Human-readable content diff for small critical text files (hosts):
     /// added/removed lines, truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]

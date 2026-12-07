@@ -203,6 +203,7 @@ fn filesystem_notifications_share_one_wire_model() {
             actual_hash: Some("new".into()),
             size_delta: Some(12),
             actor: None,
+            actor_evidence: None,
             change_summary: None,
         }),
     );
