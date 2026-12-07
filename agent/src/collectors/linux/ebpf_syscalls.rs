@@ -738,6 +738,11 @@ fn stamp_writer(
     username: &str,
     comm: &str,
 ) {
+    // A path filling the eBPF buffer may be a truncated prefix of a longer
+    // one, naming a different file.
+    if path.len() >= PATH_LEN - 1 {
+        return;
+    }
     if !path.starts_with('/') || path.split('/').any(|seg| seg == "." || seg == "..") {
         return;
     }

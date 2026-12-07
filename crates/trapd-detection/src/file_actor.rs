@@ -71,6 +71,9 @@ pub struct FileActors {
     pub rejected_long: u64,
     /// Stamps evicted to stay within [`MAX_PATHS`].
     pub evicted: u64,
+    /// Newest stamp time among evicted paths: a window reaching back past it
+    /// may have lost a candidate for any path, so it stays undecided.
+    evicted_until: Option<Instant>,
 }
 
 impl Default for FileActors {
@@ -101,6 +104,7 @@ impl FileActors {
             order: VecDeque::new(),
             rejected_long: 0,
             evicted: 0,
+            evicted_until: None,
         }
     }
 
@@ -159,8 +163,14 @@ impl FileActors {
         }
         while self.by_path.len() > MAX_PATHS {
             if let Some(old) = self.order.pop_front() {
-                if self.by_path.remove(&old).is_some() {
+                if let Some(gone) = self.by_path.remove(&old) {
                     self.evicted += 1;
+                    if let Some(newest) = gone.stamps.back() {
+                        self.evicted_until = Some(
+                            self.evicted_until
+                                .map_or(newest.seen, |t| t.max(newest.seen)),
+                        );
+                    }
                 }
             } else {
                 break;
@@ -203,6 +213,9 @@ impl FileActors {
         from: Instant,
         until: Instant,
     ) -> Option<ProcessLineage> {
+        if self.evicted_until.is_some_and(|t| t >= from) {
+            return None;
+        }
         let entry = self.by_path.get(&self.key(path))?;
         if entry.truncated.is_some_and(|t| t >= from) {
             return None;
@@ -384,6 +397,24 @@ mod tests {
         assert!(c.attribute("/p", &[Open], s(0), s(200)).is_none());
         // A window entirely after the dropped stamp is decided normally.
         assert_eq!(c.attribute("/p", &[Open], s(23), s(23)).unwrap().pid, 2);
+    }
+
+    #[test]
+    fn path_eviction_keeps_the_window_undecided() {
+        use WriteOp::Open;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_millis(n);
+        c.record_op("/target", Some(Open), actor(1), s(10));
+        for i in 0..MAX_PATHS {
+            c.record_op(&format!("/f/{i}"), Some(Open), actor(9), s(20));
+        }
+        c.record_op("/target", Some(Open), actor(2), s(30));
+        assert!(c.attribute("/target", &[Open], s(0), s(200)).is_none());
+        assert_eq!(
+            c.attribute("/target", &[Open], s(25), s(200)).unwrap().pid,
+            2
+        );
     }
 
     #[test]
