@@ -1,0 +1,13 @@
+[Unit]
+Description=Block every radio (TRAPD offline ceremony)
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+# No radio module exists in the image, so this normally finds nothing.
+ExecStart=-/usr/sbin/rfkill block all
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

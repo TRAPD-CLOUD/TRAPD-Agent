@@ -1,0 +1,39 @@
+#!/bin/sh
+# Make the image offline by construction (see deploy/ceremony/README.md).
+set -eu
+
+# 1. No network configuration software and no live-config (it would create a
+#    user with sudo and its own autologin).
+for p in live-config live-config-systemd ifupdown isc-dhcp-client dhcpcd-base \
+  network-manager wpasupplicant iw wireless-tools openssh-server openssh-client \
+  systemd-resolved systemd-timesyncd avahi-daemon bluez udisks2 tasksel; do
+  if dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'install ok installed'; then
+    apt-get purge -y "$p"
+  fi
+done
+apt-get autoremove -y --purge
+for u in systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service \
+  systemd-resolved.service systemd-timesyncd.service; do
+  systemctl mask "$u" || true
+done
+systemctl enable trapd-rfkill.service
+
+# 2. Delete the drivers: no network, wireless, Bluetooth, NFC, FireWire or
+#    Thunderbolt module exists in the squashfs or the initramfs.
+for k in /lib/modules/*; do
+  for d in drivers/net net/wireless net/mac80211 net/bluetooth drivers/bluetooth \
+    net/nfc drivers/nfc drivers/firewire drivers/thunderbolt drivers/infiniband \
+    net/rfkill drivers/net/wireless; do
+    rm -rf "$k/kernel/$d"
+  done
+  depmod -a "$(basename "$k")"
+done
+
+# 3. Never swap; never auto-mount anything.
+systemctl mask swap.target dev-zram0.swap 2>/dev/null || true
+rm -f /etc/fstab && : >/etc/fstab
+
+# 4. German console keymap, compiled now so it works without network/udev quirks.
+setupcon --save-only 2>/dev/null || true
+
+update-initramfs -u -k all
