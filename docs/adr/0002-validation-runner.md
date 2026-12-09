@@ -342,9 +342,14 @@ des ADRs sich widersprechen, gilt dieser Abschnitt.
   Frage 3.
 - **`ConnectLoopback`** läuft als `/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1'`.
   Kein ausgeliefertes Szenario nutzt es bisher.
-- **Capabilities werden nicht geleert, seccomp und Landlock fehlen noch.**
-  Die Unit hat kein `CAP_SETPCAP`. R0 ist wirkungslos durch Konstruktion.
-  seccomp und Landlock kommen in Phase 8 (Plan 1.9), mit Hosttest.
+- **seccomp** ist umgesetzt. Ein klassischer BPF-Deny-Filter mit der
+  Syscall-Liste aus Punkt 7 wird nach `PR_SET_NO_NEW_PRIVS` gesetzt. Fremde
+  ABIs und x32 lehnt er ab. Der Filter ist best effort: Lehnt der Kernel ihn
+  ab, läuft das Szenario trotzdem. Ein Test belegt, dass `kill -0` auf den
+  Elternprozess mit `EPERM` scheitert und Träger-Skripte normal laufen.
+- **Capabilities werden nicht geleert, Landlock fehlt.** Die Unit hat kein
+  `CAP_SETPCAP`, und R0 ist wirkungslos durch Konstruktion. Landlock bleibt
+  für Phase 8.
 - **Registry** liegt in `agent/src/validation/registry.rs`, nicht in
   `trapd-detection`: Nur der Agent stempelt.
 - **Stempel** steht nach `checkpoints.is_retry`. Wiederholte Events kommen

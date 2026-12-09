@@ -283,6 +283,90 @@ mod imp {
         }
     }
 
+    /// Syscalls a scenario child may not make (spec K3): signalling or
+    /// tracing other processes, kernel and mount changes, ownership and mode
+    /// changes, namespace changes. They fail with `EPERM`.
+    fn denied_syscalls() -> Vec<u32> {
+        let mut v: Vec<libc::c_long> = vec![
+            libc::SYS_kill,
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_bpf,
+            libc::SYS_perf_event_open,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsmount,
+            libc::SYS_open_tree,
+            libc::SYS_init_module,
+            libc::SYS_finit_module,
+            libc::SYS_delete_module,
+            libc::SYS_kexec_load,
+            libc::SYS_kexec_file_load,
+            libc::SYS_reboot,
+            libc::SYS_fchown,
+            libc::SYS_fchownat,
+            libc::SYS_fchmod,
+            libc::SYS_fchmodat,
+            libc::SYS_setns,
+            libc::SYS_unshare,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        v.extend([libc::SYS_chown, libc::SYS_lchown, libc::SYS_chmod]);
+        v.into_iter().map(|n| n as u32).collect()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+    /// Classic BPF deny-list filter. Built before `fork` (it allocates); the
+    /// child only passes a pointer to it to `prctl`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn seccomp_filter() -> Vec<libc::sock_filter> {
+        const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+        const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+        const JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
+        const RET_K: u16 = 0x06; // BPF_RET | BPF_K
+        const ALLOW: u32 = 0x7fff_0000;
+        const ERRNO_EPERM: u32 = 0x0005_0000 | libc::EPERM as u32;
+        let stmt = |code, k| libc::sock_filter { code, jt: 0, jf: 0, k };
+        let jump = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+        let denied = denied_syscalls();
+        let mut f = vec![
+            // seccomp_data.arch: another ABI than ours is refused outright.
+            stmt(LD_W_ABS, 4),
+            jump(JEQ_K, AUDIT_ARCH, 1, 0),
+            stmt(RET_K, ERRNO_EPERM),
+            // seccomp_data.nr
+            stmt(LD_W_ABS, 0),
+            // x32 syscalls on x86_64 carry bit 30.
+            jump(JGE_K, 0x4000_0000, (denied.len() + 1) as u8, 0),
+        ];
+        for (i, nr) in denied.iter().enumerate() {
+            // Jump to the deny return at the end on a match.
+            let to_deny = (denied.len() - i) as u8;
+            f.push(jump(JEQ_K, *nr, to_deny, 0));
+        }
+        f.push(stmt(RET_K, ALLOW));
+        f.push(stmt(RET_K, ERRNO_EPERM));
+        f
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn seccomp_filter() -> Vec<libc::sock_filter> {
+        Vec::new()
+    }
+
     pub fn run_step(step: &Planned, budget: Duration) -> StepOutcome {
         if budget.is_zero() {
             return StepOutcome {
@@ -326,6 +410,12 @@ mod imp {
             Ok((pid, start))
         });
 
+        let filter = seccomp_filter();
+        let prog = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr() as *mut libc::sock_filter,
+        };
+        let prog_addr = &prog as *const libc::sock_fprog as usize;
         let mut cmd = Command::new(&step.program);
         cmd.args(&step.args)
             .env_clear()
@@ -354,6 +444,17 @@ mod imp {
                 }
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                // Best effort: a kernel or unit that refuses seccomp still
+                // runs the scenario (R0 is harmless by construction).
+                if (*(prog_addr as *const libc::sock_fprog)).len > 0 {
+                    libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                        prog_addr,
+                        0,
+                        0,
+                    );
                 }
                 let limits: [(libc::__rlimit_resource_t, u64); 5] = [
                     (libc::RLIMIT_CORE, 0),
@@ -398,6 +499,10 @@ mod imp {
         // the registrar opened the gate. Our ends of the child's halves must
         // be closed afterwards so the registrar sees EOF if the child died.
         let spawned = cmd.spawn();
+        // The child copied the filter at fork; ours can go once it exec'd.
+        drop(cmd);
+        let _ = &prog;
+        drop(filter);
         drop(gate_r);
         drop(hello_w);
         let registered = registrar.join().unwrap_or(Err("registrar_panicked".into()));
@@ -641,16 +746,51 @@ mod tests {
     fn external_kill_is_reported_as_blocked() {
         let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         registry::reset();
+        let probe = std::env::temp_dir()
+            .join(format!("trapd-val-probe-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
         let s = scenario(
             "lnx.test.selfkill",
             vec![Step::Exec {
                 program: "/bin/sh".into(),
-                args: vec!["-c".into(), "kill -9 $$".into()],
+                // FSIZE 0: the write kills the shell with SIGXFSZ, a signal
+                // the runner did not send.
+                args: vec!["-c".into(), "echo x > \"$1\"".into(), "sh".into(), probe.clone()],
             }],
             5,
         );
         let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
-        assert_eq!(r.exec_status, ExecStatus::BlockedExternal);
+        let _ = std::fs::remove_file(&probe);
+        assert_eq!(r.exec_status, ExecStatus::BlockedExternal, "{r:?}");
+    }
+
+    #[test]
+    fn seccomp_denies_signals_to_other_processes() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        // `kill -0` only probes; with the filter it fails with EPERM.
+        let s = scenario(
+            "lnx.test.seccomp",
+            vec![Step::Exec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "kill -0 $PPID 2>/dev/null && exit 0 || exit 7".into()],
+            }],
+            5,
+        );
+        let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
+        assert_eq!(r.exit_code, Some(7), "{r:?}");
+        // Plain work still runs under the filter.
+        let s = scenario(
+            "lnx.test.seccomp_ok",
+            vec![Step::Exec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), ": 'text'; /bin/true".into()],
+            }],
+            5,
+        );
+        let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
+        assert_eq!(r.exit_code, Some(0), "{r:?}");
     }
 
     #[test]
