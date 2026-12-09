@@ -386,33 +386,70 @@ impl Service {
     }
 
     async fn run_scheduler(self: Arc<Self>) {
-        // Leave the agent time to settle after start (sensors, first config).
+        // Leave the agent time to settle after start (sensors, first config):
+        // a run right after boot would test a half-started sensor.
         tokio::time::sleep(Duration::from_secs(600)).await;
+        let mut retry_local_after: Option<Instant> = None;
         loop {
-            let wait = match settings(&self.cfg) {
-                Some(s) if s.interval_secs > 0 => {
-                    let last = load_schedule(&self.state);
-                    let next = next_slot(&self.agent_id, Utc::now(), last, &s);
-                    if next <= Utc::now() {
-                        save_schedule(&self.state, Utc::now());
-                        match self
-                            .start(Uuid::new_v4(), Trigger::Scheduled, &[], None)
-                            .await
-                        {
-                            Ok(id) => info!(run_id = %id, "scheduled validation run"),
-                            Err(r) => {
-                                info!(reason = %r.as_str(), "scheduled validation run skipped")
-                            }
+            let Some(s) = settings(&self.cfg) else {
+                // Off: remember the present so enabling later does not fire
+                // a stale local trigger.
+                let mut sched = load_schedule(&self.state);
+                sched.observe(&current_observation());
+                save_schedule(&self.state, &sched);
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                continue;
+            };
+            let mut sched = load_schedule(&self.state);
+
+            // Local triggers (spec §6.1): agent update, sensor change, reboot.
+            let now_obs = current_observation();
+            if retry_local_after.is_none_or(|t| Instant::now() >= t) {
+                if let Some(trigger) = sched.local_trigger(&now_obs) {
+                    match self.start(Uuid::new_v4(), trigger, &[], None).await {
+                        Ok(id) => {
+                            info!(run_id = %id, trigger = trigger.as_str(), "validation run on local trigger");
+                            sched.observe(&now_obs);
+                            save_schedule(&self.state, &sched);
+                            retry_local_after = None;
                         }
-                        Duration::from_secs(60)
-                    } else {
-                        (next - Utc::now())
-                            .to_std()
-                            .unwrap_or_default()
-                            .min(Duration::from_secs(300))
+                        Err(Refusal::Disabled) => {
+                            sched.observe(&now_obs);
+                            save_schedule(&self.state, &sched);
+                        }
+                        Err(r) => {
+                            info!(reason = %r.as_str(), trigger = trigger.as_str(), "local validation trigger deferred");
+                            retry_local_after = Some(Instant::now() + Duration::from_secs(600));
+                        }
                     }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
                 }
-                _ => Duration::from_secs(300),
+                sched.observe(&now_obs);
+                save_schedule(&self.state, &sched);
+            }
+
+            let wait = if s.interval_secs > 0 {
+                let next = next_slot(&self.agent_id, Utc::now(), sched.last_scheduled_run_at, &s);
+                if next <= Utc::now() {
+                    sched.last_scheduled_run_at = Some(Utc::now());
+                    save_schedule(&self.state, &sched);
+                    match self
+                        .start(Uuid::new_v4(), Trigger::Scheduled, &[], None)
+                        .await
+                    {
+                        Ok(id) => info!(run_id = %id, "scheduled validation run"),
+                        Err(r) => info!(reason = %r.as_str(), "scheduled validation run skipped"),
+                    }
+                    Duration::from_secs(60)
+                } else {
+                    (next - Utc::now())
+                        .to_std()
+                        .unwrap_or_default()
+                        .min(Duration::from_secs(300))
+                }
+            } else {
+                Duration::from_secs(300)
             };
             tokio::time::sleep(wait).await;
         }
@@ -423,23 +460,78 @@ fn schedule_path(state: &std::path::Path) -> PathBuf {
     journal::dir(state).join("schedule.json")
 }
 
-#[derive(Serialize, Deserialize)]
-struct Schedule {
-    last_scheduled_run_at: DateTime<Utc>,
+/// What the local triggers compare between agent starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    pub agent_version: String,
+    pub boot_id: String,
+    pub sensor: String,
 }
 
-fn load_schedule(state: &std::path::Path) -> Option<DateTime<Utc>> {
-    let raw = std::fs::read(schedule_path(state)).ok()?;
-    serde_json::from_slice::<Schedule>(&raw)
+fn current_observation() -> Observation {
+    Observation {
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        boot_id: crate::telemetry::identity::boot_id().to_string(),
+        sensor: crate::telemetry::coverage::snapshot()
+            .process_sensor
+            .unwrap_or_default(),
+    }
+}
+
+/// Persistent scheduler state (`<state>/validation/schedule.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Schedule {
+    #[serde(default)]
+    pub last_scheduled_run_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<String>,
+}
+
+impl Schedule {
+    /// The local trigger the change since the last observation calls for, if
+    /// any. Nothing fires on the very first observation (fresh install), and
+    /// a sensor that is not known yet (empty) never counts as a change. An
+    /// agent update usually comes with a restart, not a reboot: the update
+    /// wins over the reboot, and one run covers every change.
+    pub fn local_trigger(&self, now: &Observation) -> Option<Trigger> {
+        let changed = |old: &Option<String>, new: &str| {
+            old.as_deref()
+                .is_some_and(|o| !o.is_empty() && !new.is_empty() && o != new)
+        };
+        if changed(&self.agent_version, &now.agent_version) {
+            Some(Trigger::AgentUpdate)
+        } else if changed(&self.sensor, &now.sensor) {
+            Some(Trigger::SensorChange)
+        } else if changed(&self.boot_id, &now.boot_id) {
+            Some(Trigger::Boot)
+        } else {
+            None
+        }
+    }
+
+    pub fn observe(&mut self, now: &Observation) {
+        self.agent_version = Some(now.agent_version.clone());
+        self.boot_id = Some(now.boot_id.clone());
+        if !now.sensor.is_empty() {
+            self.sensor = Some(now.sensor.clone());
+        }
+    }
+}
+
+fn load_schedule(state: &std::path::Path) -> Schedule {
+    std::fs::read(schedule_path(state))
         .ok()
-        .map(|s| s.last_scheduled_run_at)
+        .and_then(|raw| serde_json::from_slice::<Schedule>(&raw).ok())
+        .unwrap_or_default()
 }
 
-fn save_schedule(state: &std::path::Path, at: DateTime<Utc>) {
+fn save_schedule(state: &std::path::Path, sched: &Schedule) {
     let _ = std::fs::create_dir_all(journal::dir(state));
-    if let Ok(body) = serde_json::to_vec(&Schedule {
-        last_scheduled_run_at: at,
-    }) {
+    if let Ok(body) = serde_json::to_vec(sched) {
         let _ = std::fs::write(schedule_path(state), body);
     }
 }
@@ -596,6 +688,43 @@ mod tests {
             at("2026-12-17T00:00:00Z").date_naive(),
             "{next}"
         );
+    }
+
+    fn obs(v: &str, b: &str, s: &str) -> Observation {
+        Observation {
+            agent_version: v.into(),
+            boot_id: b.into(),
+            sensor: s.into(),
+        }
+    }
+
+    #[test]
+    fn local_triggers_fire_on_change_only_and_prefer_update() {
+        let mut sched = Schedule::default();
+        // First observation never fires.
+        assert_eq!(sched.local_trigger(&obs("0.8.0", "b1", "ebpf")), None);
+        sched.observe(&obs("0.8.0", "b1", "ebpf"));
+        assert_eq!(sched.local_trigger(&obs("0.8.0", "b1", "ebpf")), None);
+        assert_eq!(
+            sched.local_trigger(&obs("0.8.0", "b2", "ebpf")),
+            Some(Trigger::Boot)
+        );
+        assert_eq!(
+            sched.local_trigger(&obs("0.8.0", "b1", "polling")),
+            Some(Trigger::SensorChange)
+        );
+        assert_eq!(
+            sched.local_trigger(&obs("0.8.1", "b2", "polling")),
+            Some(Trigger::AgentUpdate)
+        );
+        // A sensor not yet reported is no change and is not forgotten.
+        assert_eq!(sched.local_trigger(&obs("0.8.0", "b1", "")), None);
+        sched.observe(&obs("0.8.0", "b1", ""));
+        assert_eq!(sched.sensor.as_deref(), Some("ebpf"));
+        // Old schedule files (only the timestamp) still load.
+        let old: Schedule =
+            serde_json::from_str(r#"{"last_scheduled_run_at":"2026-12-09T02:00:00Z"}"#).unwrap();
+        assert!(old.last_scheduled_run_at.is_some() && old.agent_version.is_none());
     }
 
     #[test]
