@@ -544,10 +544,8 @@ fn spread(agent_id: &str, day: i64, modulo: i64) -> i64 {
     if modulo <= 0 {
         return 0;
     }
-    let mut h = Sha256::new();
-    h.update(agent_id.as_bytes());
-    h.update(day.to_be_bytes());
-    let d = h.finalize();
+    let key = format!("{agent_id}/{day}");
+    let d = Sha256::digest(key.as_bytes());
     let mut b = [0u8; 8];
     b.copy_from_slice(&d[..8]);
     (u64::from_be_bytes(b) % modulo as u64) as i64
