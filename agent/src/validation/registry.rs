@@ -193,6 +193,23 @@ fn keys(data: &EventData) -> Option<Keys> {
         EventData::MemoryAnomaly(e) => k(Some(e.pid), None, None, None),
         EventData::Dns(e) => k(Some(e.pid), None, None, None),
         EventData::PrivilegeChange(e) => k(Some(e.pid), e.process_start_time, e.ppid, None),
+        // Findings of the agent's own memory scan (`memory.memfd_exec` of the
+        // memfd scenario) name the scanned process in `evidence`, read from
+        // `/proc` by the agent, never from anything the process says about
+        // itself. Other findings may name a victim or an actor in `pid`, so
+        // they are not attributed by it.
+        EventData::Detection(d) if d.category == "memory" => {
+            let pid = d
+                .evidence
+                .get("pid")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|p| i32::try_from(p).ok())?;
+            let start = d
+                .evidence
+                .get("process_start_time")
+                .and_then(serde_json::Value::as_u64);
+            k(Some(pid), start, None, None)
+        }
         _ => None,
     }
 }
@@ -387,6 +404,47 @@ mod tests {
             arm(Uuid::new_v4(), "lnx.a.c", 0),
             "next scenario after disarm"
         );
+    }
+
+    fn memory_finding(category: &str, pid: i32, start: Option<u64>) -> AgentEvent {
+        let mut evidence = serde_json::json!({ "pid": pid, "comm": "sleep" });
+        if let Some(s) = start {
+            evidence["process_start_time"] = serde_json::json!(s);
+        }
+        AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            EventClass::Detection,
+            EventAction::Detected,
+            Severity::Critical,
+            EventData::Detection(Box::new(trapd_schema::DetectionData {
+                rule_id: "memory.memfd_exec".into(),
+                category: category.into(),
+                confidence: 90,
+                evidence,
+                ..Default::default()
+            })),
+        )
+    }
+
+    #[test]
+    fn memory_scan_findings_are_attributed_by_identity() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.memory.memfd_exec", 0));
+        assert!(add_child(600, 60));
+        let mut ours = memory_finding("memory", 600, Some(60));
+        stamp(&mut ours);
+        assert_eq!(ours.validation.map(|m| m.run_id), Some(run));
+        let mut reused = memory_finding("memory", 600, Some(61));
+        stamp(&mut reused);
+        assert!(reused.validation.is_none(), "other process generation");
+        let mut other = memory_finding("memory", 601, Some(60));
+        stamp(&mut other);
+        assert!(other.validation.is_none());
+        let mut not_memory = memory_finding("credential_access", 600, Some(60));
+        stamp(&mut not_memory);
+        assert!(not_memory.validation.is_none(), "only memory-scan findings");
     }
 
     #[test]

@@ -59,6 +59,7 @@ pub fn clear(state: &Path) {
 /// Removes the journal and the scratch directory either way.
 pub fn recover(state: &Path) -> Option<Journal> {
     let _ = std::fs::remove_dir_all(dir(state).join("tmp"));
+    super::runner::remove_stale_decoys();
     let _ = std::fs::remove_file(dir(state).join("journal.json.tmp"));
     let raw = std::fs::read(file(state)).ok()?;
     clear(state);

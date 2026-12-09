@@ -98,6 +98,9 @@ fn run_offline(args: &[String]) -> Result<()> {
             observe: Duration::from_millis(200),
             drops: &drops,
             exists: &super::runner::path_exists,
+            // Offline there is no memory scan to prove: the memfd scenario
+            // reports `prerequisite_missing`.
+            memory_scan: None,
         },
         settle: Duration::ZERO,
         on_result: &on_result,

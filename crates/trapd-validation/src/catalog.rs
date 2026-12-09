@@ -20,6 +20,19 @@ pub const REQUIRED_PROGRAM: &str = "$require";
 /// load time and in the tests.
 pub const ALLOWED_PROGRAM_DIRS: &[&str] = &["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"];
 
+/// Directory an [`Step::ExecDecoy`] is written to (R1). Owned by the agent's
+/// user, mode `0700`; created for the step and removed after it.
+pub const DECOY_DIR: &str = "/dev/shm/trapd-validation";
+
+/// Name of the memfd an [`Step::MemfdExec`] runs from (`/memfd:<name>`).
+pub const MEMFD_NAME: &str = "trapd-validation";
+
+/// Longest timeout of an ordinary scenario.
+pub const MAX_TIMEOUT_SECS: u64 = 60;
+/// Longest timeout of a scenario with a [`Step::MemfdExec`]: it has to outlive
+/// one memory-scan interval.
+pub const MAX_MEMFD_TIMEOUT_SECS: u64 = 600;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -113,6 +126,17 @@ pub enum Step {
     OpenClose { path: String },
     /// A TCP connect to `127.0.0.1:<port>` that is closed again at once.
     ConnectLoopback { port: u16 },
+    /// R1 only. The runner (not the child) writes a minimal static ELF that
+    /// does nothing but `exit_group(0)` to `DECOY_DIR/<name>` (mode `0500`),
+    /// executes it with `args` and removes it afterwards. Proves rules that
+    /// look at where an image runs from (`/dev/shm/...`), never what it does.
+    ExecDecoy { name: String, args: Vec<String> },
+    /// R1 only. The runner (not the child) copies `program` into a sealed
+    /// memfd and the child executes it from there (`/memfd:trapd-validation`)
+    /// with `argv[0]` set to the program's file name and one argument: the
+    /// agent's memory-scan interval plus `hold_secs`. Meant for `/bin/sleep`,
+    /// so the process lives until at least one memory sweep has seen it.
+    MemfdExec { program: String, hold_secs: u32 },
 }
 
 impl Step {
@@ -137,7 +161,26 @@ impl Step {
             }
             Self::OpenClose { path } => format!("open(\"{path}\", O_RDONLY); close()"),
             Self::ConnectLoopback { port } => format!("connect(127.0.0.1:{port}); close()"),
+            Self::ExecDecoy { name, args } => {
+                let mut out = Self::Exec {
+                    program: format!("{DECOY_DIR}/{name}"),
+                    args: args.clone(),
+                }
+                .describe();
+                out.push_str(" (written by the agent: a minimal ELF that only calls exit_group(0); removed afterwards)");
+                out
+            }
+            Self::MemfdExec { program, hold_secs } => format!(
+                "memfd_create(\"{MEMFD_NAME}\"); copy {program}; fexecve({} <memory-scan interval + {hold_secs}>)",
+                program.rsplit('/').next().unwrap_or(program)
+            ),
         }
+    }
+
+    /// Whether the step leaves a TRAPD-owned artefact behind for its run
+    /// (decoy file, memfd image): allowed only in risk class R1.
+    pub fn needs_r1(&self) -> bool {
+        matches!(self, Self::ExecDecoy { .. } | Self::MemfdExec { .. })
     }
 }
 
@@ -196,8 +239,18 @@ pub fn check(catalog: &Catalog) -> Result<(), String> {
         if s.risk > 1 {
             return Err(format!("{}: risk class {} does not exist", s.id, s.risk));
         }
-        if !(1..=60).contains(&s.timeout_secs) {
-            return Err(format!("{}: timeout must be 1..=60 s", s.id));
+        let memfd = s
+            .variants
+            .iter()
+            .flat_map(|v| &v.steps)
+            .any(|st| matches!(st, Step::MemfdExec { .. }));
+        let max_timeout = if memfd {
+            MAX_MEMFD_TIMEOUT_SECS
+        } else {
+            MAX_TIMEOUT_SECS
+        };
+        if !(1..=max_timeout).contains(&s.timeout_secs) {
+            return Err(format!("{}: timeout must be 1..={max_timeout} s", s.id));
         }
         if s.event_budget == 0 || s.event_budget > 256 || s.hit_budget == 0 || s.hit_budget > 64 {
             return Err(format!("{}: budgets out of range", s.id));
@@ -224,6 +277,15 @@ pub fn check(catalog: &Catalog) -> Result<(), String> {
 }
 
 fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
+    if step.needs_r1() && s.risk < 1 {
+        return Err(format!(
+            "{}: decoy and memfd steps need risk class R1",
+            s.id
+        ));
+    }
+    if step.needs_r1() && s.platform != Platform::Linux {
+        return Err(format!("{}: decoy and memfd steps are Linux-only", s.id));
+    }
     match step {
         Step::Exec { program, args } => {
             if program == REQUIRED_PROGRAM {
@@ -252,6 +314,28 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
         Step::ConnectLoopback { port } => {
             if *port == 0 {
                 return Err(format!("{}: port 0", s.id));
+            }
+        }
+        Step::ExecDecoy { name, args } => {
+            let ok = (1..=32).contains(&name.len())
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+            if !ok {
+                return Err(format!(
+                    "{}: decoy name {name:?} is not a plain file name",
+                    s.id
+                ));
+            }
+            for a in args {
+                check_text(s, a)?;
+            }
+        }
+        Step::MemfdExec { program, hold_secs } => {
+            check_program(s, program)?;
+            if !(1..=120).contains(hold_secs) {
+                return Err(format!("{}: memfd hold must be 1..=120 s", s.id));
             }
         }
     }
@@ -402,6 +486,63 @@ mod tests {
         assert!(check(&c).is_err());
     }
 
+    fn first_r0() -> (Catalog, usize) {
+        let c = catalog().clone();
+        let i = c.scenarios.iter().position(|s| s.risk == 0).unwrap();
+        (c, i)
+    }
+
+    #[test]
+    fn artefact_steps_need_r1_and_safe_names() {
+        let decoy = |name: &str| Step::ExecDecoy {
+            name: name.into(),
+            args: vec![],
+        };
+        let (mut c, i) = first_r0();
+        c.scenarios[i].variants[0].steps = vec![decoy("x")];
+        assert!(check(&c).unwrap_err().contains("R1"));
+        c.scenarios[i].risk = 1;
+        check(&c).unwrap();
+        for bad in ["", "../x", "a/b", ".hidden", "x y", &"a".repeat(33)] {
+            c.scenarios[i].variants[0].steps = vec![decoy(bad)];
+            assert!(check(&c).is_err(), "{bad:?}");
+        }
+        c.scenarios[i].variants[0].steps = vec![Step::ExecDecoy {
+            name: "x".into(),
+            args: vec!["http://8.8.8.8/x".into()],
+        }];
+        assert!(check(&c).is_err());
+
+        let memfd = |program: &str, hold_secs| Step::MemfdExec {
+            program: program.into(),
+            hold_secs,
+        };
+        let (mut c, i) = first_r0();
+        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sleep", 30)];
+        assert!(check(&c).is_err());
+        c.scenarios[i].risk = 1;
+        c.scenarios[i].timeout_secs = MAX_MEMFD_TIMEOUT_SECS;
+        check(&c).unwrap();
+        c.scenarios[i].timeout_secs = MAX_MEMFD_TIMEOUT_SECS + 1;
+        assert!(check(&c).is_err());
+        c.scenarios[i].timeout_secs = 300;
+        c.scenarios[i].variants[0].steps = vec![memfd("/tmp/sleep", 30)];
+        assert!(check(&c).is_err());
+        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sleep", 0)];
+        assert!(check(&c).is_err());
+        // Without a memfd step the long timeout is refused.
+        c.scenarios[i].variants[0].steps = vec![decoy("x")];
+        assert!(check(&c).is_err());
+    }
+
+    #[test]
+    fn r0_has_no_artefact_steps() {
+        for s in &catalog().scenarios {
+            let artefacts = s.variants.iter().flat_map(|v| &v.steps).any(Step::needs_r1);
+            assert!(!artefacts || s.risk == 1, "{}", s.id);
+        }
+    }
+
     #[test]
     fn ids() {
         assert!(is_valid_id("lnx.exec.revshell_dev_tcp"));
@@ -424,6 +565,20 @@ mod tests {
             }
             .describe(),
             "open(\"/etc/shadow\", O_RDONLY); close()"
+        );
+        assert!(Step::ExecDecoy {
+            name: "x".into(),
+            args: vec![]
+        }
+        .describe()
+        .starts_with("/dev/shm/trapd-validation/x (written by the agent"));
+        assert_eq!(
+            Step::MemfdExec {
+                program: "/bin/sleep".into(),
+                hold_secs: 30
+            }
+            .describe(),
+            "memfd_create(\"trapd-validation\"); copy /bin/sleep; fexecve(sleep <memory-scan interval + 30>)"
         );
     }
 }

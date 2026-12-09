@@ -370,9 +370,98 @@ des ADRs sich widersprechen, gilt dieser Abschnitt.
   Events, bevor sie gestempelt werden. Deshalb meldet jedes Szenario
   `drops_during`, den Zuwachs der Drop-Zähler im Szenariofenster.
 
+### Nachtrag (2026-12-10): R1-Szenarien, Attrappe, memfd (Plan 6.2, 6.3, 6.6)
+
+**R1 ist Opt-in.** Risikoklasse R1 heißt: Das Szenario legt für die Dauer
+eines Schritts ein TRAPD-eigenes Artefakt an (eine Datei oder ein anonymes
+Speicherabbild) oder läuft minutenlang. Es bleibt wirkungslos durch
+Konstruktion; R1 sagt nur, dass es etwas auf dem Host hinterlässt, das andere
+Sicherheitsprodukte melden können (K8).
+
+- `max_risk` der signierten Config ist standardmäßig `0` und wird auf `≤ 1`
+  geklemmt. R1-Szenarien laufen nur bei `max_risk = 1`, sonst meldet der
+  Runner `risk_not_allowed`, bevor irgendetwas geschrieben wird.
+- Die Katalog-Lints erzwingen: Die Schritte `exec_decoy` und `memfd_exec`
+  gibt es nur in Linux-Szenarien der Klasse R1. R0-Szenarien behalten alle
+  Garantien unverändert; insbesondere bleibt `RLIMIT_FSIZE = 0` für jedes
+  Szenario-Kind, auch für R1.
+- Das Offline-CLI (`validation run --offline`) läuft mit `max_risk = 1`,
+  hat aber keinen Memory-Scan: `lnx.memory.memfd_exec` meldet dort
+  `prerequisite_missing`.
+
+**Attrappe (offene Frage 1, für 6.2 entschieden).** `Step::ExecDecoy`
+schreibt ein einkompiliertes Minimal-ELF (x86_64 und aarch64, 129 bzw. 132
+Byte, ein `PT_LOAD`-Segment, ruft nur `exit_group(0)` auf, ignoriert seine
+Argumente) nach `/dev/shm/trapd-validation/<name>` (`0500`), führt es aus und
+löscht es nach dem Ernten. Schreiber ist der Agent, nicht das Kind.
+
+- `/dev/shm` statt `<state>/validation/tmp`: Die Zielregel
+  `ioa.download_and_execute` verlangt Ausführung aus `/tmp`, `/var/tmp` oder
+  `/dev/shm`; unter `ProtectSystem=strict` ist nur `/dev/shm` beschreibbar.
+- `/dev/shm` ist für alle beschreibbar. Der Runner legt das Verzeichnis mit
+  `0700` an, öffnet es mit `O_NOFOLLOW|O_DIRECTORY` und prüft per `fstat`:
+  Verzeichnis, Eigentümer = eigene euid, keine Gruppen- oder Fremdrechte.
+  Sonst `spawn_failed` (`decoy_dir_untrusted`). Die Datei entsteht mit
+  `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`. Wegen des Sticky-Bits kann niemand
+  sonst das Verzeichnis zwischen Prüfung und `execve` umbenennen.
+- Ist `/dev/shm` `noexec`, meldet der Runner `prerequisite_missing`
+  (`noexec:/dev/shm`).
+- Absturz: `journal::recover` löscht beim Start ein liegengebliebenes
+  `/dev/shm/trapd-validation`, aber nur, wenn die obige Prüfung besteht.
+- Eine Kopie von `/bin/true` bleibt verworfen (Multicall-Binaries).
+
+Szenario `lnx.exec.staged_download_exec` (Plan 6.2): Träger-Shell, dann das
+echte `curl`/`wget` mit `--version` (kein Netz), dann die Attrappe aus
+`/dev/shm`. Das erfüllt die drei Stufen von `ioa.download_and_execute`
+(Bindung nur über den Hostnamen, je ≤ 2 min) und beweist den Sequenzpfad
+`val:<run_id>` im Backend. Grenzen: Stufen 2 und 3 enden sofort; der
+3-s-Poller sieht sie nicht, nötig ist der eBPF-Exec-Sensor. Nicht auf einem
+Host mit eBPF und Backend geprüft.
+
+**memfd (Plan 6.3).** `Step::MemfdExec` ist so gebaut, dass das Kind nichts
+schreibt:
+
+1. Der Agent (nicht das Kind) legt mit `memfd_create("trapd-validation",
+   MFD_CLOEXEC|MFD_ALLOW_SEALING[|MFD_EXEC])` ein memfd an, kopiert
+   `/bin/sleep` hinein (höchstens 64 MiB), versiegelt es
+   (`SEAL_WRITE|SHRINK|GROW|SEAL`) und öffnet es über `/proc/self/fd/<n>`
+   neu, nur lesend. Der schreibbare Deskriptor wird geschlossen, sonst
+   scheitert `execve` mit `ETXTBSY`.
+2. Das Kind durchläuft dieselbe Härtung wie jedes Szenario (inklusive
+   `RLIMIT_FSIZE = 0` und seccomp) und ruft nach der Freigabe selbst
+   `fexecve(memfd, ["sleep", "<s>"], {PATH, LANG})` auf. argv und envp
+   werden vor `fork` gebaut. Schlägt `fexecve` fehl, endet das Kind, ohne
+   etwas anderes auszuführen.
+3. `<s>` = Memory-Scan-Intervall (mindestens 30 s, wie im Scanner) + 30 s.
+   Bei abgeschaltetem Scan oder wenn `<s> + 10 s` nicht in den Timeout
+   passt (Katalog: 600 s, Lint-Grenze für memfd-Szenarien 600 s, sonst
+   60 s), meldet der Runner `prerequisite_missing`.
+
+Markierung: Der Memory-Scan meldet `memory.memfd_exec` als `Detection` mit
+`evidence.pid` und `evidence.process_start_time` (aus `/proc`, vom Agent
+gelesen). Das Registry stempelt `Detection`-Events jetzt über diese Identität,
+aber nur Kategorie `memory`; andere Findings können in `pid` ein Opfer oder
+einen Dritten nennen und werden weiter nicht zugeordnet. Auto-Response:
+Zusätzlich zur Sperre in der Event-Schleife kehrt `auto_respond` bei
+markierten Events sofort zurück. Test: markiertes `memory.memfd_exec`
+(kritisch, Konfidenz 90) löst weder `kill` noch `isolate` noch `alert` aus;
+dasselbe Finding unmarkiert erreicht die Entscheidung.
+
+Grenzen: Der Scanner arbeitet je Tick höchstens 250 ms und setzt danach mit
+einem Cursor fort; auf Hosts mit sehr vielen Prozessen kann ein Durchlauf
+mehr als ein Intervall brauchen, dann verfehlt das Szenario die Erkennung
+(`lost`, nicht `prevented`). `MemoryDenyWriteExecute` und `SystemCallFilter`
+der Unit (`memfd_create`, `execveat`) sind nicht unter der ausgelieferten
+Unit geprüft; geprüft ist der Ablauf im Container als root (Test
+`memfd_step_runs_sleep_from_memory_and_needs_the_memory_scan`: Prozess läuft
+aus `/memfd:trapd-validation`, `classify_region` liefert
+`memory.memfd_exec`, `RLIMIT_FSIZE` ist 0).
+
 ## Offene Fragen
 
-1. **Attrappe für Regeln mit festem Programmnamen.** Viele Paketregeln
+1. **Attrappe für Regeln mit festem Programmnamen.** *(Für Regeln, die nur
+   den Ort des Images prüfen, umgesetzt: siehe Nachtrag 2026-12-10. Für
+   Regeln mit festem Programmnamen weiter offen.)* Viele Paketregeln
    verlangen `Image|endswith '/auditctl'`, `'/useradd'`, `'/chmod'`, `'/nc'`
    oder lesen den Programmnamen über `|cmd`. Ein `:`-Träger erfüllt das nicht.
    Vorschlag aus der Machbarkeitsmatrix (TRAPD

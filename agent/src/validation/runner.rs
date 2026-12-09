@@ -17,7 +17,7 @@ use super::registry;
 use chrono::Utc;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use trapd_validation::catalog::{Scenario, Step, REQUIRED_PROGRAM};
+use trapd_validation::catalog::{Scenario, Step, MEMFD_NAME, REQUIRED_PROGRAM};
 use trapd_validation::report::{EventFates, ExecStatus, ScenarioResult, StepRecord};
 use uuid::Uuid;
 
@@ -35,6 +35,9 @@ pub struct Env<'a> {
     pub drops: &'a (dyn Fn() -> BTreeMap<String, u64> + Sync),
     /// Whether a path exists (prerequisites).
     pub exists: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Interval of the agent's memory scan, `None` when it does not run.
+    /// A memfd step lives this long plus its hold time.
+    pub memory_scan: Option<Duration>,
 }
 
 /// Global drop counters of this agent, by reason.
@@ -116,17 +119,47 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
     // leave a half-executed scenario behind.
     let mut plan = Vec::with_capacity(variant_def.steps.len());
     for step in &variant_def.steps {
-        match resolve(step, chosen_program) {
-            Some(p) if (env.exists)(&p.program) => plan.push(p),
-            Some(p) => {
-                return refuse(
-                    result,
-                    ExecStatus::PrerequisiteMissing,
-                    format!("program:{}", p.program),
-                )
+        let Some(mut p) = resolve(step, chosen_program) else {
+            return refuse(result, ExecStatus::SpawnFailed, "unresolvable_step".into());
+        };
+        match &p.kind {
+            Kind::Exec => {}
+            Kind::Decoy { .. } => {
+                if let Err(reason) = imp::decoy_ready() {
+                    return refuse(result, ExecStatus::PrerequisiteMissing, reason);
+                }
+                plan.push(p);
+                continue;
             }
-            None => return refuse(result, ExecStatus::SpawnFailed, "unresolvable_step".into()),
+            Kind::Memfd { hold_secs } => {
+                let Some(interval) = env.memory_scan else {
+                    return refuse(
+                        result,
+                        ExecStatus::PrerequisiteMissing,
+                        "memory_scan_disabled".into(),
+                    );
+                };
+                // The scanner floors its interval at 30 s.
+                let secs = interval.as_secs().max(30) + u64::from(*hold_secs);
+                // Leave room for the spawn and the group kill.
+                if secs + 10 > scenario.timeout_secs {
+                    return refuse(
+                        result,
+                        ExecStatus::PrerequisiteMissing,
+                        format!("memory_scan_interval:{}s", interval.as_secs()),
+                    );
+                }
+                p.args = vec![secs.to_string()];
+            }
         }
+        if !(env.exists)(&p.program) {
+            return refuse(
+                result,
+                ExecStatus::PrerequisiteMissing,
+                format!("program:{}", p.program),
+            );
+        }
+        plan.push(p);
     }
 
     let drops_before = (env.drops)();
@@ -141,14 +174,34 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
             break;
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        // A decoy exists only around its own step: written right before it
+        // runs, removed right after it was reaped.
+        let decoy = match &step.kind {
+            Kind::Decoy { name } => match imp::stage_decoy(name) {
+                Ok(d) => Some(d),
+                Err(reason) => {
+                    registry::disarm(registry::RETAIN);
+                    result.exec_status = ExecStatus::SpawnFailed;
+                    result.reason = Some(reason);
+                    break;
+                }
+            },
+            _ => None,
+        };
         let outcome = imp::run_step(step, remaining);
+        if let Some(d) = decoy {
+            cleanup_ok &= d.remove();
+        }
         any_spawned |= outcome.pid.is_some();
         cleanup_ok &= outcome.cleaned;
         result.steps.push(StepRecord {
             step: step_no,
             pid: outcome.pid,
             process_start_time: outcome.start,
-            exe: step.program.clone(),
+            exe: match &step.kind {
+                Kind::Memfd { .. } => format!("/memfd:{MEMFD_NAME}"),
+                _ => step.program.clone(),
+            },
         });
         result.exit_code = outcome.exit_code;
         let last = i + 1 == plan.len();
@@ -208,11 +261,25 @@ pub fn collect_fates(run_id: Uuid, result: &mut ScenarioResult) {
     result.events = fates;
 }
 
+/// How a planned step reaches its `execve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// `execve(program, args)`.
+    Exec,
+    /// `program` is the decoy the runner writes to `DECOY_DIR/<name>` right
+    /// before the step and removes right after it.
+    Decoy { name: String },
+    /// The runner copies `program` into a sealed memfd; the child runs it with
+    /// `fexecve` and `argv[0]` set to the program's file name.
+    Memfd { hold_secs: u32 },
+}
+
 /// A step reduced to one `execve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Planned {
     pub program: String,
     pub args: Vec<String>,
+    pub kind: Kind,
 }
 
 fn resolve(step: &Step, chosen: Option<&str>) -> Option<Planned> {
@@ -226,11 +293,13 @@ fn resolve(step: &Step, chosen: Option<&str>) -> Option<Planned> {
             Some(Planned {
                 program,
                 args: args.clone(),
+                kind: Kind::Exec,
             })
         }
         Step::OpenClose { path } => Some(Planned {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), ": < \"$1\"".into(), "sh".into(), path.clone()],
+            kind: Kind::Exec,
         }),
         Step::ConnectLoopback { port } => Some(Planned {
             program: "/bin/bash".into(),
@@ -240,8 +309,28 @@ fn resolve(step: &Step, chosen: Option<&str>) -> Option<Planned> {
                 "bash".into(),
                 port.to_string(),
             ],
+            kind: Kind::Exec,
+        }),
+        Step::ExecDecoy { name, args } => Some(Planned {
+            program: format!("{}/{name}", trapd_validation::catalog::DECOY_DIR),
+            args: args.clone(),
+            kind: Kind::Decoy { name: name.clone() },
+        }),
+        // The seconds argument depends on the agent's memory-scan interval
+        // and is filled in by `run_scenario`.
+        Step::MemfdExec { program, hold_secs } => Some(Planned {
+            program: program.clone(),
+            args: Vec::new(),
+            kind: Kind::Memfd {
+                hold_secs: *hold_secs,
+            },
         }),
     }
+}
+
+/// Remove the decoy directory a crashed run left behind (agent start-up).
+pub fn remove_stale_decoys() {
+    imp::remove_stale_decoys();
 }
 
 pub struct StepOutcome {
@@ -255,9 +344,240 @@ pub struct StepOutcome {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{registry, ExecStatus, Planned, StepOutcome};
+    use super::{registry, ExecStatus, Kind, Planned, StepOutcome};
+    use std::ffi::CString;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use trapd_validation::catalog::{DECOY_DIR, MEMFD_NAME};
+
+    /// A minimal static ELF executable for this architecture that does
+    /// nothing but `exit_group(0)`: one `PT_LOAD` segment (R+X) mapping the
+    /// file at 0x400000, entry right after the program header. It has no
+    /// interpreter, no libraries and does not look at its arguments, so where
+    /// it runs from and what it is called cannot change what it does (ADR
+    /// 0002, open question 1: no copy of a multicall binary).
+    pub fn decoy_elf() -> Option<Vec<u8>> {
+        #[cfg(target_arch = "x86_64")]
+        let (machine, code): (u16, &[u8]) = (
+            62, // EM_X86_64
+            &[
+                0x31, 0xff, // xor edi, edi
+                0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (exit_group)
+                0x0f, 0x05, // syscall
+            ],
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (machine, code): (u16, &[u8]) = (
+            183, // EM_AARCH64
+            &[
+                0x00, 0x00, 0x80, 0xd2, // mov x0, #0
+                0xc8, 0x0b, 0x80, 0xd2, // mov x8, #94 (exit_group)
+                0x01, 0x00, 0x00, 0xd4, // svc #0
+            ],
+        );
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return None;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            const BASE: u64 = 0x40_0000;
+            const EHDR: usize = 64;
+            const PHDR: usize = 56;
+            let len = (EHDR + PHDR + code.len()) as u64;
+            let mut f = Vec::with_capacity(len as usize);
+            // e_ident: magic, ELFCLASS64, little endian, version 1, SysV ABI.
+            f.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+            f.extend_from_slice(&[0; 8]);
+            f.extend_from_slice(&2u16.to_le_bytes()); // e_type: ET_EXEC
+            f.extend_from_slice(&machine.to_le_bytes());
+            f.extend_from_slice(&1u32.to_le_bytes()); // e_version
+            f.extend_from_slice(&(BASE + (EHDR + PHDR) as u64).to_le_bytes()); // e_entry
+            f.extend_from_slice(&(EHDR as u64).to_le_bytes()); // e_phoff
+            f.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+            f.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+            f.extend_from_slice(&(EHDR as u16).to_le_bytes()); // e_ehsize
+            f.extend_from_slice(&(PHDR as u16).to_le_bytes()); // e_phentsize
+            f.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
+            f.extend_from_slice(&[0; 6]); // e_shentsize, e_shnum, e_shstrndx
+            f.extend_from_slice(&1u32.to_le_bytes()); // p_type: PT_LOAD
+            f.extend_from_slice(&5u32.to_le_bytes()); // p_flags: R+X
+            f.extend_from_slice(&0u64.to_le_bytes()); // p_offset
+            f.extend_from_slice(&BASE.to_le_bytes()); // p_vaddr
+            f.extend_from_slice(&BASE.to_le_bytes()); // p_paddr
+            f.extend_from_slice(&len.to_le_bytes()); // p_filesz
+            f.extend_from_slice(&len.to_le_bytes()); // p_memsz
+            f.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
+            f.extend_from_slice(code);
+            Some(f)
+        }
+    }
+
+    fn decoy_parent() -> &'static str {
+        DECOY_DIR.rsplit_once('/').map(|(p, _)| p).unwrap_or("/")
+    }
+
+    /// Whether a decoy can run here: an architecture we have a decoy for and
+    /// a parent directory not mounted `noexec`.
+    pub fn decoy_ready() -> Result<(), String> {
+        if decoy_elf().is_none() {
+            return Err("decoy_unsupported_arch".into());
+        }
+        let parent = CString::new(decoy_parent()).map_err(|_| "decoy_path".to_string())?;
+        // SAFETY: zeroed statvfs is a valid out-parameter; path is NUL-terminated.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(parent.as_ptr(), &mut st) } != 0 {
+            return Err(format!("dir:{}", decoy_parent()));
+        }
+        if st.f_flag & libc::ST_NOEXEC != 0 {
+            return Err(format!("noexec:{}", decoy_parent()));
+        }
+        Ok(())
+    }
+
+    /// A decoy written for one step.
+    pub struct Decoy {
+        dir: OwnedFd,
+        name: CString,
+    }
+
+    /// Open `DECOY_DIR` without following a symlink and check it is ours:
+    /// a directory owned by the agent's user that nobody else can write.
+    /// `/dev/shm` is world-writable, so anyone could have created it first;
+    /// it is also sticky, so nobody else can rename or remove ours.
+    fn open_decoy_dir() -> Result<OwnedFd, String> {
+        let path = CString::new(DECOY_DIR).map_err(|_| "decoy_path".to_string())?;
+        // SAFETY: NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!("decoy_dir: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: fresh descriptor we own.
+        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!("decoy_dir: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: plain syscall.
+        let euid = unsafe { libc::geteuid() };
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || st.st_uid != euid
+            || st.st_mode & 0o077 != 0
+        {
+            return Err("decoy_dir_untrusted".into());
+        }
+        Ok(dir)
+    }
+
+    pub fn stage_decoy(name: &str) -> Result<Decoy, String> {
+        let elf = decoy_elf().ok_or_else(|| "decoy_unsupported_arch".to_string())?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(DECOY_DIR) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("decoy_dir: {e}")),
+            }
+        }
+        let dir = open_decoy_dir()?;
+        let cname = CString::new(name).map_err(|_| "decoy_name".to_string())?;
+        // A leftover of an earlier step; ENOENT is the normal case.
+        // SAFETY: valid dir fd and NUL-terminated name.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) };
+        // SAFETY: valid dir fd and NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o500 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(format!("decoy: {}", std::io::Error::last_os_error()));
+        }
+        let decoy = Decoy { dir, name: cname };
+        // SAFETY: fresh descriptor we own; closed when `file` drops, before
+        // the exec (an open writer would make it fail with ETXTBSY).
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if let Err(e) = file.write_all(&elf) {
+            decoy.remove();
+            return Err(format!("decoy: {e}"));
+        }
+        Ok(decoy)
+    }
+
+    impl Decoy {
+        /// Remove the decoy and, when empty, its directory. Whether the
+        /// decoy is gone.
+        pub fn remove(self) -> bool {
+            // SAFETY: valid dir fd and NUL-terminated name.
+            let rc = unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) };
+            let gone =
+                rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            // Fails harmlessly while another file is in it.
+            let _ = std::fs::remove_dir(DECOY_DIR);
+            gone
+        }
+    }
+
+    /// Start-up: remove the decoy directory of a crashed run, only if it is
+    /// ours (see [`open_decoy_dir`]).
+    pub fn remove_stale_decoys() {
+        if open_decoy_dir().is_ok() {
+            let _ = std::fs::remove_dir_all(DECOY_DIR);
+        }
+    }
+
+    /// Largest program the runner copies into a memfd.
+    const MEMFD_MAX_BYTES: u64 = 64 << 20;
+
+    /// Copy `program` into a sealed memfd and return a read-only descriptor
+    /// of it (close-on-exec). The writable descriptor is closed: `execve`
+    /// refuses an image that is open for writing (`ETXTBSY`). The copy is
+    /// made by the agent, so the scenario child never writes (its
+    /// `RLIMIT_FSIZE` stays 0, as for every other scenario).
+    fn memfd_copy(program: &str) -> Result<OwnedFd, String> {
+        let name = CString::new(MEMFD_NAME).map_err(|_| "memfd_name".to_string())?;
+        const MFD_EXEC: libc::c_uint = 0x0010;
+        let base = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+        // MFD_EXEC (Linux 6.3) keeps `vm.memfd_noexec` from making the image
+        // non-executable; older kernels reject the flag.
+        // SAFETY: NUL-terminated name, plain flags.
+        let mut fd = unsafe { libc::memfd_create(name.as_ptr(), base | MFD_EXEC) };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            // SAFETY: as above.
+            fd = unsafe { libc::memfd_create(name.as_ptr(), base) };
+        }
+        if fd < 0 {
+            return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: fresh descriptor we own.
+        let mut rw = unsafe { std::fs::File::from_raw_fd(fd) };
+        let src = std::fs::File::open(program).map_err(|e| format!("memfd_source: {e}"))?;
+        let n = std::io::copy(&mut src.take(MEMFD_MAX_BYTES + 1), &mut rw)
+            .map_err(|e| format!("memfd_copy: {e}"))?;
+        if n > MEMFD_MAX_BYTES {
+            return Err("memfd_source_too_large".into());
+        }
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        // SAFETY: plain fcntl on our descriptor.
+        if unsafe { libc::fcntl(rw.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(format!("memfd_seal: {}", std::io::Error::last_os_error()));
+        }
+        let ro = std::fs::OpenOptions::new()
+            .read(true)
+            .open(format!("/proc/self/fd/{}", rw.as_raw_fd()))
+            .map_err(|e| format!("memfd_reopen: {e}"))?;
+        drop(rw);
+        Ok(OwnedFd::from(ro))
+    }
+
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -415,6 +735,37 @@ mod imp {
             Ok((pid, start))
         });
 
+        // Memfd steps: the image and the exact argv/envp the child hands to
+        // `fexecve`, all built before `fork` (the child may not allocate).
+        let memfd = match &step.kind {
+            Kind::Memfd { .. } => match memfd_copy(&step.program) {
+                Ok(fd) => Some(fd),
+                Err(e) => return failed(e),
+            },
+            _ => None,
+        };
+        let arg0 = step.program.rsplit('/').next().unwrap_or(&step.program);
+        let argv: Vec<CString> = std::iter::once(arg0)
+            .chain(step.args.iter().map(String::as_str))
+            .filter_map(|a| CString::new(a).ok())
+            .collect();
+        let envp: Vec<CString> = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"]
+            .iter()
+            .filter_map(|e| CString::new(*e).ok())
+            .collect();
+        let argv_ptrs: Vec<*const libc::c_char> = argv
+            .iter()
+            .map(|a| a.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let envp_ptrs: Vec<*const libc::c_char> = envp
+            .iter()
+            .map(|e| e.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let memfd_raw = memfd.as_ref().map_or(-1, |fd| fd.as_raw_fd());
+        let (argv_addr, envp_addr) = (argv_ptrs.as_ptr() as usize, envp_ptrs.as_ptr() as usize);
+
         let filter = seccomp_filter();
         let prog = libc::sock_fprog {
             len: filter.len() as u16,
@@ -496,6 +847,16 @@ mod imp {
                     return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
                 }
                 libc::close(gr);
+                if memfd_raw >= 0 {
+                    // Runs the sealed copy; returns only on failure, and then
+                    // the child ends without executing anything else.
+                    libc::fexecve(
+                        memfd_raw,
+                        argv_addr as *const *const libc::c_char,
+                        envp_addr as *const *const libc::c_char,
+                    );
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -508,6 +869,8 @@ mod imp {
         drop(cmd);
         let _ = &prog;
         drop(filter);
+        drop(memfd);
+        drop((argv_ptrs, envp_ptrs, argv, envp));
         drop(gate_r);
         drop(hello_w);
         let registered = registrar.join().unwrap_or(Err("registrar_panicked".into()));
@@ -584,6 +947,24 @@ mod imp {
     use super::{ExecStatus, Planned, StepOutcome};
     use std::time::Duration;
 
+    pub struct Decoy;
+
+    impl Decoy {
+        pub fn remove(self) -> bool {
+            true
+        }
+    }
+
+    pub fn decoy_ready() -> Result<(), String> {
+        Err("runner_unavailable".into())
+    }
+
+    pub fn stage_decoy(_name: &str) -> Result<Decoy, String> {
+        Err("runner_unavailable".into())
+    }
+
+    pub fn remove_stale_decoys() {}
+
     pub fn run_step(_step: &Planned, _budget: Duration) -> StepOutcome {
         StepOutcome {
             status: ExecStatus::Unsupported,
@@ -635,6 +1016,7 @@ mod tests {
             observe: Duration::from_millis(10),
             drops,
             exists,
+            memory_scan: None,
         }
     }
 
@@ -877,6 +1259,180 @@ mod tests {
             r.drops_during,
             BTreeMap::from([("userspace_channel_full".to_string(), 5)])
         );
+    }
+
+    fn r1(mut s: Scenario) -> Scenario {
+        s.risk = 1;
+        s
+    }
+
+    fn env_r1<'a>(
+        drops: &'a (dyn Fn() -> BTreeMap<String, u64> + Sync),
+        exists: &'a (dyn Fn(&str) -> bool + Sync),
+    ) -> Env<'a> {
+        Env {
+            max_risk: 1,
+            ..env(drops, exists)
+        }
+    }
+
+    /// Processes whose `/proc/<pid>/exe` matches, while they run.
+    fn find_exe(prefix: &str) -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|pid| {
+                std::fs::read_link(format!("/proc/{pid}/exe"))
+                    .map(|p| p.to_string_lossy().starts_with(prefix))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decoy_runs_from_dev_shm_does_nothing_and_is_removed() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        if imp::decoy_ready().is_err() {
+            eprintln!("skipped: no executable decoy directory here");
+            return;
+        }
+        let s = r1(scenario(
+            "lnx.test.decoy",
+            vec![
+                Step::Exec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "exit 0".into()],
+                },
+                Step::ExecDecoy {
+                    name: "update".into(),
+                    args: vec!["--rm".into(), "-rf".into(), "/".into()],
+                },
+            ],
+            10,
+        ));
+        let run = Uuid::new_v4();
+        let r = run_scenario(run, &s, &env_r1(&no_drops, &path_exists));
+        assert_eq!(r.exec_status, ExecStatus::Executed, "{r:?}");
+        // The decoy ignores its arguments and only exits 0.
+        assert_eq!(r.exit_code, Some(0), "{r:?}");
+        assert_eq!(r.steps.len(), 2);
+        assert_eq!(r.steps[1].exe, "/dev/shm/trapd-validation/update");
+        assert!(r.steps[1].pid.is_some() && r.steps[1].process_start_time.is_some());
+        assert_eq!(r.cleanup, "ok");
+        assert!(
+            !std::path::Path::new(trapd_validation::catalog::DECOY_DIR).exists(),
+            "decoy directory removed"
+        );
+        // Without R1 nothing is written.
+        let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
+        assert_eq!(r.exec_status, ExecStatus::RiskNotAllowed);
+    }
+
+    #[test]
+    fn decoy_directory_owned_by_someone_else_is_refused() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = trapd_validation::catalog::DECOY_DIR;
+        let _ = std::fs::remove_dir_all(dir);
+        // A pre-created, group/world-writable directory (as another user
+        // could leave in /dev/shm) must not be written into.
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = imp::stage_decoy("x");
+        assert_eq!(refused.err().as_deref(), Some("decoy_dir_untrusted"));
+        assert!(!std::path::Path::new(dir).join("x").exists());
+        // Start-up cleanup leaves a directory that is not ours alone.
+        remove_stale_decoys();
+        assert!(std::path::Path::new(dir).exists());
+        std::fs::remove_dir(dir).unwrap();
+        // A symlink in its place is refused as well.
+        std::os::unix::fs::symlink("/etc", dir).unwrap();
+        assert!(imp::stage_decoy("x").is_err());
+        assert!(!std::path::Path::new("/etc/x").exists());
+        std::fs::remove_file(dir).unwrap();
+        // Our own leftover is removed at start-up.
+        let d = imp::stage_decoy("x").unwrap();
+        std::mem::forget(d);
+        remove_stale_decoys();
+        assert!(!std::path::Path::new(dir).exists());
+    }
+
+    #[test]
+    fn memfd_step_runs_sleep_from_memory_and_needs_the_memory_scan() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        let s = r1(scenario(
+            "lnx.test.memfd",
+            vec![Step::MemfdExec {
+                program: "/bin/sleep".into(),
+                hold_secs: 1,
+            }],
+            60,
+        ));
+        // No memory scan, nothing to prove: refused before anything runs.
+        let r = run_scenario(Uuid::new_v4(), &s, &env_r1(&no_drops, &path_exists));
+        assert_eq!(r.exec_status, ExecStatus::PrerequisiteMissing);
+        assert_eq!(r.reason.as_deref(), Some("memory_scan_disabled"));
+        // An interval that does not fit the timeout is refused as well.
+        let mut e = env_r1(&no_drops, &path_exists);
+        e.memory_scan = Some(Duration::from_secs(120));
+        let r = run_scenario(Uuid::new_v4(), &s, &e);
+        assert_eq!(r.exec_status, ExecStatus::PrerequisiteMissing, "{r:?}");
+        assert!(r.steps.is_empty());
+
+        // The step itself (the scan floor of 30 s is applied by
+        // `run_scenario`; here the planned step sleeps 2 s).
+        assert!(registry::arm(Uuid::new_v4(), "lnx.test.memfd", 0));
+        let watcher = std::thread::spawn(|| {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_secs(3) {
+                if let Some(pid) = find_exe("/memfd:trapd-validation").first().copied() {
+                    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+                    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+                    let fsize = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+                    return Some((maps, cmdline, fsize));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None
+        });
+        let plan = Planned {
+            program: "/bin/sleep".into(),
+            args: vec!["2".into()],
+            kind: Kind::Memfd { hold_secs: 1 },
+        };
+        let out = imp::run_step(&plan, Duration::from_secs(10));
+        registry::disarm(Duration::ZERO);
+        assert_eq!(out.status, ExecStatus::Executed, "{:?}", out.reason);
+        assert_eq!(out.exit_code, Some(0));
+        let (maps, cmdline, limits) = watcher.join().unwrap().expect("memfd process seen");
+        assert_eq!(cmdline, b"sleep\x002\x00");
+        // The agent's memory scan flags exactly this.
+        let hits: Vec<_> = crate::collectors::linux::memscan::parse_maps(&maps)
+            .iter()
+            .filter_map(crate::collectors::linux::memscan::classify_region)
+            .map(|f| f.rule_id)
+            .collect();
+        assert!(hits.contains(&"memory.memfd_exec"), "{hits:?}\n{maps}");
+        // The child still cannot write files.
+        let fsize = limits
+            .lines()
+            .find(|l| l.starts_with("Max file size"))
+            .unwrap()
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .to_string();
+        assert_eq!(fsize, "0");
+    }
+
+    #[test]
+    fn decoy_elf_is_tiny_and_valid() {
+        let elf = imp::decoy_elf().expect("decoy for this architecture");
+        assert!(elf.len() < 160);
+        assert_eq!(&elf[..4], b"\x7fELF");
     }
 
     #[test]

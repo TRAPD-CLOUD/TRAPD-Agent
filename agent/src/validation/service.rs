@@ -180,6 +180,12 @@ impl Service {
         let Some(settings) = settings(&self.cfg) else {
             return Err(Refusal::Disabled);
         };
+        // The memfd scenario has to outlive one memory sweep.
+        let memory_scan = {
+            let c = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            c.memory_scan_enabled
+                .then(|| Duration::from_secs(c.memory_scan_interval_secs))
+        };
         let guard = Arc::clone(&self.busy)
             .try_lock_owned()
             .map_err(|_| Refusal::Busy)?;
@@ -244,6 +250,7 @@ impl Service {
                         observe: OBSERVE,
                         drops: &drops,
                         exists: &runner::path_exists,
+                        memory_scan,
                     },
                     settle: SETTLE,
                     on_result: &on_result,

@@ -116,6 +116,12 @@ impl Engine {
         if !self.prevention_enabled() {
             return;
         }
+        // Defence in depth behind the event loop's gate (spec §7.5): a
+        // validation-marked finding (e.g. `memory.memfd_exec` of a simulation)
+        // never kills, quarantines or isolates.
+        if event.validation.is_some() {
+            return;
+        }
         let settings = self.settings();
         if settings.poisoned {
             return;
