@@ -1,0 +1,17 @@
+[package]
+name = "trapd-validation"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Compiled-in detection validation scenarios and the run report wire format, shared by the TRAPD agent and backend."
+
+[dependencies]
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2       = "0.10"
+uuid       = { version = "1", features = ["v4", "serde"] }
+chrono     = { version = "0.4", features = ["serde"] }
+
+[[bin]]
+name = "export-validation-catalog"
+path = "src/bin/export-catalog.rs"

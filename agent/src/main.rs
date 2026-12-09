@@ -30,6 +30,7 @@ mod sigv2;
 mod telemetry;
 mod transport;
 mod update;
+mod validation;
 #[cfg(windows)]
 use trapd_platform::winacl;
 #[cfg(windows)]
@@ -152,6 +153,12 @@ async fn main() -> Result<()> {
     // `trapd-agent perf-sysctl <apply|revert>`, run by the package scripts:
     // lowers Ubuntu's perf_event_paranoid=4 to 3 so the unit's CAP_PERFMON
     // can attach eBPF tracepoints, and restores it on removal (issue #216).
+    // `trapd-agent validation list|run --offline`: the validation catalog and
+    // an offline run of its scenarios (no backend, no marking).
+    if std::env::args().nth(1).as_deref() == Some("validation") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return validation::cli::run(&args);
+    }
     if std::env::args().nth(1).as_deref() == Some("perf-sysctl") {
         #[cfg(target_os = "linux")]
         {
@@ -674,8 +681,21 @@ async fn main() -> Result<()> {
             selfprotect::network_guard::signed_pins::apply_signed_config(cfg);
             detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
             detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
+            validation::set_siem_forward(cfg.validation.as_ref().is_some_and(|v| v.siem_forward));
         }));
         tokio::spawn(async move { config_puller.run().await });
+
+        // Detection validation: announces and reports runs on the control
+        // channel; idle unless the signed config enables it.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = validation::service::install(
+            &backend_url,
+            &agent_id,
+            Arc::clone(&tokens),
+            Arc::clone(&agent_config),
+        ) {
+            warn!(error = %e, "validation service not started");
+        }
 
         let heartbeat = Heartbeat::new(
             &backend_url,
@@ -903,10 +923,19 @@ pub(crate) async fn consume_batch_with(
             to_spool.push(event);
             continue;
         }
+        // The only place a validation mark is set (or a forged one stripped).
+        validation::registry::stamp(&mut event);
         // Findings the host raises itself carry the mode and severity that
         // local auto-response acts on (and the backend recomputes).
         match detection::sensor_policy::classify(&mut event) {
             detection::sensor_policy::Disposition::Forward => {}
+            // A validation run must see its own findings at the backend, which
+            // evaluates shadow and suppression in its validation lane (the
+            // chain view names "suppression" as the break). Locally they are
+            // still never acted on: prevention skips marked findings.
+            detection::sensor_policy::Disposition::Shadow(_)
+            | detection::sensor_policy::Disposition::Suppressed
+                if event.validation.is_some() => {}
             detection::sensor_policy::Disposition::Shadow(rule) => {
                 // Shadow rules are counted, never emitted or acted on.
                 telemetry::coverage::shadow_hit(&rule);
@@ -939,6 +968,9 @@ pub(crate) async fn consume_batch_with(
         error!("Failed to write events: {err}");
     }
     for event in &fresh {
+        if event.validation.is_some() && !validation::siem_forward() {
+            continue;
+        }
         siem.forward(event).await;
     }
     to_spool.extend(fresh);

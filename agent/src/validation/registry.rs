@@ -1,0 +1,404 @@
+//! In-process registry of the running validation scenario (ADR B-0010).
+//!
+//! The only place that decides whether an event carries the validation marker.
+//! It holds the exact identities of processes the agent started itself
+//! (`pid` + start time) and the descendants they spawn, nothing else. Nothing a
+//! monitored process does — its command line, environment, file names — can put
+//! an entry here: only the runner writes it, from the child it forked.
+//!
+//! One scenario at a time. Entries outlive the scenario for [`RETAIN`], because
+//! sensor events are built some time after the kernel saw the activity, and then
+//! expire on their own.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use trapd_schema::{AgentEvent, EventData, ValidationMark};
+use uuid::Uuid;
+
+/// How long a finished scenario's processes stay attributable.
+pub const RETAIN: Duration = Duration::from_secs(120);
+/// Events without a start time are attributed by pid alone only this long after
+/// the runner reaped the child. Pids are allocated increasingly on Linux, so a
+/// reuse inside this window would need a full wrap of the pid space.
+pub const PID_ONLY_GRACE: Duration = Duration::from_secs(10);
+/// Most processes (scenario child plus descendants) tracked per scenario.
+pub const MAX_PROCS: usize = 64;
+/// Most event ids remembered per scenario for the run report.
+pub const MAX_IDS: usize = trapd_validation::report::MAX_EVENT_IDS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ProcKey {
+    pid: i32,
+    start: u64,
+}
+
+#[derive(Debug)]
+struct Active {
+    mark: ValidationMark,
+    procs: HashSet<ProcKey>,
+    /// Pids of the scenario's own children while they are not yet reaped
+    /// (their pid cannot be reused), or until `pid_only_until` after.
+    live_pids: HashSet<i32>,
+    pid_only_until: Option<Instant>,
+    /// When the scenario was disarmed; `None` while it runs.
+    until: Option<Instant>,
+    stats: Stats,
+}
+
+/// What the registry stamped for one scenario.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Stats {
+    pub tagged: u32,
+    pub by_class: BTreeMap<String, u32>,
+    pub ids: Vec<Uuid>,
+}
+
+static STATE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
+
+fn lock() -> std::sync::MutexGuard<'static, Vec<Active>> {
+    // A poisoned lock only means a panic elsewhere mid-update; the data is
+    // plain state. Never disable stamping because of it.
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn prune(state: &mut Vec<Active>, now: Instant) {
+    state.retain(|a| a.until.is_none_or(|u| now < u));
+}
+
+/// Arm the registry for one scenario step. Fails when another scenario is
+/// still running (one at a time).
+pub fn arm(run_id: Uuid, scenario: &str, step: u8) -> bool {
+    if !trapd_validation::catalog::is_valid_id(scenario) {
+        return false;
+    }
+    let now = Instant::now();
+    let mut state = lock();
+    prune(&mut state, now);
+    if state.iter().any(|a| a.until.is_none()) {
+        return false;
+    }
+    state.push(Active {
+        mark: ValidationMark {
+            run_id,
+            scenario: scenario.to_string(),
+            step,
+        },
+        procs: HashSet::new(),
+        live_pids: HashSet::new(),
+        pid_only_until: None,
+        until: None,
+        stats: Stats::default(),
+    });
+    true
+}
+
+/// Register the child the runner forked. Requires its start time: without it
+/// the pid alone is not an identity.
+pub fn add_child(pid: i32, start: u64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let mut state = lock();
+    let Some(active) = state.iter_mut().find(|a| a.until.is_none()) else {
+        return false;
+    };
+    if active.procs.len() >= MAX_PROCS {
+        return false;
+    }
+    active.procs.insert(ProcKey { pid, start });
+    active.live_pids.insert(pid);
+    true
+}
+
+/// The runner reaped the child: its pid may be reused from now on.
+pub fn child_reaped(pid: i32) {
+    let mut state = lock();
+    if let Some(active) = state.iter_mut().rev().find(|a| a.live_pids.contains(&pid)) {
+        active.live_pids.remove(&pid);
+        active.pid_only_until = Some(Instant::now() + PID_ONLY_GRACE);
+    }
+}
+
+/// End the running scenario and return what was stamped so far. Entries stay
+/// attributable for `retain`; later stamps are counted into [`stats_for`].
+pub fn disarm(retain: Duration) -> Option<Stats> {
+    let mut state = lock();
+    let active = state.iter_mut().find(|a| a.until.is_none())?;
+    active.until = Some(Instant::now() + retain);
+    Some(active.stats.clone())
+}
+
+/// Stamp statistics of a scenario of a run, including late events.
+pub fn stats_for(run_id: Uuid, scenario: &str) -> Option<Stats> {
+    let state = lock();
+    state
+        .iter()
+        .find(|a| a.mark.run_id == run_id && a.mark.scenario == scenario)
+        .map(|a| a.stats.clone())
+}
+
+/// The registry is process-global; tests that use it (here and in the runner)
+/// hold this lock.
+#[cfg(test)]
+pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Forget everything (tests, shutdown).
+#[cfg(test)]
+pub fn reset() {
+    lock().clear();
+}
+
+/// Process identity of an event: own (pid, start) and parent (ppid, start).
+struct Keys {
+    pid: Option<i32>,
+    start: Option<u64>,
+    ppid: Option<i32>,
+    parent_start: Option<u64>,
+}
+
+fn keys(data: &EventData) -> Option<Keys> {
+    let k = |pid: Option<i32>, start: Option<u64>, ppid: Option<i32>, ps: Option<u64>| {
+        Some(Keys {
+            pid,
+            start,
+            ppid,
+            parent_start: ps,
+        })
+    };
+    match data {
+        EventData::ProcessExec(e) => k(
+            Some(e.pid),
+            e.process_start_time,
+            Some(e.ppid),
+            e.parent_start_time,
+        ),
+        EventData::ProcessCreate(e) => k(
+            Some(e.pid),
+            e.process_start_time,
+            Some(e.ppid),
+            e.parent_start_time,
+        ),
+        EventData::ProcessTerminate(e) => k(Some(e.pid), None, None, None),
+        EventData::FileOpen(e) => k(Some(e.pid), e.process_start_time, None, None),
+        EventData::NetworkConnection(e) => k(e.pid, e.process_start_time, None, None),
+        EventData::DnsResolution(e) => k(e.pid, e.process_start_time, None, None),
+        EventData::NetworkSocket(e) => k(Some(e.pid), None, None, None),
+        EventData::FileUnlink(e) => k(Some(e.pid), None, None, None),
+        EventData::FileRename(e) => k(Some(e.pid), None, None, None),
+        EventData::FileChmod(e) => k(Some(e.pid), None, None, None),
+        EventData::FileChown(e) => k(Some(e.pid), None, None, None),
+        EventData::Mmap(e) => k(Some(e.pid), None, None, None),
+        EventData::MemfdCreate(e) => k(Some(e.pid), None, None, None),
+        EventData::MemoryAnomaly(e) => k(Some(e.pid), None, None, None),
+        EventData::Dns(e) => k(Some(e.pid), None, None, None),
+        EventData::PrivilegeChange(e) => k(Some(e.pid), e.process_start_time, e.ppid, None),
+        _ => None,
+    }
+}
+
+fn class_name(event: &AgentEvent) -> String {
+    serde_json::to_value(&event.class)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Stamp `event` when it belongs to the running (or recently finished)
+/// scenario. Never overwrites a mark and never removes one: the field can only
+/// ever be set here.
+pub fn stamp(event: &mut AgentEvent) {
+    if event.validation.is_some() {
+        // Not ours to keep: a mark can only come from this registry, so an
+        // event entering the pipeline with one is dropped of it here.
+        event.validation = None;
+    }
+    let Some(k) = keys(&event.data) else { return };
+    let now = Instant::now();
+    let mut state = lock();
+    if state.is_empty() {
+        return;
+    }
+    prune(&mut state, now);
+    for active in state.iter_mut().rev() {
+        let mut hit = false;
+        if let (Some(pid), Some(start)) = (k.pid, k.start) {
+            hit = active.procs.contains(&ProcKey { pid, start });
+            // A descendant: its parent is one of ours. Adopt it so its own
+            // children are attributed as well.
+            if !hit {
+                if let (Some(ppid), Some(ps)) = (k.ppid, k.parent_start) {
+                    if active.procs.contains(&ProcKey {
+                        pid: ppid,
+                        start: ps,
+                    }) && active.procs.len() < MAX_PROCS
+                    {
+                        active.procs.insert(ProcKey { pid, start });
+                        hit = true;
+                    }
+                }
+            }
+        } else if let Some(pid) = k.pid {
+            // No start time on this event: only the scenario's own, unreaped
+            // child (or one reaped moments ago) can be identified by pid.
+            let pid_window = active.pid_only_until.is_some_and(|u| now < u);
+            hit = active.live_pids.contains(&pid)
+                || (pid_window && active.procs.iter().any(|p| p.pid == pid));
+        }
+        if hit {
+            active.stats.tagged = active.stats.tagged.saturating_add(1);
+            *active.stats.by_class.entry(class_name(event)).or_default() += 1;
+            if active.stats.ids.len() < MAX_IDS {
+                active.stats.ids.push(event.event_id);
+            }
+            event.validation = Some(active.mark.clone());
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trapd_schema::{EventAction, EventClass, ExecEventData, Severity};
+
+    fn exec(pid: i32, start: Option<u64>, ppid: i32, pstart: Option<u64>) -> AgentEvent {
+        let data = ExecEventData {
+            pid,
+            ppid,
+            process_start_time: start,
+            parent_start_time: pstart,
+            exe: "/bin/sh".into(),
+            cmdline: "sh -c :".into(),
+            ..Default::default()
+        };
+        AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            EventClass::Process,
+            EventAction::Exec,
+            Severity::Info,
+            EventData::ProcessExec(Box::new(data)),
+        )
+    }
+
+    fn guard() -> std::sync::MutexGuard<'static, ()> {
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        g
+    }
+
+    #[test]
+    fn marks_only_the_exact_child() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.exec.revshell_dev_tcp", 0));
+        assert!(add_child(100, 5000));
+
+        let mut ours = exec(100, Some(5000), 1, Some(1));
+        stamp(&mut ours);
+        let mark = ours.validation.clone().expect("child is marked");
+        assert_eq!(mark.run_id, run);
+        assert_eq!(mark.scenario, "lnx.exec.revshell_dev_tcp");
+
+        let mut other_pid = exec(101, Some(5000), 1, Some(1));
+        stamp(&mut other_pid);
+        assert!(other_pid.validation.is_none(), "different pid");
+
+        let mut reused = exec(100, Some(9999), 1, Some(1));
+        stamp(&mut reused);
+        assert!(reused.validation.is_none(), "same pid, other start time");
+
+        let stats = disarm(RETAIN).unwrap();
+        assert_eq!(stats.tagged, 1);
+        assert_eq!(stats.ids, vec![ours.event_id]);
+    }
+
+    #[test]
+    fn descendants_are_adopted_transitively() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.a.b", 0));
+        assert!(add_child(200, 10));
+        let mut child = exec(201, Some(11), 200, Some(10));
+        stamp(&mut child);
+        assert!(child.validation.is_some());
+        let mut grandchild = exec(202, Some(12), 201, Some(11));
+        stamp(&mut grandchild);
+        assert!(grandchild.validation.is_some());
+        let mut stranger = exec(203, Some(13), 200, Some(99));
+        stamp(&mut stranger);
+        assert!(stranger.validation.is_none(), "parent pid reused");
+    }
+
+    #[test]
+    fn missing_start_time_only_while_child_unreaped_or_just_reaped() {
+        let _g = guard();
+        assert!(arm(Uuid::new_v4(), "lnx.a.b", 0));
+        assert!(add_child(300, 1));
+        let mut live = exec(300, None, 1, None);
+        stamp(&mut live);
+        assert!(live.validation.is_some(), "unreaped child");
+        child_reaped(300);
+        let mut late = exec(300, None, 1, None);
+        stamp(&mut late);
+        assert!(late.validation.is_some(), "within the grace window");
+        let mut other = exec(301, None, 1, None);
+        stamp(&mut other);
+        assert!(other.validation.is_none());
+    }
+
+    #[test]
+    fn incoming_marks_are_removed_and_nothing_marks_after_expiry() {
+        let _g = guard();
+        let mut forged = exec(1, Some(1), 0, None);
+        forged.validation = Some(ValidationMark {
+            run_id: Uuid::new_v4(),
+            scenario: "lnx.x.y".into(),
+            step: 0,
+        });
+        stamp(&mut forged);
+        assert!(
+            forged.validation.is_none(),
+            "a mark never enters from outside"
+        );
+
+        assert!(arm(Uuid::new_v4(), "lnx.a.b", 0));
+        assert!(add_child(400, 4));
+        disarm(Duration::from_millis(0));
+        std::thread::sleep(Duration::from_millis(5));
+        let mut late = exec(400, Some(4), 1, None);
+        stamp(&mut late);
+        assert!(late.validation.is_none(), "expired");
+    }
+
+    #[test]
+    fn one_scenario_at_a_time_and_bounded() {
+        let _g = guard();
+        assert!(arm(Uuid::new_v4(), "lnx.a.b", 0));
+        assert!(!arm(Uuid::new_v4(), "lnx.a.c", 0), "second arm refused");
+        assert!(!arm(Uuid::new_v4(), "BAD ID", 0));
+        for i in 0..MAX_PROCS as i32 {
+            assert!(add_child(1000 + i, 1));
+        }
+        assert!(!add_child(5000, 1), "process cap");
+        disarm(RETAIN);
+        assert!(
+            arm(Uuid::new_v4(), "lnx.a.c", 0),
+            "next scenario after disarm"
+        );
+    }
+
+    #[test]
+    fn late_events_of_a_finished_scenario_still_count() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.a.b", 0));
+        assert!(add_child(500, 5));
+        disarm(RETAIN);
+        let mut late = exec(500, Some(5), 1, None);
+        stamp(&mut late);
+        assert!(late.validation.is_some());
+        assert_eq!(stats_for(run, "lnx.a.b").unwrap().tagged, 1);
+    }
+}

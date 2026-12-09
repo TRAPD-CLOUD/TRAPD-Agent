@@ -22,6 +22,7 @@ else on Windows is type-checked and unit-tested on shared logic only.
 | Generic log collector (file tail, rotation, parsers) | ✅ | ✅ IIS / http.sys (W3C), nginx, Apache, PostgreSQL, MySQL; real file identity for rotation. No journal / syslog-socket sources |
 | Rule matching (behavioural, IOC, Sigma, IOA, baseline) | ➡️ backend | ➡️ backend (agent sends raw telemetry; see `docs/telemetry-coverage-gaps.md`) |
 | Honeytokens (deploy / detect / respond) | ✅ | ✅ file + registry decoys, 4663 audit |
+| Detection validation ("Proven Coverage": catalogued harmless simulations, exact-identity marking, run reports) | 🟡 runner, marking, command, config, scheduler and reports are implemented and unit-tested (runner exercised in a container as root). Not yet tested end to end with eBPF on a real host; seccomp/Landlock for scenario children still missing | ⏳ runner reports `unsupported` |
 | Ransomware indicators (entropy, mass-write, extension, backup deletion) | ✅ | ✅ shared heuristics over registered local profile paths (including relocated/Entra profiles), plus the default Users tree; remote redirected folders need separate coverage |
 | Agent / binary tamper detection | 🟡 `/etc/trapd` (config) watched by `FilesystemCollector`; state dir not watched; `agent_protect` watches only `$HOME/.trapd` | ✅ config/install directories and their replacement; parent watches rearm protected paths, independent of generic scope changes; integrity-file changes reported immediately; update-aware |
 | FIM (periodic hashing) | ✅ | ✅ |

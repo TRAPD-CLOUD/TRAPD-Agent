@@ -1,0 +1,429 @@
+//! The compiled-in scenario catalog.
+//!
+//! Scenarios are data, compiled into the binary from `catalog.json`. Nothing a
+//! backend sends can add a scenario, change what one runs or raise its risk
+//! class: a command only names scenario ids (ADR B-0009).
+
+use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+
+/// The catalog as shipped. Parsed and checked once; a malformed catalog is a
+/// build defect caught by the tests, so the accessor panics instead of
+/// silently running with no scenarios.
+const CATALOG_JSON: &str = include_str!("../catalog.json");
+
+/// Placeholder program: resolved to the first existing program named in the
+/// scenario's `any_program:` requirement.
+pub const REQUIRED_PROGRAM: &str = "$require";
+
+/// Directories a scenario program may live in. Anything else is refused at
+/// load time and in the tests.
+pub const ALLOWED_PROGRAM_DIRS: &[&str] = &["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub catalog_version: u32,
+    pub scenarios: Vec<Scenario>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Linux,
+    Windows,
+}
+
+impl Platform {
+    pub fn current() -> Option<Self> {
+        if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else if cfg!(windows) {
+            Some(Self::Windows)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// How a scenario proves a detection (spec K6).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// A harmless command line that only carries the attack text.
+    Carrier,
+    /// One harmless real action (open and close, loopback connect).
+    Behavior,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Carrier => "carrier",
+            Self::Behavior => "behavior",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub id: String,
+    pub version: u32,
+    pub platform: Platform,
+    pub title: String,
+    pub description: String,
+    pub technique: String,
+    pub tactic: String,
+    /// 0 = R0 (no effect by construction), 1 = R1 (TRAPD-owned artefacts).
+    pub risk: u8,
+    pub method: Method,
+    pub min_agent_version: String,
+    pub timeout_secs: u64,
+    /// Marked events the backend honours for one run of this scenario.
+    pub event_budget: u32,
+    /// Rule hits the backend records for one run of this scenario.
+    pub hit_budget: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Variant {
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    /// `execve(program, [program, args...])` with an empty environment.
+    Exec { program: String, args: Vec<String> },
+    /// `open(path, O_RDONLY)` then `close`, done by a shell the runner starts
+    /// (`/bin/sh -c ': < "$1"' sh <path>`): the file is opened and closed,
+    /// never read.
+    OpenClose { path: String },
+    /// A TCP connect to `127.0.0.1:<port>` that is closed again at once.
+    ConnectLoopback { port: u16 },
+}
+
+impl Step {
+    /// The literal call, shown to operators ("what this scenario runs").
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Exec { program, args } => {
+                let mut out = program.clone();
+                for a in args {
+                    out.push(' ');
+                    if a.chars()
+                        .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+                    {
+                        out.push('\'');
+                        out.push_str(&a.replace('\'', "'\\''"));
+                        out.push('\'');
+                    } else {
+                        out.push_str(a);
+                    }
+                }
+                out
+            }
+            Self::OpenClose { path } => format!("open(\"{path}\", O_RDONLY); close()"),
+            Self::ConnectLoopback { port } => format!("connect(127.0.0.1:{port}); close()"),
+        }
+    }
+}
+
+/// The shipped catalog.
+pub fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let catalog: Catalog =
+            serde_json::from_str(CATALOG_JSON).expect("compiled-in validation catalog parses");
+        if let Err(e) = check(&catalog) {
+            panic!("compiled-in validation catalog is invalid: {e}");
+        }
+        catalog
+    })
+}
+
+/// The raw shipped catalog, for the export binary and the backend seed.
+pub fn catalog_json() -> &'static str {
+    CATALOG_JSON
+}
+
+/// Look a scenario up by id.
+pub fn scenario(id: &str) -> Option<&'static Scenario> {
+    catalog().scenarios.iter().find(|s| s.id == id)
+}
+
+/// Whether `id` is a syntactically valid scenario id (`[a-z0-9._]{3,64}`).
+pub fn is_valid_id(id: &str) -> bool {
+    (3..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_')
+}
+
+fn is_documentation_or_loopback(ip: &str) -> bool {
+    ip.starts_with("192.0.2.") || ip.starts_with("127.")
+}
+
+/// Structural and safety checks every catalog must pass.
+pub fn check(catalog: &Catalog) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for s in &catalog.scenarios {
+        if !is_valid_id(&s.id) {
+            return Err(format!("invalid scenario id {:?}", s.id));
+        }
+        if !seen.insert(s.id.as_str()) {
+            return Err(format!("duplicate scenario id {}", s.id));
+        }
+        let prefix = match s.platform {
+            Platform::Linux => "lnx.",
+            Platform::Windows => "win.",
+        };
+        if !s.id.starts_with(prefix) {
+            return Err(format!("{}: id must start with {prefix}", s.id));
+        }
+        if s.risk > 1 {
+            return Err(format!("{}: risk class {} does not exist", s.id, s.risk));
+        }
+        if !(1..=60).contains(&s.timeout_secs) {
+            return Err(format!("{}: timeout must be 1..=60 s", s.id));
+        }
+        if s.event_budget == 0 || s.event_budget > 256 || s.hit_budget == 0 || s.hit_budget > 64 {
+            return Err(format!("{}: budgets out of range", s.id));
+        }
+        if !s.technique.starts_with('T') || s.technique.len() < 5 {
+            return Err(format!(
+                "{}: technique {:?} is not an ATT&CK id",
+                s.id, s.technique
+            ));
+        }
+        if s.variants.is_empty() || s.variants.len() > 8 {
+            return Err(format!("{}: needs 1..=8 variants", s.id));
+        }
+        for v in &s.variants {
+            if v.steps.is_empty() || v.steps.len() > 8 {
+                return Err(format!("{}: a variant needs 1..=8 steps", s.id));
+            }
+            for step in &v.steps {
+                check_step(s, step)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
+    match step {
+        Step::Exec { program, args } => {
+            if program == REQUIRED_PROGRAM {
+                let req = required_programs(s);
+                if req.is_empty() {
+                    return Err(format!(
+                        "{}: $require without any_program requirement",
+                        s.id
+                    ));
+                }
+                for p in req {
+                    check_program(s, p)?;
+                }
+            } else {
+                check_program(s, program)?;
+            }
+            for a in args {
+                check_text(s, a)?;
+            }
+        }
+        Step::OpenClose { path } => {
+            if !path.starts_with('/') || path.contains("..") {
+                return Err(format!("{}: open_close path must be absolute", s.id));
+            }
+        }
+        Step::ConnectLoopback { port } => {
+            if *port == 0 {
+                return Err(format!("{}: port 0", s.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_program(s: &Scenario, program: &str) -> Result<(), String> {
+    let windows = s.platform == Platform::Windows;
+    let ok = if windows {
+        let p = program.to_ascii_lowercase();
+        p.starts_with("%systemroot%\\system32\\")
+    } else {
+        ALLOWED_PROGRAM_DIRS.iter().any(|d| program.starts_with(d)) && !program.contains("..")
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: program {program:?} is outside the allowed directories",
+            s.id
+        ))
+    }
+}
+
+/// Every IPv4-looking token in an argument must be a documentation
+/// (192.0.2.0/24) or loopback address: a carrier never names a routable host.
+fn check_text(s: &Scenario, text: &str) -> Result<(), String> {
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+            && !is_documentation_or_loopback(token)
+        {
+            return Err(format!("{}: address {token} is routable", s.id));
+        }
+    }
+    Ok(())
+}
+
+/// Programs listed in an `any_program:` requirement.
+pub fn required_programs(s: &Scenario) -> Vec<&str> {
+    s.requires
+        .iter()
+        .filter_map(|r| r.strip_prefix("any_program:"))
+        .flat_map(|list| list.split(','))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Files listed in `file:` requirements.
+pub fn required_files(s: &Scenario) -> Vec<&str> {
+    s.requires
+        .iter()
+        .filter_map(|r| r.strip_prefix("file:"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_catalog_is_valid() {
+        let c = catalog();
+        assert!(c.catalog_version >= 1);
+        assert!(!c.scenarios.is_empty());
+        check(c).unwrap();
+    }
+
+    #[test]
+    fn r0_scenarios_write_nothing_and_name_no_routable_host() {
+        for s in &catalog().scenarios {
+            if s.risk != 0 {
+                continue;
+            }
+            for v in &s.variants {
+                for step in &v.steps {
+                    if let Step::Exec { args, .. } = step {
+                        for a in args {
+                            // Shell redirections outside the quoted carrier text
+                            // would write. Only the part after the closing quote
+                            // of `: '...'` is executable.
+                            let executable = a.rsplit_once("';").map(|(_, rest)| rest).unwrap_or(a);
+                            assert!(
+                                !executable.contains('>'),
+                                "{}: executable part writes: {a}",
+                                s.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn carrier_text_is_only_an_argument_of_the_noop() {
+        for s in &catalog().scenarios {
+            for v in &s.variants {
+                for step in &v.steps {
+                    if let Step::Exec { program, args } = step {
+                        if program == "/bin/sh" {
+                            assert_eq!(args.len(), 2, "{}", s.id);
+                            assert_eq!(args[0], "-c");
+                            let body = &args[1];
+                            // `: '<text>'; sleep 4; :`. Inside single quotes the
+                            // shell expands nothing; the trailing `:` keeps the
+                            // shell from exec-replacing itself with `sleep`,
+                            // which would lose its command line before a
+                            // polling sensor sees it.
+                            assert!(body.starts_with(": '"), "{}: {body}", s.id);
+                            let (_, rest) = body.rsplit_once("';").expect("closing quote");
+                            assert_eq!(rest.trim(), "sleep 4; :", "{}: {body}", s.id);
+                            let quoted = &body[3..body.len() - rest.len() - 2];
+                            assert!(!quoted.contains('\''), "{}: {body}", s.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_catalogs() {
+        let mut c = catalog().clone();
+        c.scenarios[0].variants[0].steps = vec![Step::Exec {
+            program: "/tmp/x".into(),
+            args: vec![],
+        }];
+        assert!(check(&c).is_err());
+
+        let mut c = catalog().clone();
+        c.scenarios[0].variants[0].steps = vec![Step::Exec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), ": \"curl http://8.8.8.8/x\"; sleep 4".into()],
+        }];
+        assert!(check(&c).is_err());
+
+        let mut c = catalog().clone();
+        let dup = c.scenarios[0].clone();
+        c.scenarios.push(dup);
+        assert!(check(&c).is_err());
+
+        let mut c = catalog().clone();
+        c.scenarios[0].risk = 2;
+        assert!(check(&c).is_err());
+    }
+
+    #[test]
+    fn ids() {
+        assert!(is_valid_id("lnx.exec.revshell_dev_tcp"));
+        assert!(!is_valid_id("LNX.exec"));
+        assert!(!is_valid_id("a"));
+        assert!(!is_valid_id("lnx exec"));
+        assert!(!is_valid_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn describe_quotes_arguments() {
+        let s = Step::Exec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), ": \"a b\"; sleep 4".into()],
+        };
+        assert_eq!(s.describe(), "/bin/sh -c ': \"a b\"; sleep 4'");
+        assert_eq!(
+            Step::OpenClose {
+                path: "/etc/shadow".into()
+            }
+            .describe(),
+            "open(\"/etc/shadow\", O_RDONLY); close()"
+        );
+    }
+}

@@ -69,6 +69,10 @@ struct HeartbeatPayload {
     /// first snapshot exists or when posture checks are disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     platform_posture: Option<crate::selfprotect::posture::PostureReport>,
+    /// Detection validation state; present once the agent can validate, so
+    /// the console can tell capable agents apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validation: Option<crate::validation::service::Status>,
 }
 
 /// Process-local event accounting; recovered records belong to the previous
@@ -337,6 +341,7 @@ impl Heartbeat {
             coverage: crate::telemetry::coverage::snapshot(),
             shadow_hits: crate::telemetry::coverage::take_shadow_hits(),
             platform_posture: crate::selfprotect::posture::heartbeat_report(),
+            validation: crate::validation::service::heartbeat_status(),
         };
         let bearer = self.tokens.current().await;
         match self
@@ -583,6 +588,7 @@ mod tests {
                 coverage: Default::default(),
                 shadow_hits: Default::default(),
                 platform_posture: None,
+                validation: None,
             })
             .unwrap()
         }

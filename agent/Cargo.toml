@@ -12,6 +12,7 @@ path = "src/main.rs"
 regex = "1.12.3"
 trapd-schema = { path = "../crates/trapd-schema" }
 trapd-detection = { path = "../crates/trapd-detection" }
+trapd-validation = { path = "../crates/trapd-validation" }
 trapd-platform = { path = "../crates/trapd-platform" }
 trapd-command = { path = "../crates/trapd-command" }
 trapd-sig = { path = "../crates/trapd-sig" }

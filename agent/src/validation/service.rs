@@ -1,0 +1,612 @@
+//! The validation service of a connected agent: starts runs (on command, on
+//! schedule, on local triggers), announces each run to the console before
+//! anything executes, and delivers the run report through a durable outbox.
+//!
+//! Fail closed: without a `2xx` answer to the announcement nothing runs, so
+//! the backend never sees marked telemetry it was not told about (spec §6.6,
+//! ADR B-0010).
+
+use super::{journal, run, runner};
+use crate::config::{AgentConfig, ValidationConfig};
+use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+use trapd_validation::report::{RunFinish, RunMessage, RunStart, SensorView};
+use trapd_validation::Trigger;
+use uuid::Uuid;
+
+const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// How long after the last scenario the run waits for marked events to be
+/// acknowledged before the report is written.
+const SETTLE: Duration = Duration::from_secs(20);
+/// eBPF delivers within a few seconds; polling sensors see the carrier during
+/// its keep-alive anyway.
+const OBSERVE: Duration = Duration::from_secs(5);
+/// Most reports kept in the outbox (oldest dropped first).
+const OUTBOX_MAX: usize = 16;
+
+static SERVICE: OnceLock<Arc<Service>> = OnceLock::new();
+
+/// What the heartbeat tells the console about this agent's validation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Status {
+    pub catalog_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<Uuid>,
+}
+
+static STATUS: std::sync::Mutex<Option<Status>> = std::sync::Mutex::new(None);
+
+/// The heartbeat's `validation` field: present once the agent can validate
+/// (connected Linux agent), so the console can tell capable agents apart.
+pub fn heartbeat_status() -> Option<Status> {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_last_run(at: DateTime<Utc>, id: Uuid) {
+    let mut s = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = s.as_mut() {
+        st.last_run_at = Some(at);
+        st.last_run_id = Some(id);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The signed config does not enable validation.
+    Disabled,
+    /// Another run is in progress.
+    Busy,
+    /// More than [`run::MAX_RUNS_PER_HOUR`] runs in the last hour.
+    RateLimited,
+    /// No scenario of the request exists for this platform.
+    NothingToRun,
+    /// The console did not accept the announcement.
+    NotAnnounced(String),
+}
+
+impl Refusal {
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Disabled => "validation_disabled".into(),
+            Self::Busy => "validation_busy".into(),
+            Self::RateLimited => "validation_rate_limited".into(),
+            Self::NothingToRun => "validation_no_scenarios".into(),
+            Self::NotAnnounced(r) => format!("validation_not_announced: {r}"),
+        }
+    }
+}
+
+pub struct Service {
+    client: crate::http::BackendClient,
+    url: String,
+    agent_id: String,
+    tokens: Arc<crate::identity::SessionTokens>,
+    cfg: Arc<RwLock<AgentConfig>>,
+    state: PathBuf,
+    busy: Arc<tokio::sync::Mutex<()>>,
+    starts: std::sync::Mutex<VecDeque<Instant>>,
+    outbox_changed: tokio::sync::Notify,
+}
+
+/// Start the service of a connected agent: recover an interrupted run, then
+/// run the outbox and the scheduler in the background.
+pub fn install(
+    backend_url: &str,
+    agent_id: &str,
+    tokens: Arc<crate::identity::SessionTokens>,
+    cfg: Arc<RwLock<AgentConfig>>,
+) -> anyhow::Result<Arc<Service>> {
+    let base = crate::http::normalize_base_url(backend_url);
+    let svc = Arc::new(Service {
+        client: crate::http::control_client()?,
+        url: format!("{base}/api/v1/agents/{agent_id}/validation/runs"),
+        agent_id: agent_id.to_string(),
+        tokens,
+        cfg,
+        state: trapd_platform::paths::state_dir().to_path_buf(),
+        busy: Arc::new(tokio::sync::Mutex::new(())),
+        starts: std::sync::Mutex::new(VecDeque::new()),
+        outbox_changed: tokio::sync::Notify::new(),
+    });
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Status {
+        catalog_version: trapd_validation::catalog().catalog_version,
+        ..Status::default()
+    });
+    if let Some(j) = journal::recover(&svc.state) {
+        warn!(run_id = %j.run_id, "validation run was interrupted by an agent restart");
+        let finish = RunFinish {
+            run_id: j.run_id,
+            finished_at: Utc::now(),
+            sensor: sensor_view(),
+            results: run::interrupted_results(&j),
+        };
+        svc.push_outbox(finish);
+    }
+    let _ = SERVICE.set(Arc::clone(&svc));
+    let outbox = Arc::clone(&svc);
+    tokio::spawn(async move { outbox.run_outbox().await });
+    let sched = Arc::clone(&svc);
+    tokio::spawn(async move { sched.run_scheduler().await });
+    Ok(svc)
+}
+
+pub fn get() -> Option<Arc<Service>> {
+    SERVICE.get().cloned()
+}
+
+/// The effective validation settings, `None` while the feature is off.
+fn settings(cfg: &RwLock<AgentConfig>) -> Option<ValidationConfig> {
+    cfg.read()
+        .ok()
+        .and_then(|c| c.validation.as_ref().map(ValidationConfig::effective))
+}
+
+pub fn sensor_view() -> SensorView {
+    let cov = crate::telemetry::coverage::snapshot();
+    let coverage = match serde_json::to_value(&cov) {
+        Ok(serde_json::Value::Object(m)) => m.into_iter().collect(),
+        _ => Default::default(),
+    };
+    SensorView {
+        collector_mode: cov
+            .process_sensor
+            .clone()
+            .unwrap_or_else(|| "unknown".into()),
+        kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string()),
+        coverage,
+    }
+}
+
+impl Service {
+    /// Announce and start a run. Returns once the console accepted the
+    /// announcement; the run itself continues in the background.
+    pub async fn start(
+        self: &Arc<Self>,
+        run_id: Uuid,
+        trigger: Trigger,
+        requested: &[String],
+        command_id: Option<Uuid>,
+    ) -> Result<Uuid, Refusal> {
+        let Some(settings) = settings(&self.cfg) else {
+            return Err(Refusal::Disabled);
+        };
+        let guard = Arc::clone(&self.busy)
+            .try_lock_owned()
+            .map_err(|_| Refusal::Busy)?;
+        {
+            let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+            let hour_ago = Instant::now().checked_sub(Duration::from_secs(3600));
+            while starts
+                .front()
+                .is_some_and(|t| hour_ago.is_some_and(|h| *t < h))
+            {
+                starts.pop_front();
+            }
+            if starts.len() >= run::MAX_RUNS_PER_HOUR {
+                return Err(Refusal::RateLimited);
+            }
+            starts.push_back(Instant::now());
+        }
+        let (scenarios, unknown) = run::select(requested);
+        if !unknown.is_empty() {
+            debug!(
+                ?unknown,
+                "validation request names scenarios this agent lacks"
+            );
+        }
+        if scenarios.is_empty() {
+            return Err(Refusal::NothingToRun);
+        }
+        let start = RunStart {
+            run_id,
+            trigger,
+            scenarios: scenarios.iter().map(|s| s.id.clone()).collect(),
+            catalog_version: trapd_validation::catalog().catalog_version,
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            boot_id: Some(crate::telemetry::identity::boot_id().to_string()),
+            command_id,
+            started_at: Utc::now(),
+        };
+        self.announce(&start).await.map_err(Refusal::NotAnnounced)?;
+        info!(%run_id, trigger = trigger.as_str(), n = scenarios.len(), "validation run started");
+
+        let me = Arc::clone(self);
+        let scenarios: Vec<&'static trapd_validation::Scenario> = scenarios;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let state = me.state.clone();
+            let results = tokio::task::spawn_blocking(move || {
+                let drops = runner::agent_drops;
+                let on_result = |r: &trapd_validation::ScenarioResult| {
+                    info!(
+                        scenario = %r.scenario,
+                        status = r.exec_status.as_str(),
+                        "validation scenario finished"
+                    );
+                };
+                let opts = run::Options {
+                    run_id,
+                    trigger,
+                    state_dir: Some(&state),
+                    env: runner::Env {
+                        max_risk: settings.max_risk,
+                        disabled: &settings.disabled_scenarios,
+                        observe: OBSERVE,
+                        drops: &drops,
+                        exists: &runner::path_exists,
+                    },
+                    settle: SETTLE,
+                    on_result: &on_result,
+                };
+                run::execute(&opts, &scenarios)
+            })
+            .await
+            .unwrap_or_default();
+            let finished_at = Utc::now();
+            set_last_run(finished_at, run_id);
+            me.push_outbox(RunFinish {
+                run_id,
+                finished_at,
+                sensor: sensor_view(),
+                results,
+            });
+        });
+        Ok(run_id)
+    }
+
+    async fn announce(&self, start: &RunStart) -> Result<(), String> {
+        let body = RunMessage::Start(start.clone());
+        for attempt in 0..2 {
+            let bearer = self.tokens.current().await;
+            let sent = tokio::time::timeout(
+                ANNOUNCE_TIMEOUT,
+                self.client
+                    .post(&self.url)
+                    .bearer_auth(&bearer)
+                    .json(&body)
+                    .send(),
+            )
+            .await;
+            let status = match sent {
+                Err(_) => return Err("timeout".into()),
+                Ok(Err(e)) => return Err(format!("transport: {e}")),
+                Ok(Ok(resp)) => resp.status(),
+            };
+            match status.as_u16() {
+                200..=299 => return Ok(()),
+                401 if attempt == 0 => self.tokens.report_unauthorized(&bearer).await,
+                code => return Err(format!("status {code}")),
+            }
+        }
+        Err("unauthorized".into())
+    }
+
+    fn outbox_path(&self) -> PathBuf {
+        journal::dir(&self.state).join("outbox.json")
+    }
+
+    fn load_outbox(&self) -> Vec<RunFinish> {
+        std::fs::read(self.outbox_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn store_outbox(&self, items: &[RunFinish]) {
+        let path = self.outbox_path();
+        if items.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(journal::dir(&self.state))?;
+            let tmp = path.with_extension("json.tmp");
+            let body = serde_json::to_vec(items).map_err(std::io::Error::other)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            use std::io::Write;
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        };
+        if let Err(e) = write() {
+            warn!(error = %e, "validation outbox not written");
+        }
+    }
+
+    fn push_outbox(&self, finish: RunFinish) {
+        let mut items = self.load_outbox();
+        items.retain(|f| f.run_id != finish.run_id);
+        items.push(finish);
+        while items.len() > OUTBOX_MAX {
+            items.remove(0);
+        }
+        self.store_outbox(&items);
+        self.outbox_changed.notify_one();
+    }
+
+    async fn run_outbox(self: Arc<Self>) {
+        loop {
+            self.flush().await;
+            tokio::select! {
+                _ = self.outbox_changed.notified() => {}
+                _ = tokio::time::sleep(RETRY_INTERVAL) => {}
+            }
+        }
+    }
+
+    async fn flush(&self) {
+        let mut items = self.load_outbox();
+        while let Some(first) = items.first().cloned() {
+            let bearer = self.tokens.current().await;
+            let sent = self
+                .client
+                .post(&self.url)
+                .bearer_auth(&bearer)
+                .json(&RunMessage::Finish(first.clone()))
+                .send()
+                .await;
+            let status = match sent {
+                Ok(r) => r.status().as_u16(),
+                Err(e) => {
+                    debug!(error = %e, "validation report not delivered; will retry");
+                    return;
+                }
+            };
+            match status {
+                200..=299 => {}
+                401 => {
+                    self.tokens.report_unauthorized(&bearer).await;
+                    return;
+                }
+                400 | 404 | 409 | 413 => {
+                    warn!(run_id = %first.run_id, status, "console refused validation report for good");
+                }
+                _ => return,
+            }
+            items.remove(0);
+            self.store_outbox(&items);
+        }
+    }
+
+    async fn run_scheduler(self: Arc<Self>) {
+        // Leave the agent time to settle after start (sensors, first config).
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        loop {
+            let wait = match settings(&self.cfg) {
+                Some(s) if s.interval_secs > 0 => {
+                    let last = load_schedule(&self.state);
+                    let next = next_slot(&self.agent_id, Utc::now(), last, &s);
+                    if next <= Utc::now() {
+                        save_schedule(&self.state, Utc::now());
+                        match self
+                            .start(Uuid::new_v4(), Trigger::Scheduled, &[], None)
+                            .await
+                        {
+                            Ok(id) => info!(run_id = %id, "scheduled validation run"),
+                            Err(r) => {
+                                info!(reason = %r.as_str(), "scheduled validation run skipped")
+                            }
+                        }
+                        Duration::from_secs(60)
+                    } else {
+                        (next - Utc::now())
+                            .to_std()
+                            .unwrap_or_default()
+                            .min(Duration::from_secs(300))
+                    }
+                }
+                _ => Duration::from_secs(300),
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+fn schedule_path(state: &std::path::Path) -> PathBuf {
+    journal::dir(state).join("schedule.json")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Schedule {
+    last_scheduled_run_at: DateTime<Utc>,
+}
+
+fn load_schedule(state: &std::path::Path) -> Option<DateTime<Utc>> {
+    let raw = std::fs::read(schedule_path(state)).ok()?;
+    serde_json::from_slice::<Schedule>(&raw)
+        .ok()
+        .map(|s| s.last_scheduled_run_at)
+}
+
+fn save_schedule(state: &std::path::Path, at: DateTime<Utc>) {
+    let _ = std::fs::create_dir_all(journal::dir(state));
+    if let Ok(body) = serde_json::to_vec(&Schedule {
+        last_scheduled_run_at: at,
+    }) {
+        let _ = std::fs::write(schedule_path(state), body);
+    }
+}
+
+fn spread(agent_id: &str, salt: i64, modulo: i64) -> i64 {
+    use sha2::{Digest, Sha256};
+    if modulo <= 0 {
+        return 0;
+    }
+    let mut h = Sha256::new();
+    h.update(agent_id.as_bytes());
+    h.update(salt.to_be_bytes());
+    let d = h.finalize();
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&d[..8]);
+    (u64::from_be_bytes(b) % modulo as u64) as i64
+}
+
+/// When the next scheduled run is due.
+///
+/// Daily or longer intervals run once per window: window start (UTC) plus a
+/// per-agent, per-day offset, so a fleet spreads evenly over the window. An
+/// agent that comes up inside a window it has not run in yet runs at its slot
+/// or, if the slot already passed, at once. A window that passed entirely is
+/// not caught up outside the window: the next window catches it up, once.
+/// Shorter intervals run every `interval_secs` after the last run, with a
+/// per-agent offset inside the first interval.
+pub fn next_slot(
+    agent_id: &str,
+    now: DateTime<Utc>,
+    last: Option<DateTime<Utc>>,
+    s: &ValidationConfig,
+) -> DateTime<Utc> {
+    let interval = s.interval_secs as i64;
+    if interval < 86_400 {
+        return match last {
+            Some(l) => l + ChronoDuration::seconds(interval),
+            None => now + ChronoDuration::seconds(spread(agent_id, 0, interval.max(1))),
+        };
+    }
+    let days_between = (interval / 86_400).max(1);
+    let window = s.window_len_min as i64 * 60;
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
+    let mut day = now.date_naive() - ChronoDuration::days(1);
+    loop {
+        let midnight = Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).expect("midnight"));
+        let wstart = midnight + ChronoDuration::minutes(s.window_start_min as i64);
+        let wend = wstart + ChronoDuration::seconds(window);
+        let n = day.signed_duration_since(epoch).num_days();
+        let slot = wstart + ChronoDuration::seconds(spread(agent_id, n, window));
+        let ran_in_window = last.is_some_and(|l| l >= wstart);
+        let too_soon = last.is_some_and(|l| {
+            wstart < l + ChronoDuration::days(days_between) - ChronoDuration::hours(12)
+        });
+        if !ran_in_window && !too_soon && now < wend {
+            return slot.max(now);
+        }
+        day += ChronoDuration::days(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(interval: u64) -> ValidationConfig {
+        ValidationConfig {
+            interval_secs: interval,
+            window_start_min: 60,
+            window_len_min: 240,
+            max_risk: 0,
+            disabled_scenarios: vec![],
+            siem_forward: false,
+        }
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn daily_slots_fall_in_the_window_and_spread_over_it() {
+        let now = at("2026-12-10T00:00:00Z");
+        let mut buckets = [0u32; 4];
+        for i in 0..1000 {
+            let slot = next_slot(
+                &format!("agent-{i}"),
+                now,
+                Some(at("2026-12-09T02:00:00Z")),
+                &cfg(86_400),
+            );
+            assert_eq!(slot.date_naive(), now.date_naive(), "{slot}");
+            let min = (slot - at("2026-12-10T01:00:00Z")).num_minutes();
+            assert!((0..240).contains(&min), "{slot}");
+            buckets[(min / 60) as usize] += 1;
+        }
+        for b in buckets {
+            assert!((200..300).contains(&b), "{buckets:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_today_moves_the_next_to_tomorrow() {
+        let s = cfg(86_400);
+        let now = at("2026-12-10T06:00:00Z");
+        let today = next_slot(
+            "a",
+            at("2026-12-10T00:00:00Z"),
+            Some(at("2026-12-09T03:00:00Z")),
+            &s,
+        );
+        let next = next_slot("a", now, Some(today), &s);
+        assert_eq!(
+            next.date_naive(),
+            at("2026-12-11T00:00:00Z").date_naive(),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn a_missed_window_is_caught_up_in_the_next_window_once() {
+        let s = cfg(86_400);
+        // Agent was off through today's window (01:00-05:00), back at noon.
+        let now = at("2026-12-10T12:00:00Z");
+        let next = next_slot("a", now, Some(at("2026-12-08T02:00:00Z")), &s);
+        assert_eq!(
+            next.date_naive(),
+            at("2026-12-11T00:00:00Z").date_naive(),
+            "{next}"
+        );
+        // Coming up inside an unused window after the slot: run at once.
+        let inside = at("2026-12-10T04:59:00Z");
+        let late = next_slot("a", inside, Some(at("2026-12-09T03:00:00Z")), &s);
+        assert!(
+            late >= inside && late <= at("2026-12-10T05:00:00Z"),
+            "{late}"
+        );
+        // After that run, nothing more today.
+        let after = next_slot("a", inside, Some(inside), &s);
+        assert_eq!(
+            after.date_naive(),
+            at("2026-12-11T00:00:00Z").date_naive(),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn weekly_interval_skips_days() {
+        let s = cfg(7 * 86_400);
+        let last = at("2026-12-10T02:00:00Z");
+        let next = next_slot("a", at("2026-12-10T06:00:00Z"), Some(last), &s);
+        assert_eq!(
+            next.date_naive(),
+            at("2026-12-17T00:00:00Z").date_naive(),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn short_intervals_follow_the_last_run() {
+        let s = cfg(7200);
+        let last = at("2026-12-10T10:00:00Z");
+        assert_eq!(
+            next_slot("a", at("2026-12-10T10:30:00Z"), Some(last), &s),
+            at("2026-12-10T12:00:00Z")
+        );
+        let first = next_slot("a", last, None, &s);
+        assert!(first >= last && first < last + ChronoDuration::hours(2));
+    }
+}

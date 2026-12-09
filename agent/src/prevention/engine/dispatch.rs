@@ -141,6 +141,14 @@ impl Engine {
                     deception::selftest::run(&self.honeytokens, &self.audit, path, Some(&cmd_id))
                         .await;
             }
+            CommandPayload::RunValidation {
+                run_id,
+                scenarios,
+                reason,
+            } => {
+                self.cmd_run_validation(*run_id, scenarios, reason.as_deref(), env.command_id)
+                    .await;
+            }
             CommandPayload::FreezePid {
                 pid,
                 process_generation,
@@ -175,5 +183,67 @@ impl Engine {
                 self.cmd_collect_process_memory(*pid, *max_bytes, *process_start_time, &cmd_id);
             }
         }
+    }
+}
+
+impl Engine {
+    /// Start a validation run (spec §6.4). The command result says whether
+    /// the run was announced and started; the run report itself goes to the
+    /// console's validation endpoint.
+    async fn cmd_run_validation(
+        &self,
+        run_id: uuid::Uuid,
+        scenarios: &[String],
+        reason: Option<&str>,
+        command_id: uuid::Uuid,
+    ) {
+        use crate::prevention::audit::AuditRecord;
+        use trapd_schema::{EventAction, Severity};
+        let cmd_id = command_id.to_string();
+        let target = run_id.to_string();
+        if scenarios.len() > trapd_validation::report::MAX_SCENARIOS_PER_RUN
+            || scenarios
+                .iter()
+                .any(|id| !trapd_validation::catalog::is_valid_id(id))
+        {
+            self.audit.record(
+                AuditRecord::failed(
+                    EventAction::ValidationRun,
+                    Severity::Low,
+                    "run_validation",
+                    target,
+                    "invalid scenario list",
+                )
+                .command_id(cmd_id),
+            );
+            return;
+        }
+        let trigger = trapd_validation::Trigger::from_command_reason(reason);
+        let outcome = match crate::validation::service::get() {
+            None => Err(crate::validation::service::Refusal::Disabled),
+            Some(svc) => {
+                svc.start(run_id, trigger, scenarios, Some(command_id))
+                    .await
+            }
+        };
+        let details = serde_json::json!({ "run_id": run_id, "trigger": trigger.as_str() });
+        let record = match outcome {
+            Ok(_) => AuditRecord::ok(
+                EventAction::ValidationRun,
+                Severity::Info,
+                "run_validation",
+                target,
+                "validation run started",
+            ),
+            Err(refusal) => AuditRecord::failed(
+                EventAction::ValidationRun,
+                Severity::Low,
+                "run_validation",
+                target,
+                refusal.as_str(),
+            ),
+        };
+        self.audit
+            .record(record.command_id(cmd_id).details(details));
     }
 }

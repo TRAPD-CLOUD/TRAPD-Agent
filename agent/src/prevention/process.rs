@@ -153,6 +153,10 @@ pub fn enforce_exec(
         RuleAction::Block => {
             let killed = kill_exec(exec).is_ok();
             if killed {
+                // A validation run reports this as `killed_by_policy`.
+                crate::validation::note_policy_kill(exec.pid);
+            }
+            if killed {
                 info!(pid = exec.pid, exe = %exec.exe, rule = %m.rule_id, "blocked process by policy");
             } else {
                 warn!(pid = exec.pid, exe = %exec.exe, rule = %m.rule_id, "kill failed (process may already be gone)");

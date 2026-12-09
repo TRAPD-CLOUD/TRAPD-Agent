@@ -441,6 +441,55 @@ pub struct AgentConfig {
     /// `honeytoken_living_enabled`.
     #[serde(default, skip_serializing_if = "skip_if_false")]
     pub require_pq_kex: bool,
+    /// Detection validation ("Proven Coverage"): `None` (the default, omitted
+    /// from the signed bytes) means off. Declared after `require_pq_kex`; the
+    /// console only sends it to agents that know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ValidationConfig>,
+}
+
+/// Settings of the built-in detection validation. Field order is the signed
+/// byte order the console's `canonicalConfig` reproduces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationConfig {
+    /// Seconds between scheduled runs; `0` runs only on request. Values below
+    /// one hour are raised to one hour on use.
+    pub interval_secs: u64,
+    /// Start of the daily run window, minute of the day in UTC (0..1439).
+    pub window_start_min: u16,
+    /// Length of the window in minutes (30..1440).
+    pub window_len_min: u16,
+    /// Highest risk class that may run (0 or 1).
+    pub max_risk: u8,
+    #[serde(default)]
+    pub disabled_scenarios: Vec<String>,
+    /// Forward marked events to the agent's own SIEM sinks.
+    #[serde(default)]
+    pub siem_forward: bool,
+}
+
+impl ValidationConfig {
+    /// The values the agent acts on: out-of-range input is clamped, never
+    /// rejected (the whole signed config must not fail because of it).
+    pub fn effective(&self) -> Self {
+        Self {
+            interval_secs: match self.interval_secs {
+                0 => 0,
+                n => n.max(3600),
+            },
+            window_start_min: self.window_start_min.min(1439),
+            window_len_min: self.window_len_min.clamp(30, 1440),
+            max_risk: self.max_risk.min(1),
+            disabled_scenarios: self
+                .disabled_scenarios
+                .iter()
+                .take(64)
+                .filter(|id| trapd_validation::catalog::is_valid_id(id))
+                .cloned()
+                .collect(),
+            siem_forward: self.siem_forward,
+        }
+    }
 }
 
 /// Upper bound per pin list in the signed config.
@@ -566,6 +615,7 @@ impl Default for AgentConfig {
             honeytoken_selftest_interval_secs: 0,
             honeytoken_living_enabled: false,
             require_pq_kex: false,
+            validation: None,
         }
     }
 }
@@ -1569,6 +1619,39 @@ mod signed_config_tests {
         assert!(!serde_json::to_string(&config)
             .unwrap()
             .contains("tamper_user_notification"));
+    }
+
+    #[test]
+    fn validation_is_last_omitted_when_off_and_clamped_on_use() {
+        let json = serde_json::to_string(&AgentConfig::default()).unwrap();
+        assert!(!json.contains("validation"));
+        let on = AgentConfig {
+            require_pq_kex: true,
+            validation: Some(ValidationConfig {
+                interval_secs: 60,
+                window_start_min: 5000,
+                window_len_min: 5,
+                max_risk: 9,
+                disabled_scenarios: vec!["lnx.exec.revshell_dev_tcp".into(), "BAD ID".into()],
+                siem_forward: false,
+            }),
+            ..AgentConfig::default()
+        };
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(
+            json.ends_with(r#""require_pq_kex":true,"validation":{"interval_secs":60,"window_start_min":5000,"window_len_min":5,"max_risk":9,"disabled_scenarios":["lnx.exec.revshell_dev_tcp","BAD ID"],"siem_forward":false}}"#),
+            "{json}"
+        );
+        let back: AgentConfig = serde_json::from_str(&json).unwrap();
+        let eff = back.validation.unwrap().effective();
+        assert_eq!(eff.interval_secs, 3600);
+        assert_eq!(eff.window_start_min, 1439);
+        assert_eq!(eff.window_len_min, 30);
+        assert_eq!(eff.max_risk, 1);
+        assert_eq!(
+            eff.disabled_scenarios,
+            vec!["lnx.exec.revshell_dev_tcp".to_string()]
+        );
     }
 
     #[test]
