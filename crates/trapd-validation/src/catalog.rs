@@ -286,6 +286,9 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
     if step.needs_r1() && s.platform != Platform::Linux {
         return Err(format!("{}: decoy and memfd steps are Linux-only", s.id));
     }
+    if s.platform == Platform::Windows {
+        check_windows_step(s, step)?;
+    }
     match step {
         Step::Exec { program, args } => {
             if program == REQUIRED_PROGRAM {
@@ -358,6 +361,39 @@ fn check_program(s: &Scenario, program: &str) -> Result<(), String> {
             s.id
         ))
     }
+}
+
+/// Windows steps are plain `exec`s of a System32 program. Arguments never
+/// contain a double quote (the runner quotes arguments with spaces as a whole).
+/// A `cmd.exe` step is exactly the carrier `cmd.exe /D /C "rem <text>"`, and
+/// `<text>` holds none of cmd's operators, so nothing after `rem` can run.
+fn check_windows_step(s: &Scenario, step: &Step) -> Result<(), String> {
+    let Step::Exec { program, args } = step else {
+        return Err(format!("{}: Windows scenarios only use exec steps", s.id));
+    };
+    if program == REQUIRED_PROGRAM {
+        return Err(format!("{}: $require is Linux-only", s.id));
+    }
+    if args.iter().any(|a| a.contains('"')) {
+        return Err(format!("{}: Windows arguments may not quote", s.id));
+    }
+    if program.to_ascii_lowercase().ends_with("\\cmd.exe") {
+        let text = match args.as_slice() {
+            [d, c, body] if d == "/D" && c == "/C" => body.strip_prefix("rem "),
+            _ => None,
+        };
+        let Some(text) = text else {
+            return Err(format!("{}: cmd.exe only as /D /C \"rem <text>\"", s.id));
+        };
+        if text.trim_start().starts_with("/?")
+            || text
+                .chars()
+                .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '\n' | '\r'))
+        {
+            return Err(format!("{}: carrier text contains a cmd operator", s.id));
+        }
+    }
+    Ok(())
 }
 
 /// Every IPv4-looking token in an argument must be a documentation
@@ -541,6 +577,45 @@ mod tests {
             let artefacts = s.variants.iter().flat_map(|v| &v.steps).any(Step::needs_r1);
             assert!(!artefacts || s.risk == 1, "{}", s.id);
         }
+    }
+
+    #[test]
+    fn windows_carriers_cannot_run_their_text() {
+        let carrier = |body: &str| Step::Exec {
+            program: "%SystemRoot%\\System32\\cmd.exe".into(),
+            args: vec!["/D".into(), "/C".into(), body.into()],
+        };
+        let mut c = catalog().clone();
+        let i = c
+            .scenarios
+            .iter()
+            .position(|s| s.platform == Platform::Windows)
+            .expect("a Windows scenario");
+        c.scenarios[i].variants[0].steps =
+            vec![carrier("rem certutil -urlcache http://192.0.2.1/x")];
+        check(&c).unwrap();
+        for bad in [
+            "rem x & calc.exe",
+            "rem x | calc.exe",
+            "rem x > C:\\out.txt",
+            "rem %COMSPEC%",
+            "rem x ^& calc",
+            "rem /?",
+            "echo x",
+            "rem \"x\"",
+        ] {
+            c.scenarios[i].variants[0].steps = vec![carrier(bad)];
+            assert!(check(&c).is_err(), "{bad}");
+        }
+        c.scenarios[i].variants[0].steps = vec![Step::Exec {
+            program: "%SystemRoot%\\System32\\cmd.exe".into(),
+            args: vec!["/C".into(), "rem x".into()],
+        }];
+        assert!(check(&c).is_err(), "without /D (AutoRun)");
+        c.scenarios[i].variants[0].steps = vec![Step::OpenClose {
+            path: "/etc/x".into(),
+        }];
+        assert!(check(&c).is_err());
     }
 
     #[test]

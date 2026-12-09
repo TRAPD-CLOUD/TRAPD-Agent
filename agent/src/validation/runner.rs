@@ -85,7 +85,7 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
     if trapd_validation::catalog::Platform::current() != Some(scenario.platform) {
         return refuse(result, ExecStatus::Unsupported, "platform".into());
     }
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", windows)) {
         return refuse(result, ExecStatus::Unsupported, "runner_unavailable".into());
     }
     if env.disabled.iter().any(|d| d == &scenario.id) {
@@ -122,6 +122,7 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
         let Some(mut p) = resolve(step, chosen_program) else {
             return refuse(result, ExecStatus::SpawnFailed, "unresolvable_step".into());
         };
+        p.program = imp::expand_program(&p.program);
         match &p.kind {
             Kind::Exec => {}
             Kind::Decoy { .. } => {
@@ -417,6 +418,11 @@ mod imp {
 
     /// Whether a decoy can run here: an architecture we have a decoy for and
     /// a parent directory not mounted `noexec`.
+    /// Linux catalog programs are literal paths.
+    pub fn expand_program(program: &str) -> String {
+        program.to_string()
+    }
+
     pub fn decoy_ready() -> Result<(), String> {
         if decoy_elf().is_none() {
             return Err("decoy_unsupported_arch".into());
@@ -942,10 +948,21 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+// Windows: compiled and clippy-checked by cross-compilation only, never run
+// (ADR 0002, "Windows-Runner"). Kept in its own file so it can be reverted
+// as a unit.
+#[cfg(windows)]
+#[path = "runner_windows.rs"]
+mod imp;
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     use super::{ExecStatus, Planned, StepOutcome};
     use std::time::Duration;
+
+    pub fn expand_program(program: &str) -> String {
+        program.to_string()
+    }
 
     pub struct Decoy;
 

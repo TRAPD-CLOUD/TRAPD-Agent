@@ -253,7 +253,8 @@ laufen für markierte Events nicht.
 `CreateProcess` mit `CREATE_SUSPENDED`, PID und Erstellungszeit registrieren,
 `ResumeThread`. Job Object mit `KILL_ON_JOB_CLOSE`, Prozesslimit 8,
 Speicherlimit. Eingeschränktes Token (`CreateRestrictedToken`,
-`DISABLE_MAX_PRIVILEGE`). Bis dahin meldet der Runner `unsupported`.
+`DISABLE_MAX_PRIVILEGE`). Umgesetzt, aber nie auf Windows ausgeführt:
+siehe Nachtrag 2026-12-10 „Windows-Runner“.
 
 ## Sicherheit
 
@@ -456,6 +457,59 @@ Unit geprüft; geprüft ist der Ablauf im Container als root (Test
 `memfd_step_runs_sleep_from_memory_and_needs_the_memory_scan`: Prozess läuft
 aus `/memfd:trapd-validation`, `classify_region` liefert
 `memory.memfd_exec`, `RLIMIT_FSIZE` ist 0).
+
+### Nachtrag (2026-12-10): Windows-Runner (Plan 6.4, 6.5)
+
+**Windows: nur in CI bzw. per Cross-Compilation kompiliert, nie ausgeführt.**
+Geprüft ist `cargo xwin clippy --target x86_64-pc-windows-msvc -p trapd-agent
+-p trapd-validation --all-targets -- -D warnings` auf Linux. Kein Test ist auf
+einem Windows-Host gelaufen; Defender-/AMSI-Verhalten (K8) ist unbekannt. Der
+Runner liegt in einer eigenen Datei (`agent/src/validation/runner_windows.rs`)
+und einem eigenen Commit, damit er als Ganzes zurückgenommen werden kann.
+
+Umsetzung (`imp` für `cfg(windows)`):
+
+1. Job Object mit `KILL_ON_JOB_CLOSE`, höchstens 8 Prozessen, 256 MiB
+   Job-Speicher, 10 s Job-CPU-Zeit, `DIE_ON_UNHANDLED_EXCEPTION`.
+2. Eingeschränktes Token: `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` auf
+   das eigene Primärtoken (alle Privilegien außer `SeChangeNotify` entfernt;
+   für eine eingeschränkte Kopie des eigenen Tokens braucht
+   `CreateProcessAsUserW` kein zusätzliches Privileg). Gruppen-SIDs werden
+   nicht deaktiviert: Das Kind läuft weiter mit der Identität des Dienstes
+   (SYSTEM), aber ohne Privilegien.
+3. `CreateProcessAsUserW` mit `CREATE_SUSPENDED|CREATE_NO_WINDOW`, keine
+   geerbten Handles, Arbeitsverzeichnis `System32`, Umgebung nur
+   `PATH`, `SystemRoot`, `windir` (Programme aus `System32` brauchen
+   `SystemRoot`). `%SystemRoot%` wird über `GetSystemWindowsDirectoryW`
+   aufgelöst, nicht aus der Umgebung.
+4. Kind in den Job, Startzeit per `GetProcessTimes` (FILETIME, derselbe Wert
+   wie `trapd_platform::procstart`), `registry::add_child`, erst dann
+   `ResumeThread`. Scheitert ein Schritt davor, wird das angehaltene Kind
+   beendet, bevor es eine Instruktion ausgeführt hat.
+5. Warten bis zum Timeout, danach `TerminateJobObject`; nach jedem Schritt
+   wird der Job beendet (Nachkommen gehen mit).
+6. `CreateProcess` scheitert mit `ERROR_VIRUS_INFECTED` oder
+   `ERROR_ACCESS_DISABLED_BY_POLICY`: `blocked_external`.
+
+Katalog-Lints für Windows: nur `exec`-Schritte auf `%SystemRoot%\System32\…`,
+kein `$require`, keine Anführungszeichen in Argumenten. `cmd.exe` nur als
+`cmd.exe /D /C "rem <Text>"` (`/D`: keine AutoRun-Befehle aus der Registry),
+und `<Text>` enthält keinen cmd-Operator (`& | < > ^ % !`, Zeilenumbruch) und
+beginnt nicht mit `/?`. So kann nichts nach `rem` ausgeführt werden.
+
+Szenarien (alle R0): `win.discovery.burst` (whoami, hostname, ipconfig,
+`arp -a`; lesend, ohne Netz; beweist den Korrelationspfad
+`discovery.windows_burst`), `win.lolbin.certutil_carrier`,
+`win.lolbin.mshta_carrier`, `win.lolbin.regsvr32_carrier` (Paketregeln
+matchen die Shell-Zeile, die das Werkzeug nennt).
+
+Nicht umgesetzt: Der Validierungsdienst (Ankündigung, Scheduler, Outbox) wird
+im Windows-Dienst (`winsvc`) nicht gestartet; Windows-Läufe gibt es nur über
+`trapd-agent validation run --offline`. Ob ETW-Prozess-Events
+`process_start_time` als dieselbe FILETIME tragen, ist nicht auf einem Host
+geprüft; ohne Übereinstimmung bleiben die Events unmarkiert (fail closed: sie
+werden dann als echte Events behandelt, ein Grund mehr, den Dienst erst nach
+einem Host-Test zu verdrahten).
 
 ## Offene Fragen
 
