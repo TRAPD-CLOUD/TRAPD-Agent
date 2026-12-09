@@ -339,7 +339,12 @@ mod imp {
         const RET_K: u16 = 0x06; // BPF_RET | BPF_K
         const ALLOW: u32 = 0x7fff_0000;
         const ERRNO_EPERM: u32 = 0x0005_0000 | libc::EPERM as u32;
-        let stmt = |code, k| libc::sock_filter { code, jt: 0, jf: 0, k };
+        let stmt = |code, k| libc::sock_filter {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        };
         let jump = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
         let denied = denied_syscalls();
         let mut f = vec![
@@ -756,7 +761,12 @@ mod tests {
                 program: "/bin/sh".into(),
                 // FSIZE 0: the write kills the shell with SIGXFSZ, a signal
                 // the runner did not send.
-                args: vec!["-c".into(), "echo x > \"$1\"".into(), "sh".into(), probe.clone()],
+                args: vec![
+                    "-c".into(),
+                    "echo x > \"$1\"".into(),
+                    "sh".into(),
+                    probe.clone(),
+                ],
             }],
             5,
         );
@@ -774,7 +784,10 @@ mod tests {
             "lnx.test.seccomp",
             vec![Step::Exec {
                 program: "/bin/sh".into(),
-                args: vec!["-c".into(), "kill -0 $PPID 2>/dev/null && exit 0 || exit 7".into()],
+                args: vec![
+                    "-c".into(),
+                    "kill -0 $PPID 2>/dev/null && exit 0 || exit 7".into(),
+                ],
             }],
             5,
         );

@@ -536,14 +536,17 @@ fn save_schedule(state: &std::path::Path, sched: &Schedule) {
     }
 }
 
-fn spread(agent_id: &str, salt: i64, modulo: i64) -> i64 {
+/// Deterministic load spreading: maps `(agent_id, day)` to `0..modulo` so a
+/// fleet does not run its validation at the same second. Not a security
+/// control; the hash only needs to be uniform.
+fn spread(agent_id: &str, day: i64, modulo: i64) -> i64 {
     use sha2::{Digest, Sha256};
     if modulo <= 0 {
         return 0;
     }
     let mut h = Sha256::new();
     h.update(agent_id.as_bytes());
-    h.update(salt.to_be_bytes());
+    h.update(day.to_be_bytes());
     let d = h.finalize();
     let mut b = [0u8; 8];
     b.copy_from_slice(&d[..8]);

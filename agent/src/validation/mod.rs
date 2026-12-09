@@ -9,6 +9,10 @@
 //!   stripped.
 //! * [`fate`] records what the pipeline did with each marked event
 //!   (queued, acked, dropped and why).
+//!
+//! Running scenarios is Linux-only for now; on other platforms the module is
+//! compiled (shared types, refusals) but most of it is unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 pub mod cli;
 pub mod fate;
