@@ -116,6 +116,13 @@ jobs:
         run: cargo xtask module-deps
       - name: Quarantine restore with service capabilities
         run: bash agent/tests/native_linux_quarantine.sh
+      # Detection validation: every Linux scenario runs through the offline
+      # runner in an unprivileged, network-less container next to a polling
+      # agent; checks cleanup, leftovers and that polling saw the steps.
+      - name: Validation runner in Docker (polling)
+        env:
+          TRAPD_AGENT_BIN: ${{ github.workspace }}/target/release/trapd-agent
+        run: bash agent/tests/native_linux_validation.sh docker
       # The optional YARA feature compiles a vendored libyara (needs libcrypto
       # headers for its hash module); build and test it so it cannot rot.
       - name: YARA feature (file + process-memory scanning)
