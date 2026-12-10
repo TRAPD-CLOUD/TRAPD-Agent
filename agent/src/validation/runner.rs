@@ -302,12 +302,15 @@ fn resolve(step: &Step, chosen: Option<&str>) -> Option<Planned> {
             args: vec!["-c".into(), ": < \"$1\"".into(), "sh".into(), path.clone()],
             kind: Kind::Exec,
         }),
-        Step::ConnectLoopback { port } => Some(Planned {
+        // Address and port are positional arguments, never part of the
+        // script; the catalog lint allows only loopback addresses.
+        Step::ConnectLoopback { port, addr } => Some(Planned {
             program: "/bin/bash".into(),
             args: vec![
                 "-c".into(),
-                "exec 3<>\"/dev/tcp/127.0.0.1/$1\"".into(),
+                "exec 3<>\"/dev/tcp/$1/$2\"".into(),
                 "bash".into(),
+                addr.to_string(),
                 port.to_string(),
             ],
             kind: Kind::Exec,
@@ -1484,5 +1487,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn loopback_connect_passes_address_and_port_as_arguments() {
+        let step = Step::ConnectLoopback {
+            port: 9,
+            addr: trapd_validation::catalog::TEST_INDICATOR_IP,
+        };
+        let p = resolve(&step, None).unwrap();
+        assert_eq!(p.program, "/bin/bash");
+        assert_eq!(
+            p.args,
+            [
+                "-c",
+                "exec 3<>\"/dev/tcp/$1/$2\"",
+                "bash",
+                "127.77.77.77",
+                "9"
+            ]
+        );
+        let step = Step::ConnectLoopback {
+            port: 22,
+            addr: std::net::Ipv4Addr::LOCALHOST,
+        };
+        assert_eq!(
+            &resolve(&step, None).unwrap().args[3..],
+            ["127.0.0.1", "22"]
+        );
     }
 }

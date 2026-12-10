@@ -5,6 +5,7 @@
 //! class: a command only names scenario ids (ADR B-0009).
 
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
 /// The catalog as shipped. Parsed and checked once; a malformed catalog is a
@@ -26,6 +27,13 @@ pub const DECOY_DIR: &str = "/dev/shm/trapd-validation";
 
 /// Name of the memfd an [`Step::MemfdExec`] runs from (`/memfd:<name>`).
 pub const MEMFD_NAME: &str = "trapd-validation";
+
+/// The reserved test indicator (ADR B-0008, addendum on plan 6.7): a
+/// loopback address no host routes off itself. The backend treats it as an
+/// IOC only for validation-marked events, so a connect to it proves the IOC
+/// matching path without a real indicator. Besides `127.0.0.1` the only
+/// address a [`Step::ConnectLoopback`] may name.
+pub const TEST_INDICATOR_IP: Ipv4Addr = Ipv4Addr::new(127, 77, 77, 77);
 
 /// Longest timeout of an ordinary scenario.
 pub const MAX_TIMEOUT_SECS: u64 = 60;
@@ -124,8 +132,14 @@ pub enum Step {
     /// (`/bin/sh -c ': < "$1"' sh <path>`): the file is opened and closed,
     /// never read.
     OpenClose { path: String },
-    /// A TCP connect to `127.0.0.1:<port>` that is closed again at once.
-    ConnectLoopback { port: u16 },
+    /// A TCP connect to `<addr>:<port>` that is closed again at once. `addr`
+    /// is `127.0.0.1` (the default, left out of the JSON) or
+    /// [`TEST_INDICATOR_IP`]; both are loopback, so nothing leaves the host.
+    ConnectLoopback {
+        port: u16,
+        #[serde(default = "localhost", skip_serializing_if = "is_localhost")]
+        addr: Ipv4Addr,
+    },
     /// R1 only. The runner (not the child) writes a minimal static ELF that
     /// does nothing but `exit_group(0)` to `DECOY_DIR/<name>` (mode `0500`),
     /// executes it with `args` and removes it afterwards. Proves rules that
@@ -140,6 +154,14 @@ pub enum Step {
     /// looked up via the executable name) cannot run from a memfd, whose
     /// name is `memfd:trapd-validation`, while `sh` takes its name from argv.
     MemfdExec { program: String, hold_secs: u32 },
+}
+
+fn localhost() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
+}
+
+fn is_localhost(addr: &Ipv4Addr) -> bool {
+    *addr == Ipv4Addr::LOCALHOST
 }
 
 impl Step {
@@ -163,7 +185,7 @@ impl Step {
                 out
             }
             Self::OpenClose { path } => format!("open(\"{path}\", O_RDONLY); close()"),
-            Self::ConnectLoopback { port } => format!("connect(127.0.0.1:{port}); close()"),
+            Self::ConnectLoopback { port, addr } => format!("connect({addr}:{port}); close()"),
             Self::ExecDecoy { name, args } => {
                 let mut out = Self::Exec {
                     program: format!("{DECOY_DIR}/{name}"),
@@ -316,9 +338,15 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
                 return Err(format!("{}: open_close path must be absolute", s.id));
             }
         }
-        Step::ConnectLoopback { port } => {
+        Step::ConnectLoopback { port, addr } => {
             if *port == 0 {
                 return Err(format!("{}: port 0", s.id));
+            }
+            if *addr != Ipv4Addr::LOCALHOST && *addr != TEST_INDICATOR_IP {
+                return Err(format!(
+                    "{}: connect_loopback may only reach 127.0.0.1 or the test indicator {TEST_INDICATOR_IP}, not {addr}",
+                    s.id
+                ));
             }
         }
         Step::ExecDecoy { name, args } => {
@@ -623,6 +651,71 @@ mod tests {
             path: "/etc/x".into(),
         }];
         assert!(check(&c).is_err());
+    }
+
+    #[test]
+    fn loopback_connects_reach_only_localhost_or_the_test_indicator() {
+        let connect = |addr: Ipv4Addr| Step::ConnectLoopback { port: 9, addr };
+        let (mut c, i) = first_r0();
+        for ok in [Ipv4Addr::LOCALHOST, TEST_INDICATOR_IP] {
+            c.scenarios[i].variants[0].steps = vec![connect(ok)];
+            check(&c).unwrap();
+        }
+        for bad in [
+            Ipv4Addr::new(127, 0, 0, 2),
+            Ipv4Addr::new(127, 77, 77, 78),
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            c.scenarios[i].variants[0].steps = vec![connect(bad)];
+            assert!(check(&c).is_err(), "{bad}");
+        }
+        assert!(TEST_INDICATOR_IP.is_loopback());
+    }
+
+    #[test]
+    fn loopback_address_defaults_to_localhost_and_round_trips() {
+        let plain: Step = serde_json::from_str(r#"{"connect_loopback":{"port":9}}"#).unwrap();
+        assert_eq!(
+            plain,
+            Step::ConnectLoopback {
+                port: 9,
+                addr: Ipv4Addr::LOCALHOST
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"connect_loopback":{"port":9}}"#
+        );
+        let test: Step =
+            serde_json::from_str(r#"{"connect_loopback":{"port":9,"addr":"127.77.77.77"}}"#)
+                .unwrap();
+        assert_eq!(test.describe(), "connect(127.77.77.77:9); close()");
+        assert_eq!(
+            serde_json::to_string(&test).unwrap(),
+            r#"{"connect_loopback":{"port":9,"addr":"127.77.77.77"}}"#
+        );
+        assert!(serde_json::from_str::<Step>(
+            r#"{"connect_loopback":{"port":9,"addr":"localhost"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_test_indicator_scenario_is_r0_and_connects_to_the_indicator() {
+        let s = scenario("lnx.ioc.test_indicator").expect("scenario shipped");
+        assert_eq!(s.risk, 0);
+        assert_eq!(s.platform, Platform::Linux);
+        for v in &s.variants {
+            assert_eq!(
+                v.steps,
+                [Step::ConnectLoopback {
+                    port: 9,
+                    addr: TEST_INDICATOR_IP
+                }]
+            );
+        }
     }
 
     #[test]

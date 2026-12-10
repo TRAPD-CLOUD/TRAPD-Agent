@@ -459,4 +459,47 @@ mod tests {
         assert!(late.validation.is_some());
         assert_eq!(stats_for(run, "lnx.a.b").unwrap().tagged, 1);
     }
+
+    /// The eBPF `connect(2)` event (`NetworkSocket`) carries no start time:
+    /// `lnx.ioc.test_indicator` relies on the pid of its own, unreaped bash.
+    #[test]
+    fn connect_events_of_the_step_are_marked_by_pid() {
+        let _g = guard();
+        let connect = |pid: i32| {
+            AgentEvent::new(
+                "a".into(),
+                "h".into(),
+                EventClass::Network,
+                EventAction::Connection,
+                Severity::Info,
+                EventData::NetworkSocket(trapd_schema::NetworkSocketData {
+                    pid,
+                    uid: 0,
+                    gid: 0,
+                    username: "root".into(),
+                    comm: "bash".into(),
+                    op: "connect".into(),
+                    family: "ipv4".into(),
+                    addr: "127.77.77.77".into(),
+                    port: 9,
+                }),
+            )
+        };
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.ioc.test_indicator", 0));
+        assert!(add_child(700, 70));
+        let mut ours = connect(700);
+        stamp(&mut ours);
+        assert_eq!(ours.validation.map(|m| m.run_id), Some(run));
+        let mut other = connect(701);
+        stamp(&mut other);
+        assert!(other.validation.is_none(), "another process");
+        assert_eq!(
+            stats_for(run, "lnx.ioc.test_indicator")
+                .unwrap()
+                .by_class
+                .get("network"),
+            Some(&1)
+        );
+    }
 }

@@ -1,5 +1,5 @@
 {
-  "catalog_version": 3,
+  "catalog_version": 4,
   "scenarios": [
     {
       "id": "lnx.exec.revshell_dev_tcp",
@@ -479,6 +479,33 @@
               "memfd_exec": {
                 "program": "/bin/sh",
                 "hold_secs": 30
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.ioc.test_indicator",
+      "version": 1,
+      "platform": "linux",
+      "title": "Connection to the reserved test indicator",
+      "description": "bash opens a TCP connection to 127.77.77.77 port 9 (/dev/tcp) and exits. The address is loopback, so nothing leaves the host; nothing listens there, so the connect is refused and no data is sent. TRAPD treats 127.77.77.77 as an IOC only for events of a validation run, which proves the path from the network-connect event to the IOC match without a real indicator. Needs the eBPF syscall sensor: the /proc/net poll only sees established connections.",
+      "technique": "T1071",
+      "tactic": "TA0011 Command and Control",
+      "risk": 0,
+      "method": "behavior",
+      "min_agent_version": "0.8.0",
+      "timeout_secs": 10,
+      "event_budget": 16,
+      "hit_budget": 4,
+      "variants": [
+        {
+          "steps": [
+            {
+              "connect_loopback": {
+                "port": 9,
+                "addr": "127.77.77.77"
               }
             }
           ]
