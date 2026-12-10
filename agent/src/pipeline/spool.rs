@@ -968,6 +968,18 @@ impl Spool {
     /// backend cannot remove the wrong event. Returns how many entries this call
     /// actually removed.
     pub fn ack(&mut self, seqs: &[u64]) -> usize {
+        self.remove(seqs, None)
+    }
+
+    /// Remove entries that will never be delivered (the backend refused them
+    /// for good, or they cannot be put on the wire). Same semantics as
+    /// [`Spool::ack`], but a validation-marked event among them is recorded as
+    /// dropped with `reason`, not as acknowledged. The caller counts the loss.
+    pub fn reject(&mut self, seqs: &[u64], reason: DropReason) -> usize {
+        self.remove(seqs, Some(reason))
+    }
+
+    fn remove(&mut self, seqs: &[u64], dropped: Option<DropReason>) -> usize {
         if seqs.is_empty() {
             return 0;
         }
@@ -979,7 +991,12 @@ impl Spool {
             if !keep {
                 freed += e.bytes as u64;
                 if e.event.validation.is_some() {
-                    crate::validation::fate::acked(e.event.event_id);
+                    match dropped {
+                        None => crate::validation::fate::acked(e.event.event_id),
+                        Some(reason) => {
+                            crate::validation::fate::dropped(e.event.event_id, reason.as_str())
+                        }
+                    }
                 }
             }
             keep

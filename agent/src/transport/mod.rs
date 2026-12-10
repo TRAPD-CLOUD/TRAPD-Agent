@@ -253,7 +253,7 @@ impl Transport {
                  (serialization_failed)"
             );
             if let Ok(mut buf) = self.lock_spool().await {
-                let removed = buf.ack(&unconvertible);
+                let removed = buf.reject(&unconvertible, DropReason::SerializationFailed);
                 for _ in 0..removed {
                     metrics().event_dropped(DropReason::SerializationFailed);
                 }
@@ -338,7 +338,7 @@ impl Transport {
                 if let Ok(mut buf) = self.lock_spool().await {
                     // Count only records still queued. Overflow may have
                     // already evicted an in-flight record while awaiting HTTP.
-                    let rejected = buf.ack(&rejected_seqs);
+                    let rejected = buf.reject(&rejected_seqs, DropReason::BackendRejected);
                     metrics().backend_rejected_events(rejected as u64);
                     let removed = buf.ack(&acked_seqs);
                     if removed > 0 {
@@ -414,7 +414,7 @@ impl Transport {
                          dropping it (backend_rejected)"
                     );
                     if let Ok(mut buf) = self.lock_spool().await {
-                        let removed = buf.ack(&seqs);
+                        let removed = buf.reject(&seqs, DropReason::BackendRejected);
                         metrics().backend_rejected_events(removed as u64);
                     }
                     FlushOutcome::Failed
@@ -779,6 +779,64 @@ mod tests {
             after.backend_rejected_events_total - before.backend_rejected_events_total,
             after.transport_events_acknowledged_total - before.transport_events_acknowledged_total,
         )
+    }
+
+    /// Fate of one validation-marked event after a flush answered with
+    /// `status` and `body` (`{}` names no event).
+    async fn marked_fate_after(
+        status: &str,
+        body: impl Fn(&str) -> String,
+    ) -> crate::validation::fate::Fate {
+        let mut marked = event();
+        marked.validation = Some(trapd_schema::ValidationMark {
+            run_id: uuid::Uuid::new_v4(),
+            scenario: "lnx.a.b".into(),
+            step: 0,
+        });
+        let id = marked.event_id;
+        let response_body = body(&id.to_string());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            response_body.len(),
+        );
+        let (url, backend) = mock_backend(vec![response]).await;
+        let transport = transport_for(url, 0);
+        transport.buffer.lock().unwrap().push(marked).unwrap();
+        transport.flush(false).await;
+        backend.await.unwrap();
+        assert_eq!(
+            transport.buffer.lock().unwrap().len(),
+            0,
+            "removed either way"
+        );
+        crate::validation::fate::get(id).expect("fate recorded")
+    }
+
+    /// A validation event the backend refused for good is reported as
+    /// dropped (`backend_rejected`), never as acknowledged.
+    #[tokio::test]
+    async fn refused_validation_events_are_dropped_not_acked() {
+        use crate::validation::fate::Fate;
+        let _guard = RESPONSE_TEST_LOCK.lock().await;
+        assert_eq!(
+            marked_fate_after("400 Bad Request", |_| "{}".into()).await,
+            Fate::Dropped("backend_rejected"),
+            "permanent 4xx"
+        );
+        assert_eq!(
+            marked_fate_after("200 OK", |id| serde_json::json!({ "rejected": [id] })
+                .to_string())
+            .await,
+            Fate::Dropped("backend_rejected"),
+            "rejected in the per-event receipt"
+        );
+        assert_eq!(
+            marked_fate_after("200 OK", |id| serde_json::json!({ "accepted": [id] })
+                .to_string())
+            .await,
+            Fate::Acked,
+            "accepted"
+        );
     }
 
     #[tokio::test]
