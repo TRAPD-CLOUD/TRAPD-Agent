@@ -128,16 +128,7 @@ pub fn install(
         catalog_version: trapd_validation::catalog().catalog_version,
         ..Status::default()
     });
-    if let Some(j) = journal::recover(&svc.state) {
-        warn!(run_id = %j.run_id, "validation run was interrupted by an agent restart");
-        let finish = RunFinish {
-            run_id: j.run_id,
-            finished_at: Utc::now(),
-            sensor: sensor_view(),
-            results: run::interrupted_results(&j),
-        };
-        svc.hand_over(finish);
-    }
+    svc.recover_interrupted();
     let _ = SERVICE.set(Arc::clone(&svc));
     let outbox = Arc::clone(&svc);
     tokio::spawn(async move { outbox.run_outbox().await });
@@ -211,10 +202,11 @@ impl Service {
             {
                 starts.pop_front();
             }
+            // Only announced runs count (recorded below); `busy` keeps
+            // this check and the record together.
             if starts.len() >= run::MAX_RUNS_PER_HOUR {
                 return Err(Refusal::RateLimited);
             }
-            starts.push_back(Instant::now());
         }
         let (scenarios, unknown) = run::select(requested);
         if !unknown.is_empty() {
@@ -237,6 +229,10 @@ impl Service {
             started_at: Utc::now(),
         };
         self.announce(&start).await.map_err(Refusal::NotAnnounced)?;
+        self.starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(Instant::now());
         info!(%run_id, trigger = trigger.as_str(), n = scenarios.len(), "validation run started");
 
         let me = Arc::clone(self);
@@ -352,6 +348,30 @@ impl Service {
 
     fn lock_outbox(&self) -> std::sync::MutexGuard<'_, ()> {
         self.outbox_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// At start-up: reports the run a previous process left unfinished. A
+    /// stop between storing the finish report and removing the journal
+    /// leaves both; the stored report is the complete one and stays.
+    fn recover_interrupted(&self) {
+        let Some(j) = journal::recover(&self.state) else {
+            return;
+        };
+        let stored = {
+            let _outbox = self.lock_outbox();
+            self.load_outbox().iter().any(|f| f.run_id == j.run_id)
+        };
+        if stored {
+            journal::clear_run(&self.state, j.run_id);
+            return;
+        }
+        warn!(run_id = %j.run_id, "validation run was interrupted by an agent restart");
+        self.hand_over(RunFinish {
+            run_id: j.run_id,
+            finished_at: Utc::now(),
+            sensor: sensor_view(),
+            results: run::interrupted_results(&j),
+        });
     }
 
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<RunFinish>> {
@@ -1120,6 +1140,70 @@ mod tests {
             vec![run_id, other]
         );
         server.abort();
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// Refused and unannounced starts do not use up the hourly cap.
+    #[tokio::test]
+    async fn only_announced_runs_count_toward_the_hourly_cap() {
+        let state = std::env::temp_dir().join(format!("trapd-val-cap-{}", Uuid::new_v4()));
+        let svc = test_service("http://127.0.0.1:9/runs".into(), state.clone());
+        svc.cfg.write().unwrap().validation = Some(cfg(86_400));
+        for _ in 0..run::MAX_RUNS_PER_HOUR + 2 {
+            let refused = svc.start(Uuid::new_v4(), Trigger::Manual, &[], None).await;
+            assert!(
+                matches!(refused, Err(Refusal::NotAnnounced(_))),
+                "{refused:?}"
+            );
+        }
+        assert!(svc.starts.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// A stop after the report was stored but before the journal went: the
+    /// stored report stays, no empty "interrupted" one replaces it.
+    #[test]
+    fn recovery_keeps_a_report_already_stored() {
+        let state = std::env::temp_dir().join(format!("trapd-val-recover-{}", Uuid::new_v4()));
+        let svc = test_service("http://127.0.0.1:9/runs".into(), state.clone());
+        let run_id = Uuid::new_v4();
+        journal::write(
+            &state,
+            &journal::Journal {
+                run_id,
+                trigger: Trigger::Manual,
+                scenarios: vec!["lnx.a.b".into()],
+                done: vec!["lnx.a.b".into()],
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        let mut stored = finish(run_id);
+        stored.finished_at = Utc::now() - chrono::Duration::minutes(5);
+        svc.push_outbox(stored.clone()).unwrap();
+        svc.recover_interrupted();
+        let outbox = svc.load_outbox();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(
+            outbox[0].finished_at, stored.finished_at,
+            "stored report replaced"
+        );
+        assert!(journal::recover(&state).is_none(), "journal left behind");
+        // Without a stored report the journal still yields an interrupted one.
+        let other = Uuid::new_v4();
+        journal::write(
+            &state,
+            &journal::Journal {
+                run_id: other,
+                trigger: Trigger::Manual,
+                scenarios: vec!["lnx.a.b".into()],
+                done: Vec::new(),
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+        svc.recover_interrupted();
+        assert!(svc.load_outbox().iter().any(|f| f.run_id == other));
         let _ = std::fs::remove_dir_all(state);
     }
 
