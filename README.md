@@ -113,7 +113,8 @@ These need direct host access and therefore stay in the agent:
 TTL), `update_policy`, `deploy_honeytoken`, `revoke_honeytoken`, `selftest_honeytoken`,
 `install_package` / `remove_package` / `upgrade_package` (Linux only), and the
 RTR commands `run_script`, `collect_file`, `list_directory`,
-`collect_process_memory` (only with `rtr_enabled`).
+`collect_process_memory` (only with `rtr_enabled`), and `run_validation`
+(Proven Coverage, see below).
 
 - Process actions are bound to the process generation (PID + start time), so
   a reused PID is never hit. Core system processes are refused; on Windows,
@@ -165,6 +166,20 @@ The merged combination on `main` has no full CI run yet.
 | Atomic Red Team in a Windows 11 VM, three runs plus one rerun, with the PowerShell script-block opt-in on from run 3 | 2026-11-14, 0.7.8 | All tested techniques raise an alert; details in [Atomic Red Team results](#atomic-red-team-results-2026-11-14). Two agent-side alert floods found and fixed for 0.7.9 (PRs #178, #179). |
 | CPU, memory and handles on a Windows 11 host, 10 minutes | 2026-11-14, 0.7.8 | 6.2–7.8 % of one core, 52–55 MB working set, 938–951 handles, flat |
 | Channel burst measurement (synthetic, `agent/src/pipeline/burst.rs`) | 2026-11 | No drops for 2k/s process and 10k/s file storms; table in docs/telemetry-coverage-gaps.md §E |
+
+**Detection validation (Proven Coverage, 0.8.0):** the agent can run a
+signed catalog of harmless attack simulations (`crates/trapd-validation`,
+`agent/src/validation/`) and mark their telemetry, so the backend can prove
+which rules still fire. Tested so far (2026-12, details in the TRAPD repo,
+`docs/audits/validation-host-matrix-2026-12.md`):
+
+| Test | Result |
+|---|---|
+| Unit and integration tests for catalog lints, marker stamping, runner sandbox (seccomp, rlimits, empty env, process-group cleanup) | Green in CI |
+| All Linux scenarios in privileged containers on six distributions (Ubuntu 22.04/24.04/26.04, Debian 12, Rocky 9, Alma 9), eBPF and polling, kernel 6.18 without kprobes | All scenarios with met prerequisites executed, no leftovers |
+| Shortened soak: 70 catalog runs in 40 minutes | Flat file descriptors and threads, no leftovers |
+| End-to-end with the TRAPD backend (`scripts/validation-e2e.sh`) | Proven, plus four negative cases with the right break point |
+| Windows runner and scenarios | Compiled and linted only; not run on a Windows host |
 
 ### Atomic Red Team results (2026-11-14)
 
@@ -288,6 +303,14 @@ agent opens no listening socket unless a syslog log source is configured
   bounding set (`CAP_NET_ADMIN`, `CAP_SYS_PTRACE`, `CAP_BPF`, `CAP_PERFMON`,
   `CAP_NET_RAW`, `CAP_IPC_LOCK`, `CAP_LINUX_IMMUTABLE`, `CAP_DAC_READ_SEARCH`,
   `CAP_KILL`). Runs as root because eBPF and process control need it.
+- **Detection validation:** off unless the signed configuration enables it;
+  risk class R1 needs an explicit `max_risk`. Scenarios come only from the
+  catalog compiled into the binary. Each step runs in a new session with
+  `NO_NEW_PRIVS`, a seccomp deny filter, rlimits and an empty environment,
+  and is killed with its process group. Only the runner stamps the
+  validation marker (by PID and start time); a marker in any other event is
+  stripped. Marked events never trigger automatic response. Details:
+  `docs/adr/0002-validation-runner.md`.
 
 ---
 
