@@ -401,7 +401,11 @@ impl Service {
         // delays real alerts by minutes. Spread the start per agent.
         tokio::time::sleep(startup_delay(&self.agent_id, Utc::now())).await;
         let mut retry_local_after: Option<Instant> = None;
+        // When a local trigger seen while the agent runs may fire (see below).
+        let mut local_due: Option<Instant> = None;
+        let mut first_pass = true;
         loop {
+            let fresh_start = std::mem::replace(&mut first_pass, false);
             let Some(s) = settings(&self.cfg) else {
                 // Off: remember the present so enabling later does not fire
                 // a stale local trigger.
@@ -417,6 +421,22 @@ impl Service {
             let now_obs = current_observation();
             if retry_local_after.is_none_or(|t| Instant::now() >= t) {
                 if let Some(trigger) = sched.local_trigger(&now_obs) {
+                    // A change seen while the agent runs (a sensor switch
+                    // pushed to the whole fleet by one config change) would
+                    // start every agent at once. Wait a per-agent offset
+                    // first; a change seen at start was already spread by
+                    // `startup_delay`.
+                    if !fresh_start {
+                        let due = *local_due.get_or_insert_with(|| {
+                            Instant::now() + runtime_trigger_delay(&self.agent_id, Utc::now())
+                        });
+                        let now = Instant::now();
+                        if now < due {
+                            tokio::time::sleep((due - now).min(Duration::from_secs(60))).await;
+                            continue;
+                        }
+                    }
+                    local_due = None;
                     match self.start(Uuid::new_v4(), trigger, &[], None).await {
                         Ok(id) => {
                             info!(run_id = %id, trigger = trigger.as_str(), "validation run on local trigger");
@@ -554,6 +574,16 @@ fn startup_delay(agent_id: &str, now: DateTime<Utc>) -> Duration {
     const SPREAD_SECS: i64 = 1800;
     let day = now.timestamp().div_euclid(86_400);
     Duration::from_secs(SETTLE_SECS + spread(agent_id, day, SPREAD_SECS) as u64)
+}
+
+/// Delay before a local trigger seen while the agent runs fires: a per-agent
+/// offset of up to 30 minutes, so one config push does not start the fleet at
+/// once.
+fn runtime_trigger_delay(agent_id: &str, now: DateTime<Utc>) -> Duration {
+    const SPREAD_SECS: i64 = 1800;
+    let day = now.timestamp().div_euclid(86_400);
+    // Another key than `startup_delay`, so the two offsets are independent.
+    Duration::from_secs(spread(&format!("{agent_id}/runtime"), day, SPREAD_SECS) as u64)
 }
 
 /// Deterministic load spreading: maps `(agent_id, day)` to `0..modulo` so a
@@ -758,6 +788,26 @@ mod tests {
         );
         let first = next_slot("a", last, None, &s);
         assert!(first >= last && first < last + ChronoDuration::hours(2));
+    }
+
+    #[test]
+    fn runtime_triggers_spread_a_fleet_over_half_an_hour() {
+        let now = Utc::now();
+        let delays: Vec<u64> = (0..1000)
+            .map(|i| runtime_trigger_delay(&format!("agent-{i}"), now).as_secs())
+            .collect();
+        assert!(delays.iter().all(|&d| d < 1800));
+        // Spread, not clustered: every 5-minute bucket gets agents.
+        for bucket in 0..6 {
+            assert!(
+                delays.iter().any(|&d| d / 300 == bucket),
+                "bucket {bucket} empty"
+            );
+        }
+        assert_eq!(
+            runtime_trigger_delay("a", now),
+            runtime_trigger_delay("a", now)
+        );
     }
 
     #[test]
