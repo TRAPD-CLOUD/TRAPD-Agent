@@ -163,7 +163,8 @@ fn argv_from_image(ev: &mut ExecEvent, (mm_off, start_off, end_off): (u32, u32, 
 ///
 /// Fires after every successful execve(2)/execveat(2).
 ///
-/// Record layout (sched_process_exec):
+/// Record layout (sched_process_exec), upstream offsets; the running kernel's
+/// come from [`crate::tp`] (RHEL 9 adds 4 bytes to the header):
 ///   offset  8 │ u32  __data_loc filename  (bits[15:0]=offset, bits[31:16]=len)
 ///   offset 12 │ i32  pid
 ///   offset 16 │ i32  old_pid
@@ -186,7 +187,7 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
     let comm = bpf_get_current_comm().unwrap_or(comm);
 
     // __data_loc: bits[15:0] = byte offset from TP record start to the string
-    let data_loc: u32 = unsafe { ctx.read_at(8).map_err(|_| -1i64)? };
+    let data_loc: u32 = unsafe { ctx.read_at(crate::tp::exec_filename()).map_err(|_| -1i64)? };
     let fn_offset = (data_loc & 0xFFFF) as usize;
     let filename_ptr = (ctx.as_ptr() as usize).checked_add(fn_offset).ok_or(-1i64)? as *const u8;
 
@@ -235,7 +236,7 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
 
     // old_pid is the id of the thread that called execve (a non-leader thread
     // takes over the leader's pid during exec), which is the pending key.
-    let old_tid: i32 = unsafe { ctx.read_at(16).unwrap_or(-1) };
+    let old_tid: i32 = unsafe { ctx.read_at(crate::tp::exec_old_pid()).unwrap_or(-1) };
     if old_tid > 0 {
         let key = old_tid as u32;
         let pending = if from_image { None } else { ARGV_PENDING.get_ptr_mut(&key) };
@@ -347,7 +348,7 @@ pub fn exec_argv_exit(_ctx: TracePointContext) -> u32 {
 ///   offset 32 │ u64  arg2  argv  (user pointer to char** array)
 #[tracepoint]
 pub fn sys_enter_execveat(ctx: TracePointContext) -> u32 {
-    let argv: u64 = unsafe { ctx.read_at(32).unwrap_or(0) };
+    let argv: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).unwrap_or(0) };
     capture_argv(argv);
     0
 }
@@ -371,9 +372,9 @@ pub fn sys_enter_execve(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_execve_ld_preload(ctx: &TracePointContext) -> Result<(), i64> {
-    let filename_uptr: u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let argv_uptr:     u64 = unsafe { ctx.read_at(24).unwrap_or(0) };
-    let envp_uptr:     u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
+    let filename_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let argv_uptr:     u64 = unsafe { ctx.read_at(crate::tp::sys(24)).unwrap_or(0) };
+    let envp_uptr:     u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
 
     capture_argv(argv_uptr);
 

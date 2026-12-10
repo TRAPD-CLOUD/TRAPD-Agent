@@ -300,7 +300,7 @@ fn resolve_open_exit(ctx: &TracePointContext) {
     let _ = HT_INODE_PENDING.remove(&pid_tgid);
     let _ = HT_OPEN_PENDING.remove(&pid_tgid);
     if !found { return; }
-    let ret: i64 = match unsafe { ctx.read_at(16) } {
+    let ret: i64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -377,9 +377,9 @@ fn emit_honeytoken_token(token_id: u64, flags: u64, ino: u64, access_kind: u32) 
 #[inline(always)]
 pub(crate) fn check_mmap_honeytoken(ctx: &TracePointContext) {
     let _ = HT_MMAP_PENDING.remove(&bpf_get_current_pid_tgid());
-    let flags: u64 = match unsafe { ctx.read_at(40) } { Ok(v) => v, Err(_) => return };
+    let flags: u64 = match unsafe { ctx.read_at(crate::tp::sys(40)) } { Ok(v) => v, Err(_) => return };
     if flags & 0x20 != 0 { return; } // MAP_ANONYMOUS ignores even a positive fd.
-    let fd_raw: u64 = match unsafe { ctx.read_at(48) } {
+    let fd_raw: u64 = match unsafe { ctx.read_at(crate::tp::sys(48)) } {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -409,8 +409,8 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_file_open(ctx: &TracePointContext) -> Result<(), i64> {
-    let filename_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let flags: u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
+    let filename_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
+    let flags: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
     open_enter(filename_uptr, flags)
 }
 
@@ -495,11 +495,11 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
 /// in `vfs_open`; here we only stash the fd binding for mmap/getdents.
 #[tracepoint]
 pub fn sys_enter_open(ctx: TracePointContext) -> u32 {
-    let filename_uptr: u64 = match unsafe { ctx.read_at(16) } {
+    let filename_uptr: u64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
-    let flags: u64 = match unsafe { ctx.read_at(24) } { Ok(v) => v, Err(_) => return 0 };
+    let flags: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } { Ok(v) => v, Err(_) => return 0 };
     track_open_for_fd(filename_uptr, flags);
     0
 }
@@ -517,11 +517,11 @@ pub fn sys_enter_open(ctx: TracePointContext) -> u32 {
 /// `vfs_open`; here we only stash the fd binding for mmap/getdents.
 #[tracepoint]
 pub fn sys_enter_openat2(ctx: TracePointContext) -> u32 {
-    let filename_uptr: u64 = match unsafe { ctx.read_at(24) } {
+    let filename_uptr: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
-    let how: u64 = match unsafe { ctx.read_at(32) } { Ok(v) => v, Err(_) => return 0 };
+    let how: u64 = match unsafe { ctx.read_at(crate::tp::sys(32)) } { Ok(v) => v, Err(_) => return 0 };
     let flags: u64 = match unsafe { bpf_probe_read_user(how as *const u64) } { Ok(v) => v, Err(_) => return 0 };
     track_open_for_fd(filename_uptr, flags);
     0
@@ -536,7 +536,7 @@ pub fn sys_enter_openat2(ctx: TracePointContext) -> u32 {
 ///   offset 24 │ u64  arg1  pathname  ← user pointer
 #[tracepoint]
 pub fn sys_enter_newfstatat(ctx: TracePointContext) -> u32 {
-    let pathname_uptr: u64 = match unsafe { ctx.read_at(24) } {
+    let pathname_uptr: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -550,7 +550,7 @@ pub fn sys_enter_newfstatat(ctx: TracePointContext) -> u32 {
 ///   offset 24 │ u64  arg1  pathname  ← user pointer
 #[tracepoint]
 pub fn sys_enter_statx(ctx: TracePointContext) -> u32 {
-    let pathname_uptr: u64 = match unsafe { ctx.read_at(24) } {
+    let pathname_uptr: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -564,7 +564,7 @@ pub fn sys_enter_statx(ctx: TracePointContext) -> u32 {
 ///   offset 24 │ u64  arg1  pathname  ← user pointer
 #[tracepoint]
 pub fn sys_enter_readlinkat(ctx: TracePointContext) -> u32 {
-    let pathname_uptr: u64 = match unsafe { ctx.read_at(24) } {
+    let pathname_uptr: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -587,7 +587,7 @@ pub fn sys_enter_readlinkat(ctx: TracePointContext) -> u32 {
 /// later read by path, but we *can* flag the link creation itself.
 #[tracepoint]
 pub fn sys_enter_linkat(ctx: TracePointContext) -> u32 {
-    let oldname_uptr: u64 = match unsafe { ctx.read_at(24) } {
+    let oldname_uptr: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -627,7 +627,7 @@ pub fn sys_exit_openat2(ctx: TracePointContext) -> u32 {
 ///   offset 16 │ u64  arg0  fd
 #[tracepoint]
 pub fn sys_enter_getdents64(ctx: TracePointContext) -> u32 {
-    let fd_raw: u64 = match unsafe { ctx.read_at(16) } {
+    let fd_raw: u64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -641,7 +641,7 @@ pub fn sys_enter_getdents64(ctx: TracePointContext) -> u32 {
 ///   offset 16 │ u64  arg0  fd
 #[tracepoint]
 pub fn sys_enter_close(ctx: TracePointContext) -> u32 {
-    let fd_raw: u64 = match unsafe { ctx.read_at(16) } {
+    let fd_raw: u64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -778,13 +778,13 @@ pub fn honeytoken_enter_exec(ctx: TracePointContext) -> u32 {
 /// Successful exec, including alias paths and exec from a non-leader thread.
 #[tracepoint]
 pub fn honeytoken_process_exec(ctx: TracePointContext) -> u32 {
-    let old_pid: u32 = match unsafe { ctx.read_at(16) } { Ok(v) => v, Err(_) => return 0 };
+    let old_pid: u32 = match unsafe { ctx.read_at(crate::tp::exec_old_pid()) } { Ok(v) => v, Err(_) => return 0 };
     let key = (bpf_get_current_pid_tgid() & 0xffff_ffff_0000_0000) | old_pid as u64;
     if let Some(tok) = unsafe { HT_INODE_PENDING.get(&key) } {
         emit_honeytoken_token(tok.token_id, tok.flags, tok.ino, ACCESS_EXEC);
         let _ = HT_INODE_PENDING.remove(&key);
     } else {
-        let location: u32 = match unsafe { ctx.read_at(8) } { Ok(v) => v, Err(_) => return 0 };
+        let location: u32 = match unsafe { ctx.read_at(crate::tp::exec_filename()) } { Ok(v) => v, Err(_) => return 0 };
         let address = (ctx.as_ptr() as usize) + (location & 0xffff) as usize;
         let mut path = [0u8; PATH_LEN];
         let length = unsafe { bpf_probe_read_kernel_str_bytes(address as *const u8, &mut path).map(|v| v.len()).unwrap_or(0) };
@@ -796,7 +796,7 @@ pub fn honeytoken_process_exec(ctx: TracePointContext) -> u32 {
 /// Failed exec has no sched_process_exec; release its inode candidate.
 #[tracepoint]
 pub fn honeytoken_exit_exec(ctx: TracePointContext) -> u32 {
-    let result: i64 = match unsafe { ctx.read_at(16) } { Ok(v) => v, Err(_) => return 0 };
+    let result: i64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } { Ok(v) => v, Err(_) => return 0 };
     if result < 0 { let _ = HT_INODE_PENDING.remove(&bpf_get_current_pid_tgid()); }
     0
 }
@@ -814,7 +814,7 @@ pub fn honeytoken_process_exit(_ctx: TracePointContext) -> u32 {
 #[tracepoint]
 pub fn sys_exit_mmap(ctx: TracePointContext) -> u32 {
     let key = bpf_get_current_pid_tgid();
-    let result: i64 = match unsafe { ctx.read_at(16) } {
+    let result: i64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => {
             let _ = HT_MMAP_PENDING.remove(&key);

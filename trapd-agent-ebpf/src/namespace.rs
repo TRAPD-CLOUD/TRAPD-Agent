@@ -64,7 +64,7 @@ pub fn sys_enter_setns(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_unshare(ctx: &TracePointContext) -> Result<(), i64> {
-    let flags: u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
+    let flags: u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
     // Only emit for namespace-related flags
     if (flags & NS_INTERESTING) == 0 {
         return Ok(());
@@ -74,7 +74,7 @@ fn try_unshare(ctx: &TracePointContext) -> Result<(), i64> {
 
 #[inline(always)]
 fn try_setns(ctx: &TracePointContext) -> Result<(), i64> {
-    let nstype: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    let nstype: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     // nstype=0 means "any" → always interesting; otherwise check for NS flags
     emit_ns(1u8, nstype, nstype as u32)
 }

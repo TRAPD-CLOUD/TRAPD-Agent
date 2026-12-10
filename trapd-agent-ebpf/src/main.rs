@@ -19,6 +19,7 @@ mod raw_syscalls;
 mod ptrace;
 mod setuid;
 mod shm;
+mod tp;
 mod write;
 
 // ── Shared constants ─────────────────────────────────────────────────────────────────────────

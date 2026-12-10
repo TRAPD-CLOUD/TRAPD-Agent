@@ -1260,7 +1260,7 @@ impl Collector for EbpfSyscallCollector {
 
         let bytes = fs::read(path).with_context(|| format!("cannot read eBPF binary: {path}"))?;
 
-        let mut bpf = Ebpf::load(&bytes)
+        let mut bpf = super::tracepoint_layout::load(&bytes)
             .context("failed to load eBPF program (requires Linux ≥ 5.8 and CAP_BPF)")?;
 
         // ── Attach tracepoints ────────────────────────────────────────────────

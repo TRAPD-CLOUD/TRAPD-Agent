@@ -73,7 +73,7 @@ impl LsmHandle {
     #[cfg(target_os = "linux")]
     fn do_load() -> anyhow::Result<Option<LsmState>> {
         use anyhow::Context;
-        use aya::{maps::HashMap as BpfHashMap, programs::TracePoint, Ebpf};
+        use aya::{maps::HashMap as BpfHashMap, programs::TracePoint};
 
         let candidates = [
             std::env::var("TRAPD_EBPF_PATH").ok(),
@@ -88,7 +88,8 @@ impl LsmHandle {
             .ok_or_else(|| anyhow::anyhow!("eBPF binary not installed"))?;
 
         let bytes = std::fs::read(&path).with_context(|| format!("read eBPF binary: {path}"))?;
-        let mut bpf = Ebpf::load(&bytes).context("load eBPF binary")?;
+        let mut bpf = crate::collectors::linux::tracepoint_layout::load(&bytes)
+            .context("load eBPF binary")?;
 
         let prog = match bpf.program_mut("process_block_exec") {
             Some(p) => p,

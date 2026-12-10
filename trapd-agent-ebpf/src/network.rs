@@ -84,7 +84,7 @@ pub fn sys_enter_accept4(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_net(ctx: &TracePointContext, op: u8) -> Result<(), i64> {
-    let sockaddr_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    let sockaddr_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     if sockaddr_uptr == 0 {
         return Ok(());
     }

@@ -59,18 +59,18 @@ pub fn sys_enter_shmat(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_shmget(ctx: &TracePointContext) -> Result<(), i64> {
-    let key:   u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let size:  u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let flags: u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
+    let key:   u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let size:  u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
+    let flags: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
 
     emit_shm(0u8, key as i32, size, flags as i32)
 }
 
 #[inline(always)]
 fn try_shmat(ctx: &TracePointContext) -> Result<(), i64> {
-    let shmid:   u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let shmaddr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let flags:   u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
+    let shmid:   u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let shmaddr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
+    let flags:   u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
 
     emit_shm(1u8, shmid as i32, shmaddr, flags as i32)
 }
