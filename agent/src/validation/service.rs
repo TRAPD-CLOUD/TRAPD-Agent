@@ -452,9 +452,12 @@ impl Service {
             if let Some(pos) = items.iter().position(|f| *f == first) {
                 items.remove(pos);
                 if let Err(e) = self.store_outbox(&items) {
-                    // Still on disk: sent again later, and removed then
-                    // (accepted as a repeat or refused for good).
+                    // Still on disk: sent again at the next retry, and
+                    // removed then (accepted as a repeat or refused for
+                    // good). Not right away: a disk that stays read-only or
+                    // full would send the same report in a loop.
                     warn!(error = %e, "validation outbox not updated after delivery");
+                    return;
                 }
             }
         }
@@ -471,6 +474,8 @@ impl Service {
         let mut retry_local_after: Option<Instant> = None;
         // When a local trigger seen while the agent runs may fire (see below).
         let mut local_due: Option<Instant> = None;
+        // When a scheduled run whose start was refused may be tried again.
+        let mut retry_scheduled_after: Option<Instant> = None;
         let mut first_pass = true;
         // The first scheduled run's due time, once computed (see `scheduled_due`).
         let mut first_due: Option<DateTime<Utc>> = None;
@@ -538,17 +543,31 @@ impl Service {
                     &s,
                     &mut first_due,
                 );
-                if next <= Utc::now() {
-                    first_due = None;
-                    sched.last_scheduled_run_at = Some(Utc::now());
-                    save_schedule(&self.state, &sched);
-                    match self
+                if next <= Utc::now() && retry_scheduled_after.is_none_or(|t| Instant::now() >= t) {
+                    let started_at = Utc::now();
+                    let result = self
                         .start(Uuid::new_v4(), Trigger::Scheduled, &[], None)
-                        .await
-                    {
+                        .await;
+                    match &result {
                         Ok(id) => info!(run_id = %id, "scheduled validation run"),
-                        Err(r) => info!(reason = %r.as_str(), "scheduled validation run skipped"),
+                        Err(r) => {
+                            info!(reason = %r.as_str(), "scheduled validation run not started")
+                        }
                     }
+                    if advances_schedule(&result) {
+                        first_due = None;
+                        retry_scheduled_after = None;
+                        sched.last_scheduled_run_at = Some(started_at);
+                        save_schedule(&self.state, &sched);
+                    } else {
+                        // Console unreachable, another run busy, rate limit:
+                        // the slot is still owed. Try again later in the
+                        // window (a window that ends meanwhile is caught up
+                        // by the next one).
+                        retry_scheduled_after = Some(Instant::now() + SCHEDULED_RETRY);
+                    }
+                    Duration::from_secs(60)
+                } else if next <= Utc::now() {
                     Duration::from_secs(60)
                 } else {
                     (next - Utc::now())
@@ -642,6 +661,20 @@ fn save_schedule(state: &std::path::Path, sched: &Schedule) {
     if let Ok(body) = serde_json::to_vec(sched) {
         let _ = std::fs::write(schedule_path(state), body);
     }
+}
+
+/// Pause before a scheduled run whose start was refused is tried again.
+const SCHEDULED_RETRY: Duration = Duration::from_secs(600);
+
+/// Whether a scheduled start attempt used up its slot: it ran, or retrying
+/// cannot change the answer (validation off, nothing to run on this
+/// platform). A refusal that can pass (console unreachable, another run
+/// busy, rate limit) leaves the slot owed.
+fn advances_schedule(result: &Result<Uuid, Refusal>) -> bool {
+    matches!(
+        result,
+        Ok(_) | Err(Refusal::Disabled) | Err(Refusal::NothingToRun)
+    )
 }
 
 /// Delay before the scheduler's first look after agent start: 10 minutes
@@ -905,6 +938,20 @@ mod tests {
         );
     }
 
+    /// A scheduled start the console or a busy agent refused still owes its
+    /// slot; only a run that started (or cannot ever start) moves it on.
+    #[test]
+    fn only_a_started_scheduled_run_uses_up_its_slot() {
+        assert!(advances_schedule(&Ok(Uuid::new_v4())));
+        assert!(advances_schedule(&Err(Refusal::Disabled)));
+        assert!(advances_schedule(&Err(Refusal::NothingToRun)));
+        assert!(!advances_schedule(&Err(Refusal::Busy)));
+        assert!(!advances_schedule(&Err(Refusal::RateLimited)));
+        assert!(!advances_schedule(&Err(Refusal::NotAnnounced(
+            "timeout".into()
+        ))));
+    }
+
     #[test]
     fn weekly_interval_skips_days() {
         let s = cfg(7 * 86_400);
@@ -1013,6 +1060,56 @@ mod tests {
             outbox_lock: std::sync::Mutex::new(()),
             pending: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// A delivered report that cannot be removed from the outbox (disk full,
+    /// read-only) ends the flush: it is sent again at the next retry, not in
+    /// a tight loop.
+    #[tokio::test]
+    async fn a_failed_outbox_update_ends_the_flush() {
+        use tokio::io::AsyncWriteExt;
+        let state = std::env::temp_dir().join(format!("trapd-val-flush-{}", Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let svc = test_service(
+            format!("http://{}/runs", listener.local_addr().unwrap()),
+            state.clone(),
+        );
+        // Two reports: removing the delivered one rewrites the file (a last
+        // one would only be deleted).
+        let (run_id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        svc.push_outbox(finish(run_id)).unwrap();
+        svc.push_outbox(finish(other)).unwrap();
+        // Readable, but no longer writable: the temp file is a non-empty directory.
+        std::fs::create_dir_all(svc.outbox_path().with_extension("json.tmp").join("x")).unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = {
+            let requests = Arc::clone(&requests);
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    read_request(&mut sock).await;
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), svc.flush())
+            .await
+            .expect("flush kept sending the same report");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            svc.load_outbox()
+                .iter()
+                .map(|f| f.run_id)
+                .collect::<Vec<_>>(),
+            vec![run_id, other]
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(state);
     }
 
     /// The crash journal goes only once the finish report is stored: a failed
