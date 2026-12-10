@@ -641,6 +641,8 @@ fn spread(agent_id: &str, day: i64, modulo: i64) -> i64 {
 /// agent that comes up inside a window it has not run in yet runs at its slot
 /// or, if the slot already passed, at once. A window that passed entirely is
 /// not caught up outside the window: the next window catches it up, once.
+/// The window a run belongs to is the one that started most recently before
+/// it, so a run late in a long window does not push the next one out a day.
 /// Shorter intervals run every `interval_secs` after the last run; the first
 /// one at the agent's next slot on a fixed grid (`k * interval` plus a
 /// per-agent offset since the epoch), so it does not move with `now`.
@@ -676,11 +678,14 @@ pub fn next_slot(
         let wend = wstart + ChronoDuration::seconds(window);
         let n = day.signed_duration_since(epoch).num_days();
         let slot = wstart + ChronoDuration::seconds(spread(agent_id, n, window));
-        let ran_in_window = last.is_some_and(|l| l >= wstart);
+        // The window of the last run is the one that started most recently
+        // before it; the next eligible window is `days_between` days later,
+        // however late in its window the last run was.
         let too_soon = last.is_some_and(|l| {
-            wstart < l + ChronoDuration::days(days_between) - ChronoDuration::hours(12)
+            let last_day = (l - ChronoDuration::minutes(s.window_start_min as i64)).date_naive();
+            day < last_day + ChronoDuration::days(days_between)
         });
-        if !ran_in_window && !too_soon && now < wend {
+        if !too_soon && now < wend {
             return slot.max(now);
         }
         day += ChronoDuration::days(1);
@@ -828,6 +833,32 @@ mod tests {
         let b = next_slot("a", at("2026-12-10T10:00:01Z"), None, &s);
         assert_eq!(a, b);
         assert!(a >= at("2026-12-10T10:00:00Z") && a < at("2026-12-10T11:00:01Z"));
+    }
+
+    /// A run late in a long window must not push the next run out a day: the
+    /// next window is the one after the window the last run belonged to.
+    #[test]
+    fn a_run_late_in_a_long_window_does_not_skip_the_next_window() {
+        let mut s = cfg(86_400);
+        s.window_start_min = 0;
+        s.window_len_min = 1440;
+        let last = at("2026-12-10T20:00:00Z");
+        let next = next_slot("a", at("2026-12-10T21:00:00Z"), Some(last), &s);
+        assert_eq!(
+            next.date_naive(),
+            at("2026-12-11T00:00:00Z").date_naive(),
+            "{next}"
+        );
+        // A window across midnight (23:00-01:00): a run at 00:30 belongs to
+        // the window that opened the evening before, so tonight's is next.
+        s.window_start_min = 23 * 60;
+        s.window_len_min = 120;
+        let last = at("2026-12-11T00:30:00Z");
+        let next = next_slot("a", at("2026-12-11T00:40:00Z"), Some(last), &s);
+        assert!(
+            next >= at("2026-12-11T23:00:00Z") && next < at("2026-12-12T01:00:00Z"),
+            "{next}"
+        );
     }
 
     #[test]
