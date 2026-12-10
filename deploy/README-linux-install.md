@@ -58,6 +58,50 @@ channel. The release key remains outside the agent-writable configuration tree.
 Backend CA and command-signing-key provisioning are still required for the
 control channel; this change does not alter its HTTPS/TLS policy.
 
+## eBPF and kernel.perf_event_paranoid
+
+The unit grants the agent `CAP_BPF` and `CAP_PERFMON`, not `CAP_SYS_ADMIN`.
+Attaching an eBPF tracepoint or kprobe goes through `perf_event_open`, so the
+host's `kernel.perf_event_paranoid` decides whether that is enough:
+
+| Level | Typical host | With the unit's capabilities |
+|---|---|---|
+| 2 or lower | RHEL/Rocky/Alma 9, upstream kernels | eBPF works |
+| 3 | Debian 12 (Debian's kernel patch) | **refused**: Debian's level 3 requires `CAP_SYS_ADMIN` |
+| 4 | Ubuntu | refused; the installer and the package lower it to 3 (below), which Ubuntu's patch accepts with `CAP_PERFMON` |
+
+When the attach is refused, the agent keeps running on `/proc` polling. It logs
+one ERROR that starts with `eBPF sensors blocked: kernel.perf_event_paranoid=…`
+and names the fix, the eBPF collectors are listed as failed, and the heartbeat
+reports `coverage.process_sensor = "polling_perf_paranoid"` (shown as the
+process source in the console) instead of `ebpf`. Polling misses short-lived
+processes, file opens and connects; several detections need eBPF.
+
+Neither the installer nor the package changes a level-3 host on its own: both
+fixes widen what can use perf events, so the operator decides. Pick one and
+restart the agent (`systemctl restart trapd-agent`):
+
+- **Lower the level to 2** (unprivileged users may then profile their own
+  processes, not the kernel or other users):
+
+  ```sh
+  echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/61-trapd-perf-paranoid.conf
+  sudo sysctl --system
+  ```
+
+  Use a file name other than `60-trapd-perf.conf`: that file belongs to
+  `trapd-agent perf-sysctl` and is removed with the package.
+- **Grant the agent `CAP_SYS_ADMIN`** with a unit override (`sudo systemctl
+  edit trapd-agent`). Capability sets in drop-ins are added to the unit's:
+
+  ```ini
+  [Service]
+  CapabilityBoundingSet=CAP_SYS_ADMIN
+  ```
+
+On Ubuntu (`kernel.perf_event_paranoid=4`) the installer lowers the level to 3
+as described above; run `sudo trapd-agent perf-sysctl apply` if it was set back.
+
 ## Existing hosts
 
 Old installed checksum-only updaters do **not** become safe just because this

@@ -37,7 +37,10 @@ const MAX_SHADOW_RULES: usize = 512;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Coverage {
-    /// Process telemetry source: `etw`, `polling`, `polling+eventlog_4688`, `ebpf`, `proc`.
+    /// Process telemetry source: `etw`, `polling`, `polling+eventlog_4688`
+    /// (Windows); `ebpf`, `polling`, or `polling_perf_paranoid` (Linux: the
+    /// eBPF sensors were refused by `kernel.perf_event_paranoid`, so process
+    /// telemetry is degraded to /proc polling).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process_sensor: Option<String>,
     /// ETW real-time session is running and delivering.

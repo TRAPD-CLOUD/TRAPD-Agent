@@ -26,7 +26,8 @@ static MODULE_LOAD_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
 /// Tracepoint: module/module_load
 ///
-/// Record layout:
+/// Record layout, upstream offsets; the running kernel's come from
+/// [`crate::tp`] (RHEL 9 adds 4 bytes to the header):
 ///   offset  8 │ u32  taints
 ///   offset 12 │ u32  __data_loc name  (bits[15:0]=offset, bits[31:16]=len)
 #[tracepoint]
@@ -39,8 +40,8 @@ pub fn module_load(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_module_load(ctx: &TracePointContext) -> Result<(), i64> {
-    let taints:   u32 = unsafe { ctx.read_at(8).map_err(|_| -1i64)? };
-    let data_loc: u32 = unsafe { ctx.read_at(12).map_err(|_| -1i64)? };
+    let taints:   u32 = unsafe { ctx.read_at(crate::tp::module_taints()).map_err(|_| -1i64)? };
+    let data_loc: u32 = unsafe { ctx.read_at(crate::tp::module_name()).map_err(|_| -1i64)? };
 
     // bits[15:0] = byte offset from TP record start to the NUL-terminated name
     let name_offset = (data_loc & 0xFFFF) as usize;

@@ -52,8 +52,8 @@ pub fn sys_enter_mmap(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_mmap(ctx: &TracePointContext) -> Result<(), i64> {
-    let prot:  u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
-    let flags: u64 = unsafe { ctx.read_at(40).map_err(|_| -1i64)? };
+    let prot:  u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
+    let flags: u64 = unsafe { ctx.read_at(crate::tp::sys(40)).map_err(|_| -1i64)? };
 
     // Only track:
     //  • Anonymous executable mappings (fileless malware pattern)
@@ -64,8 +64,8 @@ fn try_mmap(ctx: &TracePointContext) -> Result<(), i64> {
         return Ok(());
     }
 
-    let addr: u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let len:  u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    let addr: u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let len:  u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
 
     let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let uid_gid = bpf_get_current_uid_gid();

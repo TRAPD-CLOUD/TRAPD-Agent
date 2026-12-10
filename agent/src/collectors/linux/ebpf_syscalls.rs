@@ -1260,7 +1260,7 @@ impl Collector for EbpfSyscallCollector {
 
         let bytes = fs::read(path).with_context(|| format!("cannot read eBPF binary: {path}"))?;
 
-        let mut bpf = Ebpf::load(&bytes)
+        let mut bpf = super::tracepoint_layout::load(&bytes)
             .context("failed to load eBPF program (requires Linux ≥ 5.8 and CAP_BPF)")?;
 
         // ── Attach tracepoints ────────────────────────────────────────────────
@@ -1273,8 +1273,13 @@ impl Collector for EbpfSyscallCollector {
                     .with_context(|| format!("'{}' is not a TracePoint", $name))?;
                 prog.load()
                     .with_context(|| format!("BPF verifier rejected '{}'", $name))?;
-                prog.attach($cat, $name)
-                    .with_context(|| format!("failed to attach {}/{}", $cat, $name))?;
+                if let Err(e) = prog.attach($cat, $name) {
+                    let e = anyhow::Error::from(e)
+                        .context(format!("failed to attach {}/{}", $cat, $name));
+                    // Names the perf policy (with its remedy) when it is the cause.
+                    super::perf_sysctl::report_attach_failure(&e);
+                    return Err(e);
+                }
             }};
         }
 

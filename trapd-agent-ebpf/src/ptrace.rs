@@ -40,7 +40,7 @@ pub const PROCESS_VM_WRITEV_REQUEST: u32 = 0xFFFF_0001;
 /// agent's own processes.
 #[tracepoint]
 pub fn sys_enter_process_vm_writev(ctx: TracePointContext) -> u32 {
-    let target_pid: u64 = match unsafe { ctx.read_at(16) } {
+    let target_pid: u64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -64,8 +64,8 @@ pub fn sys_enter_ptrace(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_ptrace(ctx: &TracePointContext) -> Result<(), i64> {
-    let request:    u64 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let target_pid: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    let request:    u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let target_pid: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     emit(request as u32, target_pid as u32);
     Ok(())
 }

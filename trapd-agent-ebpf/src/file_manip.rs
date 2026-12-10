@@ -136,7 +136,7 @@ pub fn sys_enter_fchownat(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_unlink(ctx: &TracePointContext) -> Result<(), i64> {
-    let path_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    let path_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     unlink_enter(path_uptr)
 }
 
@@ -179,8 +179,8 @@ pub(crate) fn unlink_enter(path_uptr: u64) -> Result<(), i64> {
 
 #[inline(always)]
 fn try_rename(ctx: &TracePointContext) -> Result<(), i64> {
-    let old_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let new_uptr: u64 = unsafe { ctx.read_at(40).map_err(|_| -1i64)? };
+    let old_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
+    let new_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(40)).map_err(|_| -1i64)? };
     rename_enter(old_uptr, new_uptr)
 }
 
@@ -230,8 +230,8 @@ pub(crate) fn rename_enter(old_uptr: u64, new_uptr: u64) -> Result<(), i64> {
 
 #[inline(always)]
 fn try_chmod(ctx: &TracePointContext) -> Result<(), i64> {
-    let path_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let mode: u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
+    let path_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
+    let mode: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
     chmod_enter(path_uptr, mode)
 }
 
@@ -271,9 +271,9 @@ pub(crate) fn chmod_enter(path_uptr: u64, mode: u64) -> Result<(), i64> {
 
 #[inline(always)]
 fn try_chown(ctx: &TracePointContext) -> Result<(), i64> {
-    let path_uptr: u64 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
-    let new_uid: u64 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
-    let new_gid: u64 = unsafe { ctx.read_at(40).map_err(|_| -1i64)? };
+    let path_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
+    let new_uid: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
+    let new_gid: u64 = unsafe { ctx.read_at(crate::tp::sys(40)).map_err(|_| -1i64)? };
     chown_enter(path_uptr, new_uid, new_gid)
 }
 

@@ -26,7 +26,7 @@ static SETUID_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 ///   offset 16 │ u64  arg0  uid  (new uid to set)
 #[tracepoint]
 pub fn sys_enter_setuid(ctx: TracePointContext) -> u32 {
-    let uid: u64 = match unsafe { ctx.read_at(16) } {
+    let uid: u64 = match unsafe { ctx.read_at(crate::tp::sys(16)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -40,7 +40,7 @@ pub fn sys_enter_setuid(ctx: TracePointContext) -> u32 {
 ///   offset 24 │ u64  arg1  euid  ← effective uid — security-relevant
 #[tracepoint]
 pub fn sys_enter_setreuid(ctx: TracePointContext) -> u32 {
-    let euid: u64 = match unsafe { ctx.read_at(24) } {
+    let euid: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };
@@ -55,7 +55,7 @@ pub fn sys_enter_setreuid(ctx: TracePointContext) -> u32 {
 ///   offset 32 │ u64  arg2  suid
 #[tracepoint]
 pub fn sys_enter_setresuid(ctx: TracePointContext) -> u32 {
-    let euid: u64 = match unsafe { ctx.read_at(24) } {
+    let euid: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } {
         Ok(v) => v,
         Err(_) => return 0,
     };

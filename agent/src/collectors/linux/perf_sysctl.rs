@@ -142,6 +142,103 @@ pub fn revert(proc_path: &Path, dropin: &Path) -> Result<Outcome> {
     }
 }
 
+// ── Attach failures caused by the perf policy ──────────────────────────────
+
+/// `coverage.process_sensor` while eBPF is blocked by `perf_event_paranoid`
+/// and process telemetry comes from `/proc` polling alone (degraded).
+pub const SENSOR_BLOCKED: &str = "polling_perf_paranoid";
+
+/// Drop-in an operator writes to allow CAP_PERFMON on Debian. Not
+/// [`DROPIN_PATH`]: `perf-sysctl revert` deletes that one on removal.
+pub const OPERATOR_DROPIN: &str = "/etc/sysctl.d/61-trapd-perf-paranoid.conf";
+
+/// Why an eBPF attach was refused, when the perf policy explains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfBlock {
+    /// Level 3 with a distribution patch that then demands CAP_SYS_ADMIN for
+    /// every `perf_event_open` (Debian). CAP_PERFMON is enough at level 2.
+    Level3,
+    /// Level 4 or higher (Ubuntu's patch): `perf-sysctl apply` lowers it to 3,
+    /// where Ubuntu accepts CAP_PERFMON.
+    Level4OrAbove(i32),
+}
+
+/// Classify an attach failure: EACCES or EPERM from `perf_event_open` while
+/// `perf_event_paranoid` is above 2. Anything else is not the perf policy.
+pub fn perf_block(errno: Option<i32>, level: Option<i32>) -> Option<PerfBlock> {
+    if !matches!(errno, Some(libc::EACCES) | Some(libc::EPERM)) {
+        return None;
+    }
+    match level? {
+        3 => Some(PerfBlock::Level3),
+        l if l > 3 => Some(PerfBlock::Level4OrAbove(l)),
+        _ => None,
+    }
+}
+
+/// The errno of a failed `perf_event_open` anywhere in `err` (aya reports it
+/// as `ProgramError::SyscallError`, the collector adds context on top). Other
+/// failures, a refused `bpf()` load for one, give `None`.
+pub fn perf_open_errno(err: &anyhow::Error) -> Option<i32> {
+    err.chain()
+        .find_map(|e| match e.downcast_ref::<aya::programs::ProgramError>()? {
+            aya::programs::ProgramError::SyscallError(s)
+                if s.call.starts_with("perf_event_open") =>
+            {
+                s.io_error.raw_os_error()
+            }
+            _ => None,
+        })
+}
+
+/// One line telling the operator what is wrong and how to fix it.
+pub fn remedy(block: PerfBlock) -> String {
+    match block {
+        PerfBlock::Level3 => format!(
+            "eBPF sensors blocked: kernel.perf_event_paranoid=3 on this kernel requires \
+             CAP_SYS_ADMIN to attach tracepoints, and the trapd-agent unit grants CAP_BPF and \
+             CAP_PERFMON only. Process telemetry is degraded to /proc polling (short-lived \
+             processes, file opens and connects are missed). Fix (either): run \
+             `echo 'kernel.perf_event_paranoid = 2' > {OPERATOR_DROPIN} && sysctl --system`, \
+             or add CAP_SYS_ADMIN with `systemctl edit trapd-agent` \
+             ([Service] CapabilityBoundingSet=CAP_SYS_ADMIN); then \
+             `systemctl restart trapd-agent`. See deploy/README-linux-install.md, \"eBPF and kernel.perf_event_paranoid\"."
+        ),
+        PerfBlock::Level4OrAbove(level) => format!(
+            "eBPF sensors blocked: kernel.perf_event_paranoid={level} requires CAP_SYS_ADMIN to \
+             attach tracepoints, and the trapd-agent unit grants CAP_BPF and CAP_PERFMON only. \
+             Process telemetry is degraded to /proc polling. Fix: run \
+             `trapd-agent perf-sysctl apply` as root (the package does this on install), then \
+             `systemctl restart trapd-agent`. See deploy/README-linux-install.md, \"eBPF and kernel.perf_event_paranoid\"."
+        ),
+    }
+}
+
+/// Called by the eBPF collectors when attaching failed. When the perf policy
+/// is the cause, logs one ERROR with the remedy (once per process, however
+/// many collectors hit it) and marks the process sensor degraded in the
+/// heartbeat coverage. Returns whether it was the cause.
+pub fn report_attach_failure(err: &anyhow::Error) -> bool {
+    report_attach_failure_at(err, read_level(Path::new(PROC_PATH)).ok())
+}
+
+fn report_attach_failure_at(err: &anyhow::Error, level: Option<i32>) -> bool {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(block) = perf_block(perf_open_errno(err), level) else {
+        return false;
+    };
+    crate::telemetry::coverage::update(|c| c.process_sensor = Some(SENSOR_BLOCKED.into()));
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            perf_event_paranoid = level.unwrap_or_default(),
+            process_sensor = SENSOR_BLOCKED,
+            "{}",
+            remedy(block)
+        );
+    }
+    true
+}
+
 /// Entry point for `trapd-agent perf-sysctl <apply|revert>`.
 pub fn run(args: &[String]) -> Result<()> {
     let proc_path = Path::new(PROC_PATH);
@@ -172,6 +269,87 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refused_attach_above_level_two_is_the_perf_policy() {
+        assert_eq!(
+            perf_block(Some(libc::EACCES), Some(3)),
+            Some(PerfBlock::Level3)
+        );
+        assert_eq!(
+            perf_block(Some(libc::EPERM), Some(3)),
+            Some(PerfBlock::Level3)
+        );
+        assert_eq!(
+            perf_block(Some(libc::EACCES), Some(4)),
+            Some(PerfBlock::Level4OrAbove(4))
+        );
+        // Level 2 accepts CAP_PERFMON: a refusal there has another cause.
+        assert_eq!(perf_block(Some(libc::EACCES), Some(2)), None);
+        assert_eq!(perf_block(Some(libc::EACCES), None), None);
+        // Other errors (missing tracepoint, verifier) are not the perf policy.
+        assert_eq!(perf_block(Some(libc::ENOENT), Some(3)), None);
+        assert_eq!(perf_block(None, Some(3)), None);
+    }
+
+    fn syscall_error(call: &'static str, errno: i32) -> anyhow::Error {
+        let e = aya::programs::ProgramError::SyscallError(aya::sys::SyscallError {
+            call,
+            io_error: std::io::Error::from_raw_os_error(errno),
+        });
+        anyhow::Error::new(e).context("failed to attach to sched/sched_process_exec")
+    }
+
+    #[test]
+    fn the_perf_errno_is_found_under_the_collector_context() {
+        let err = syscall_error("perf_event_open_trace_point", libc::EACCES);
+        assert_eq!(perf_open_errno(&err), Some(libc::EACCES));
+        assert_eq!(
+            perf_open_errno(&syscall_error("perf_event_open", libc::EPERM)),
+            Some(libc::EPERM)
+        );
+        // A refused program load is not a perf_event_open failure.
+        assert_eq!(
+            perf_open_errno(&syscall_error("bpf_prog_load", libc::EPERM)),
+            None
+        );
+        let io = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert_eq!(
+            perf_open_errno(&anyhow::Error::new(io).context("read eBPF object")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refused_attach_marks_the_process_sensor_degraded_in_the_heartbeat_coverage() {
+        // Not the perf policy: coverage untouched.
+        let other = syscall_error("perf_event_open_trace_point", libc::ENOENT);
+        assert!(!report_attach_failure_at(&other, Some(3)));
+        let refused = syscall_error("perf_event_open_trace_point", libc::EACCES);
+        assert!(!report_attach_failure_at(&refused, Some(2)));
+        assert!(report_attach_failure_at(&refused, Some(3)));
+        let coverage = crate::telemetry::coverage::snapshot();
+        assert_eq!(coverage.process_sensor.as_deref(), Some(SENSOR_BLOCKED));
+        // The heartbeat ships the coverage record as is; the backend accepts
+        // the value as a sensor token (`^[a-z0-9_]{1,32}$`).
+        let json = serde_json::to_value(&coverage).unwrap();
+        assert_eq!(json["process_sensor"], SENSOR_BLOCKED);
+        assert!(SENSOR_BLOCKED.len() <= 32);
+        assert!(SENSOR_BLOCKED
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+        crate::telemetry::coverage::update(|c| c.process_sensor = None);
+    }
+
+    #[test]
+    fn the_remedy_names_the_fix_for_each_level() {
+        let debian = remedy(PerfBlock::Level3);
+        assert!(debian.contains("kernel.perf_event_paranoid = 2"));
+        assert!(debian.contains(OPERATOR_DROPIN));
+        assert!(debian.contains("CAP_SYS_ADMIN"));
+        assert_ne!(OPERATOR_DROPIN, DROPIN_PATH);
+        assert!(remedy(PerfBlock::Level4OrAbove(4)).contains("perf-sysctl apply"));
+    }
 
     struct Host {
         dir: std::path::PathBuf,

@@ -75,15 +75,15 @@ pub fn sys_enter_tgkill(ctx: TracePointContext) -> u32 {
 
 #[inline(always)]
 fn try_kill_event(ctx: &TracePointContext) -> Result<(), i64> {
-    let target_pid: i32 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let signal:     i32 = unsafe { ctx.read_at(24).map_err(|_| -1i64)? };
+    let target_pid: i32 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let signal:     i32 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     emit_if_protected(ctx, target_pid, signal)
 }
 
 #[inline(always)]
 fn try_tgkill_event(ctx: &TracePointContext) -> Result<(), i64> {
-    let target_pid: i32 = unsafe { ctx.read_at(16).map_err(|_| -1i64)? };
-    let signal:     i32 = unsafe { ctx.read_at(32).map_err(|_| -1i64)? };
+    let target_pid: i32 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let signal:     i32 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
     emit_if_protected(ctx, target_pid, signal)
 }
 
