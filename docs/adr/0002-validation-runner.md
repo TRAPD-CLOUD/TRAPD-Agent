@@ -351,6 +351,14 @@ des ADRs sich widersprechen, gilt dieser Abschnitt.
 - **Capabilities werden nicht geleert, Landlock fehlt.** Die Unit hat kein
   `CAP_SETPCAP`, und R0 ist wirkungslos durch Konstruktion. Landlock bleibt
   für Phase 8.
+  Nachtrag 2026-12-10 (Plan 0.6): Mit dem Opt-in-Drop-in
+  `deploy/trapd-agent-deception.conf` (Honeytokens) erben die Kinder
+  zusätzlich `CAP_DAC_OVERRIDE`, `CAP_CHOWN`, `CAP_FOWNER` und Schreibrecht
+  auf /home, /root, /srv, /opt. Begrenzt durch Konstruktion,
+  `RLIMIT_FSIZE=0` und seccomp; leere Dateien anlegen oder löschen könnte ein
+  Katalog-Kommando technisch. Offener Punkt: die Bounding-Set-Reduktion im
+  Kind ohne `CAP_SETPCAP` (z. B. über einen kleinen Helfer mit
+  `PR_CAPBSET_DROP` vor dem Ablegen der Capability) prüfen.
 - **Registry** liegt in `agent/src/validation/registry.rs`, nicht in
   `trapd-detection`: Nur der Agent stempelt.
 - **Stempel** steht nach `checkpoints.is_retry`. Wiederholte Events kommen
