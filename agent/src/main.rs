@@ -359,8 +359,7 @@ async fn main() -> Result<()> {
     #[cfg(windows)]
     selfprotect::local_log::init_policy(Arc::clone(&agent_config));
     if let Ok(cfg) = agent_config.read() {
-        detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
-        detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
+        apply_runtime_policy(&cfg);
     }
     // Backend outbox. Online it is disk-backed (survives crash/restart, replays
     // on the next run); offline it is purely in-memory (the NDJSON output is the
@@ -679,9 +678,7 @@ async fn main() -> Result<()> {
         )?
         .with_apply_hook(std::sync::Arc::new(|cfg: &AgentConfig| {
             selfprotect::network_guard::signed_pins::apply_signed_config(cfg);
-            detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
-            detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
-            validation::set_siem_forward(cfg.validation.as_ref().is_some_and(|v| v.siem_forward));
+            apply_runtime_policy(cfg);
         }));
         tokio::spawn(async move { config_puller.run().await });
 
@@ -1059,6 +1056,17 @@ fn device_id_at(file: &std::path::Path) -> Result<String> {
     Ok(id)
 }
 
+/// The parts of the signed config that the detection and output paths read
+/// from process-wide state. Applied from the persisted config at startup and
+/// again on every accepted config, so a restart keeps them without waiting for
+/// a new config (the puller does not re-apply one it already holds).
+#[cfg(target_os = "linux")]
+fn apply_runtime_policy(cfg: &AgentConfig) {
+    detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
+    detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
+    validation::set_siem_forward(cfg.validation.as_ref().is_some_and(|v| v.siem_forward));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,6 +1280,29 @@ mod tests {
         ));
         assert!(tee_rx.try_recv().is_err(), "create teed twice");
         assert_eq!(spool.lock().unwrap().len(), 2);
+    }
+
+    /// The persisted config applied at startup sets SIEM forwarding of marked
+    /// events, not only a config accepted later (a restart re-serves the
+    /// already-applied config, which the puller does not apply again).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_policy_restores_validation_siem_forwarding() {
+        let cfg = AgentConfig {
+            validation: Some(config::ValidationConfig {
+                interval_secs: 86_400,
+                window_start_min: 0,
+                window_len_min: 1440,
+                max_risk: 0,
+                disabled_scenarios: Vec::new(),
+                siem_forward: true,
+            }),
+            ..AgentConfig::default()
+        };
+        apply_runtime_policy(&cfg);
+        assert!(validation::siem_forward());
+        apply_runtime_policy(&AgentConfig::default());
+        assert!(!validation::siem_forward());
     }
 
     /// A rule the operator put in shadow mode (signed config) is counted but
