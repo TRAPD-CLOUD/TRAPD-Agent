@@ -460,7 +460,7 @@
       "version": 1,
       "platform": "linux",
       "title": "Execution from an anonymous memfd",
-      "description": "The agent copies /bin/sleep into a sealed memfd; the scenario process executes it from there (fexecve) and sleeps for the agent's memory-scan interval plus 30 s, so at least one memory sweep sees the memfd-backed image. Nothing is written to disk. Risk class R1 because it runs a real program from memory, which other security tools on the host may report. Fails as prerequisite_missing when memory scanning is off or its interval does not fit the timeout.",
+      "description": "The agent copies /bin/sh into a sealed memfd; the scenario process executes it from there (fexecve) as sh -c 'sleep <n>; :', so the memfd-backed shell stays alive for the agent's memory-scan interval plus 30 s, so at least one memory sweep sees the memfd-backed image. Nothing is written to disk. Risk class R1 because it runs a real program from memory, which other security tools on the host may report. Fails as prerequisite_missing when memory scanning is off or its interval does not fit the timeout.",
       "technique": "T1620",
       "tactic": "TA0005 Defense Evasion",
       "risk": 1,
@@ -470,14 +470,14 @@
       "event_budget": 32,
       "hit_budget": 8,
       "requires": [
-        "file:/bin/sleep"
+        "file:/bin/sh"
       ],
       "variants": [
         {
           "steps": [
             {
               "memfd_exec": {
-                "program": "/bin/sleep",
+                "program": "/bin/sh",
                 "hold_secs": 30
               }
             }

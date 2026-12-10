@@ -150,7 +150,7 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
                         format!("memory_scan_interval:{}s", interval.as_secs()),
                     );
                 }
-                p.args = vec![secs.to_string()];
+                p.args = vec!["-c".into(), format!("sleep {secs}; :")];
             }
         }
         if !(env.exists)(&p.program) {
@@ -1383,7 +1383,7 @@ mod tests {
         let s = r1(scenario(
             "lnx.test.memfd",
             vec![Step::MemfdExec {
-                program: "/bin/sleep".into(),
+                program: "/bin/sh".into(),
                 hold_secs: 1,
             }],
             60,
@@ -1416,8 +1416,8 @@ mod tests {
             None
         });
         let plan = Planned {
-            program: "/bin/sleep".into(),
-            args: vec!["2".into()],
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 2; :".into()],
             kind: Kind::Memfd { hold_secs: 1 },
         };
         let out = imp::run_step(&plan, Duration::from_secs(10));
@@ -1425,7 +1425,7 @@ mod tests {
         assert_eq!(out.status, ExecStatus::Executed, "{:?}", out.reason);
         assert_eq!(out.exit_code, Some(0));
         let (maps, cmdline, limits) = watcher.join().unwrap().expect("memfd process seen");
-        assert_eq!(cmdline, b"sleep\x002\x00");
+        assert_eq!(cmdline, b"sh\x00-c\x00sleep 2; :\x00");
         // The agent's memory scan flags exactly this.
         let hits: Vec<_> = crate::collectors::linux::memscan::parse_maps(&maps)
             .iter()

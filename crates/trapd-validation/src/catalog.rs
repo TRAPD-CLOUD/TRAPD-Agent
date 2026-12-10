@@ -133,9 +133,12 @@ pub enum Step {
     ExecDecoy { name: String, args: Vec<String> },
     /// R1 only. The runner (not the child) copies `program` into a sealed
     /// memfd and the child executes it from there (`/memfd:trapd-validation`)
-    /// with `argv[0]` set to the program's file name and one argument: the
-    /// agent's memory-scan interval plus `hold_secs`. Meant for `/bin/sleep`,
-    /// so the process lives until at least one memory sweep has seen it.
+    /// as `sh -c "sleep <memory-scan interval + hold_secs>; :"`, so the
+    /// memfd-backed shell lives (waiting for `sleep`, which runs from disk)
+    /// until at least one memory sweep has seen it. `program` must be
+    /// `/bin/sh`: a multi-call binary (uutils coreutils, busybox applets
+    /// looked up via the executable name) cannot run from a memfd, whose
+    /// name is `memfd:trapd-validation`, while `sh` takes its name from argv.
     MemfdExec { program: String, hold_secs: u32 },
 }
 
@@ -171,8 +174,7 @@ impl Step {
                 out
             }
             Self::MemfdExec { program, hold_secs } => format!(
-                "memfd_create(\"{MEMFD_NAME}\"); copy {program}; fexecve({} <memory-scan interval + {hold_secs}>)",
-                program.rsplit('/').next().unwrap_or(program)
+                "memfd_create(\"{MEMFD_NAME}\"); copy {program}; fexecve(sh -c 'sleep <memory-scan interval + {hold_secs}>; :')"
             ),
         }
     }
@@ -337,6 +339,9 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
         }
         Step::MemfdExec { program, hold_secs } => {
             check_program(s, program)?;
+            if program != "/bin/sh" {
+                return Err(format!("{}: memfd steps run /bin/sh", s.id));
+            }
             if !(1..=120).contains(hold_secs) {
                 return Err(format!("{}: memfd hold must be 1..=120 s", s.id));
             }
@@ -554,7 +559,7 @@ mod tests {
             hold_secs,
         };
         let (mut c, i) = first_r0();
-        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sleep", 30)];
+        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sh", 30)];
         assert!(check(&c).is_err());
         c.scenarios[i].risk = 1;
         c.scenarios[i].timeout_secs = MAX_MEMFD_TIMEOUT_SECS;
@@ -564,7 +569,9 @@ mod tests {
         c.scenarios[i].timeout_secs = 300;
         c.scenarios[i].variants[0].steps = vec![memfd("/tmp/sleep", 30)];
         assert!(check(&c).is_err());
-        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sleep", 0)];
+        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sleep", 30)];
+        assert!(check(&c).is_err());
+        c.scenarios[i].variants[0].steps = vec![memfd("/bin/sh", 0)];
         assert!(check(&c).is_err());
         // Without a memfd step the long timeout is refused.
         c.scenarios[i].variants[0].steps = vec![decoy("x")];
@@ -649,11 +656,11 @@ mod tests {
         .starts_with("/dev/shm/trapd-validation/x (written by the agent"));
         assert_eq!(
             Step::MemfdExec {
-                program: "/bin/sleep".into(),
+                program: "/bin/sh".into(),
                 hold_secs: 30
             }
             .describe(),
-            "memfd_create(\"trapd-validation\"); copy /bin/sleep; fexecve(sleep <memory-scan interval + 30>)"
+            "memfd_create(\"trapd-validation\"); copy /bin/sh; fexecve(sh -c 'sleep <memory-scan interval + 30>; :')"
         );
     }
 }

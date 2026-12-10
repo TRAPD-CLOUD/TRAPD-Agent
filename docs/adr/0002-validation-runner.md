@@ -424,13 +424,18 @@ schreibt:
 
 1. Der Agent (nicht das Kind) legt mit `memfd_create("trapd-validation",
    MFD_CLOEXEC|MFD_ALLOW_SEALING[|MFD_EXEC])` ein memfd an, kopiert
-   `/bin/sleep` hinein (höchstens 64 MiB), versiegelt es
+   `/bin/sh` hinein (höchstens 64 MiB), versiegelt es
    (`SEAL_WRITE|SHRINK|GROW|SEAL`) und öffnet es über `/proc/self/fd/<n>`
    neu, nur lesend. Der schreibbare Deskriptor wird geschlossen, sonst
    scheitert `execve` mit `ETXTBSY`.
 2. Das Kind durchläuft dieselbe Härtung wie jedes Szenario (inklusive
    `RLIMIT_FSIZE = 0` und seccomp) und ruft nach der Freigabe selbst
-   `fexecve(memfd, ["sleep", "<s>"], {PATH, LANG})` auf. argv und envp
+   `fexecve(memfd, ["sh", "-c", "sleep <s>; :"], {PATH, LANG})` auf. Die
+   Shell bleibt aus dem memfd heraus aktiv und wartet auf `sleep`, das normal
+   von der Platte läuft. Ursprünglich lief `/bin/sleep` selbst aus dem
+   memfd; unter Ubuntu 26.04 (uutils coreutils, Multi-Call-Binary) endete es
+   sofort mit Status 1, weil es sich nicht über argv identifiziert. `sh`
+   (dash, busybox) nimmt seinen Namen aus argv. argv und envp
    werden vor `fork` gebaut. Schlägt `fexecve` fehl, endet das Kind, ohne
    etwas anderes auszuführen.
 3. `<s>` = Memory-Scan-Intervall (mindestens 30 s, wie im Scanner) + 30 s.
