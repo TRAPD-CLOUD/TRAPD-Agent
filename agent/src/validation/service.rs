@@ -94,6 +94,9 @@ pub struct Service {
     busy: Arc<tokio::sync::Mutex<()>>,
     starts: std::sync::Mutex<VecDeque<Instant>>,
     outbox_changed: tokio::sync::Notify,
+    /// Serializes every load-modify-store of the outbox file. Never held
+    /// across an `await`.
+    outbox_lock: std::sync::Mutex<()>,
 }
 
 /// Start the service of a connected agent: recover an interrupted run, then
@@ -115,6 +118,7 @@ pub fn install(
         busy: Arc::new(tokio::sync::Mutex::new(())),
         starts: std::sync::Mutex::new(VecDeque::new()),
         outbox_changed: tokio::sync::Notify::new(),
+        outbox_lock: std::sync::Mutex::new(()),
     });
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Status {
         catalog_version: trapd_validation::catalog().catalog_version,
@@ -337,7 +341,12 @@ impl Service {
         }
     }
 
+    fn lock_outbox(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.outbox_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn push_outbox(&self, finish: RunFinish) {
+        let _outbox = self.lock_outbox();
         let mut items = self.load_outbox();
         items.retain(|f| f.run_id != finish.run_id);
         items.push(finish);
@@ -345,6 +354,7 @@ impl Service {
             items.remove(0);
         }
         self.store_outbox(&items);
+        drop(_outbox);
         self.outbox_changed.notify_one();
     }
 
@@ -358,9 +368,17 @@ impl Service {
         }
     }
 
+    /// Deliver the outbox, oldest report first. The file is re-read for every
+    /// report and, once one is delivered (or refused for good), exactly that
+    /// report is removed from what is on disk then: a report pushed while the
+    /// request was in flight stays.
     async fn flush(&self) {
-        let mut items = self.load_outbox();
-        while let Some(first) = items.first().cloned() {
+        loop {
+            let first = {
+                let _outbox = self.lock_outbox();
+                self.load_outbox().into_iter().next()
+            };
+            let Some(first) = first else { return };
             let bearer = self.tokens.current().await;
             let sent = self
                 .client
@@ -387,8 +405,14 @@ impl Service {
                 }
                 _ => return,
             }
-            items.remove(0);
-            self.store_outbox(&items);
+            let _outbox = self.lock_outbox();
+            let mut items = self.load_outbox();
+            // Not found: replaced by a newer report of the same run while in
+            // flight (that one is still to be delivered), or already gone.
+            if let Some(pos) = items.iter().position(|f| *f == first) {
+                items.remove(pos);
+                self.store_outbox(&items);
+            }
         }
     }
 
@@ -865,6 +889,104 @@ mod tests {
         );
         let first = next_slot("a", last, None, &s);
         assert!(first >= last && first < last + ChronoDuration::hours(2));
+    }
+
+    fn finish(run_id: Uuid) -> RunFinish {
+        RunFinish {
+            run_id,
+            finished_at: Utc::now(),
+            sensor: SensorView::default(),
+            results: Vec::new(),
+        }
+    }
+
+    /// Reads one HTTP request from `sock` and returns its body.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "client closed early");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse().unwrap());
+                while buf.len() < pos + 4 + len {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                return buf[pos + 4..pos + 4 + len].to_vec();
+            }
+        }
+    }
+
+    /// A report pushed while the outbox is delivering another one must not be
+    /// lost when the delivery succeeds.
+    #[tokio::test]
+    async fn a_report_pushed_during_delivery_is_kept() {
+        use tokio::io::AsyncWriteExt;
+        let state = std::env::temp_dir().join(format!("trapd-val-outbox-{}", Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let svc = Arc::new(Service {
+            client: crate::http::BackendClient::for_tests(),
+            url: format!("http://{}/runs", listener.local_addr().unwrap()),
+            agent_id: "a".into(),
+            tokens: crate::identity::SessionTokens::fixed("t"),
+            cfg: Arc::new(RwLock::new(AgentConfig::default())),
+            state: state.clone(),
+            busy: Arc::new(tokio::sync::Mutex::new(())),
+            starts: std::sync::Mutex::new(VecDeque::new()),
+            outbox_changed: tokio::sync::Notify::new(),
+            outbox_lock: std::sync::Mutex::new(()),
+        });
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        svc.push_outbox(finish(first));
+
+        let (in_flight_tx, in_flight_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // First request: hold the answer until the test pushed another
+            // report, then accept it.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let body = read_request(&mut sock).await;
+            in_flight_tx.send(body).unwrap();
+            reply_rx.await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            // Second request (the pushed report): console unavailable.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let body = read_request(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            body
+        });
+        let flusher = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move { svc.flush().await })
+        };
+        let sent: RunMessage = serde_json::from_slice(&in_flight_rx.await.unwrap()).unwrap();
+        assert!(matches!(sent, RunMessage::Finish(f) if f.run_id == first));
+        svc.push_outbox(finish(second));
+        reply_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), flusher)
+            .await
+            .unwrap()
+            .unwrap();
+        let retried = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the pushed report was never sent")
+            .unwrap();
+        let retried: RunMessage = serde_json::from_slice(&retried).unwrap();
+        assert!(matches!(retried, RunMessage::Finish(f) if f.run_id == second));
+        let left: Vec<Uuid> = svc.load_outbox().iter().map(|f| f.run_id).collect();
+        assert_eq!(left, vec![second], "delivered report removed, new one kept");
+        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
