@@ -698,6 +698,15 @@ mod imp {
         Vec::new()
     }
 
+    /// Whether the runner died between `fork` and `PR_SET_PDEATHSIG`: the
+    /// child was reparented, so its parent pid is no longer the runner's.
+    /// Comparing with `1` instead refuses every step of an agent that is
+    /// itself pid 1 (a container entrypoint) and misses a reparenting to a
+    /// subreaper. Async-signal-safe (called between `fork` and `execve`).
+    pub fn parent_gone(ppid_now: libc::pid_t, runner: libc::pid_t) -> bool {
+        ppid_now != runner
+    }
+
     pub fn run_step(step: &Planned, budget: Duration) -> StepOutcome {
         if budget.is_zero() {
             return StepOutcome {
@@ -778,6 +787,7 @@ mod imp {
             filter: filter.as_ptr() as *mut libc::sock_filter,
         };
         let prog_addr = &prog as *const libc::sock_fprog as usize;
+        let runner_pid = std::process::id() as libc::pid_t;
         let mut cmd = Command::new(&step.program);
         cmd.args(&step.args)
             .env_clear()
@@ -801,7 +811,7 @@ mod imp {
                     return Err(std::io::Error::last_os_error());
                 }
                 // The agent may already be gone (PDEATHSIG only covers later).
-                if libc::getppid() == 1 {
+                if parent_gone(libc::getppid(), runner_pid) {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -1443,6 +1453,16 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(fsize, "0");
+    }
+
+    #[test]
+    fn parent_check_compares_with_the_runner_not_with_init() {
+        // An agent that is pid 1 (container entrypoint) still runs steps.
+        assert!(!imp::parent_gone(1, 1));
+        assert!(!imp::parent_gone(4242, 4242));
+        // Reparented to init or to a subreaper: the runner is gone.
+        assert!(imp::parent_gone(1, 4242));
+        assert!(imp::parent_gone(77, 4242));
     }
 
     #[test]
