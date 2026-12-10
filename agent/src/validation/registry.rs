@@ -9,6 +9,11 @@
 //! One scenario at a time. Entries outlive the scenario for [`RETAIN`], because
 //! sensor events are built some time after the kernel saw the activity, and then
 //! expire on their own.
+//!
+//! What was stamped is counted separately per `(run_id, scenario)`, over all
+//! steps of the scenario, and kept until the run report is assembled
+//! ([`forget_run`]): a run can last longer than [`RETAIN`], and the report must
+//! not depend on how long processes stay attributable.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -31,6 +36,9 @@ pub const PID_ONLY_SLACK_NS: u64 = 500_000_000;
 pub const MAX_PROCS: usize = 64;
 /// Most event ids remembered per scenario for the run report.
 pub const MAX_IDS: usize = trapd_validation::report::MAX_EVENT_IDS;
+/// Most per-scenario report statistics kept (oldest dropped first): one full
+/// run plus one that was never collected.
+pub const MAX_REPORTS: usize = 2 * trapd_validation::report::MAX_SCENARIOS_PER_RUN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ProcKey {
@@ -61,9 +69,38 @@ pub struct Stats {
     pub ids: Vec<Uuid>,
 }
 
-static STATE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
+impl Stats {
+    fn count(&mut self, class: String, id: Uuid) {
+        self.tagged = self.tagged.saturating_add(1);
+        *self.by_class.entry(class).or_default() += 1;
+        if self.ids.len() < MAX_IDS {
+            self.ids.push(id);
+        }
+    }
+}
 
-fn lock() -> std::sync::MutexGuard<'static, Vec<Active>> {
+/// Report statistics of one scenario of a run, summed over its steps.
+#[derive(Debug)]
+struct Report {
+    run_id: Uuid,
+    scenario: String,
+    stats: Stats,
+}
+
+#[derive(Debug)]
+struct State {
+    active: Vec<Active>,
+    /// Outlive `active` entries: removed by [`forget_run`] or, bounded by
+    /// [`MAX_REPORTS`], oldest first.
+    reports: Vec<Report>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    active: Vec::new(),
+    reports: Vec::new(),
+});
+
+fn lock() -> std::sync::MutexGuard<'static, State> {
     // A poisoned lock only means a panic elsewhere mid-update; the data is
     // plain state. Never disable stamping because of it.
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -80,12 +117,27 @@ pub fn arm(run_id: Uuid, scenario: &str, step: u8) -> bool {
         return false;
     }
     let now = Instant::now();
-    let mut state = lock();
-    prune(&mut state, now);
-    if state.iter().any(|a| a.until.is_none()) {
+    let mut guard = lock();
+    let state = &mut *guard;
+    prune(&mut state.active, now);
+    if state.active.iter().any(|a| a.until.is_none()) {
         return false;
     }
-    state.push(Active {
+    if !state
+        .reports
+        .iter()
+        .any(|r| r.run_id == run_id && r.scenario == scenario)
+    {
+        state.reports.push(Report {
+            run_id,
+            scenario: scenario.to_string(),
+            stats: Stats::default(),
+        });
+        while state.reports.len() > MAX_REPORTS {
+            state.reports.remove(0);
+        }
+    }
+    state.active.push(Active {
         mark: ValidationMark {
             run_id,
             scenario: scenario.to_string(),
@@ -108,7 +160,7 @@ pub fn add_child(pid: i32, start: u64) -> bool {
         return false;
     }
     let mut state = lock();
-    let Some(active) = state.iter_mut().find(|a| a.until.is_none()) else {
+    let Some(active) = state.active.iter_mut().find(|a| a.until.is_none()) else {
         return false;
     };
     if active.procs.len() >= MAX_PROCS {
@@ -122,7 +174,12 @@ pub fn add_child(pid: i32, start: u64) -> bool {
 /// The runner reaped the child: its pid may be reused from now on.
 pub fn child_reaped(pid: i32) {
     let mut state = lock();
-    if let Some(active) = state.iter_mut().rev().find(|a| a.live_pids.contains(&pid)) {
+    if let Some(active) = state
+        .active
+        .iter_mut()
+        .rev()
+        .find(|a| a.live_pids.contains(&pid))
+    {
         active.live_pids.remove(&pid);
         active
             .reaped
@@ -131,22 +188,31 @@ pub fn child_reaped(pid: i32) {
     }
 }
 
-/// End the running scenario and return what was stamped so far. Entries stay
+/// End the running step and return what it stamped so far. Entries stay
 /// attributable for `retain`; later stamps are counted into [`stats_for`].
 pub fn disarm(retain: Duration) -> Option<Stats> {
     let mut state = lock();
-    let active = state.iter_mut().find(|a| a.until.is_none())?;
+    let active = state.active.iter_mut().find(|a| a.until.is_none())?;
     active.until = Some(Instant::now() + retain);
     Some(active.stats.clone())
 }
 
-/// Stamp statistics of a scenario of a run, including late events.
+/// Stamp statistics of a scenario of a run over all its steps, including late
+/// events. Kept after the scenario's processes stopped being attributable,
+/// until [`forget_run`].
 pub fn stats_for(run_id: Uuid, scenario: &str) -> Option<Stats> {
     let state = lock();
     state
+        .reports
         .iter()
-        .find(|a| a.mark.run_id == run_id && a.mark.scenario == scenario)
-        .map(|a| a.stats.clone())
+        .find(|r| r.run_id == run_id && r.scenario == scenario)
+        .map(|r| r.stats.clone())
+}
+
+/// The run report was assembled: drop its statistics. Late events of the run
+/// are still stamped while attributable, but no longer counted.
+pub fn forget_run(run_id: Uuid) {
+    lock().reports.retain(|r| r.run_id != run_id);
 }
 
 /// The registry is process-global; tests that use it (here and in the runner)
@@ -157,7 +223,9 @@ pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 /// Forget everything (tests, shutdown).
 #[cfg(test)]
 pub fn reset() {
-    lock().clear();
+    let mut state = lock();
+    state.active.clear();
+    state.reports.clear();
 }
 
 /// Process identity of an event: own (pid, start) and parent (ppid, start).
@@ -275,12 +343,13 @@ pub fn stamp(event: &mut AgentEvent) {
     let Some(k) = keys(&event.data) else { return };
     let created_ns = event.origin.as_ref().map(|o| o.monotonic_timestamp_ns);
     let now = Instant::now();
-    let mut state = lock();
-    if state.is_empty() {
+    let mut guard = lock();
+    let state = &mut *guard;
+    if state.active.is_empty() {
         return;
     }
-    prune(&mut state, now);
-    for active in state.iter_mut().rev() {
+    prune(&mut state.active, now);
+    for active in state.active.iter_mut().rev() {
         let mut hit = false;
         if let (Some(pid), Some(start)) = (k.pid, k.start) {
             hit = active.procs.contains(&ProcKey { pid, start });
@@ -302,11 +371,15 @@ pub fn stamp(event: &mut AgentEvent) {
             hit = pid_only_match(active, pid, created_ns, now);
         }
         if hit {
-            active.stats.tagged = active.stats.tagged.saturating_add(1);
-            *active.stats.by_class.entry(class_name(event)).or_default() += 1;
-            if active.stats.ids.len() < MAX_IDS {
-                active.stats.ids.push(event.event_id);
+            let class = class_name(event);
+            if let Some(report) = state
+                .reports
+                .iter_mut()
+                .find(|r| r.run_id == active.mark.run_id && r.scenario == active.mark.scenario)
+            {
+                report.stats.count(class.clone(), event.event_id);
             }
+            active.stats.count(class, event.event_id);
             event.validation = Some(active.mark.clone());
             return;
         }
@@ -552,6 +625,75 @@ mod tests {
         stamp(&mut late);
         assert!(late.validation.is_some());
         assert_eq!(stats_for(run, "lnx.a.b").unwrap().tagged, 1);
+    }
+
+    /// A multi-step scenario arms one entry per step; the report counts all
+    /// of them, not only the first step's.
+    #[test]
+    fn stats_sum_every_step_of_a_scenario() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        let id = "lnx.exec.staged_download_exec";
+        assert!(arm(run, id, 0));
+        assert!(add_child(800, 80));
+        let mut first = exec(800, Some(80), 1, None);
+        stamp(&mut first);
+        disarm(RETAIN);
+        assert!(arm(run, id, 1));
+        assert!(add_child(801, 81));
+        let mut second = exec(801, Some(81), 1, None);
+        stamp(&mut second);
+        let mut second_child = exec(802, Some(82), 801, Some(81));
+        stamp(&mut second_child);
+        disarm(RETAIN);
+        let stats = stats_for(run, id).unwrap();
+        assert_eq!(stats.tagged, 3);
+        assert_eq!(stats.by_class.get("process"), Some(&3));
+        assert_eq!(
+            stats.ids,
+            vec![first.event_id, second.event_id, second_child.event_id]
+        );
+    }
+
+    /// A run longer than `RETAIN` (the memfd step alone waits for a memory
+    /// sweep): an early scenario's attribution expires, its report statistics
+    /// stay until the report is assembled.
+    #[test]
+    fn report_stats_outlive_attribution_until_the_run_is_forgotten() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.a.b", 0));
+        assert!(add_child(900, 90));
+        let mut ours = exec(900, Some(90), 1, None);
+        stamp(&mut ours);
+        disarm(Duration::from_millis(0));
+        std::thread::sleep(Duration::from_millis(5));
+        // A later scenario prunes the expired entry.
+        assert!(arm(run, "lnx.a.c", 0));
+        disarm(Duration::from_millis(0));
+        let mut late = exec(900, Some(90), 1, None);
+        stamp(&mut late);
+        assert!(late.validation.is_none(), "attribution expired as before");
+        let stats = stats_for(run, "lnx.a.b").expect("kept for the report");
+        assert_eq!(stats.tagged, 1);
+        assert_eq!(stats.ids, vec![ours.event_id]);
+        forget_run(run);
+        assert!(stats_for(run, "lnx.a.b").is_none());
+        assert!(stats_for(run, "lnx.a.c").is_none());
+    }
+
+    #[test]
+    fn report_stats_are_bounded() {
+        let _g = guard();
+        let first = Uuid::new_v4();
+        assert!(arm(first, "lnx.a.b", 0));
+        disarm(RETAIN);
+        for _ in 0..MAX_REPORTS {
+            assert!(arm(Uuid::new_v4(), "lnx.a.b", 0));
+            disarm(RETAIN);
+        }
+        assert!(stats_for(first, "lnx.a.b").is_none(), "oldest dropped");
+        assert_eq!(lock().reports.len(), MAX_REPORTS);
     }
 
     /// The eBPF `connect(2)` event (`NetworkSocket`) carries no start time:
