@@ -361,6 +361,10 @@ impl Collector for ProcessCollector {
         let mut ticker = interval(Duration::from_secs(3));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         metrics().add_collector_mode(CollectorMode::ProcPolling);
+        // The eBPF exec tracer overrides this once it is attached.
+        crate::telemetry::coverage::update(|c| {
+            c.process_sensor.get_or_insert_with(|| "polling".into());
+        });
         let mut coverage =
             crate::telemetry::coverage::SourceCoverage::new("ProcessCollector/proc".into());
 

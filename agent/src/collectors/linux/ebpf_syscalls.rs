@@ -1273,8 +1273,13 @@ impl Collector for EbpfSyscallCollector {
                     .with_context(|| format!("'{}' is not a TracePoint", $name))?;
                 prog.load()
                     .with_context(|| format!("BPF verifier rejected '{}'", $name))?;
-                prog.attach($cat, $name)
-                    .with_context(|| format!("failed to attach {}/{}", $cat, $name))?;
+                if let Err(e) = prog.attach($cat, $name) {
+                    let e = anyhow::Error::from(e)
+                        .context(format!("failed to attach {}/{}", $cat, $name));
+                    // Names the perf policy (with its remedy) when it is the cause.
+                    super::perf_sysctl::report_attach_failure(&e);
+                    return Err(e);
+                }
             }};
         }
 

@@ -96,7 +96,12 @@ Interaction between dpkg and the self-update:
   runs `trapd-agent perf-sysctl apply`: it writes
   `/etc/sysctl.d/60-trapd-perf.conf` (level 3, previous value recorded) and
   sets the running value. Level 3 still denies perf to unprivileged users.
-  Hosts at 3 or lower are not touched. `prerm` on removal runs
+  Hosts at 3 or lower are not touched. Debian's kernel at level 3 (its
+  default) also refuses CAP_PERFMON; the agent then logs one ERROR with the
+  fix and reports `coverage.process_sensor = "polling_perf_paranoid"`. The fix
+  (level 2 through a sysctl.d drop-in, or CAP_SYS_ADMIN through a unit
+  override) is the operator's choice: see `README-linux-install.md`
+  (*eBPF and kernel.perf_event_paranoid*). `prerm` on removal runs
   `perf-sysctl revert`, which deletes the file and restores the recorded value
   unless an operator changed it meanwhile. To keep level 4, put
   `kernel.perf_event_paranoid = 4` in a later file such as
