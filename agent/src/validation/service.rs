@@ -404,6 +404,8 @@ impl Service {
         // When a local trigger seen while the agent runs may fire (see below).
         let mut local_due: Option<Instant> = None;
         let mut first_pass = true;
+        // The first scheduled run's due time, once computed (see `scheduled_due`).
+        let mut first_due: Option<DateTime<Utc>> = None;
         loop {
             let fresh_start = std::mem::replace(&mut first_pass, false);
             let Some(s) = settings(&self.cfg) else {
@@ -461,8 +463,15 @@ impl Service {
             }
 
             let wait = if s.interval_secs > 0 {
-                let next = next_slot(&self.agent_id, Utc::now(), sched.last_scheduled_run_at, &s);
+                let next = scheduled_due(
+                    &self.agent_id,
+                    Utc::now(),
+                    sched.last_scheduled_run_at,
+                    &s,
+                    &mut first_due,
+                );
                 if next <= Utc::now() {
+                    first_due = None;
                     sched.last_scheduled_run_at = Some(Utc::now());
                     save_schedule(&self.state, &sched);
                     match self
@@ -608,8 +617,9 @@ fn spread(agent_id: &str, day: i64, modulo: i64) -> i64 {
 /// agent that comes up inside a window it has not run in yet runs at its slot
 /// or, if the slot already passed, at once. A window that passed entirely is
 /// not caught up outside the window: the next window catches it up, once.
-/// Shorter intervals run every `interval_secs` after the last run, with a
-/// per-agent offset inside the first interval.
+/// Shorter intervals run every `interval_secs` after the last run; the first
+/// one at the agent's next slot on a fixed grid (`k * interval` plus a
+/// per-agent offset since the epoch), so it does not move with `now`.
 pub fn next_slot(
     agent_id: &str,
     now: DateTime<Utc>,
@@ -620,7 +630,16 @@ pub fn next_slot(
     if interval < 86_400 {
         return match last {
             Some(l) => l + ChronoDuration::seconds(interval),
-            None => now + ChronoDuration::seconds(spread(agent_id, 0, interval.max(1))),
+            None => {
+                let interval = interval.max(1);
+                let offset = spread(agent_id, 0, interval);
+                let t = now.timestamp();
+                let mut slot = (t - offset).div_euclid(interval) * interval + offset;
+                if slot < t {
+                    slot += interval;
+                }
+                Utc.timestamp_opt(slot, 0).single().unwrap_or(now)
+            }
         };
     }
     let days_between = (interval / 86_400).max(1);
@@ -641,6 +660,29 @@ pub fn next_slot(
             return slot.max(now);
         }
         day += ChronoDuration::days(1);
+    }
+}
+
+/// When the scheduler's next scheduled run is due. Before the first run the
+/// slot is remembered in `first`: the scheduler wakes at the slot and asks
+/// again with a later `now`, which must not move the slot past it. A latched
+/// slot further away than one interval (the interval was shortened) is
+/// recomputed.
+fn scheduled_due(
+    agent_id: &str,
+    now: DateTime<Utc>,
+    last: Option<DateTime<Utc>>,
+    s: &ValidationConfig,
+    first: &mut Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    if last.is_some() || s.interval_secs >= 86_400 {
+        *first = None;
+        return next_slot(agent_id, now, last, s);
+    }
+    let interval = ChronoDuration::seconds(s.interval_secs.max(1) as i64);
+    match *first {
+        Some(due) if due <= now + interval => due,
+        _ => *first.insert(next_slot(agent_id, now, None, s)),
     }
 }
 
@@ -727,6 +769,41 @@ mod tests {
             at("2026-12-11T00:00:00Z").date_naive(),
             "{after}"
         );
+    }
+
+    /// The scheduler sleeps at most 300 s and asks again with a later `now`:
+    /// without a previous run the first slot must still arrive, within one
+    /// interval, even when every wake-up is a little late.
+    #[test]
+    fn first_short_interval_run_arrives_despite_recomputation() {
+        for interval in [600u64, 3_600, 6 * 3_600] {
+            let s = cfg(interval);
+            for i in 0..50 {
+                let agent = format!("agent-{i}");
+                let start = at("2026-12-10T10:00:00.250Z");
+                let mut now = start;
+                let mut first = None;
+                let fired = loop {
+                    let due = scheduled_due(&agent, now, None, &s, &mut first);
+                    if due <= now {
+                        break now;
+                    }
+                    let wait = (due - now).min(ChronoDuration::seconds(300));
+                    now += wait + ChronoDuration::milliseconds(7);
+                    assert!(
+                        now - start <= ChronoDuration::seconds(interval as i64 + 1),
+                        "{agent}/{interval}: never ran"
+                    );
+                };
+                assert!(fired - start <= ChronoDuration::seconds(interval as i64 + 1));
+            }
+        }
+        // The slot itself is stable under recomputation, too.
+        let s = cfg(3_600);
+        let a = next_slot("a", at("2026-12-10T10:00:00Z"), None, &s);
+        let b = next_slot("a", at("2026-12-10T10:00:01Z"), None, &s);
+        assert_eq!(a, b);
+        assert!(a >= at("2026-12-10T10:00:00Z") && a < at("2026-12-10T11:00:01Z"));
     }
 
     #[test]
