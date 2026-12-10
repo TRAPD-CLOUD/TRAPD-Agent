@@ -394,8 +394,12 @@ impl Service {
 
     async fn run_scheduler(self: Arc<Self>) {
         // Leave the agent time to settle after start (sensors, first config):
-        // a run right after boot would test a half-started sensor.
-        tokio::time::sleep(Duration::from_secs(600)).await;
+        // a run right after boot would test a half-started sensor. A fleet
+        // update or a mass reboot restarts many agents at once and every one
+        // of them sees a local trigger; a fixed delay would send the whole
+        // fleet's marked events within seconds, which the load test showed
+        // delays real alerts by minutes. Spread the start per agent.
+        tokio::time::sleep(startup_delay(&self.agent_id, Utc::now())).await;
         let mut retry_local_after: Option<Instant> = None;
         loop {
             let Some(s) = settings(&self.cfg) else {
@@ -541,6 +545,15 @@ fn save_schedule(state: &std::path::Path, sched: &Schedule) {
     if let Ok(body) = serde_json::to_vec(sched) {
         let _ = std::fs::write(schedule_path(state), body);
     }
+}
+
+/// Delay before the scheduler's first look after agent start: 10 minutes
+/// to settle plus a per-agent offset of up to 30 minutes.
+fn startup_delay(agent_id: &str, now: DateTime<Utc>) -> Duration {
+    const SETTLE_SECS: u64 = 600;
+    const SPREAD_SECS: i64 = 1800;
+    let day = now.timestamp().div_euclid(86_400);
+    Duration::from_secs(SETTLE_SECS + spread(agent_id, day, SPREAD_SECS) as u64)
 }
 
 /// Deterministic load spreading: maps `(agent_id, day)` to `0..modulo` so a
@@ -745,5 +758,22 @@ mod tests {
         );
         let first = next_slot("a", last, None, &s);
         assert!(first >= last && first < last + ChronoDuration::hours(2));
+    }
+
+    #[test]
+    fn startup_delay_settles_and_spreads_a_fleet() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 3, 0, 0).unwrap();
+        let delays: Vec<u64> = (0..1000)
+            .map(|i| startup_delay(&format!("agent-{i}"), now).as_secs())
+            .collect();
+        assert!(delays.iter().all(|d| (600..2400).contains(d)));
+        // Spread over the half hour, not bunched: every 5-minute bucket used.
+        let mut buckets = [0u32; 6];
+        for d in &delays {
+            buckets[((d - 600) / 300) as usize] += 1;
+        }
+        assert!(buckets.iter().all(|b| *b > 100), "{buckets:?}");
+        // Deterministic per agent and day.
+        assert_eq!(startup_delay("a", now), startup_delay("a", now));
     }
 }
