@@ -338,11 +338,30 @@ pub fn parse_rpm_verify(output: &str, target: &Path) -> PackageVerdict {
     PackageVerdict::Match
 }
 
+/// Arguments for `rpm` to verify the package that owns `path`.
+///
+/// `--noconfig` skips the package's `%config` files. Without it rpm opens and
+/// digests every one of them: verifying `sudo` reads `/etc/sudoers`, `pam`
+/// reads `/etc/security/opasswd`, so each agent start on an RPM host produced
+/// the same sensitive-file reads the credential-access rules look for, from
+/// `/usr/bin/rpm` (RL7). The binaries checked here are never `%config`, so
+/// their digest is still verified; and an edited config file (such as a
+/// sudoers changed by cloud-init) no longer makes rpm exit non-zero for an
+/// intact binary, which used to turn its verdict into `Unknown`.
+fn rpm_verify_args(path: &Path) -> [&std::ffi::OsStr; 4] {
+    [
+        "-V".as_ref(),
+        "--noconfig".as_ref(),
+        "-f".as_ref(),
+        path.as_os_str(),
+    ]
+}
+
 fn rpm_verify(path: &Path) -> PackageVerdict {
     // rpm exits non-zero when verification fails, so the status is deliberately
     // ignored — the output is the answer.
     let Ok((status, stdout)) = crate::inventory::host_command::capture(
-        Command::new("rpm").arg("-Vf").arg(path),
+        Command::new("rpm").args(rpm_verify_args(path)),
         256 * 1024,
         std::time::Duration::from_secs(5),
     ) else {
@@ -915,6 +934,15 @@ mod tests {
         assert_eq!(
             parse_rpm_verify(".......T.    /usr/bin/ps\n", Path::new("/usr/bin/ps")),
             PackageVerdict::Match
+        );
+    }
+
+    #[test]
+    fn rpm_verify_skips_config_files_but_keeps_the_target() {
+        let args = rpm_verify_args(Path::new("/usr/bin/sudo"));
+        assert_eq!(
+            args,
+            ["-V", "--noconfig", "-f", "/usr/bin/sudo"].map(std::ffi::OsStr::new)
         );
     }
 
