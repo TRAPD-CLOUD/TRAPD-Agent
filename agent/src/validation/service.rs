@@ -389,11 +389,22 @@ impl Service {
         }
     }
 
-    /// Retries the reports the outbox could not store.
+    /// Retries the reports the outbox could not store. A report leaves
+    /// `pending` only once it is stored and its journal is gone, so `start`
+    /// keeps refusing new runs for the whole retry.
     fn retry_pending(&self) {
-        let items = std::mem::take(&mut *self.lock_pending());
+        let items = self.lock_pending().clone();
         for finish in items {
-            self.hand_over(finish);
+            let run_id = finish.run_id;
+            match self.push_outbox(finish) {
+                Ok(()) => {
+                    journal::clear_run(&self.state, run_id);
+                    self.lock_pending().retain(|f| f.run_id != run_id);
+                }
+                Err(e) => {
+                    warn!(%run_id, error = %e, "validation report still not stored; retried later");
+                }
+            }
         }
     }
 
@@ -1142,7 +1153,20 @@ mod tests {
         assert_eq!(svc.lock_pending().len(), 1);
         // Disk usable again: stored, journal gone.
         std::fs::remove_dir_all(&blocker).unwrap();
-        svc.retry_pending();
+        // While the retry waits to store it, the report still counts as
+        // pending (a run started then would overwrite the journal).
+        std::thread::scope(|scope| {
+            let outbox = svc.lock_outbox();
+            let retry = scope.spawn(|| svc.retry_pending());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                svc.lock_pending().len(),
+                1,
+                "pending emptied during the retry"
+            );
+            drop(outbox);
+            retry.join().unwrap();
+        });
         assert!(svc.lock_pending().is_empty());
         assert_eq!(
             svc.load_outbox()
