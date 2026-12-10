@@ -159,6 +159,11 @@ impl LsmHandle {
                 // A failed removal must never leave a revoked rule armed.
                 warn!(%error, "kernel policy reconciliation failed — detaching blocker and using userspace enforcement");
                 *guard = None;
+                crate::validation::set_kernel_blocks(None);
+            } else {
+                // Kernel kills reach no userspace code: validation attributes
+                // them from this (ExecStatus::KilledByPolicy).
+                crate::validation::set_kernel_blocks(Some((comms, inodes)));
             }
         }
         #[cfg(not(target_os = "linux"))]

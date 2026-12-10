@@ -991,14 +991,24 @@ mod imp {
             out.status = ExecStatus::Timeout;
             out.reason = Some("scenario_deadline".into());
         } else if let Some(sig) = status.and_then(|s| s.signal()) {
-            out.status = if super::super::policy_killed(pid) {
-                ExecStatus::KilledByPolicy
-            } else {
-                ExecStatus::BlockedExternal
-            };
+            out.status = signal_status(pid, sig, &step.program);
             out.reason = Some(format!("signal {sig}"));
         }
         out
+    }
+
+    /// Who killed a child that ended on `sig`: local prevention (userspace
+    /// enforcement noted the pid, or the kernel exec blocker, which kills
+    /// with SIGKILL at exec and tells no one, has the program armed) or
+    /// something else.
+    pub(super) fn signal_status(pid: i32, sig: i32, program: &str) -> ExecStatus {
+        if super::super::policy_killed(pid)
+            || (sig == libc::SIGKILL && super::super::kernel_blocks(program))
+        {
+            ExecStatus::KilledByPolicy
+        } else {
+            ExecStatus::BlockedExternal
+        }
     }
 }
 
@@ -1055,6 +1065,48 @@ mod imp {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// A child the kernel exec blocker killed (SIGKILL at exec, no userspace
+    /// notice) counts as our own policy, by comm or by inode; other kills
+    /// stay external.
+    #[test]
+    fn kernel_exec_blocker_kills_are_attributed_to_local_policy() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("trapd-kblk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let by_inode = dir.join("trapd-kblk-ino");
+        std::fs::write(&by_inode, b"x").unwrap();
+        let ino = std::fs::metadata(&by_inode).unwrap().ino();
+        let mut comm = [0u8; 16];
+        comm[..15].copy_from_slice(b"trapd-kblk-comm");
+        super::super::set_kernel_blocks(Some((BTreeSet::from([comm]), BTreeSet::from([ino]))));
+        let pid = i32::MAX - 7; // never noted by userspace prevention
+                                // comm: basename, first 15 bytes, like the kernel's task comm
+        assert_eq!(
+            imp::signal_status(pid, libc::SIGKILL, "/opt/x/trapd-kblk-comm-long-name"),
+            ExecStatus::KilledByPolicy
+        );
+        assert_eq!(
+            imp::signal_status(pid, libc::SIGKILL, by_inode.to_str().unwrap()),
+            ExecStatus::KilledByPolicy
+        );
+        assert_eq!(
+            imp::signal_status(pid, libc::SIGKILL, "/bin/trapd-kblk-other"),
+            ExecStatus::BlockedExternal
+        );
+        // The blocker kills with SIGKILL only.
+        assert_eq!(
+            imp::signal_status(pid, libc::SIGTERM, "/opt/x/trapd-kblk-comm"),
+            ExecStatus::BlockedExternal
+        );
+        super::super::set_kernel_blocks(None);
+        assert_eq!(
+            imp::signal_status(pid, libc::SIGKILL, "/opt/x/trapd-kblk-comm"),
+            ExecStatus::BlockedExternal
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
     use trapd_validation::catalog::{Method, Platform, Variant};
 
     fn scenario(id: &str, steps: Vec<Step>, timeout: u64) -> Scenario {
