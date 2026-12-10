@@ -97,6 +97,9 @@ pub struct Service {
     /// Serializes every load-modify-store of the outbox file. Never held
     /// across an `await`.
     outbox_lock: std::sync::Mutex<()>,
+    /// Finish reports the outbox could not store (disk full, I/O error);
+    /// retried before every delivery. No run starts while one is here.
+    pending: std::sync::Mutex<Vec<RunFinish>>,
 }
 
 /// Start the service of a connected agent: recover an interrupted run, then
@@ -119,6 +122,7 @@ pub fn install(
         starts: std::sync::Mutex::new(VecDeque::new()),
         outbox_changed: tokio::sync::Notify::new(),
         outbox_lock: std::sync::Mutex::new(()),
+        pending: std::sync::Mutex::new(Vec::new()),
     });
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Status {
         catalog_version: trapd_validation::catalog().catalog_version,
@@ -132,7 +136,7 @@ pub fn install(
             sensor: sensor_view(),
             results: run::interrupted_results(&j),
         };
-        svc.push_outbox(finish);
+        svc.hand_over(finish);
     }
     let _ = SERVICE.set(Arc::clone(&svc));
     let outbox = Arc::clone(&svc);
@@ -193,6 +197,11 @@ impl Service {
         let guard = Arc::clone(&self.busy)
             .try_lock_owned()
             .map_err(|_| Refusal::Busy)?;
+        // A report not stored yet still needs the journal a new run would
+        // overwrite.
+        if !self.lock_pending().is_empty() {
+            return Err(Refusal::Busy);
+        }
         {
             let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
             let hour_ago = Instant::now().checked_sub(Duration::from_secs(3600));
@@ -265,7 +274,7 @@ impl Service {
             .unwrap_or_default();
             let finished_at = Utc::now();
             set_last_run(finished_at, run_id);
-            me.push_outbox(RunFinish {
+            me.hand_over(RunFinish {
                 run_id,
                 finished_at,
                 sensor: sensor_view(),
@@ -313,11 +322,13 @@ impl Service {
             .unwrap_or_default()
     }
 
-    fn store_outbox(&self, items: &[RunFinish]) {
+    fn store_outbox(&self, items: &[RunFinish]) -> std::io::Result<()> {
         let path = self.outbox_path();
         if items.is_empty() {
-            let _ = std::fs::remove_file(path);
-            return;
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
         }
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(journal::dir(&self.state))?;
@@ -336,16 +347,20 @@ impl Service {
             f.sync_all()?;
             std::fs::rename(&tmp, &path)
         };
-        if let Err(e) = write() {
-            warn!(error = %e, "validation outbox not written");
-        }
+        write()
     }
 
     fn lock_outbox(&self) -> std::sync::MutexGuard<'_, ()> {
         self.outbox_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push_outbox(&self, finish: RunFinish) {
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<RunFinish>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stores a finish report in the outbox file (durably: written, synced,
+    /// renamed into place).
+    fn push_outbox(&self, finish: RunFinish) -> std::io::Result<()> {
         let _outbox = self.lock_outbox();
         let mut items = self.load_outbox();
         items.retain(|f| f.run_id != finish.run_id);
@@ -353,13 +368,38 @@ impl Service {
         while items.len() > OUTBOX_MAX {
             items.remove(0);
         }
-        self.store_outbox(&items);
+        self.store_outbox(&items)?;
         drop(_outbox);
         self.outbox_changed.notify_one();
+        Ok(())
+    }
+
+    /// Hands a run's finish report to the outbox. Only once it is stored is
+    /// the run's crash journal removed; until then a restart recovers the run
+    /// from the journal, and a failed write keeps the report in memory and
+    /// retries it.
+    fn hand_over(&self, finish: RunFinish) {
+        let run_id = finish.run_id;
+        match self.push_outbox(finish.clone()) {
+            Ok(()) => journal::clear_run(&self.state, run_id),
+            Err(e) => {
+                warn!(%run_id, error = %e, "validation report not stored; kept in memory and retried");
+                self.lock_pending().push(finish);
+            }
+        }
+    }
+
+    /// Retries the reports the outbox could not store.
+    fn retry_pending(&self) {
+        let items = std::mem::take(&mut *self.lock_pending());
+        for finish in items {
+            self.hand_over(finish);
+        }
     }
 
     async fn run_outbox(self: Arc<Self>) {
         loop {
+            self.retry_pending();
             self.flush().await;
             tokio::select! {
                 _ = self.outbox_changed.notified() => {}
@@ -411,7 +451,11 @@ impl Service {
             // flight (that one is still to be delivered), or already gone.
             if let Some(pos) = items.iter().position(|f| *f == first) {
                 items.remove(pos);
-                self.store_outbox(&items);
+                if let Err(e) = self.store_outbox(&items) {
+                    // Still on disk: sent again later, and removed then
+                    // (accepted as a repeat or refused for good).
+                    warn!(error = %e, "validation outbox not updated after delivery");
+                }
             }
         }
     }
@@ -955,6 +999,65 @@ mod tests {
         }
     }
 
+    fn test_service(url: String, state: PathBuf) -> Arc<Service> {
+        Arc::new(Service {
+            client: crate::http::BackendClient::for_tests(),
+            url,
+            agent_id: "a".into(),
+            tokens: crate::identity::SessionTokens::fixed("t"),
+            cfg: Arc::new(RwLock::new(AgentConfig::default())),
+            state,
+            busy: Arc::new(tokio::sync::Mutex::new(())),
+            starts: std::sync::Mutex::new(VecDeque::new()),
+            outbox_changed: tokio::sync::Notify::new(),
+            outbox_lock: std::sync::Mutex::new(()),
+            pending: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The crash journal goes only once the finish report is stored: a failed
+    /// outbox write keeps the journal and the report (in memory, retried), and
+    /// no new run starts meanwhile.
+    #[tokio::test]
+    async fn the_journal_stays_until_the_report_is_stored() {
+        let state = std::env::temp_dir().join(format!("trapd-val-handover-{}", Uuid::new_v4()));
+        let svc = test_service("http://127.0.0.1:9/runs".into(), state.clone());
+        let run_id = Uuid::new_v4();
+        let j = journal::Journal {
+            run_id,
+            trigger: Trigger::Manual,
+            scenarios: vec!["lnx.a.b".into()],
+            done: vec!["lnx.a.b".into()],
+            started_at: Utc::now(),
+        };
+        journal::write(&state, &j).unwrap();
+        // The outbox path is a non-empty directory: the rename into place fails.
+        let blocker = svc.outbox_path();
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        svc.hand_over(finish(run_id));
+        assert_eq!(journal::recover(&state).map(|j| j.run_id), Some(run_id));
+        assert_eq!(svc.lock_pending().len(), 1);
+        svc.cfg.write().unwrap().validation = Some(cfg(86_400));
+        let refused = svc.start(Uuid::new_v4(), Trigger::Manual, &[], None).await;
+        assert!(matches!(refused, Err(Refusal::Busy)), "{refused:?}");
+        // Still failing: kept.
+        svc.retry_pending();
+        assert_eq!(svc.lock_pending().len(), 1);
+        // Disk usable again: stored, journal gone.
+        std::fs::remove_dir_all(&blocker).unwrap();
+        svc.retry_pending();
+        assert!(svc.lock_pending().is_empty());
+        assert_eq!(
+            svc.load_outbox()
+                .iter()
+                .map(|f| f.run_id)
+                .collect::<Vec<_>>(),
+            vec![run_id]
+        );
+        assert!(journal::recover(&state).is_none());
+        let _ = std::fs::remove_dir_all(state);
+    }
+
     /// A report pushed while the outbox is delivering another one must not be
     /// lost when the delivery succeeds.
     #[tokio::test]
@@ -962,20 +1065,12 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let state = std::env::temp_dir().join(format!("trapd-val-outbox-{}", Uuid::new_v4()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let svc = Arc::new(Service {
-            client: crate::http::BackendClient::for_tests(),
-            url: format!("http://{}/runs", listener.local_addr().unwrap()),
-            agent_id: "a".into(),
-            tokens: crate::identity::SessionTokens::fixed("t"),
-            cfg: Arc::new(RwLock::new(AgentConfig::default())),
-            state: state.clone(),
-            busy: Arc::new(tokio::sync::Mutex::new(())),
-            starts: std::sync::Mutex::new(VecDeque::new()),
-            outbox_changed: tokio::sync::Notify::new(),
-            outbox_lock: std::sync::Mutex::new(()),
-        });
+        let svc = test_service(
+            format!("http://{}/runs", listener.local_addr().unwrap()),
+            state.clone(),
+        );
         let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-        svc.push_outbox(finish(first));
+        svc.push_outbox(finish(first)).unwrap();
 
         let (in_flight_tx, in_flight_rx) = tokio::sync::oneshot::channel();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1003,7 +1098,7 @@ mod tests {
         };
         let sent: RunMessage = serde_json::from_slice(&in_flight_rx.await.unwrap()).unwrap();
         assert!(matches!(sent, RunMessage::Finish(f) if f.run_id == first));
-        svc.push_outbox(finish(second));
+        svc.push_outbox(finish(second)).unwrap();
         reply_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), flusher)
             .await

@@ -97,9 +97,8 @@ pub fn execute(opts: &Options<'_>, scenarios: &[&Scenario]) -> Vec<ScenarioResul
     // The report holds what it needs now; the registry's report statistics
     // of this run are no longer read.
     super::registry::forget_run(opts.run_id);
-    if let Some(state) = opts.state_dir {
-        journal::clear(state);
-    }
+    // The journal stays until the caller has stored the finish report
+    // (`journal::clear_run`): a stop before that still recovers the run.
     results
 }
 

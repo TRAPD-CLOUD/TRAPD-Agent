@@ -55,15 +55,34 @@ pub fn clear(state: &Path) {
     let _ = std::fs::remove_file(file(state));
 }
 
+/// Removes the journal once the finish report of `run_id` is stored; a
+/// journal of another run (or an unreadable one) is not this caller's to keep.
+pub fn clear_run(state: &Path, run_id: Uuid) {
+    let Ok(raw) = std::fs::read(file(state)) else {
+        return;
+    };
+    match serde_json::from_slice::<Journal>(&raw) {
+        Ok(j) if j.run_id != run_id => {}
+        _ => clear(state),
+    }
+}
+
 /// At start-up: the run a previous agent process left unfinished, if any.
-/// Removes the journal and the scratch directory either way.
+/// Removes the scratch directory and an unreadable journal. A readable one
+/// stays until its report is stored ([`clear_run`]), so a stop in between
+/// recovers it again.
 pub fn recover(state: &Path) -> Option<Journal> {
     let _ = std::fs::remove_dir_all(dir(state).join("tmp"));
     super::runner::remove_stale_decoys();
     let _ = std::fs::remove_file(dir(state).join("journal.json.tmp"));
     let raw = std::fs::read(file(state)).ok()?;
-    clear(state);
-    serde_json::from_slice(&raw).ok()
+    match serde_json::from_slice(&raw) {
+        Ok(j) => Some(j),
+        Err(_) => {
+            clear(state);
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -109,8 +128,17 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        assert_eq!(recover(state.path()), Some(j));
+        assert_eq!(recover(state.path()), Some(j.clone()));
         assert!(!dir(state.path()).join("tmp").exists());
+        // Kept until the report is stored: a stop before that recovers it again.
+        assert_eq!(recover(state.path()), Some(j.clone()));
+        clear_run(state.path(), Uuid::new_v4());
+        assert_eq!(
+            recover(state.path()),
+            Some(j.clone()),
+            "another run's journal stays"
+        );
+        clear_run(state.path(), j.run_id);
         assert!(recover(state.path()).is_none());
     }
 
