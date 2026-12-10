@@ -55,7 +55,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 
 ## Filesystem Layout
 
-- State dir: default `/var/lib/trapd`, override `TRAPD_STATE_DIR`; contains `device_id`, `credentials.json`, nonces (`command_nonces.json`), `config_issued_at.json` (signed-config `issued_at` high-water mark, `0600`), `agent_config.json` (last verified config, kept across restarts, `0600`), baselines, `honeytokens.json` (deployed-honeytoken register, `0600`), `log_offsets.json` (log-collector inode/offset/journal-cursor store, `0600`), `spool/queue.journal` (persistent event queue, `0600`, dir `0700`), `telemetry.json` (diagnostics report, `0600`).
+- State dir: default `/var/lib/trapd`, override `TRAPD_STATE_DIR`; contains `device_id`, `credentials.json`, nonces (`command_nonces.json`), `config_issued_at.json` (signed-config `issued_at` high-water mark, `0600`), `agent_config.json` (last verified config, kept across restarts, `0600`), baselines, `honeytokens.json` (deployed-honeytoken register, `0600`), `log_offsets.json` (log-collector inode/offset/journal-cursor store, `0600`), `spool/queue.journal` (persistent event queue, `0600`, dir `0700`), `telemetry.json` (diagnostics report, `0600`), `validation/` (detection validation: `journal.json` crash journal of the running run, `outbox.json` undelivered run reports, `schedule.json` last scheduled run; files `0600`).
 - Config dir: default `/etc/trapd`, override `TRAPD_CONFIG_DIR`; contains `agent.env`, `policy.json`, `ca.crt`, `agent.crt`, `agent.key`, `command_signing.pub`.
 - Log dir: default `/var/log/trapd`, override `TRAPD_LOG_DIR`; contains `events.ndjson`.
 - State dir is hardened to `0700`; credentials are atomically written as `0600`.
@@ -243,6 +243,38 @@ accepted:
 - Signature input is canonical JSON serialization of `CommandEnvelope`.
 - Accepted command nonces are stored in `<state>/command_nonces.json`; replayed nonces are rejected.
 
+### `POST /api/v1/agents/{agent_id}/validation/runs`
+
+Detection validation ("Proven Coverage", spec TRAPD
+`docs/superpowers/specs/2026-12-09-proven-coverage-design.md`, ADR
+`docs/adr/0002-validation-runner.md`).
+
+- Auth: bearer `agent_secret`.
+- Body: `RunMessage` from `crates/trapd-validation/src/report.rs`, tagged by
+  `phase`.
+  - `start`: sent before anything runs. Only a `2xx` answer lets the run
+    start (fail closed). It is sent once, with one retry after a `401`, and
+    has a 10 s timeout.
+  - `finish`: the run report, written to `<state>/validation/outbox.json` and
+    retried every 30 s. `400`, `404`, `409` and `413` are final.
+- Runs start from three places:
+  - the signed command `run_validation { run_id, scenarios?, reason? }`;
+  - the scheduler (window from the signed config field `validation`);
+  - an interrupted run, which is reported as `interrupted` after a restart.
+
+  At most 4 runs per hour, one at a time.
+- Marker contract: `AgentEvent.validation = {run_id, scenario, step}` is set
+  only in `consume_batch_with` by `validation::registry::stamp`, from the exact
+  `(pid, start_time)` of children the runner forked, and their descendants.
+  Marks on incoming events are stripped. Marked events:
+  - still go to the backend;
+  - bypass local shadow and suppression, which the backend evaluates;
+  - trigger no automatic response; only exec policy still applies;
+  - reach SIEM sinks only with `validation.siem_forward`.
+- CLI: `trapd-agent validation list [--json]`; `trapd-agent validation run
+  --offline [--scenario ID]...` (root only, runs the runner without a
+  backend; no marking).
+
 ### `POST /api/v1/agents/{agent_id}/inventory`
 
 - Auth: bearer `agent_secret`.
@@ -275,6 +307,7 @@ accepted:
   "action": "EventAction",
   "severity": "info|low|medium|high|critical",
   "origin": "EventOrigin, optional",
+  "validation": "{run_id, scenario, step}, optional: only on telemetry of a detection-validation scenario",
   "data": "EventData"
 }
 ```

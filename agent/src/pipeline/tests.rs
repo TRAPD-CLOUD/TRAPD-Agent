@@ -288,6 +288,35 @@ fn acknowledging_removes_exactly_those_entries() {
     assert_eq!(remaining, vec![seqs[0], seqs[3], seqs[4]]);
 }
 
+/// A rejected validation event is recorded as dropped with the named reason;
+/// an acknowledged one as acked. Both leave the queue.
+#[test]
+fn rejecting_records_validation_events_as_dropped() {
+    use crate::validation::fate::{self, Fate};
+    let marked = || {
+        let mut e = dummy_event();
+        e.validation = Some(trapd_schema::ValidationMark {
+            run_id: uuid::Uuid::new_v4(),
+            scenario: "lnx.a.b".into(),
+            step: 0,
+        });
+        e
+    };
+    let mut s = Spool::in_memory(100);
+    let (a, b) = (marked(), marked());
+    let (a_id, b_id) = (a.event_id, b.event_id);
+    let sa = s.push(a).unwrap();
+    let sb = s.push(b).unwrap();
+    assert_eq!(
+        s.reject(&[sa], crate::telemetry::DropReason::BackendRejected),
+        1
+    );
+    assert_eq!(s.ack(&[sb]), 1);
+    assert_eq!(s.len(), 0);
+    assert_eq!(fate::get(a_id), Some(Fate::Dropped("backend_rejected")));
+    assert_eq!(fate::get(b_id), Some(Fate::Acked));
+}
+
 #[test]
 fn a_partial_acknowledgement_leaves_the_rest_queued() {
     // The backend accepted 3 of 5; the other 2 must stay for redelivery.

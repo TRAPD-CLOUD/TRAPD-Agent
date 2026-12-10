@@ -57,6 +57,7 @@ In scope:
 - Flaws in pairing, enrollment or the agent's identity and transport security (TLS pinning, token handling)
 - Abuse of response actions (kill, suspend, isolate, quarantine, restore) by a party that is not an authorized operator
 - Path traversal, symlink or race conditions in quarantine, restore or log handling
+- Detection validation (Proven Coverage): a scenario step escaping its sandbox, running anything outside the compiled-in catalog, leaving files or processes behind, or a process outside the runner getting its events marked as validation (which would hide real activity)
 - Memory-safety problems in parsing of untrusted input (events, configuration, network data)
 - Leakage of secrets, tokens or sensitive data in logs, files or telemetry
 - Insecure defaults in installers and packages

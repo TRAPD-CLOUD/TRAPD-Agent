@@ -274,6 +274,11 @@ pub fn to_ocsf(v: &Value) -> Result<Value, ContractError> {
     if let Some(origin) = v.get("origin") {
         ext["origin"] = origin.clone();
     }
+    // Detection-validation marker (ADR B-0010): carried losslessly so the
+    // backend's validation lane sees it in both wire formats.
+    if let Some(mark) = v.get("validation").filter(|m| !m.is_null()) {
+        ext["validation"] = mark.clone();
+    }
     let mut out = json!({"metadata":{"version":OCSF_VERSION,"uid":uid,"profiles":["host"],"product":{"name":"TRAPD Agent","vendor_name":"TRAPD"}},"time":time,"category_uid":cid/1000,"class_uid":cid,"activity_id":aid,"type_uid":cid*100+aid,"severity_id":severity(sev)?,"device":{"uid":agent,"hostname":hostname,"type_id":0},"unmapped":{"trapd":ext}});
     if aid == 99 {
         out["activity_name"] = json!(action);
@@ -694,6 +699,9 @@ fn legacy_from_extension(v: &Value, ext: &Value) -> Result<Value, ContractError>
     let mut legacy = json!({"event_id":string(&v["metadata"],"uid")?,"agent_id":string(device,"uid")?,"hostname":string(device,"hostname")?,"timestamp":string(ext,"timestamp")?,"class":string(ext,"class")?,"action":string(ext,"action")?,"severity":string(ext,"severity")?,"data":ext.get("data").filter(|d|d.is_object()).ok_or(ContractError("invalid extension data"))?});
     if let Some(origin) = ext.get("origin") {
         legacy["origin"] = origin.clone();
+    }
+    if let Some(mark) = ext.get("validation").filter(|m| m.is_object()) {
+        legacy["validation"] = mark.clone();
     }
     Ok(legacy)
 }

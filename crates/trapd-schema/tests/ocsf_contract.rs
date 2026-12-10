@@ -87,6 +87,7 @@ fn all_eventaction() -> Vec<EventAction> {
         EventAction::PolicyUpdated,
         EventAction::CommandRejected,
         EventAction::CommandAccepted,
+        EventAction::ValidationRun,
         EventAction::Detected,
         EventAction::PackageInstalled,
         EventAction::PackageRemoved,
@@ -152,6 +153,7 @@ fn cover_eventaction(value: &EventAction) {
         EventAction::PolicyUpdated => {}
         EventAction::CommandRejected => {}
         EventAction::CommandAccepted => {}
+        EventAction::ValidationRun => {}
         EventAction::Detected => {}
         EventAction::PackageInstalled => {}
         EventAction::PackageRemoved => {}
@@ -567,4 +569,24 @@ fn process_identifier_overflow_is_rejected() {
             "{class}/{action}: overflowing process identifier accepted"
         );
     }
+}
+
+/// The detection-validation marker survives legacy → OCSF → legacy unchanged,
+/// and an event without it gains no `validation` key on the way.
+#[test]
+fn validation_marker_round_trips_through_ocsf() {
+    use serde_json::json;
+    let mark = json!({"run_id":"5f0e1c2a-3b4c-4d5e-8f60-718293a4b5c6","scenario":"lnx.exec.revshell_dev_tcp","step":0});
+    let legacy = json!({"event_id":"a2522ab9-4f09-4c6f-93cb-61f91c716224","agent_id":"agent_test","hostname":"host","timestamp":"2026-10-09T12:00:00.123456Z","class":"process","action":"exec","severity":"info","data":{"pid":10,"ppid":1,"exe":"/bin/sh","cmdline":"sh -c :","uid":0,"username":"root"},"validation":mark});
+    let ocsf = trapd_schema::ocsf::to_ocsf(&legacy).unwrap();
+    assert_eq!(ocsf["unmapped"]["trapd"]["validation"], mark);
+    let back = trapd_schema::ocsf::from_ocsf(&ocsf).unwrap();
+    assert_eq!(back["validation"], mark);
+
+    let mut plain = legacy.clone();
+    plain.as_object_mut().unwrap().remove("validation");
+    let ocsf = trapd_schema::ocsf::to_ocsf(&plain).unwrap();
+    assert!(ocsf["unmapped"]["trapd"].get("validation").is_none());
+    let back = trapd_schema::ocsf::from_ocsf(&ocsf).unwrap();
+    assert!(back.get("validation").is_none());
 }

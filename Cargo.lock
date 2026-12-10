@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "trapd-agent"
-version = "0.7.17"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2188,6 +2188,7 @@ dependencies = [
  "trapd-response",
  "trapd-schema",
  "trapd-sig",
+ "trapd-validation",
  "uuid",
  "walkdir",
  "webpki-roots",
@@ -2292,6 +2293,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "slh-dsa",
+]
+
+[[package]]
+name = "trapd-validation"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]

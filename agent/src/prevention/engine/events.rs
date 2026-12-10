@@ -53,6 +53,18 @@ impl Engine {
                     self.kernel_blocker.set_enabled(false).await;
                     continue;
                 }
+                // Validation-marked telemetry (spec §7.5): exec policy still
+                // applies (the run reports `killed_by_policy`), but nothing a
+                // simulation does may trigger an automatic response: no
+                // isolation, no network blocks, no honeytoken escalation.
+                if event.validation.is_some()
+                    && !matches!(
+                        event.data,
+                        EventData::ProcessExec(_) | EventData::ProcessCreate(_)
+                    )
+                {
+                    continue;
+                }
                 match &event.data {
                     EventData::ProcessExec(exec) => {
                         self.exec_events_seen

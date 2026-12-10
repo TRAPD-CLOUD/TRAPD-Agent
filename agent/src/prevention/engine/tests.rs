@@ -75,6 +75,70 @@ async fn signal_and_shadow_findings_never_trigger_automatic_response() {
     }
 }
 
+/// Plan 6.3: the `lnx.memory.memfd_exec` simulation raises a critical,
+/// confidence-90 `memory.memfd_exec` finding, which meets the default
+/// auto-response thresholds. Marked, it must never kill or isolate.
+#[tokio::test]
+async fn validation_marked_memory_finding_never_triggers_kill_or_isolate() {
+    use crate::schema::{DetectionData, DetectionMode, EventClass, Severity};
+    let det = DetectionData {
+        rule_id: "memory.memfd_exec".into(),
+        category: "memory".into(),
+        confidence: 90,
+        mode: Some(DetectionMode::Alert),
+        subject: "pid 999999 (sleep)".into(),
+        // A pid that cannot exist (above pid_max), so a wrong kill finds nothing.
+        evidence: serde_json::json!({ "pid": 4_194_305, "process_start_time": 1 }),
+        ..Default::default()
+    };
+    let event = |marked: bool| {
+        let mut e = AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Detection,
+            EventAction::Detected,
+            Severity::Critical,
+            EventData::Detection(Box::new(det.clone())),
+        );
+        if marked {
+            e.validation = Some(trapd_schema::ValidationMark {
+                run_id: uuid::Uuid::new_v4(),
+                scenario: "lnx.memory.memfd_exec".into(),
+                step: 0,
+            });
+        }
+        e
+    };
+    for action in ["kill", "isolate", "alert"] {
+        let (engine, mut rx) = test_engine();
+        {
+            let mut cfg = engine.cfg_handle.write().unwrap();
+            cfg.prevention_enabled = true;
+            cfg.auto_response_enabled = true;
+            cfg.auto_response_action = action.into();
+            cfg.auto_response_min_severity = "critical".into();
+            cfg.auto_response_min_confidence = 90;
+            cfg.auto_response_allowlist.clear();
+        }
+        engine.auto_respond_detection(&event(true), &det).await;
+        assert!(rx.try_recv().is_err(), "{action}: marked finding acted on");
+        assert!(engine.auto_cooldown.lock().await.is_empty(), "{action}");
+    }
+    // Control: the same finding unmarked does reach the response decision.
+    let (engine, mut rx) = test_engine();
+    {
+        let mut cfg = engine.cfg_handle.write().unwrap();
+        cfg.prevention_enabled = true;
+        cfg.auto_response_enabled = true;
+        cfg.auto_response_action = "alert".into();
+        cfg.auto_response_min_severity = "critical".into();
+        cfg.auto_response_min_confidence = 90;
+        cfg.auto_response_allowlist.clear();
+    }
+    engine.auto_respond_detection(&event(false), &det).await;
+    assert!(rx.try_recv().is_ok(), "unmarked finding is decided on");
+}
+
 #[tokio::test]
 async fn historical_windows_findings_never_authorize_automatic_response() {
     use crate::schema::{DetectionData, DetectionMode, EventClass, Severity};

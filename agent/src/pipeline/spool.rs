@@ -430,6 +430,23 @@ impl Spool {
     /// accepted. An `Err` here is always counted — there is no path that
     /// discards an event without naming why.
     pub fn push(&mut self, event: AgentEvent) -> Result<u64, DropReason> {
+        // Detection-validation events: remember what happened to each one, so
+        // a run report can say where a scenario's telemetry went.
+        let marked = event.validation.is_some().then_some(event.event_id);
+        let result = self.push_unmarked(event);
+        if let Some(id) = marked {
+            match &result {
+                Ok(seq) if self.contains_seq(*seq) => crate::validation::fate::queued(id),
+                Ok(_) => {
+                    crate::validation::fate::dropped(id, DropReason::PersistentQueueFull.as_str())
+                }
+                Err(reason) => crate::validation::fate::dropped(id, reason.as_str()),
+            }
+        }
+        result
+    }
+
+    fn push_unmarked(&mut self, event: AgentEvent) -> Result<u64, DropReason> {
         #[cfg(any(windows, test))]
         let receipt_id = event.event_id;
         #[cfg(any(windows, test))]
@@ -594,6 +611,12 @@ impl Spool {
             let Some(old) = self.mem.pop_front() else {
                 break;
             };
+            if old.event.validation.is_some() {
+                crate::validation::fate::dropped(
+                    old.event.event_id,
+                    DropReason::PersistentQueueFull.as_str(),
+                );
+            }
             if is_priority(&old.event) {
                 priority_evicted += 1;
             }
@@ -945,6 +968,18 @@ impl Spool {
     /// backend cannot remove the wrong event. Returns how many entries this call
     /// actually removed.
     pub fn ack(&mut self, seqs: &[u64]) -> usize {
+        self.remove(seqs, None)
+    }
+
+    /// Remove entries that will never be delivered (the backend refused them
+    /// for good, or they cannot be put on the wire). Same semantics as
+    /// [`Spool::ack`], but a validation-marked event among them is recorded as
+    /// dropped with `reason`, not as acknowledged. The caller counts the loss.
+    pub fn reject(&mut self, seqs: &[u64], reason: DropReason) -> usize {
+        self.remove(seqs, Some(reason))
+    }
+
+    fn remove(&mut self, seqs: &[u64], dropped: Option<DropReason>) -> usize {
         if seqs.is_empty() {
             return 0;
         }
@@ -955,6 +990,14 @@ impl Spool {
             let keep = !ackset.contains(&e.seq);
             if !keep {
                 freed += e.bytes as u64;
+                if e.event.validation.is_some() {
+                    match dropped {
+                        None => crate::validation::fate::acked(e.event.event_id),
+                        Some(reason) => {
+                            crate::validation::fate::dropped(e.event.event_id, reason.as_str())
+                        }
+                    }
+                }
             }
             keep
         });

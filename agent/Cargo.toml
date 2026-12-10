@@ -1,7 +1,7 @@
 [package]
 license = "Apache-2.0"
 name    = "trapd-agent"
-version = "0.7.17"
+version = "0.8.0"
 edition = "2021"
 
 [[bin]]
@@ -12,6 +12,7 @@ path = "src/main.rs"
 regex = "1.12.3"
 trapd-schema = { path = "../crates/trapd-schema" }
 trapd-detection = { path = "../crates/trapd-detection" }
+trapd-validation = { path = "../crates/trapd-validation" }
 trapd-platform = { path = "../crates/trapd-platform" }
 trapd-command = { path = "../crates/trapd-command" }
 trapd-sig = { path = "../crates/trapd-sig" }
@@ -118,6 +119,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_WindowsProgramming",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Wdk",
     "Wdk_System",
     "Wdk_System_SystemInformation",

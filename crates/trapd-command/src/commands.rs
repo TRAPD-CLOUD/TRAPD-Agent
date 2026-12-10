@@ -195,6 +195,19 @@ pub enum CommandPayload {
     /// agent opens the token and the sensor must report it (see
     /// `deception::selftest`). Only a path in the agent's own register is tested.
     SelftestHoneytoken { path: String },
+    // ── Detection validation ("Proven Coverage") ─────────────────────────────
+    /// Run catalogued, harmless attack simulations so the backend can prove
+    /// which detections fire. Only scenario ids compiled into the agent can
+    /// run; nothing here names a program or an argument. Empty `scenarios`
+    /// means every scenario the agent's validation config allows. `reason` is
+    /// `manual`, `change_rule` or `change_suppression`.
+    RunValidation {
+        run_id: Uuid,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scenarios: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     // ── Forensic response (issue #32, point 5) ───────────────────────────────
     /// Freeze a process by SIGSTOP — suspend it (without killing) so it cannot
     /// react or destroy evidence while it is investigated. A forensic snapshot is
@@ -641,6 +654,25 @@ mod cross_lang_tests {
                     assert!(verify_canonical(&key.verifying_key(), &tampered, &signature).is_err());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn run_validation_round_trips_byte_exact_and_omits_defaults() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[44; 32]);
+        let bare = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"run_validation","run_id":"44444444-4444-4444-4444-444444444444"}}"#;
+        let full = bare.replace(
+            r#""run_id":"44444444-4444-4444-4444-444444444444""#,
+            r#""run_id":"44444444-4444-4444-4444-444444444444","scenarios":["lnx.exec.revshell_dev_tcp"],"reason":"change_rule""#,
+        );
+        for wire in [bare, full.as_str()] {
+            let envelope: CommandEnvelope = serde_json::from_str(wire).unwrap();
+            assert_eq!(envelope.payload.kind(), "run_validation");
+            assert_eq!(serde_json::to_string(&envelope).unwrap(), wire);
+            let signature = base64::engine::general_purpose::STANDARD
+                .encode(key.sign(wire.as_bytes()).to_bytes());
+            assert!(verify_canonical(&key.verifying_key(), &envelope, &signature).is_ok());
         }
     }
 

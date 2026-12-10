@@ -30,7 +30,23 @@ pub struct AgentEvent {
     /// Optional so journals and backends predating it still parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::EventOrigin>,
+    /// Detection-validation marker. Set only by the agent's own validation
+    /// registry for events of a process it started itself (ADR B-0010); never
+    /// derived from anything a monitored process controls. Absent on every
+    /// other event, so unmarked events serialize exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ValidationMark>,
     pub data: EventData,
+}
+
+/// Marks an event as caused by a detection-validation scenario run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationMark {
+    pub run_id: Uuid,
+    /// Scenario id, `[a-z0-9._]{3,64}`.
+    pub scenario: String,
+    /// Step index within the scenario's variant.
+    pub step: u8,
 }
 
 impl AgentEvent {
@@ -56,6 +72,7 @@ impl AgentEvent {
             action,
             severity,
             origin: Some(crate::EventOrigin::unsourced()),
+            validation: None,
             data,
         }
     }
@@ -227,6 +244,8 @@ pub enum EventAction {
     CommandRejected,
     /// A signed response command was accepted and executed.
     CommandAccepted,
+    /// Start or finish of a detection-validation run (class `prevention`).
+    ValidationRun,
     /// The local detection engine raised a finding (see `DetectionData`).
     Detected,
     // ── Software / asset management actions ─────────────────────────────────
