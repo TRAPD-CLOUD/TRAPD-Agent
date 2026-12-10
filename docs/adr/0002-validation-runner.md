@@ -457,8 +457,9 @@ Grenzen: Der Scanner arbeitet je Tick höchstens 250 ms und setzt danach mit
 einem Cursor fort; auf Hosts mit sehr vielen Prozessen kann ein Durchlauf
 mehr als ein Intervall brauchen, dann verfehlt das Szenario die Erkennung
 (`lost`, nicht `prevented`). `MemoryDenyWriteExecute` und `SystemCallFilter`
-der Unit (`memfd_create`, `execveat`) sind nicht unter der ausgelieferten
-Unit geprüft; geprüft ist der Ablauf im Container als root (Test
+der Unit (`memfd_create`, `execveat`) sind inzwischen unter der ausgelieferten
+Unit geprüft (Nachtrag „Runner unter der ausgelieferten Unit“); zuerst geprüft
+war der Ablauf im Container als root (Test
 `memfd_step_runs_sleep_from_memory_and_needs_the_memory_scan`: Prozess läuft
 aus `/memfd:trapd-validation`, `classify_region` liefert
 `memory.memfd_exec`, `RLIMIT_FSIZE` ist 0).
@@ -516,6 +517,59 @@ geprüft; ohne Übereinstimmung bleiben die Events unmarkiert (fail closed: sie
 werden dann als echte Events behandelt, ein Grund mehr, den Dienst erst nach
 einem Host-Test zu verdrahten).
 
+### Nachtrag (2026-12-10): Runner unter der ausgelieferten Unit (Plan 0.7)
+
+Geprüft in einem privilegierten Container (`ubuntu:24.04`, systemd 255 als
+PID 1, cgroup v2, Kernel 6.18) mit der Unit, wie `deploy/deb/build-deb.sh` sie
+ableitet (`/usr/bin/trapd-agent`, unverändert sonst). Eine Drop-in-Datei
+ersetzt nur `ExecStart` (`trapd-agent validation run --offline` bzw. die
+Test-Binärdatei `validation::`), `Type=oneshot`, `Restart=no`; alle
+Sandbox-Einstellungen bleiben die der Unit. Ergebnis:
+
+- **seccomp geht unter der Unit.** `prctl(PR_SET_SECCOMP)` liegt im
+  erlaubten `SystemCallFilter` (`@process`), `NO_NEW_PRIVS` ist von der Unit
+  schon gesetzt. Der Agent-Prozess hat `Seccomp_filters: 20` (systemd), jedes
+  Schritt-Kind 21; der Filter überlebt `execve` (gemessen am `sleep` des
+  Trägers). Test `seccomp_denies_signals_to_other_processes` grün unter der
+  Unit. Offene Frage 2 ist damit beantwortet; R0 stützt sich auf
+  Konstruktion, geerbte Unit-Sandbox und den eigenen Filter.
+- **`MemoryDenyWriteExecute` setzt unter systemd 255 `PR_SET_MDWE`**
+  (`PR_GET_MDWE` = 1 im Dienst), das an alle Kinder und über `execve` vererbt
+  wird. Träger (`dash`, `sleep`), `nc`, `curl`, die Attrappe (ein
+  `PT_LOAD` R+X) und `sh` aus dem memfd laufen damit. Ein künftiges Szenario
+  mit einem JIT-Programm (etwa Node oder Java) würde unter
+  der Unit scheitern; das ist eine Katalog-Grenze, kein Grund, die Unit zu
+  lockern.
+- **`memfd_create` mit `MFD_EXEC` und `fexecve`** gehen unter
+  `SystemCallFilter` und MDWE (Test
+  `memfd_step_runs_sleep_from_memory_and_needs_the_memory_scan` grün unter der
+  Unit, auch mit `vm.memfd_noexec=1`). Mit `vm.memfd_noexec=2` (je
+  PID-Namensraum) lehnt der Kernel `MFD_EXEC` mit `EACCES` ab; der Runner
+  meldete das als `spawn_failed (memfd_create: Permission denied)`. Jetzt
+  prüft er vor dem Szenario mit einem Probe-`memfd_create` und meldet
+  `prerequisite_missing (memfd_noexec)` bzw. `(memfd_create_denied)` bei
+  `EPERM` (Syscall-Filter, LSM).
+- **`/dev/shm`** ist unter `ProtectSystem=strict` schreibbar (API-Dateisystem
+  `/dev`); die Attrappe läuft, wenn `/dev/shm` ohne `noexec` gemountet ist
+  (systemd-Standard). Mit `noexec` meldet der Runner unter der Unit
+  `prerequisite_missing (noexec:/dev/shm)`.
+- **`setsid`, `killpg`, rlimits** wie ohne Unit (Kinder: eigene Sitzung und
+  Gruppe, `RLIMIT_FSIZE` 0, `RLIMIT_NOFILE` 64; Test
+  `timeout_kills_the_group` grün).
+- **`/etc/sudoers`** (`0440 root:root`) ist für den Agenten unter
+  `ProtectSystem=strict` lesbar (Eigentümerrecht, `CAP_DAC_READ_SEARCH` im
+  Bounding-Set).
+- **`/tmp` ist für Agent und Kinder schreibgeschützt.** Kein Szenario schreibt
+  dorthin. Nur Tests, die in `std::env::temp_dir()` schreiben, scheitern unter
+  der Unit mit `EROFS`; unter der Unit laufen sie mit
+  `TMPDIR=/var/lib/trapd` (`StateDirectory`).
+- **Kinder behalten die Capabilities der Unit** (`CapEff`
+  `0x000000c00008722d`, u. a. `CAP_SYS_PTRACE`, `CAP_NET_ADMIN`,
+  `CAP_DAC_READ_SEARCH`). Wie oben beschrieben fehlt der Unit
+  `CAP_SETPCAP`; der seccomp-Filter sperrt `ptrace`, Signale, `bpf`, Mounts.
+
+Eine Änderung der Unit ist nicht nötig.
+
 ## Offene Fragen
 
 1. **Attrappe für Regeln mit festem Programmnamen.** *(Für Regeln, die nur
@@ -534,7 +588,8 @@ einem Host-Test zu verdrahten).
    Nachtrag zu ADR B-0009 (erlaubte Programmverzeichnisse) und eine Prüfung,
    ob der Selbstschutz Ausführung aus `/var/lib/trapd` meldet.
 2. **seccomp unter der Unit** (Plan 0.7): ob `seccomp(2)` im erlaubten
-   `SystemCallFilter` liegt und der Filter `execve` überlebt.
+   `SystemCallFilter` liegt und der Filter `execve` überlebt. *Beantwortet
+   (2026-12-10): ja, siehe Nachtrag „Runner unter der ausgelieferten Unit“.*
 3. **`/etc/shadow` auf RHEL** hat Modus `0000`. Ohne Capability schlägt
    `open` dort mit `EACCES` fehl, bevor `vfs_open` aufgerufen wird; der
    eBPF-Sensor sähe nichts. Deshalb behält der `OpenClose`-Schritt

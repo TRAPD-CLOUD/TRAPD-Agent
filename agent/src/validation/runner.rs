@@ -150,6 +150,11 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
                         format!("memory_scan_interval:{}s", interval.as_secs()),
                     );
                 }
+                // A host that forbids executable memfds (`vm.memfd_noexec=2`,
+                // a syscall filter) is a missing prerequisite, not a failure.
+                if let Err(reason) = imp::memfd_ready() {
+                    return refuse(result, ExecStatus::PrerequisiteMissing, reason);
+                }
                 p.args = vec!["-c".into(), format!("sleep {secs}; :")];
             }
         }
@@ -545,6 +550,43 @@ mod imp {
     /// Largest program the runner copies into a memfd.
     const MEMFD_MAX_BYTES: u64 = 64 << 20;
 
+    const MFD_EXEC: libc::c_uint = 0x0010;
+
+    /// Why `memfd_create` refused, as a prerequisite reason.
+    pub fn memfd_refusal(errno: Option<i32>) -> String {
+        match errno {
+            // `vm.memfd_noexec=2` (per pid namespace) refuses `MFD_EXEC`.
+            Some(libc::EACCES) => "memfd_noexec".into(),
+            // A syscall filter (`SystemCallErrorNumber=EPERM`) or an LSM.
+            Some(libc::EPERM) => "memfd_create_denied".into(),
+            Some(e) => format!("memfd_create: {}", std::io::Error::from_raw_os_error(e)),
+            None => "memfd_create".into(),
+        }
+    }
+
+    /// Whether this host lets the agent create an executable memfd. A probe
+    /// with the same flags as [`memfd_copy`], not a guess from the sysctl:
+    /// it covers `vm.memfd_noexec`, syscall filters and LSMs alike.
+    pub fn memfd_ready() -> Result<(), String> {
+        let name = CString::new(MEMFD_NAME).map_err(|_| "memfd_name".to_string())?;
+        let base = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+        // SAFETY: NUL-terminated name, plain flags.
+        let mut fd = unsafe { libc::memfd_create(name.as_ptr(), base | MFD_EXEC) };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            // Before Linux 6.3 there is no `MFD_EXEC` and no `memfd_noexec`.
+            // SAFETY: as above.
+            fd = unsafe { libc::memfd_create(name.as_ptr(), base) };
+        }
+        if fd < 0 {
+            return Err(memfd_refusal(
+                std::io::Error::last_os_error().raw_os_error(),
+            ));
+        }
+        // SAFETY: fresh descriptor we own.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        Ok(())
+    }
+
     /// Copy `program` into a sealed memfd and return a read-only descriptor
     /// of it (close-on-exec). The writable descriptor is closed: `execve`
     /// refuses an image that is open for writing (`ETXTBSY`). The copy is
@@ -552,7 +594,6 @@ mod imp {
     /// `RLIMIT_FSIZE` stays 0, as for every other scenario).
     fn memfd_copy(program: &str) -> Result<OwnedFd, String> {
         let name = CString::new(MEMFD_NAME).map_err(|_| "memfd_name".to_string())?;
-        const MFD_EXEC: libc::c_uint = 0x0010;
         let base = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
         // MFD_EXEC (Linux 6.3) keeps `vm.memfd_noexec` from making the image
         // non-executable; older kernels reject the flag.
@@ -989,6 +1030,10 @@ mod imp {
         Err("runner_unavailable".into())
     }
 
+    pub fn memfd_ready() -> Result<(), String> {
+        Err("runner_unavailable".into())
+    }
+
     pub fn stage_decoy(_name: &str) -> Result<Decoy, String> {
         Err("runner_unavailable".into())
     }
@@ -1390,6 +1435,47 @@ mod tests {
     }
 
     #[test]
+    fn memfd_refusals_name_the_host_setting() {
+        assert_eq!(imp::memfd_refusal(Some(libc::EACCES)), "memfd_noexec");
+        assert_eq!(imp::memfd_refusal(Some(libc::EPERM)), "memfd_create_denied");
+        assert!(imp::memfd_refusal(Some(libc::EMFILE)).starts_with("memfd_create: "));
+    }
+
+    #[test]
+    fn memfd_noexec_2_is_a_missing_prerequisite() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        // `vm.memfd_noexec` is per pid namespace; 2 refuses `MFD_EXEC`.
+        let strict =
+            std::fs::read_to_string("/proc/sys/vm/memfd_noexec").is_ok_and(|v| v.trim() == "2");
+        assert_eq!(
+            imp::memfd_ready(),
+            if strict {
+                Err("memfd_noexec".into())
+            } else {
+                Ok(())
+            }
+        );
+        if !strict {
+            return;
+        }
+        let s = r1(scenario(
+            "lnx.test.memfd_noexec",
+            vec![Step::MemfdExec {
+                program: "/bin/sh".into(),
+                hold_secs: 1,
+            }],
+            60,
+        ));
+        let mut e = env_r1(&no_drops, &path_exists);
+        e.memory_scan = Some(Duration::from_secs(1));
+        let r = run_scenario(Uuid::new_v4(), &s, &e);
+        assert_eq!(r.exec_status, ExecStatus::PrerequisiteMissing, "{r:?}");
+        assert_eq!(r.reason.as_deref(), Some("memfd_noexec"));
+        assert!(r.steps.is_empty());
+    }
+
+    #[test]
     fn memfd_step_runs_sleep_from_memory_and_needs_the_memory_scan() {
         let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         registry::reset();
@@ -1411,6 +1497,10 @@ mod tests {
         let r = run_scenario(Uuid::new_v4(), &s, &e);
         assert_eq!(r.exec_status, ExecStatus::PrerequisiteMissing, "{r:?}");
         assert!(r.steps.is_empty());
+        if imp::memfd_ready().is_err() {
+            eprintln!("skipped: no executable memfd here (vm.memfd_noexec=2?)");
+            return;
+        }
 
         // The step itself (the scan floor of 30 s is applied by
         // `run_scenario`; here the planned step sleeps 2 s).

@@ -342,6 +342,11 @@ pub fn decoy_ready() -> Result<(), String> {
     Err("decoy_linux_only".into())
 }
 
+/// memfd steps are Linux-only (catalog lint).
+pub fn memfd_ready() -> Result<(), String> {
+    Err("memfd_linux_only".into())
+}
+
 pub fn stage_decoy(_name: &str) -> Result<Decoy, String> {
     Err("decoy_linux_only".into())
 }
