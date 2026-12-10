@@ -10,7 +10,7 @@
 //! sensor events are built some time after the kernel saw the activity, and then
 //! expire on their own.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use trapd_schema::{AgentEvent, EventData, ValidationMark};
@@ -22,6 +22,11 @@ pub const RETAIN: Duration = Duration::from_secs(120);
 /// the runner reaped the child. Pids are allocated increasingly on Linux, so a
 /// reuse inside this window would need a full wrap of the pid space.
 pub const PID_ONLY_GRACE: Duration = Duration::from_secs(10);
+/// Within the grace window an event matched by pid alone must have been
+/// created (`origin.monotonic_timestamp_ns`) at most this long after the reap:
+/// a process that got the reaped pid would need a full wrap of the pid space
+/// inside it. Covers collector read-out lag after the child's exit.
+pub const PID_ONLY_SLACK_NS: u64 = 500_000_000;
 /// Most processes (scenario child plus descendants) tracked per scenario.
 pub const MAX_PROCS: usize = 64;
 /// Most event ids remembered per scenario for the run report.
@@ -41,6 +46,8 @@ struct Active {
     /// (their pid cannot be reused), or until `pid_only_until` after.
     live_pids: HashSet<i32>,
     pid_only_until: Option<Instant>,
+    /// Reaped own children: pid to the monotonic time (ns) of the reap.
+    reaped: HashMap<i32, u64>,
     /// When the scenario was disarmed; `None` while it runs.
     until: Option<Instant>,
     stats: Stats,
@@ -87,6 +94,7 @@ pub fn arm(run_id: Uuid, scenario: &str, step: u8) -> bool {
         procs: HashSet::new(),
         live_pids: HashSet::new(),
         pid_only_until: None,
+        reaped: HashMap::new(),
         until: None,
         stats: Stats::default(),
     });
@@ -116,6 +124,9 @@ pub fn child_reaped(pid: i32) {
     let mut state = lock();
     if let Some(active) = state.iter_mut().rev().find(|a| a.live_pids.contains(&pid)) {
         active.live_pids.remove(&pid);
+        active
+            .reaped
+            .insert(pid, trapd_schema::runtime::runtime().monotonic_ns());
         active.pid_only_until = Some(Instant::now() + PID_ONLY_GRACE);
     }
 }
@@ -214,6 +225,37 @@ fn keys(data: &EventData) -> Option<Keys> {
     }
 }
 
+/// An event without a start time, matched by pid alone (review 8.6, F3).
+/// - The runner's own, unreaped child: its pid cannot be reused.
+/// - Any other tracked process that still exists: only if `/proc` shows the
+///   tracked start time (a process that took over the pid has another).
+/// - A tracked process that is gone: while the step's child is unreaped, or
+///   if the event was created no later than [`PID_ONLY_SLACK_NS`] after the
+///   reap and within [`PID_ONLY_GRACE`].
+fn pid_only_match(active: &Active, pid: i32, created_ns: Option<u64>, now: Instant) -> bool {
+    if active.live_pids.contains(&pid) {
+        return true;
+    }
+    if !active.procs.iter().any(|p| p.pid == pid) {
+        return false;
+    }
+    if let Some(start) = crate::telemetry::identity::process_start_time(pid) {
+        return active.procs.contains(&ProcKey { pid, start });
+    }
+    let Some(created) = created_ns else {
+        return false;
+    };
+    if !active.live_pids.is_empty() {
+        return true;
+    }
+    active.pid_only_until.is_some_and(|u| now < u)
+        && active
+            .reaped
+            .values()
+            .max()
+            .is_some_and(|&reaped_ns| created <= reaped_ns.saturating_add(PID_ONLY_SLACK_NS))
+}
+
 fn class_name(event: &AgentEvent) -> String {
     serde_json::to_value(&event.class)
         .ok()
@@ -231,6 +273,7 @@ pub fn stamp(event: &mut AgentEvent) {
         event.validation = None;
     }
     let Some(k) = keys(&event.data) else { return };
+    let created_ns = event.origin.as_ref().map(|o| o.monotonic_timestamp_ns);
     let now = Instant::now();
     let mut state = lock();
     if state.is_empty() {
@@ -256,11 +299,7 @@ pub fn stamp(event: &mut AgentEvent) {
                 }
             }
         } else if let Some(pid) = k.pid {
-            // No start time on this event: only the scenario's own, unreaped
-            // child (or one reaped moments ago) can be identified by pid.
-            let pid_window = active.pid_only_until.is_some_and(|u| now < u);
-            hit = active.live_pids.contains(&pid)
-                || (pid_window && active.procs.iter().any(|p| p.pid == pid));
+            hit = pid_only_match(active, pid, created_ns, now);
         }
         if hit {
             active.stats.tagged = active.stats.tagged.saturating_add(1);
@@ -348,21 +387,76 @@ mod tests {
         assert!(stranger.validation.is_none(), "parent pid reused");
     }
 
+    /// Two pids with no process behind them: a pid-only match consults
+    /// `/proc`, so test pids must not belong to a real process on this host.
+    fn free_pids() -> [i32; 2] {
+        let mut free = (4_000_000..4_190_000)
+            .step_by(997)
+            .filter(|p| !std::path::Path::new(&format!("/proc/{p}")).exists());
+        [free.next().unwrap(), free.next().unwrap()]
+    }
+
     #[test]
     fn missing_start_time_only_while_child_unreaped_or_just_reaped() {
         let _g = guard();
+        let [child, other_pid] = free_pids();
         assert!(arm(Uuid::new_v4(), "lnx.a.b", 0));
-        assert!(add_child(300, 1));
-        let mut live = exec(300, None, 1, None);
+        assert!(add_child(child, 1));
+        let mut live = exec(child, None, 1, None);
         stamp(&mut live);
         assert!(live.validation.is_some(), "unreaped child");
-        child_reaped(300);
-        let mut late = exec(300, None, 1, None);
+        child_reaped(child);
+        let mut late = exec(child, None, 1, None);
         stamp(&mut late);
         assert!(late.validation.is_some(), "within the grace window");
-        let mut other = exec(301, None, 1, None);
+        let mut other = exec(other_pid, None, 1, None);
         stamp(&mut other);
         assert!(other.validation.is_none());
+    }
+
+    /// Review 8.6, F3: after the reap, a pid-only event is ours only if it was
+    /// created before the pid could have been reused.
+    #[test]
+    fn pid_only_after_reap_needs_an_event_created_before_reuse() {
+        let _g = guard();
+        let [child, grandchild_pid] = free_pids();
+        assert!(arm(Uuid::new_v4(), "lnx.a.b", 0));
+        assert!(add_child(child, 1));
+        // An adopted descendant (start time known while it ran).
+        let mut grandchild = exec(grandchild_pid, Some(2), child, Some(1));
+        stamp(&mut grandchild);
+        assert!(grandchild.validation.is_some());
+        child_reaped(child);
+        let after_reuse = |pid: i32| {
+            let mut e = exec(pid, None, 1, None);
+            if let Some(o) = e.origin.as_mut() {
+                o.monotonic_timestamp_ns = trapd_schema::runtime::runtime().monotonic_ns()
+                    + PID_ONLY_SLACK_NS
+                    + 1_000_000_000;
+            }
+            e
+        };
+        let mut reused = after_reuse(child);
+        stamp(&mut reused);
+        assert!(
+            reused.validation.is_none(),
+            "created after the pid was free"
+        );
+        let mut no_origin = exec(child, None, 1, None);
+        no_origin.origin = None;
+        stamp(&mut no_origin);
+        assert!(no_origin.validation.is_none(), "no creation time");
+        // A gone descendant's event from before the reap is still ours; one
+        // created after the pid could be reused is not.
+        let mut descendant = exec(grandchild_pid, None, 1, None);
+        stamp(&mut descendant);
+        assert!(descendant.validation.is_some(), "created before reuse");
+        let mut late_descendant = after_reuse(grandchild_pid);
+        stamp(&mut late_descendant);
+        assert!(
+            late_descendant.validation.is_none(),
+            "descendant pid after reuse"
+        );
     }
 
     #[test]
