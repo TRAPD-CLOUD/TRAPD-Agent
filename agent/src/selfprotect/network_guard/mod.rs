@@ -17,6 +17,13 @@
 //! ([`baseline`]) and are not reported; later or changed entries are. Reported
 //! fingerprints persist too, so an unchanged finding is not re-raised on restart.
 //!
+//! Scoped rules: a block rule that provably cannot apply to the agent is not
+//! reported: a WFP filter whose user condition (`ALE_USER_ID`) denies our token
+//! in an access check, whose package condition selects only AppContainers, or
+//! that sits on an inbound-only layer; a Linux rule scoped to a UID or GID the
+//! agent does not run as. Conditions the reader does not model never rule a rule
+//! out; they are listed as `unmodelled_conditions` in the evidence.
+//!
 //! False positives: every finding that can be legitimate (admin firewall
 //! rules, corporate proxy, on-prem hosts entry) can be listed in the `allow`
 //! setting ([`settings`]); the whole guard can be switched off.
@@ -41,6 +48,8 @@ pub mod redirect;
 pub use crate::http::tls_pin::{self, settings, signed_pins};
 #[cfg(windows)]
 mod windows_net;
+#[cfg(windows)]
+mod windows_scope;
 #[cfg(windows)]
 mod windows_wfp;
 
@@ -238,6 +247,7 @@ async fn collect_targets(backend: &BackendTarget) -> Targets {
     {
         // SAFETY: geteuid has no preconditions.
         t.uid = Some(unsafe { libc::geteuid() });
+        t.gids = own_gids();
         if let Some(path) = std::fs::read_to_string("/proc/self/cgroup")
             .ok()
             .as_deref()
@@ -252,6 +262,28 @@ async fn collect_targets(backend: &BackendTarget) -> Targets {
     }
     t.backend_ips = resolve_backend_ips(backend).await;
     t
+}
+
+/// Effective GID plus supplementary groups of this process. iptables
+/// `--gid-owner` (with `--suppl-groups`) and nftables `meta skgid` select on
+/// these; matching against all of them errs towards reporting.
+#[cfg(target_os = "linux")]
+fn own_gids() -> Vec<u32> {
+    // SAFETY: getegid has no preconditions.
+    let mut gids = vec![unsafe { libc::getegid() }];
+    // SAFETY: a zero-sized query returns the group count without writing.
+    let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if let Ok(len) = usize::try_from(n) {
+        let mut buf = vec![0 as libc::gid_t; len];
+        // SAFETY: `buf` holds `len` writable gid_t slots.
+        let got = unsafe { libc::getgroups(n, buf.as_mut_ptr()) };
+        if let Ok(got) = usize::try_from(got) {
+            gids.extend(buf.into_iter().take(got));
+        }
+    }
+    gids.sort_unstable();
+    gids.dedup();
+    gids
 }
 
 /// cgroup v2 path (no leading slash) from `/proc/self/cgroup` content.

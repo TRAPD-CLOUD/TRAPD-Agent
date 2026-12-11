@@ -16,13 +16,7 @@ fn blank(source: &'static str, layer: String) -> FilterInfo {
         name: String::new(),
         provider: source.to_string(),
         layer,
-        verdict: Verdict::Other,
-        disabled: false,
-        app_ids: vec![],
-        remote: vec![],
-        uid_ranges: vec![],
-        cgroup_paths: vec![],
-        cgroup_ids: vec![],
+        ..Default::default()
     }
 }
 
@@ -69,8 +63,10 @@ fn nft_rule(rule: &Value) -> FilterInfo {
             f.verdict = Verdict::Permit;
         }
         if let Some(m) = expr.get("match") {
-            // Negated comparisons select everything *but* the value.
-            if m.get("op").and_then(Value::as_str).unwrap_or("==") != "==" {
+            // Negated comparisons select everything *but* the value: not evaluated.
+            let op = m.get("op").and_then(Value::as_str).unwrap_or("==");
+            if op != "==" {
+                f.note_unmodelled(format!("{} {op}", nft_left_name(m.get("left"))));
                 continue;
             }
             nft_match(&mut f, m.get("left"), m.get("right"));
@@ -89,26 +85,59 @@ fn nft_values(right: &Value) -> Vec<&Value> {
     }
 }
 
+/// Short name of an nft match subject, e.g. `meta l4proto` or `tcp dport`.
+fn nft_left_name(left: Option<&Value>) -> String {
+    let Some(Value::Object(o)) = left else {
+        return "expression".into();
+    };
+    let Some((kind, body)) = o.iter().next() else {
+        return "expression".into();
+    };
+    let field = |k: &str| body.get(k).and_then(Value::as_str);
+    match kind.as_str() {
+        "payload" => format!(
+            "{} {}",
+            field("protocol").unwrap_or("payload"),
+            field("field").unwrap_or("?")
+        ),
+        _ => match field("key") {
+            Some(key) => format!("{kind} {key}"),
+            None => kind.clone(),
+        },
+    }
+}
+
 fn nft_match(f: &mut FilterInfo, left: Option<&Value>, right: Option<&Value>) {
     let (Some(left), Some(right)) = (left, right) else {
         return;
     };
-    if let Some(meta) = left.get("meta") {
-        let key = meta.get("key").and_then(Value::as_str);
-        if key == Some("skuid") {
-            for v in nft_values(right) {
-                if let Some(range) = nft_uid(v) {
-                    f.uid_ranges.push(range);
-                }
+    let before = (
+        f.uid_ranges.len(),
+        f.gid_ranges.len(),
+        f.remote.len(),
+        f.cgroup_ids.len() + f.cgroup_paths.len(),
+    );
+    let modelled = if let Some(meta) = left.get("meta") {
+        match meta.get("key").and_then(Value::as_str) {
+            Some("skuid") => {
+                f.uid_ranges
+                    .extend(nft_values(right).into_iter().filter_map(nft_id));
+                true
             }
+            Some("skgid") => {
+                f.gid_ranges
+                    .extend(nft_values(right).into_iter().filter_map(nft_id));
+                true
+            }
+            _ => false,
         }
     } else if let Some(p) = left.get("payload") {
         if p.get("field").and_then(Value::as_str) == Some("daddr") {
-            for v in nft_values(right) {
-                if let Some(m) = nft_addr(v) {
-                    f.remote.push(m);
-                }
-            }
+            f.remote
+                .extend(nft_values(right).into_iter().filter_map(nft_addr));
+            true
+        } else {
+            false
         }
     } else if let Some(sock) = left.get("socket") {
         if sock.get("key").and_then(Value::as_str) == Some("cgroupv2") {
@@ -119,11 +148,29 @@ fn nft_match(f: &mut FilterInfo, left: Option<&Value>, right: Option<&Value>) {
                     f.cgroup_paths.push(p.trim_matches('/').to_string());
                 }
             }
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    let after = (
+        f.uid_ranges.len(),
+        f.gid_ranges.len(),
+        f.remote.len(),
+        f.cgroup_ids.len() + f.cgroup_paths.len(),
+    );
+    if !modelled {
+        f.note_unmodelled(nft_left_name(Some(left)));
+    } else if before == after {
+        // A named set (`@blocklist`) or a value form we do not parse.
+        f.note_unmodelled(format!("{} (unparsed value)", nft_left_name(Some(left))));
     }
 }
 
-fn nft_uid(v: &Value) -> Option<(u32, u32)> {
+/// A uid or gid (single value or range) of an nft match.
+fn nft_id(v: &Value) -> Option<(u32, u32)> {
     match v {
         Value::Number(n) => {
             let u = u32::try_from(n.as_u64()?).ok()?;
@@ -245,11 +292,14 @@ pub fn parse_iptables_save(raw: &str) -> Vec<FilterInfo> {
                 ("-d" | "--destination", Some(v)) if !negate => {
                     f.remote.extend(v.split(',').filter_map(ipt_addr));
                 }
-                ("--uid-owner", Some(v)) if !negate => {
-                    if let Some(r) = ipt_uid(v) {
-                        f.uid_ranges.push(r);
-                    }
-                }
+                ("--uid-owner", Some(v)) if !negate => match ipt_uid(v) {
+                    Some(r) => f.uid_ranges.push(r),
+                    None => f.note_unmodelled("--uid-owner (unparsed value)"),
+                },
+                ("--gid-owner", Some(v)) if !negate => match ipt_uid(v) {
+                    Some(r) => f.gid_ranges.push(r),
+                    None => f.note_unmodelled("--gid-owner (unparsed value)"),
+                },
                 ("--path", Some(v)) if !negate => {
                     f.cgroup_paths.push(v.trim_matches('/').to_string());
                 }
@@ -260,6 +310,13 @@ pub fn parse_iptables_save(raw: &str) -> Vec<FilterInfo> {
                         "ACCEPT" => Verdict::Permit,
                         _ => Verdict::Other,
                     };
+                }
+                // Match-module loads and target options narrow nothing by themselves.
+                ("-m" | "--match", Some(_)) => i += 1,
+                ("--reject-with" | "--suppl-groups", _) => {}
+                (t, _) if t.starts_with('-') => {
+                    let neg = if negate { "! " } else { "" };
+                    f.note_unmodelled(format!("{neg}{t}"));
                 }
                 _ => {}
             }
@@ -284,6 +341,7 @@ mod tests {
             app_ids: vec![],
             backend_ips: vec!["203.0.113.10".parse().unwrap()],
             uid: Some(0),
+            gids: vec![0],
             cgroup_path: Some("system.slice/trapd-agent.service".into()),
             cgroup_id: Some(4242),
         }
@@ -368,6 +426,63 @@ mod tests {
         assert_eq!(blocks_us(&rules[4], &t()), Some(Reason::Cgroup));
         assert_eq!(blocks_us(&rules[5], &t()), None);
         assert_eq!(rules[0].layer, "inet filter/output");
+    }
+
+    #[test]
+    fn iptables_gid_owner_scopes_the_rule() {
+        // A sandbox tool blocking all egress for its own group must not alert; the same block for
+        // the agent's group must.
+        let rules = parse_iptables_save(
+            "*filter\n\
+             -A OUTPUT -m owner --gid-owner 1003 -j DROP\n\
+             -A OUTPUT -d 203.0.113.10/32 -m owner --gid-owner 1003 -j DROP\n\
+             -A OUTPUT -m owner --gid-owner 0 -j DROP\n\
+             -A OUTPUT -d 203.0.113.10/32 -m owner --gid-owner sandbox -j DROP\n",
+        );
+        assert_eq!(rules[0].gid_ranges, [(1003, 1003)]);
+        assert_eq!(blocks_us(&rules[0], &t()), None);
+        assert_eq!(blocks_us(&rules[1], &t()), None);
+        assert_eq!(blocks_us(&rules[2], &t()), Some(Reason::Gid));
+        // A group name is not resolved: noted, and the backend block still counts.
+        assert_eq!(rules[3].unmodelled, ["--gid-owner (unparsed value)"]);
+        assert_eq!(blocks_us(&rules[3], &t()), Some(Reason::BackendAddress));
+    }
+
+    #[test]
+    fn iptables_unmodelled_options_are_noted_not_trusted() {
+        let rules = parse_iptables_save(
+            "*filter\n-A OUTPUT -p tcp -d 203.0.113.10/32 -m tcp --dport 443 ! -s 10.0.0.0/8 -j DROP\n",
+        );
+        assert_eq!(rules[0].unmodelled, ["-p", "--dport", "! -s"]);
+        assert_eq!(blocks_us(&rules[0], &t()), Some(Reason::BackendAddress));
+    }
+
+    #[test]
+    fn nft_skgid_and_unmodelled_matches() {
+        let nft = r#"{"nftables":[
+          {"rule":{"family":"inet","table":"filter","chain":"output","handle":1,
+            "expr":[{"match":{"op":"==","left":{"meta":{"key":"skgid"}},"right":1003}},{"drop":null}]}},
+          {"rule":{"family":"inet","table":"filter","chain":"output","handle":2,
+            "expr":[{"match":{"op":"==","left":{"meta":{"key":"skgid"}},"right":0}},
+                    {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"203.0.113.10"}},{"drop":null}]}},
+          {"rule":{"family":"inet","table":"filter","chain":"output","handle":3,
+            "expr":[{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":"tcp"}},
+                    {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},
+                    {"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":"lo"}},
+                    {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@blocklist"}},{"drop":null}]}}
+        ]}"#;
+        let rules = parse_nft_json(nft);
+        assert_eq!(blocks_us(&rules[0], &t()), None, "another group");
+        assert_eq!(blocks_us(&rules[1], &t()), Some(Reason::Gid));
+        assert_eq!(
+            rules[2].unmodelled,
+            [
+                "meta l4proto",
+                "tcp dport",
+                "meta oifname !=",
+                "ip daddr (unparsed value)"
+            ]
+        );
     }
 
     #[test]
