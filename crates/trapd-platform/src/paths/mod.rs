@@ -352,9 +352,29 @@ pub fn init_state_dir() {
     tracing::info!(state = %dir.display(), config = %config_dir().display(), "filesystem layout resolved");
 }
 
+/// Highest gid of a system group (`SYS_GID_MAX` in `login.defs`). Regular
+/// users and their private groups start above it.
+#[cfg(target_os = "linux")]
+const SYS_GID_MAX: u32 = 999;
+
+/// Whether a parent of a private directory can be trusted for the lifetime of
+/// subsequent pathname opens: owned by root or the agent, and not writable by
+/// anyone who could swap the child. A sticky bit protects owned children (a
+/// private test/service directory below /tmp). A directory writable by a
+/// *system* group is a distribution convention (Ubuntu ships `/var/log` as
+/// `root:syslog 0775`): its members are daemons, not unprivileged users, so it
+/// is trusted; a regular user's group or world write is not.
+#[cfg(target_os = "linux")]
+fn trusted_ancestor(owner: u32, gid: u32, mode: u32, euid: u32) -> bool {
+    let owned = owner == 0 || owner == euid;
+    let sticky = mode & 0o1000 != 0;
+    let world_write = mode & 0o002 != 0;
+    let group_write = mode & 0o020 != 0;
+    owned && (sticky || (!world_write && (!group_write || gid <= SYS_GID_MAX)))
+}
+
 /// A privileged writer must be able to trust each parent for the lifetime
-/// of subsequent pathname opens. A root-owned sticky directory allows an
-/// owned child (e.g. a private test/service directory below /tmp).
+/// of subsequent pathname opens (see [`trusted_ancestor`]).
 #[cfg(target_os = "linux")]
 pub fn private_directory(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -401,8 +421,7 @@ pub fn private_directory(path: &Path) -> Result<std::fs::File> {
             return Ok(directory);
         }
         anyhow::ensure!(
-            (meta.uid() == 0 || meta.uid() == uid)
-                && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0),
+            trusted_ancestor(meta.uid(), meta.gid(), meta.mode(), uid),
             "untrusted ancestor of private directory"
         );
     }
@@ -899,6 +918,22 @@ mod tests {
             b"occupied"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ancestors_writable_by_a_system_group_are_trusted() {
+        // Ubuntu's /var/log is root:syslog 0775; refusing it left the local
+        // event log empty on every Ubuntu host.
+        assert!(trusted_ancestor(0, 104, 0o40775, 0));
+        assert!(trusted_ancestor(0, 0, 0o40755, 0));
+        assert!(trusted_ancestor(0, 0, 0o41777, 0));
+        assert!(trusted_ancestor(500, 500, 0o40755, 500));
+        // A regular user's group, world write without sticky, or a foreign
+        // owner can still swap the child.
+        assert!(!trusted_ancestor(0, 1000, 0o40775, 0));
+        assert!(!trusted_ancestor(0, 104, 0o40777, 0));
+        assert!(!trusted_ancestor(0, 0, 0o40757, 0));
+        assert!(!trusted_ancestor(1000, 0, 0o40755, 0));
     }
 
     #[test]
