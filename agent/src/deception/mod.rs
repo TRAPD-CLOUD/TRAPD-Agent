@@ -240,6 +240,13 @@ fn sandbox_hint(_error: &anyhow::Error) -> &'static str {
     ""
 }
 
+/// Wraps a failed decoy write with its path and, where it applies, the
+/// sandbox hint.
+fn with_sandbox_hint(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    let hint = sandbox_hint(&error);
+    error.context(format!("write honeytoken to {}{hint}", path.display()))
+}
+
 /// Place a honeytoken with camouflage and record it in the register.
 ///
 /// Returns the persisted [`HoneytokenRecord`] on success. Fails (without side
@@ -294,8 +301,10 @@ pub fn deploy(store: &HoneytokenStore, req: DeployRequest) -> Result<HoneytokenR
     let parent = target
         .parent()
         .ok_or_else(|| anyhow::anyhow!("target has no parent directory: {}", target.display()))?;
+    // A missing parent (e.g. /root/.aws) is created here, so this is the first
+    // write that hits the unit's sandbox and needs the same hint as the file.
     #[cfg(target_os = "linux")]
-    let _ = secure_parent(&target, true)?;
+    let _ = secure_parent(&target, true).map_err(|e| with_sandbox_hint(e, parent))?;
     #[cfg(not(target_os = "linux"))]
     fs::create_dir_all(parent)
         .with_context(|| format!("create parent dir {}", parent.display()))?;
@@ -330,10 +339,8 @@ pub fn deploy(store: &HoneytokenStore, req: DeployRequest) -> Result<HoneytokenR
     let sha = hex::encode(Sha256::digest(&req.content));
     let size = req.content.len() as u64;
 
-    write_camouflaged(&target, &req.content, mode, owner, times).map_err(|e| {
-        let hint = sandbox_hint(&e);
-        e.context(format!("write honeytoken to {}{hint}", target.display()))
-    })?;
+    write_camouflaged(&target, &req.content, mode, owner, times)
+        .map_err(|e| with_sandbox_hint(e, &target))?;
 
     // Place cross-linking breadcrumbs that point at the token. A breadcrumb
     // failure must not unwind a token that is already on disk, so failures are
@@ -1227,6 +1234,39 @@ mod tests {
         assert!(!path.exists());
         assert!(!store.contains_path(&path_s));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (field test 2026-12-12): a token whose parent does not exist
+    /// yet (/root/.aws on a fresh host) failed while creating that parent, and
+    /// the operator saw a bare "Read-only file system" without the drop-in hint.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_parent_in_a_locked_directory_carries_the_sandbox_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        // root ignores directory permissions, so the mkdir would succeed.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = scratch_dir();
+        let store = store_in(&dir);
+        let locked = dir.join("home");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let path = locked.join(".aws").join("credentials");
+
+        let err = deploy(&store, req(&path.to_string_lossy(), VALID_AWS)).unwrap_err();
+        let msg = format!("{err:#}");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            msg.contains("trapd-agent-deception.conf"),
+            "missing hint: {msg}"
+        );
+        assert!(
+            msg.contains(&locked.join(".aws").display().to_string()),
+            "missing path: {msg}"
+        );
     }
 
     #[test]
