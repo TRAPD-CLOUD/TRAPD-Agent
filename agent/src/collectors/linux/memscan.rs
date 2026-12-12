@@ -539,7 +539,7 @@ impl Collector for MemScanCollector {
                     if *pid == own_pid {
                         continue;
                     }
-                    for (severity, det) in worker.scan_pid(*pid) {
+                    for (key, severity, det) in worker.scan_pid(*pid) {
                         let event = AgentEvent::new(
                             aid.clone(),
                             host.clone(),
@@ -548,7 +548,7 @@ impl Collector for MemScanCollector {
                             severity,
                             EventData::Detection(Box::new(det)),
                         );
-                        crate::pipeline::try_emit(&tx, event, "memscan");
+                        emit_or_forget(&mut worker.seen, &tx, key, event);
                     }
                 }
                 (worker, start + visited, tx.is_closed())
@@ -565,7 +565,9 @@ impl Collector for MemScanCollector {
 
 impl MemScanCollector {
     /// Scan one pid's maps + environ, returning *new* detections (deduped).
-    fn scan_pid(&mut self, pid: i32) -> Vec<(Severity, DetectionData)> {
+    /// Returns each new finding with its dedup key, already marked seen; see
+    /// [`emit_or_forget`] for undoing the mark when the event is not queued.
+    fn scan_pid(&mut self, pid: i32) -> Vec<(String, Severity, DetectionData)> {
         let Some(start) = crate::telemetry::identity::process_start_time(pid) else {
             return Vec::new();
         };
@@ -700,7 +702,7 @@ impl MemScanCollector {
                     crate::telemetry::metrics::metrics().state_capacity_dropped(1);
                     evict_largest_pid(&mut self.seen);
                 }
-                if !self.seen.insert(key) {
+                if !self.seen.insert(key.clone()) {
                     return None;
                 }
                 finding.evidence["process_start_time"] = serde_json::json!(start);
@@ -724,7 +726,7 @@ impl MemScanCollector {
                         .and_then(|c| c.exe_sha256.as_deref());
                     finding.dedup_key = Some(anon_exec_dedup_key(image, sha, &comm, writable));
                 }
-                Some((severity, finding))
+                Some((key, severity, finding))
             })
             .collect();
         // Scan markers only save rescans; admit them after the detections so
@@ -738,6 +740,22 @@ impl MemScanCollector {
         }
         findings
     }
+}
+
+/// Queue a finding; when the pipeline is full, forget it was seen so the next
+/// sweep reports it again. Without this a drop at a busy moment (agent start)
+/// hid the finding for the whole life of the process.
+fn emit_or_forget(
+    seen: &mut HashSet<String>,
+    tx: &tokio::sync::mpsc::Sender<AgentEvent>,
+    key: String,
+    event: AgentEvent,
+) -> bool {
+    let queued = crate::pipeline::try_emit(tx, event, "memscan");
+    if !queued {
+        seen.remove(&key);
+    }
+    queued
 }
 
 /// Short stable digest of an `LD_PRELOAD` value for the dedup key.
@@ -834,6 +852,29 @@ mod tests {
         assert_eq!(regions.len(), 2);
         assert!(regions[0].path.starts_with("/tmp/"));
         assert!(classify_region(&regions[1]).is_some());
+    }
+
+    #[test]
+    fn a_finding_dropped_on_a_full_pipeline_is_reported_on_the_next_sweep() {
+        let event = || {
+            AgentEvent::new(
+                "agent".into(),
+                "host".into(),
+                EventClass::Detection,
+                EventAction::Detected,
+                Severity::High,
+                EventData::Detection(Box::default()),
+            )
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(event()).unwrap();
+        let mut seen: HashSet<String> = ["7:1:r:0".to_string()].into();
+        assert!(!emit_or_forget(&mut seen, &tx, "7:1:r:0".into(), event()));
+        assert!(!seen.contains("7:1:r:0"));
+        rx.try_recv().unwrap();
+        seen.insert("7:1:r:0".into());
+        assert!(emit_or_forget(&mut seen, &tx, "7:1:r:0".into(), event()));
+        assert!(seen.contains("7:1:r:0"));
     }
 
     #[test]
@@ -972,7 +1013,7 @@ mod tests {
             findings = collector.scan_pid(pid);
             if findings
                 .iter()
-                .any(|(_, d)| d.rule_id == "injection.ld_preload_runtime")
+                .any(|(_, _, d)| d.rule_id == "injection.ld_preload_runtime")
             {
                 break;
             }
@@ -980,9 +1021,9 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
-        let (_, finding) = findings
+        let (_, _, finding) = findings
             .into_iter()
-            .find(|(_, d)| d.rule_id == "injection.ld_preload_runtime")
+            .find(|(_, _, d)| d.rule_id == "injection.ld_preload_runtime")
             .unwrap();
         assert_eq!(finding.evidence["pid"], pid);
         assert_eq!(finding.evidence["process_start_time"], start);
