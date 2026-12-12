@@ -52,8 +52,7 @@ impl OutputMode {
                         if let Err(err) =
                             write_events(std::slice::from_ref(event.as_ref()), &self).await
                         {
-                            record_mirror_miss();
-                            tracing::debug!(error = %err, "local mirror write failed");
+                            record_mirror_write_failure(&err);
                         }
                     }
                     MirrorMessage::Drain(done) => {
@@ -99,9 +98,22 @@ impl OutputMode {
 
 fn record_mirror_miss() {
     let total = crate::telemetry::metrics::metrics().local_mirror_misses();
-    if total == 1 || total.is_multiple_of(1000) {
+    if mirror_warn_due(total) {
         tracing::warn!(mirror_misses = total, "local mirror missed an event");
     }
+}
+
+/// A failed write carries its cause into the throttled warning: a mirror that
+/// can never write (unusable log directory) must say why, not only how often.
+fn record_mirror_write_failure(err: &anyhow::Error) {
+    let total = crate::telemetry::metrics::metrics().local_mirror_misses();
+    if mirror_warn_due(total) {
+        tracing::warn!(mirror_misses = total, error = %format!("{err:#}"), "local mirror write failed");
+    }
+}
+
+fn mirror_warn_due(total: u64) -> bool {
+    total == 1 || total.is_multiple_of(1000)
 }
 
 fn serialize_event(event: &AgentEvent) -> Result<String> {
