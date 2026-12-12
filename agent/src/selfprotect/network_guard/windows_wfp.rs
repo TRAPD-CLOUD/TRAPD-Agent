@@ -7,7 +7,10 @@
 //!
 //! Every filter whose action is block and whose conditions name our
 //! application id (`FWPM_CONDITION_ALE_APP_ID`) or a backend address is
-//! reported. Filter changes wake the guard through `FwpmFilterSubscribeChanges0`;
+//! reported, unless it provably cannot apply to the agent: its user condition
+//! (`ALE_USER_ID`) excludes our token, its package condition (`ALE_PACKAGE_ID`)
+//! selects only AppContainers, or it sits on an inbound-only layer. Other
+//! conditions are listed as unmodelled and never rule a filter out. Filter changes wake the guard through `FwpmFilterSubscribeChanges0`;
 //! the periodic scan is the safety net.
 
 use std::collections::HashMap;
@@ -24,16 +27,29 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterCreateEnumHandle0, FwpmFilterDestroyEnumHandle0,
     FwpmFilterEnum0, FwpmFilterSubscribeChanges0, FwpmFilterUnsubscribeChanges0, FwpmFreeMemory0,
     FwpmGetAppIdFromFileName0, FwpmLayerGetByKey0, FwpmProviderGetByKey0, FWPM_CHANGE_ADD,
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_FILTER0, FWPM_FILTER_CHANGE0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_DISABLED, FWPM_FILTER_SUBSCRIPTION0, FWPM_LAYER0,
-    FWPM_PROVIDER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB,
-    FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT32,
+    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_ALE_REMOTE_USER_ID,
+    FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_CURRENT_PROFILE_ID, FWPM_CONDITION_FLAGS,
+    FWPM_CONDITION_INTERFACE_TYPE, FWPM_CONDITION_IP_LOCAL_ADDRESS,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_CONDITION_LOCAL_INTERFACE_PROFILE_ID, FWPM_CONDITION_ORIGINAL_PROFILE_ID, FWPM_FILTER0,
+    FWPM_FILTER_CHANGE0, FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_DISABLED,
+    FWPM_FILTER_SUBSCRIPTION0, FWPM_LAYER0, FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+    FWPM_LAYER_ALE_AUTH_LISTEN_V4_DISCARD, FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+    FWPM_LAYER_ALE_AUTH_LISTEN_V6_DISCARD, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4_DISCARD, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6_DISCARD, FWPM_PROVIDER0, FWP_ACTION_BLOCK,
+    FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL,
+    FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_SID, FWP_UINT32,
     FWP_V4_ADDR_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
 };
+
+use windows_sys::Win32::Security::{IsValidSid, IsWellKnownSid, WinNullSid};
 
 use super::matching::{
     blocks_us, normalize_app_id, AddrMatch, FilterInfo, Reason, Targets, Verdict,
 };
+use super::windows_scope::{descriptor_selects, OwnToken};
 
 /// `RPC_C_AUTHN_DEFAULT`: let the engine pick the authentication service.
 const AUTHN_DEFAULT: u32 = 0xFFFF_FFFF;
@@ -197,11 +213,129 @@ fn guid_text(g: &GUID) -> String {
     )
 }
 
+/// Layers that only authorise inbound connections or listens. A block there
+/// cannot drop the agent's outbound connection to the backend (return traffic
+/// belongs to the flow authorised at `ALE_AUTH_CONNECT`).
+const INBOUND_ONLY_LAYERS: [GUID; 8] = [
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4_DISCARD,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6_DISCARD,
+    FWPM_LAYER_ALE_AUTH_LISTEN_V4,
+    FWPM_LAYER_ALE_AUTH_LISTEN_V4_DISCARD,
+    FWPM_LAYER_ALE_AUTH_LISTEN_V6,
+    FWPM_LAYER_ALE_AUTH_LISTEN_V6_DISCARD,
+];
+
+/// Short names of the conditions we report as unmodelled; others by GUID.
+const CONDITION_NAMES: [(GUID, &str); 11] = [
+    (FWPM_CONDITION_IP_PROTOCOL, "IP_PROTOCOL"),
+    (FWPM_CONDITION_IP_REMOTE_PORT, "IP_REMOTE_PORT"),
+    (FWPM_CONDITION_IP_LOCAL_PORT, "IP_LOCAL_PORT"),
+    (FWPM_CONDITION_IP_LOCAL_ADDRESS, "IP_LOCAL_ADDRESS"),
+    (FWPM_CONDITION_IP_LOCAL_INTERFACE, "IP_LOCAL_INTERFACE"),
+    (FWPM_CONDITION_INTERFACE_TYPE, "INTERFACE_TYPE"),
+    (FWPM_CONDITION_ORIGINAL_PROFILE_ID, "ORIGINAL_PROFILE_ID"),
+    (FWPM_CONDITION_CURRENT_PROFILE_ID, "CURRENT_PROFILE_ID"),
+    (
+        FWPM_CONDITION_LOCAL_INTERFACE_PROFILE_ID,
+        "LOCAL_INTERFACE_PROFILE_ID",
+    ),
+    (FWPM_CONDITION_FLAGS, "FLAGS"),
+    (FWPM_CONDITION_ALE_REMOTE_USER_ID, "ALE_REMOTE_USER_ID"),
+];
+
+fn condition_name(g: &GUID) -> String {
+    CONDITION_NAMES
+        .iter()
+        .find(|(k, _)| key(k) == key(g))
+        .map(|(_, n)| (*n).to_string())
+        .unwrap_or_else(|| guid_text(g))
+}
+
+/// OR of the conditions on one field (WFP ORs conditions with the same field
+/// key). An unevaluated condition might be the one that matches, so it makes
+/// the field unknown unless another condition already matched.
+#[derive(Default)]
+struct FieldMatch {
+    any_true: bool,
+    any_false: bool,
+    unknown: bool,
+}
+
+impl FieldMatch {
+    fn add(&mut self, r: Option<bool>) {
+        match r {
+            Some(true) => self.any_true = true,
+            Some(false) => self.any_false = true,
+            None => self.unknown = true,
+        }
+    }
+
+    fn result(&self) -> Option<bool> {
+        if self.any_true {
+            Some(true)
+        } else if self.unknown {
+            None
+        } else {
+            self.any_false.then_some(false)
+        }
+    }
+}
+
+/// Does an `ALE_USER_ID` condition select our token? `None` when not evaluated.
+///
+/// # Safety
+/// `c.conditionValue` holds the union member its `type` names.
+unsafe fn user_condition(
+    c: &FWPM_FILTER_CONDITION0,
+    token: Option<&OwnToken>,
+    info: &mut FilterInfo,
+) -> Option<bool> {
+    let v = &c.conditionValue;
+    if c.matchType != FWP_MATCH_EQUAL
+        || v.r#type != FWP_SECURITY_DESCRIPTOR_TYPE
+        || v.Anonymous.sd.is_null()
+    {
+        info.note_unmodelled("ALE_USER_ID (unsupported match)");
+        return None;
+    }
+    let Some(token) = token else {
+        info.note_unmodelled("ALE_USER_ID (no agent token)");
+        return None;
+    };
+    match descriptor_selects(token, &*v.Anonymous.sd) {
+        Ok(selects) => Some(selects),
+        Err(rc) => {
+            info.note_unmodelled(format!("ALE_USER_ID (check failed: {rc})"));
+            None
+        }
+    }
+}
+
+/// Does an `ALE_PACKAGE_ID` condition select a process outside any AppContainer?
+/// Such processes carry the NULL SID as package id. `None` when not evaluated.
+///
+/// # Safety
+/// `c.conditionValue` holds the union member its `type` names.
+unsafe fn package_condition(c: &FWPM_FILTER_CONDITION0, info: &mut FilterInfo) -> Option<bool> {
+    let v = &c.conditionValue;
+    if c.matchType != FWP_MATCH_EQUAL
+        || v.r#type != FWP_SID
+        || v.Anonymous.sid.is_null()
+        || IsValidSid(v.Anonymous.sid.cast()) == 0
+    {
+        info.note_unmodelled("ALE_PACKAGE_ID (unsupported match)");
+        return None;
+    }
+    Some(IsWellKnownSid(v.Anonymous.sid.cast(), WinNullSid) != 0)
+}
+
 /// Reduce one WFP filter to the fields the matcher needs.
 ///
 /// # Safety
 /// `f` is a filter returned by `FwpmFilterEnum0` that has not been freed.
-unsafe fn filter_info(f: &FWPM_FILTER0) -> FilterInfo {
+unsafe fn filter_info(f: &FWPM_FILTER0, token: Option<&OwnToken>) -> FilterInfo {
     let verdict = if f.action.r#type == FWP_ACTION_BLOCK {
         Verdict::Block
     } else if f.action.r#type == FWP_ACTION_PERMIT {
@@ -212,38 +346,57 @@ unsafe fn filter_info(f: &FWPM_FILTER0) -> FilterInfo {
     let mut info = FilterInfo {
         source: "wfp",
         name: pwstr(f.displayData.name),
-        provider: String::new(),
         layer: guid_text(&f.layerKey),
         verdict,
         disabled: f.flags & FWPM_FILTER_FLAG_DISABLED != 0,
-        app_ids: vec![],
-        remote: vec![],
-        uid_ranges: vec![],
-        cgroup_paths: vec![],
-        cgroup_ids: vec![],
+        inbound_only: INBOUND_ONLY_LAYERS
+            .iter()
+            .any(|l| key(l) == key(&f.layerKey)),
+        ..Default::default()
     };
+    // Only block filters on outbound-capable layers are matched; skip the
+    // per-condition work (including access checks) for everything else.
+    if verdict != Verdict::Block || info.disabled || info.inbound_only {
+        return info;
+    }
+    let mut user = FieldMatch::default();
+    let mut package = FieldMatch::default();
     if !f.filterCondition.is_null() && f.numFilterConditions > 0 {
         let conds = std::slice::from_raw_parts(
             f.filterCondition,
             (f.numFilterConditions as usize).min(256),
         );
         for c in conds {
-            if key(&c.fieldKey) == key(&FWPM_CONDITION_ALE_APP_ID) {
+            let field = key(&c.fieldKey);
+            if field == key(&FWPM_CONDITION_ALE_APP_ID) {
                 if c.matchType == FWP_MATCH_EQUAL
                     && c.conditionValue.r#type == FWP_BYTE_BLOB_TYPE
                     && !c.conditionValue.Anonymous.byteBlob.is_null()
                 {
                     if let Some(s) = blob_to_string(&*c.conditionValue.Anonymous.byteBlob) {
                         info.app_ids.push(normalize_app_id(&s));
+                        continue;
                     }
                 }
-            } else if key(&c.fieldKey) == key(&FWPM_CONDITION_IP_REMOTE_ADDRESS) {
-                if let Some(m) = remote_match(c) {
-                    info.remote.push(m);
+                info.note_unmodelled("ALE_APP_ID (unsupported match)");
+            } else if field == key(&FWPM_CONDITION_IP_REMOTE_ADDRESS) {
+                match remote_match(c) {
+                    Some(m) => info.remote.push(m),
+                    None => info.note_unmodelled("IP_REMOTE_ADDRESS (unsupported match)"),
                 }
+            } else if field == key(&FWPM_CONDITION_ALE_USER_ID) {
+                let r = user_condition(c, token, &mut info);
+                user.add(r);
+            } else if field == key(&FWPM_CONDITION_ALE_PACKAGE_ID) {
+                let r = package_condition(c, &mut info);
+                package.add(r);
+            } else {
+                info.note_unmodelled(condition_name(&c.fieldKey));
             }
         }
     }
+    info.user_match = user.result();
+    info.package_match = package.result();
     info
 }
 
@@ -306,6 +459,10 @@ impl Names<'_> {
 /// provider resolved to display names.
 pub fn blocking_filters(targets: &Targets) -> Result<Vec<(FilterInfo, Reason)>, u32> {
     let engine = Engine::open()?;
+    // Without our token user conditions stay unevaluated, i.e. "may match".
+    let token = OwnToken::open()
+        .inspect_err(|rc| tracing::warn!(status = rc, "network guard: own token unavailable"))
+        .ok();
     let mut eh: HANDLE = null_mut();
     // SAFETY: null template enumerates every filter; out-pointer valid.
     let rc = unsafe { FwpmFilterCreateEnumHandle0(engine.0, null(), &mut eh) };
@@ -334,7 +491,7 @@ pub fn blocking_filters(targets: &Targets) -> Result<Vec<(FilterInfo, Reason)>, 
                 // SAFETY: the API returned `n` valid filter pointers.
                 let f = unsafe { &**entries.add(i) };
                 // SAFETY: `f` stays valid until the array is freed below.
-                let mut info = unsafe { filter_info(f) };
+                let mut info = unsafe { filter_info(f, token.as_ref()) };
                 if let Some(reason) = blocks_us(&info, targets) {
                     info.layer = names.layer(&f.layerKey);
                     info.provider = names.provider(f.providerKey);

@@ -112,6 +112,7 @@ impl Finding {
                         Reason::AppId => "the agent executable",
                         Reason::BackendAddress => "the backend address",
                         Reason::Uid => "the agent user id",
+                        Reason::Gid => "the agent group id",
                         Reason::Cgroup => "the agent cgroup",
                     }
                 ),
@@ -121,6 +122,7 @@ impl Finding {
                     "provider": clip(&filter.provider),
                     "layer": clip(&filter.layer),
                     "reason": reason.as_str(),
+                    "unmodelled_conditions": filter.unmodelled,
                 }),
                 ..Default::default()
             },
@@ -247,12 +249,8 @@ mod tests {
                 provider: "Microsoft Windows Firewall".into(),
                 layer: "ALE Auth Connect v4".into(),
                 verdict: Verdict::Block,
-                disabled: false,
-                app_ids: vec![],
-                remote: vec![],
-                uid_ranges: vec![],
-                cgroup_paths: vec![],
-                cgroup_ids: vec![],
+                unmodelled: vec!["IP_PROTOCOL".into()],
+                ..Default::default()
             },
             reason: Reason::AppId,
         }
@@ -270,6 +268,10 @@ mod tests {
         assert_eq!(d.evidence["provider"], "Microsoft Windows Firewall");
         assert_eq!(d.evidence["layer"], "ALE Auth Connect v4");
         assert_eq!(d.evidence["reason"], "app_id");
+        assert_eq!(
+            d.evidence["unmodelled_conditions"],
+            serde_json::json!(["IP_PROTOCOL"])
+        );
     }
 
     #[test]

@@ -62,6 +62,8 @@ pub struct Targets {
     pub backend_ips: Vec<IpAddr>,
     /// Effective UID of the agent process (Linux).
     pub uid: Option<u32>,
+    /// Effective GID and supplementary group ids of the agent process (Linux).
+    pub gids: Vec<u32>,
     /// cgroup v2 path of the agent (no leading slash) and its inode id, which
     /// is what nftables compares (Linux).
     pub cgroup_path: Option<String>,
@@ -77,15 +79,16 @@ pub fn normalize_app_id(raw: &str) -> String {
         .to_lowercase()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Verdict {
     Block,
     Permit,
+    #[default]
     Other,
 }
 
 /// A firewall rule or WFP filter reduced to the parts that matter here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FilterInfo {
     /// `wfp`, `nftables`, `iptables`.
     pub source: &'static str,
@@ -99,9 +102,40 @@ pub struct FilterInfo {
     pub remote: Vec<AddrMatch>,
     /// Inclusive UID ranges the rule selects on.
     pub uid_ranges: Vec<(u32, u32)>,
+    /// Inclusive GID ranges the rule selects on (Linux).
+    pub gid_ranges: Vec<(u32, u32)>,
     /// cgroup v2 paths / inode ids the rule selects on.
     pub cgroup_paths: Vec<String>,
     pub cgroup_ids: Vec<u64>,
+    /// Result of the WFP `ALE_USER_ID` condition for the agent's own token: `Some(false)` when the
+    /// filter's security descriptor provably does not select us. `None` when the filter has no
+    /// such condition or it could not be evaluated (then it may match).
+    pub user_match: Option<bool>,
+    /// Result of the WFP `ALE_PACKAGE_ID` condition for the agent, which runs outside any
+    /// AppContainer: `Some(false)` when the filter only selects AppContainer packages.
+    pub package_match: Option<bool>,
+    /// The filter sits on a layer that only authorises inbound connections or listens
+    /// (WFP `ALE_AUTH_RECV_ACCEPT` / `ALE_AUTH_LISTEN`), which cannot drop the agent's outbound
+    /// connection to the backend.
+    pub inbound_only: bool,
+    /// Conditions present on the filter that are not evaluated here. They may narrow the filter
+    /// further, but are treated as "may match" so they cannot be used to hide a block.
+    pub unmodelled: Vec<String>,
+}
+
+/// Upper bound on [`FilterInfo::unmodelled`] entries kept per filter.
+pub const MAX_UNMODELLED: usize = 16;
+/// Upper bound on the length of one entry; names can come from a foreign rule dump.
+const MAX_UNMODELLED_LEN: usize = 64;
+
+impl FilterInfo {
+    /// Record a condition that is not evaluated (deduplicated, bounded).
+    pub fn note_unmodelled(&mut self, what: impl Into<String>) {
+        let what: String = what.into().chars().take(MAX_UNMODELLED_LEN).collect();
+        if self.unmodelled.len() < MAX_UNMODELLED && !self.unmodelled.contains(&what) {
+            self.unmodelled.push(what);
+        }
+    }
 }
 
 /// Why a filter was flagged.
@@ -110,6 +144,7 @@ pub enum Reason {
     AppId,
     BackendAddress,
     Uid,
+    Gid,
     Cgroup,
 }
 
@@ -119,6 +154,7 @@ impl Reason {
             Reason::AppId => "app_id",
             Reason::BackendAddress => "backend_address",
             Reason::Uid => "uid",
+            Reason::Gid => "gid",
             Reason::Cgroup => "cgroup",
         }
     }
@@ -132,8 +168,18 @@ impl Reason {
 /// firewalls themselves: a rule that blocks the backend address only for another user or another
 /// executable cannot block us. Every populated family must match; the reported reason is the most
 /// specific one.
+///
+/// The WFP user and package conditions only rule a filter out: a filter whose user or package
+/// condition provably excludes the agent cannot block it, but one that includes it still needs a
+/// condition naming us or the backend to be flagged. Filters on inbound-only layers never are.
+/// Conditions that are not evaluated count as "may match", so adding one cannot hide a block.
 pub fn blocks_us(f: &FilterInfo, t: &Targets) -> Option<Reason> {
-    if f.verdict != Verdict::Block || f.disabled {
+    if f.verdict != Verdict::Block
+        || f.disabled
+        || f.inbound_only
+        || f.user_match == Some(false)
+        || f.package_match == Some(false)
+    {
         return None;
     }
     let app = (!f.app_ids.is_empty()).then(|| f.app_ids.iter().any(|a| t.app_ids.contains(a)));
@@ -142,6 +188,14 @@ pub fn blocks_us(f: &FilterInfo, t: &Targets) -> Option<Reason> {
             f.uid_ranges
                 .iter()
                 .any(|(lo, hi)| (*lo..=*hi).contains(&uid))
+        })
+    });
+    // Unknown agent groups: the condition is not evaluated (may match), never "not us".
+    let gid = (!f.gid_ranges.is_empty() && !t.gids.is_empty()).then(|| {
+        t.gids.iter().any(|gid| {
+            f.gid_ranges
+                .iter()
+                .any(|(lo, hi)| (*lo..=*hi).contains(gid))
         })
     });
     let remote = (!f.remote.is_empty()).then(|| {
@@ -160,6 +214,7 @@ pub fn blocks_us(f: &FilterInfo, t: &Targets) -> Option<Reason> {
     let populated = [
         (app, Reason::AppId),
         (uid, Reason::Uid),
+        (gid, Reason::Gid),
         (remote, Reason::BackendAddress),
         (cgroup, Reason::Cgroup),
     ];
@@ -189,12 +244,7 @@ mod tests {
             provider: "p".into(),
             layer: "FWPM_LAYER_ALE_AUTH_CONNECT_V4".into(),
             verdict,
-            disabled: false,
-            app_ids: vec![],
-            remote: vec![],
-            uid_ranges: vec![],
-            cgroup_paths: vec![],
-            cgroup_ids: vec![],
+            ..Default::default()
         }
     }
 
@@ -205,6 +255,7 @@ mod tests {
             )],
             backend_ips: vec![ip("203.0.113.10"), ip("2001:db8::10")],
             uid: Some(0),
+            gids: vec![0],
             cgroup_path: Some("system.slice/trapd-agent.service".into()),
             cgroup_id: Some(4242),
         }
@@ -338,5 +389,112 @@ mod tests {
         f.remote = vec![AddrMatch::Net(ip("203.0.113.0"), 24)];
         f.cgroup_ids = vec![4242];
         assert_eq!(blocks_us(&f, &targets()), Some(Reason::BackendAddress));
+    }
+
+    fn codex_sandbox_style() -> FilterInfo {
+        // Outbound block of every address, scoped by ALE_USER_ID to another local user.
+        let mut f = filter(Verdict::Block);
+        f.remote = vec![
+            AddrMatch::Range(ip("0.0.0.0"), ip("126.255.255.255")),
+            AddrMatch::Range(ip("128.0.0.0"), ip("255.255.255.255")),
+        ];
+        f
+    }
+
+    #[test]
+    fn user_scoped_filter_that_excludes_us_is_not_flagged() {
+        let mut f = codex_sandbox_style();
+        f.user_match = Some(false);
+        assert_eq!(blocks_us(&f, &targets()), None);
+    }
+
+    #[test]
+    fn user_scoped_filter_that_includes_us_is_flagged() {
+        let mut f = codex_sandbox_style();
+        f.user_match = Some(true);
+        assert_eq!(blocks_us(&f, &targets()), Some(Reason::BackendAddress));
+    }
+
+    #[test]
+    fn unevaluated_user_condition_may_match() {
+        // AccessCheck failed: the reader leaves user_match unset and notes the condition.
+        let mut f = codex_sandbox_style();
+        f.note_unmodelled("ALE_USER_ID (check failed: 1338)");
+        assert_eq!(blocks_us(&f, &targets()), Some(Reason::BackendAddress));
+    }
+
+    #[test]
+    fn user_or_package_match_alone_is_not_targeted() {
+        let mut f = filter(Verdict::Block);
+        f.user_match = Some(true);
+        f.package_match = Some(true);
+        assert_eq!(blocks_us(&f, &targets()), None);
+    }
+
+    #[test]
+    fn appcontainer_only_filter_is_not_flagged() {
+        let mut f = codex_sandbox_style();
+        f.package_match = Some(false);
+        assert_eq!(blocks_us(&f, &targets()), None);
+        f.package_match = Some(true);
+        assert_eq!(blocks_us(&f, &targets()), Some(Reason::BackendAddress));
+    }
+
+    #[test]
+    fn inbound_only_layer_is_not_flagged() {
+        let mut f = filter(Verdict::Block);
+        f.app_ids = targets().app_ids;
+        f.inbound_only = true;
+        assert_eq!(blocks_us(&f, &targets()), None);
+    }
+
+    #[test]
+    fn unmodelled_conditions_do_not_hide_a_block() {
+        let mut f = filter(Verdict::Block);
+        f.app_ids = targets().app_ids;
+        f.note_unmodelled("IP_PROTOCOL");
+        f.note_unmodelled("IP_REMOTE_PORT");
+        assert_eq!(blocks_us(&f, &targets()), Some(Reason::AppId));
+    }
+
+    #[test]
+    fn unmodelled_notes_are_deduplicated_and_bounded() {
+        let mut f = filter(Verdict::Block);
+        f.note_unmodelled("IP_PROTOCOL");
+        f.note_unmodelled("IP_PROTOCOL");
+        assert_eq!(f.unmodelled, ["IP_PROTOCOL"]);
+        for i in 0..100 {
+            f.note_unmodelled(format!("c{i}"));
+        }
+        assert_eq!(f.unmodelled.len(), MAX_UNMODELLED);
+        let mut f = filter(Verdict::Block);
+        f.note_unmodelled("x".repeat(500));
+        assert_eq!(f.unmodelled[0].len(), 64);
+    }
+
+    #[test]
+    fn gid_rules_match_any_agent_group() {
+        let mut f = filter(Verdict::Block);
+        f.source = "iptables";
+        f.gid_ranges = vec![(1003, 1003)];
+        assert_eq!(blocks_us(&f, &targets()), None, "another group");
+        f.remote = vec![AddrMatch::Addr(ip("203.0.113.10"))];
+        assert_eq!(
+            blocks_us(&f, &targets()),
+            None,
+            "backend, but another group"
+        );
+        f.gid_ranges = vec![(0, 0)];
+        assert_eq!(blocks_us(&f, &targets()), Some(Reason::Gid));
+        let mut t = targets();
+        t.gids = vec![0, 1003];
+        f.gid_ranges = vec![(1000, 1010)];
+        assert_eq!(blocks_us(&f, &t), Some(Reason::Gid), "supplementary group");
+        t.gids = vec![];
+        assert_eq!(
+            blocks_us(&f, &t),
+            Some(Reason::BackendAddress),
+            "unknown groups never rule a backend block out"
+        );
     }
 }
