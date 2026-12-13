@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use trapd_detection::honeytoken::ProcInfo;
-use trapd_schema::SessionContext;
+use trapd_schema::{SessionContext, Truncation};
 
 /// How long an exec record may stand in for a process that has exited.
 const TTL: Duration = Duration::from_secs(30);
@@ -50,6 +50,8 @@ pub struct ExecSnapshot {
     pub comm: String,
     pub exe: String,
     pub cmdline: String,
+    /// Set when `cmdline` is a prefix of the real one.
+    pub cmdline_truncation: Option<Truncation>,
     /// Kernel start time of the process in ns since boot; 0 when the tracer
     /// could not report it. A record without it is never used.
     pub start_ns: u64,
@@ -102,7 +104,13 @@ impl RecentExecs {
         }
         if snapshot.cmdline.len() > MAX_CMDLINE {
             let cut = snapshot.cmdline.floor_char_boundary(MAX_CMDLINE);
+            // An earlier cut knows the real length; otherwise it is this one.
+            let original = snapshot
+                .cmdline_truncation
+                .as_ref()
+                .map_or(snapshot.cmdline.len(), |t| t.original_length);
             snapshot.cmdline.truncate(cut);
+            snapshot.cmdline_truncation = Some(Truncation::new(original, cut));
         }
         if self.entries.len() >= CAPACITY && !self.entries.contains_key(&pid) {
             self.entries
@@ -156,6 +164,7 @@ pub struct ProcReads {
     pub start_ticks_before: Option<u64>,
     pub exe: Option<String>,
     pub cmdline: Option<String>,
+    pub cmdline_truncation: Option<Truncation>,
     pub ppid: Option<i32>,
     /// Whether the process, or one of its threads, bore the reader's name
     /// during the reads. An exec renames the process and ends its other
@@ -171,6 +180,8 @@ pub struct ProcReads {
 pub struct Identity {
     pub exe: Option<String>,
     pub cmdline: Option<String>,
+    /// Set when `cmdline` is a prefix of the real one.
+    pub cmdline_truncation: Option<Truncation>,
     pub ppid: Option<i32>,
 }
 
@@ -212,7 +223,7 @@ fn identify_with(
     // generation and has not exec'd since. The parent does not change with an
     // exec, so a live process of this generation names it either way.
     let (live_exe, live_cmdline) = if alive && !execed_since && proc.bears_reader_name {
-        (proc.exe, proc.cmdline)
+        (proc.exe, proc.cmdline.map(|c| (c, proc.cmdline_truncation)))
     } else {
         (None, None)
     };
@@ -221,14 +232,22 @@ fn identify_with(
     // exiting still has its stat line but neither image link nor command line.
     let record = record.filter(|r| r.exec_ns <= at_ns && r.comm == comm);
     let (rec_exe, rec_cmdline, rec_ppid) = match record {
-        Some(r) => (Some(r.exe), Some(r.cmdline), Some(r.ppid)),
+        Some(r) => (
+            Some(r.exe),
+            Some((r.cmdline, r.cmdline_truncation)),
+            Some(r.ppid),
+        ),
         None => (None, None, None),
     };
+    // The marker travels with the command line it describes.
+    let (cmdline, cmdline_truncation) = live_cmdline
+        .filter(|(cmdline, _)| !cmdline.is_empty())
+        .or(rec_cmdline.filter(|(cmdline, _)| !cmdline.is_empty()))
+        .map_or((None, None), |(cmdline, cut)| (Some(cmdline), cut));
     Identity {
         exe: live_exe.or(rec_exe).filter(|exe| !exe.is_empty()),
-        cmdline: live_cmdline
-            .or(rec_cmdline)
-            .filter(|cmdline| !cmdline.is_empty()),
+        cmdline,
+        cmdline_truncation,
         ppid: live_ppid.or(rec_ppid).filter(|ppid| *ppid > 0),
     }
 }
@@ -360,6 +379,7 @@ mod tests {
             comm: comm.to_string(),
             exe: format!("/usr/bin/{comm}"),
             cmdline: cmdline.to_string(),
+            cmdline_truncation: None,
             start_ns: START_NS,
             exec_ns: EXEC_NS,
         }
@@ -598,6 +618,7 @@ mod tests {
             start_ticks_before: ticks,
             exe: Some(exe.into()),
             cmdline: Some(cmdline.into()),
+            cmdline_truncation: None,
             ppid: Some(ppid),
             bears_reader_name: true,
             start_ticks_after: ticks,
@@ -667,12 +688,51 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_command_line_keeps_its_marker() {
+        // From /proc.
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/perl", "perl -e", 700);
+        proc.cmdline_truncation = Some(Truncation::new(90_000, 7));
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!(id.cmdline_truncation, Some(Truncation::new(90_000, 7)));
+
+        // From a record the table cut itself.
+        let mut table = empty();
+        let long = "x".repeat(MAX_CMDLINE + 500);
+        table.record(7, snapshot(700, "perl", &long), Instant::now());
+        let record = table.lookup(7, Instant::now()).unwrap();
+        assert_eq!(
+            record.cmdline_truncation,
+            Some(Truncation::new(MAX_CMDLINE + 500, MAX_CMDLINE))
+        );
+        let id = identify_with(
+            "perl",
+            START_NS,
+            ACCESS_NS,
+            ProcReads::default(),
+            Some(record),
+            TICK,
+        );
+        assert_eq!(id.cmdline.map(|c| c.len()), Some(MAX_CMDLINE));
+        assert_eq!(
+            id.cmdline_truncation,
+            Some(Truncation::new(MAX_CMDLINE + 500, MAX_CMDLINE))
+        );
+
+        // A marker never outlives its command line.
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/perl", "", 700);
+        proc.cmdline_truncation = Some(Truncation::new(9, 0));
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!((id.cmdline, id.cmdline_truncation), (None, None));
+    }
+
+    #[test]
     fn an_exiting_reader_is_completed_from_its_exec_record() {
         // A zombie: the stat line is still there, image and command line are not.
         let proc = ProcReads {
             start_ticks_before: Some(START_TICKS),
             exe: None,
             cmdline: None,
+            cmdline_truncation: None,
             ppid: Some(700),
             bears_reader_name: true,
             start_ticks_after: Some(START_TICKS),

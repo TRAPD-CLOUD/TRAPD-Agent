@@ -633,8 +633,10 @@ impl EbpfExecCollector {
                     .then(|| crate::telemetry::identity::process_start_time(ppid as i32))
                     .flatten();
 
+                let mut cmdline_truncation = None;
                 let cmdline = match choose_cmdline(|| proc_cmdline(pid), kernel_argv(&raw)) {
                     Ok((value, truncation)) => {
+                        cmdline_truncation = truncation.clone();
                         notes.truncated("cmdline", truncation);
                         value
                     }
@@ -665,14 +667,14 @@ impl EbpfExecCollector {
                     // the record would bind them to this one's start time. Keep
                     // them only when /proc showed this generation around the
                     // reads; otherwise keep what the kernel captured itself.
-                    let (ppid, cmdline) = if proc_reads_are_of(
+                    let (ppid, (cmdline, cmdline_truncation)) = if proc_reads_are_of(
                         start_ns,
                         process_start_time,
                         crate::telemetry::identity::process_start_time(pid as i32),
                     ) {
-                        (ppid as i32, cmdline.clone())
+                        (ppid as i32, (cmdline.clone(), cmdline_truncation))
                     } else {
-                        let kernel = kernel_argv(&raw).map(|k| k.cmdline.0).unwrap_or_default();
+                        let kernel = kernel_argv(&raw).map(|k| k.cmdline).unwrap_or_default();
                         (0, kernel)
                     };
                     super::recent_exec::record(
@@ -682,6 +684,7 @@ impl EbpfExecCollector {
                             comm: comm.clone(),
                             exe: exe.clone(),
                             cmdline,
+                            cmdline_truncation,
                             start_ns,
                             exec_ns: tail_u64(tail, 1).unwrap_or(0),
                         },

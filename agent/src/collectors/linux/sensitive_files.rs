@@ -497,6 +497,7 @@ pub struct Opener {
     pub exe: Option<String>,
     pub start_time: Option<u64>,
     pub cmdline: Option<String>,
+    pub cmdline_truncation: Option<crate::schema::Truncation>,
     pub ppid: Option<i32>,
     pub parent_exe: Option<String>,
 }
@@ -540,13 +541,15 @@ fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Ope
 
     let pid = pid as i32;
     let start_ticks_before = process_start_time(pid);
+    let (cmdline, cmdline_truncation) = super::ebpf_exec::proc_cmdline(pid as u32)
+        .ok()
+        .filter(|(cmdline, _)| !cmdline.is_empty())
+        .map_or((None, None), |(cmdline, cut)| (Some(cmdline), cut));
     let proc = ProcReads {
         start_ticks_before,
         exe: proc_exe(pid),
-        cmdline: super::ebpf_exec::proc_cmdline(pid as u32)
-            .ok()
-            .map(|(cmdline, _)| cmdline)
-            .filter(|cmdline| !cmdline.is_empty()),
+        cmdline,
+        cmdline_truncation,
         ppid: super::ebpf_exec::proc_ppid(pid as u32)
             .ok()
             .and_then(|ppid| i32::try_from(ppid).ok()),
@@ -566,6 +569,7 @@ fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Ope
         exe: who.exe,
         start_time: Some(recent_exec::start_ticks(start_ns)),
         cmdline: who.cmdline,
+        cmdline_truncation: who.cmdline_truncation,
         ppid: who.ppid,
         parent_exe,
     }
@@ -618,6 +622,9 @@ fn build_event(
             exe: opener.exe,
             process_start_time: opener.start_time,
             cmdline: opener.cmdline,
+            truncated_fields: opener
+                .cmdline_truncation
+                .map(|cut| [("cmdline".to_string(), cut)].into()),
             ppid: opener.ppid,
             parent_exe: opener.parent_exe,
             sensitive_class: Some(armed.class.name().to_string()),
@@ -1174,7 +1181,14 @@ mod tests {
         };
         let e = build_event("a", "h", &ev, &armed, Opener::default(), "root".into(), 0);
         let v = serde_json::to_value(&e).unwrap();
-        for key in ["exe", "cmdline", "ppid", "parent_exe", "process_start_time"] {
+        for key in [
+            "exe",
+            "cmdline",
+            "truncated_fields",
+            "ppid",
+            "parent_exe",
+            "process_start_time",
+        ] {
             assert!(v["data"].get(key).is_none(), "{key}");
         }
     }
@@ -1207,6 +1221,7 @@ mod tests {
                 exe: Some("/usr/bin/cat".into()),
                 start_time: Some(77),
                 cmdline: Some("cat /etc/shadow".into()),
+                cmdline_truncation: Some(crate::schema::Truncation::new(90_000, 15)),
                 ppid: Some(7),
                 parent_exe: Some("/usr/bin/bash".into()),
             },
@@ -1222,6 +1237,8 @@ mod tests {
         assert_eq!(d["process_start_time"], 77);
         assert_eq!(d["exe"], "/usr/bin/cat");
         assert_eq!(d["cmdline"], "cat /etc/shadow");
+        assert_eq!(d["truncated_fields"]["cmdline"]["original_length"], 90_000);
+        assert_eq!(d["truncated_fields"]["cmdline"]["captured_length"], 15);
         assert_eq!(d["ppid"], 7);
         assert_eq!(d["parent_exe"], "/usr/bin/bash");
         assert_eq!(d["comm"], "cat");

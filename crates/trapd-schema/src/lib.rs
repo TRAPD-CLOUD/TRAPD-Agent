@@ -796,6 +796,9 @@ pub struct FileOpenData {
     /// opened the file; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline: Option<String>,
+    /// Present only when `cmdline` was cut: `truncated_fields["cmdline"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_fields: Option<std::collections::BTreeMap<String, crate::limits::Truncation>>,
     /// Opener's parent PID, under the same condition as `cmdline`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ppid: Option<i32>,

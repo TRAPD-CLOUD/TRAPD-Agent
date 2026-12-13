@@ -1034,6 +1034,7 @@ fn bulk_open_event(sensitive: Option<&str>) -> AgentEvent {
             exe: None,
             process_start_time: None,
             cmdline: None,
+            truncated_fields: None,
             ppid: None,
             parent_exe: None,
             sensitive_class: sensitive.map(str::to_string),
