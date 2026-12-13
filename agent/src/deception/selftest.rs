@@ -50,6 +50,12 @@ pub enum Failure {
     SpawnFailed,
     /// The child ran but the agent's own sensor never reported its access.
     SensorSilent,
+    /// No sensor on this host attributes a read of this decoy to a process
+    /// (Windows without file-system auditing on it: reads only move the NTFS
+    /// last-access time, late and without an accessor). The access could not be
+    /// proven either way, so the test is skipped instead of failed.
+    #[cfg_attr(unix, allow(dead_code))]
+    NoReadSensor,
 }
 
 impl Failure {
@@ -61,7 +67,18 @@ impl Failure {
             Failure::Unsupported => "unsupported",
             Failure::SpawnFailed => "spawn_failed",
             Failure::SensorSilent => "sensor_silent",
+            Failure::NoReadSensor => "no_read_sensor",
         }
+    }
+
+    /// Whether this outcome says something about the token's health. A rejected
+    /// attempt (busy, not ours) or a test this host cannot run is reported as the
+    /// command's result only, so the backend does not count it as a failure.
+    fn about_health(self) -> bool {
+        !matches!(
+            self,
+            Failure::Busy | Failure::NotRegistered | Failure::NoReadSensor
+        )
     }
 }
 
@@ -143,15 +160,18 @@ pub async fn run(
             Severity::Info,
             "honeytoken self-test passed".to_string(),
         ),
+        Err(f) if !f.about_health() => (
+            false,
+            Severity::Info,
+            format!("honeytoken self-test skipped: {}", f.as_str()),
+        ),
         Err(f) => (
             false,
             Severity::Medium,
             format!("honeytoken self-test failed: {}", f.as_str()),
         ),
     };
-    // A rejected attempt (busy, not ours) says nothing about the token's health:
-    // report it as the command's result only.
-    let about_health = !matches!(result, Err(Failure::Busy | Failure::NotRegistered));
+    let about_health = result.as_ref().err().is_none_or(|f| f.about_health());
     audit.emit(
         EventAction::HoneytokenHealth,
         severity,
@@ -211,6 +231,15 @@ async fn execute_with(
     if !present {
         return Err(Failure::FileMissing);
     }
+    // On Windows only the 4663 audit path marks the child's read; without it the
+    // test would always end as `sensor_silent` and raise a false alarm.
+    #[cfg(windows)]
+    if !read_sensor_ready(
+        trapd_detection::windows_decoy::lookup_decoy(&rec.path).map(|d| d.audit_ready),
+        crate::collectors::windows::decoy_audit::file_audit_enabled(),
+    ) {
+        return Err(Failure::NoReadSensor);
+    }
 
     let mut child = spawn_child(&rec)?;
     let pid = child.id().and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
@@ -245,6 +274,13 @@ async fn execute_with(
         warn!(path = %rec.path, "honeytoken self-test: the sensor did not report the access");
         Err(Failure::SensorSilent)
     }
+}
+
+/// Windows: a self-test can pass only when the decoy carries the read-audit SACL
+/// and the "File System" audit subcategory is on, so 4663 events reach the agent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_sensor_ready(decoy_audit_ready: Option<bool>, file_audit_policy: Option<bool>) -> bool {
+    decoy_audit_ready == Some(true) && file_audit_policy == Some(true)
 }
 
 fn is_regular_file(path: &Path) -> bool {
@@ -296,6 +332,27 @@ fn spawn_child(rec: &Target) -> Result<Child, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_self_test_needs_both_the_sacl_and_the_audit_policy() {
+        assert!(read_sensor_ready(Some(true), Some(true)));
+        assert!(!read_sensor_ready(Some(true), Some(false)));
+        assert!(!read_sensor_ready(Some(true), None));
+        assert!(!read_sensor_ready(Some(false), Some(true)));
+        // Not registered as a decoy: nothing would mark the child's read.
+        assert!(!read_sensor_ready(None, Some(true)));
+    }
+
+    #[test]
+    fn a_test_the_host_cannot_run_is_not_a_health_failure() {
+        assert!(!Failure::NoReadSensor.about_health());
+        assert!(!Failure::Busy.about_health());
+        assert!(!Failure::NotRegistered.about_health());
+        assert!(Failure::SensorSilent.about_health());
+        assert!(Failure::FileMissing.about_health());
+        assert!(Failure::SpawnFailed.about_health());
+        assert!(Failure::Unsupported.about_health());
+    }
 
     #[cfg(unix)]
     #[test]

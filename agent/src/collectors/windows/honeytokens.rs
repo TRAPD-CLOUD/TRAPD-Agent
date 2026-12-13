@@ -429,6 +429,13 @@ fn arm_decoy_audit(path: &Path) {
         owner_sid,
         audit_ready: audited,
     });
+    refresh_decoy_coverage();
+}
+
+/// Publish which read sensor the decoys have right now. The audit policy can
+/// change under the running agent (a domain GPO refresh can reset local audit
+/// settings), so this runs with every health round, not only when arming.
+fn refresh_decoy_coverage() {
     let policy = super::decoy_audit::file_audit_enabled();
     let (ready, failed) = crate::detection::windows_decoy::audit_coverage();
     crate::telemetry::coverage::update(|c| {
@@ -796,6 +803,7 @@ async fn sweep(
     // and does its content digest still match? Catches tampering that happened
     // while the agent was down (no watcher event fired).
     if report_health {
+        refresh_decoy_coverage();
         let detection = read_detection_mode();
         for path in &paths {
             if !owns_path(path) {
