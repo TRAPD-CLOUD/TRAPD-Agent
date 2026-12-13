@@ -24,7 +24,7 @@
 //! signed RTR command. Findings carry the offending pid in `evidence`, so the
 //! automated-response engine can act on them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -332,6 +332,69 @@ pub fn is_trusted_jit_image(exe: &str, stat: StatFn<'_>) -> bool {
 
 pub use crate::collectors::mem_finding::anon_exec_dedup_key;
 
+/// True when a ` (deleted)` mapping's path holds a file again that only root
+/// could have put there: a regular file on a root-owned, non-writable system
+/// path. That is what a package upgrade leaves behind in every process that
+/// still runs the old library or binary. A payload that was run and unlinked
+/// has no file at its path, and one under `/tmp` or a home directory is not on
+/// a system path. `stat` sees the filesystem of the process (its mount
+/// namespace root), so a container is judged by its own files.
+pub fn is_replaced_system_file(region_path: &str, stat: StatFn<'_>) -> bool {
+    let Some(path) = region_path.strip_suffix(" (deleted)") else {
+        return false;
+    };
+    let regular = matches!(
+        stat(std::path::Path::new(path)),
+        Some((_, mode)) if mode & libc::S_IFMT == libc::S_IFREG
+    );
+    regular && is_root_owned_system_path(path, stat)
+}
+
+/// What a replaced-on-disk mapping is reported as: context, not an alert.
+/// Every long-lived process shows dozens of them after an upgrade.
+fn replaced_image_finding(region: &MapRegion) -> MemFinding {
+    MemFinding {
+        rule_id: "memory.deleted_exec",
+        title: "Running code was replaced on disk (restart pending)",
+        technique: "T1620",
+        confidence: 30,
+        severity: Severity::Low,
+        region: format!(
+            "{:#x}-{:#x} {} {}",
+            region.start, region.end, region.perms, region.path
+        ),
+    }
+}
+
+/// Backend fold key for replaced-on-disk findings: one per program, so an
+/// upgrade yields one context signal per program that needs a restart instead
+/// of one per process and library. The path is the identity here: the hash of
+/// the image changes with the very upgrade that causes the finding.
+pub fn replaced_image_dedup_key(image: Option<&str>, comm: &str) -> String {
+    let identity = match image {
+        Some(path) => format!("path:{}", path.trim_end_matches(" (deleted)")),
+        None => format!("comm:{comm}"),
+    };
+    let mut key = format!("memory.deleted_exec:replaced:{identity}");
+    // Paths and comm are process-influenced: bound the key.
+    if key.len() > 256 {
+        key.truncate(key.floor_char_boundary(255));
+        key.push('…');
+    }
+    key
+}
+
+/// How the backend folds a finding.
+#[derive(Clone, Copy)]
+enum Fold {
+    /// No fold key: one signal per process and region.
+    None,
+    /// Anonymous executable memory, per image and mapping kind.
+    AnonExec { writable: bool },
+    /// Code replaced on disk, per program.
+    ReplacedImage,
+}
+
 // ── Collector ────────────────────────────────────────────────────────────────
 
 pub struct MemScanCollector {
@@ -600,10 +663,25 @@ impl MemScanCollector {
             // Budget counts only findings not reported before, so already-seen
             // mappings can never hide later ones on the next sweep.
             let mut pending: HashSet<String> = HashSet::new();
+            let in_process_root = |path: &std::path::Path| {
+                let relative = path.strip_prefix("/").ok()?;
+                fs_stat(&std::path::Path::new(&format!("/proc/{pid}/root")).join(relative))
+            };
+            // Many regions map the same file; judge each path once per scan.
+            let mut replaced_paths: HashMap<&str, bool> = HashMap::new();
             for region in &regions {
-                if let Some(f) = classify_region(region) {
+                if let Some(mut f) = classify_region(region) {
                     if jit && f.rule_id == "memory.anon_exec" {
                         continue;
+                    }
+                    let replaced = f.rule_id == "memory.deleted_exec"
+                        && *replaced_paths
+                            .entry(region.path.as_str())
+                            .or_insert_with(|| {
+                                is_replaced_system_file(&region.path, &in_process_root)
+                            });
+                    if replaced {
+                        f = replaced_image_finding(region);
                     }
                     #[cfg(feature = "yara")]
                     if !self
@@ -613,10 +691,14 @@ impl MemScanCollector {
                         suspicious.push(region);
                     }
                     // Anonymous executable memory is reported once per process
-                    // (a JIT-like allocator keeps creating fresh regions);
-                    // file-backed findings stay per region.
+                    // (a JIT-like allocator keeps creating fresh regions), and
+                    // so is code replaced on disk (an upgrade replaces dozens
+                    // of libraries at once); other file-backed findings stay
+                    // per region.
                     let key = if f.rule_id == "memory.anon_exec" {
                         format!("{pid}:{start}:{}:{}", f.rule_id, region.is_write())
+                    } else if replaced {
+                        format!("{pid}:{start}:{}:replaced", f.rule_id)
                     } else {
                         format!("{pid}:{start}:{}:{:#x}", f.rule_id, region.start)
                     };
@@ -628,14 +710,16 @@ impl MemScanCollector {
                         break;
                     }
                     pending.insert(key.clone());
-                    let anon_writable =
-                        (f.rule_id == "memory.anon_exec").then(|| region.is_write());
-                    out.push((
-                        key,
-                        f.severity,
-                        finding_to_detection(pid, &comm, &f),
-                        anon_writable,
-                    ));
+                    let fold = if f.rule_id == "memory.anon_exec" {
+                        Fold::AnonExec {
+                            writable: region.is_write(),
+                        }
+                    } else if replaced {
+                        Fold::ReplacedImage
+                    } else {
+                        Fold::None
+                    };
+                    out.push((key, f.severity, finding_to_detection(pid, &comm, &f), fold));
                 }
             }
             #[cfg(feature = "yara")]
@@ -652,7 +736,7 @@ impl MemScanCollector {
                         key,
                         severity,
                         yara_detection(pid, &comm, region, &rule, severity),
-                        None,
+                        Fold::None,
                     ));
                 }
             }
@@ -678,7 +762,7 @@ impl MemScanCollector {
                             detail: format!("PID {pid} ({comm}) runs with LD_PRELOAD={val}"),
                             evidence: serde_json::json!({ "pid": pid, "comm": comm, "ld_preload": val }),
                             ..Default::default()
-                        }, None));
+                        }, Fold::None));
                 }
             }
         }
@@ -695,7 +779,7 @@ impl MemScanCollector {
         let mut image_hash: Option<Option<String>> = None;
         let findings: Vec<_> = out
             .into_iter()
-            .filter_map(|(key, severity, mut finding, anon_writable)| {
+            .filter_map(|(key, severity, mut finding, fold)| {
                 if self.seen.len() >= SEEN_CAP && !self.seen.contains(&key) {
                     // Never drop a new finding for capacity: evict the process
                     // holding the most keys (the one flooding the set) instead.
@@ -719,12 +803,18 @@ impl MemScanCollector {
                 }
                 // Without a dedup key the backend never folds these: subject and
                 // detail carry the pid, so every process became its own signal.
-                if let Some(writable) = anon_writable {
-                    let sha = finding
-                        .correlation
-                        .as_ref()
-                        .and_then(|c| c.exe_sha256.as_deref());
-                    finding.dedup_key = Some(anon_exec_dedup_key(image, sha, &comm, writable));
+                match fold {
+                    Fold::AnonExec { writable } => {
+                        let sha = finding
+                            .correlation
+                            .as_ref()
+                            .and_then(|c| c.exe_sha256.as_deref());
+                        finding.dedup_key = Some(anon_exec_dedup_key(image, sha, &comm, writable));
+                    }
+                    Fold::ReplacedImage => {
+                        finding.dedup_key = Some(replaced_image_dedup_key(image, &comm));
+                    }
+                    Fold::None => {}
                 }
                 Some((key, severity, finding))
             })
@@ -1161,6 +1251,83 @@ mod tests {
         let f = classify_region(&r).unwrap();
         assert_eq!(f.rule_id, "memory.memfd_exec");
         assert_eq!(f.severity, Severity::Critical);
+    }
+
+    #[test]
+    fn a_deleted_mapping_is_replaced_only_when_a_root_owned_system_file_took_its_place() {
+        const FILE: u32 = libc::S_IFREG | 0o644;
+        const DIR: u32 = libc::S_IFDIR | 0o755;
+        // After an upgrade: the library path holds the new root-owned file.
+        let upgraded = |p: &std::path::Path| match p.to_str()? {
+            "/usr/lib/x86_64-linux-gnu/libc.so.6" | "/usr/bin/python3.10" => Some((0, FILE)),
+            "/" | "/usr" | "/usr/lib" | "/usr/lib/x86_64-linux-gnu" | "/usr/bin" => Some((0, DIR)),
+            // A world-writable directory and a user's file below a system root.
+            "/usr/share" => Some((0, DIR)),
+            "/usr/share/games" => Some((0, libc::S_IFDIR | 0o777)),
+            "/usr/share/games/x" => Some((0, FILE)),
+            "/usr/lib/user-owned.so" => Some((1000, FILE)),
+            "/usr/lib/dir.so" => Some((0, DIR)),
+            "/tmp" => Some((0, libc::S_IFDIR | 0o1777)),
+            "/tmp/x" => Some((0, FILE)),
+            _ => None,
+        };
+        for replaced in [
+            "/usr/lib/x86_64-linux-gnu/libc.so.6 (deleted)",
+            "/usr/bin/python3.10 (deleted)",
+        ] {
+            assert!(is_replaced_system_file(replaced, &upgraded), "{replaced}");
+        }
+        for suspicious in [
+            // Run and unlinked: nothing at the path.
+            "/usr/lib/x86_64-linux-gnu/libgone.so (deleted)",
+            // A file is there again, but not on a system path.
+            "/tmp/x (deleted)",
+            // Not root-owned, below a writable directory, not a regular file.
+            "/usr/lib/user-owned.so (deleted)",
+            "/usr/share/games/x (deleted)",
+            "/usr/lib/dir.so (deleted)",
+            // memfd images are deleted by nature and never replaced.
+            "/memfd:payload (deleted)",
+            // Not deleted at all.
+            "/usr/bin/python3.10",
+            "/usr/lib/../../tmp/x (deleted)",
+        ] {
+            assert!(
+                !is_replaced_system_file(suspicious, &upgraded),
+                "{suspicious}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replaced_image_is_context_and_folds_per_program() {
+        let region = parse_maps_line(
+            "7f0000000000-7f0000005000 r-xp 00000000 08:01 99 /usr/lib/x86_64-linux-gnu/libc.so.6 (deleted)",
+        )
+        .unwrap();
+        let alert = classify_region(&region).unwrap();
+        let context = replaced_image_finding(&region);
+        assert_eq!(context.rule_id, alert.rule_id);
+        assert!(context.confidence < 50, "must stay a non-alerting signal");
+        assert!(alert.confidence >= 50);
+        assert_eq!(context.severity, Severity::Low);
+
+        // One key per program, whatever library was replaced and whether or
+        // not the program's own image is the deleted one.
+        assert_eq!(
+            replaced_image_dedup_key(Some("/usr/sbin/cupsd"), "cupsd"),
+            "memory.deleted_exec:replaced:path:/usr/sbin/cupsd"
+        );
+        assert_eq!(
+            replaced_image_dedup_key(Some("/usr/bin/python3.10 (deleted)"), "python3"),
+            "memory.deleted_exec:replaced:path:/usr/bin/python3.10"
+        );
+        assert_eq!(
+            replaced_image_dedup_key(None, "kworker"),
+            "memory.deleted_exec:replaced:comm:kworker"
+        );
+        let long = format!("/usr/{}", "é".repeat(300));
+        assert!(replaced_image_dedup_key(Some(&long), "x").len() <= 260);
     }
 
     #[test]
