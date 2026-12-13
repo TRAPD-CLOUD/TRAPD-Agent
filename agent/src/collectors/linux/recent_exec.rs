@@ -9,11 +9,16 @@
 //!
 //! PID reuse: the kernel recycles PIDs, so a record stands in only for the
 //! accessor, and only when it is proven to be the same process: the kernel
-//! reported the same task start time with the exec and with the access. The
-//! `comm` must match too (a process keeps its start time across a second
-//! exec), `/proc` must have nothing for the PID and the record must be younger
-//! than [`TTL`]. Without a start time on either side the generation is unknown
-//! and the record is not used.
+//! reported the same task start time with the exec and with the access. A
+//! process keeps its start time across a second exec, so the record must also
+//! be of an exec that happened before the access (kernel timestamps on both)
+//! and carry the `comm` the access reported. `/proc` must have nothing for the
+//! PID and the record must be younger than [`TTL`]. Without a start time or a
+//! timestamp on either side the record is not used.
+//!
+//! What the exec tracer read from `/proc` for a record (parent PID, sometimes
+//! the command line) is kept only when `/proc` showed that same generation
+//! before and after the reads; see [`proc_reads_are_of`].
 //!
 //! Ancestors are never taken from records: there is nothing to prove their
 //! generation with. The accessor's recorded parent PID is passed on only while
@@ -48,13 +53,39 @@ pub struct ExecSnapshot {
     /// Kernel start time of the process in ns since boot; 0 when the tracer
     /// could not report it. A record without it is never used.
     pub start_ns: u64,
+    /// Kernel monotonic time of the exec in ns; 0 when unknown. A record
+    /// without it is never used.
+    pub exec_ns: u64,
 }
 
-/// Start time from the trailing bytes of an exec record, `None` for an older
-/// eBPF object or an unknown start time.
-pub fn start_ns_from_tail(tail: Option<&[u8]>) -> Option<u64> {
-    let value = u64::from_ne_bytes(tail?.get(..8)?.try_into().ok()?);
+/// The `index`-th u64 of the bytes an exec record carries after its fixed
+/// part (0: task start time, 1: time of the exec). `None` for an older eBPF
+/// object and for a value the kernel side could not provide.
+pub fn tail_u64(tail: Option<&[u8]>, index: usize) -> Option<u64> {
+    let bytes = tail?.get(index * 8..index * 8 + 8)?;
+    let value = u64::from_ne_bytes(bytes.try_into().ok()?);
     (value > 0).then_some(value)
+}
+
+/// Whether `/proc/<pid>` reads describe the process the kernel reported with
+/// start time `start_ns`: `/proc` must have shown that start time (field 22 of
+/// `stat`, in clock ticks) both before and after the reads. A PID that changed
+/// owner in between, or a process that is already gone, fails this.
+pub fn proc_reads_are_of(
+    start_ns: u64,
+    ticks_before: Option<u64>,
+    ticks_after: Option<u64>,
+) -> bool {
+    same_generation(start_ns, ticks_before, ticks_after, ns_per_tick())
+}
+
+fn same_generation(
+    start_ns: u64,
+    before: Option<u64>,
+    after: Option<u64>,
+    ns_per_tick: u64,
+) -> bool {
+    start_ns > 0 && before.is_some() && before == after && before == Some(start_ns / ns_per_tick)
 }
 
 struct RecentExecs {
@@ -63,7 +94,7 @@ struct RecentExecs {
 
 impl RecentExecs {
     fn record(&mut self, pid: i32, mut snapshot: ExecSnapshot, now: Instant) {
-        if snapshot.start_ns == 0 {
+        if snapshot.start_ns == 0 || snapshot.exec_ns == 0 {
             // Unusable later, and it must not outlive what it replaces: this
             // PID now runs something the table cannot vouch for.
             self.entries.remove(&pid);
@@ -125,24 +156,28 @@ pub struct WithExecFallback<'a, P, L = fn(i32) -> Option<ExecSnapshot>> {
     accessor_comm: &'a str,
     /// Start time the kernel reported with the access.
     accessor_start_ns: Option<u64>,
+    /// Kernel monotonic time of the access.
+    accessed_ns: Option<u64>,
     ns_per_tick: u64,
     lookup: L,
 }
 
 impl<'a, P: ProcInfo> WithExecFallback<'a, P> {
-    /// `accessor_comm` and `accessor_start_ns` are what the kernel reported
-    /// with the access.
+    /// `accessor_comm`, `accessor_start_ns` and `accessed_ns` are what the
+    /// kernel reported with the access.
     pub fn new(
         live: P,
         accessor_pid: i32,
         accessor_comm: &'a str,
         accessor_start_ns: Option<u64>,
+        accessed_ns: Option<u64>,
     ) -> Self {
         Self {
             live,
             accessor_pid,
             accessor_comm,
             accessor_start_ns,
+            accessed_ns,
             ns_per_tick: ns_per_tick(),
             lookup,
         }
@@ -155,10 +190,16 @@ impl<P: ProcInfo, L: Fn(i32) -> Option<ExecSnapshot>> WithExecFallback<'_, P, L>
             return None;
         }
         let start_ns = self.accessor_start_ns.filter(|start| *start > 0)?;
+        let accessed_ns = self.accessed_ns.filter(|at| *at > 0)?;
         let snapshot = (self.lookup)(pid)?;
-        // Same PID and same start time: the same process. The same name on
-        // top: the image the record describes is the one that read the decoy.
-        (snapshot.start_ns == start_ns && snapshot.comm == self.accessor_comm).then_some(snapshot)
+        // Same PID and same start time: the same process. An exec before the
+        // access, under the name the access reported: the image that read the
+        // decoy. A record of an exec after the access describes what the
+        // process became, not what read the decoy.
+        (snapshot.start_ns == start_ns
+            && snapshot.exec_ns <= accessed_ns
+            && snapshot.comm == self.accessor_comm)
+            .then_some(snapshot)
     }
 
     /// The accessor's recorded parent, while a live process that can be its
@@ -214,6 +255,9 @@ mod tests {
     /// 10 s after boot, in the kernel's ns and in `/proc` ticks (100 Hz).
     const START_NS: u64 = 10_000_000_000;
     const START_TICKS: u64 = 1_000;
+    /// Kernel monotonic times of the exec and of the access after it.
+    const EXEC_NS: u64 = 10_000_500_000;
+    const ACCESS_NS: u64 = 10_000_900_000;
 
     fn snapshot(ppid: i32, comm: &str, cmdline: &str) -> ExecSnapshot {
         ExecSnapshot {
@@ -222,6 +266,7 @@ mod tests {
             exe: format!("/usr/bin/{comm}"),
             cmdline: cmdline.to_string(),
             start_ns: START_NS,
+            exec_ns: EXEC_NS,
         }
     }
 
@@ -253,17 +298,52 @@ mod tests {
         unknown.start_ns = 0;
         table.record(10, unknown, t0);
         assert!(table.lookup(10, t0).is_none());
+
+        table.record(10, snapshot(1, "cat", "cat x"), t0);
+        let mut untimed = snapshot(1, "head", "head x");
+        untimed.exec_ns = 0;
+        table.record(10, untimed, t0);
+        assert!(table.lookup(10, t0).is_none());
     }
 
     #[test]
-    fn the_start_time_is_read_from_the_record_tail() {
-        assert_eq!(start_ns_from_tail(None), None);
-        assert_eq!(start_ns_from_tail(Some(&[1, 2, 3])), None);
-        assert_eq!(start_ns_from_tail(Some(&0_u64.to_ne_bytes())), None);
-        assert_eq!(
-            start_ns_from_tail(Some(&START_NS.to_ne_bytes())),
-            Some(START_NS)
-        );
+    fn start_and_exec_time_are_read_from_the_record_tail() {
+        assert_eq!(tail_u64(None, 0), None);
+        assert_eq!(tail_u64(Some(&[1, 2, 3]), 0), None);
+        assert_eq!(tail_u64(Some(&0_u64.to_ne_bytes()), 0), None);
+        let mut tail = START_NS.to_ne_bytes().to_vec();
+        assert_eq!(tail_u64(Some(&tail), 0), Some(START_NS));
+        // An object that sends the start time only.
+        assert_eq!(tail_u64(Some(&tail), 1), None);
+        tail.extend_from_slice(&EXEC_NS.to_ne_bytes());
+        assert_eq!(tail_u64(Some(&tail), 1), Some(EXEC_NS));
+    }
+
+    #[test]
+    fn proc_reads_count_only_for_the_generation_the_kernel_reported() {
+        let tick = 10_000_000;
+        let ticks = Some(START_TICKS);
+        assert!(same_generation(START_NS, ticks, ticks, tick));
+        // Anywhere within the tick is the same /proc value.
+        assert!(same_generation(START_NS + tick - 1, ticks, ticks, tick));
+        // Gone before or after the reads, or another owner of the PID.
+        assert!(!same_generation(START_NS, None, None, tick));
+        assert!(!same_generation(START_NS, ticks, None, tick));
+        assert!(!same_generation(START_NS, None, ticks, tick));
+        assert!(!same_generation(
+            START_NS,
+            ticks,
+            Some(START_TICKS + 5),
+            tick
+        ));
+        assert!(!same_generation(
+            START_NS,
+            Some(START_TICKS + 5),
+            Some(START_TICKS + 5),
+            tick
+        ));
+        // No start time from the kernel: nothing to compare with.
+        assert!(!same_generation(0, Some(0), Some(0), tick));
     }
 
     #[test]
@@ -333,6 +413,7 @@ mod tests {
             accessor_pid: 500,
             accessor_comm,
             accessor_start_ns,
+            accessed_ns: Some(ACCESS_NS),
             ns_per_tick: 10_000_000,
             lookup: move |pid| records.iter().find(|r| r.0 == pid).map(|r| r.1.clone()),
         }
@@ -413,6 +494,31 @@ mod tests {
         assert_eq!(proc.exe(500), None);
         assert_eq!(proc.cmdline(500), None);
         assert_eq!(proc.ppid(500), None);
+    }
+
+    #[test]
+    fn a_record_of_an_exec_after_the_access_is_not_used() {
+        // The process read the decoy as /usr/bin/cat and then exec'd another
+        // `cat` (same start time, same name) before the hit was enriched.
+        let mut later = snapshot(400, "cat", "cat /tmp/other");
+        later.exe = "/tmp/cat".into();
+        later.exec_ns = ACCESS_NS + 1;
+        let proc = with(
+            Live(vec![]),
+            "cat",
+            Some(START_NS),
+            vec![(500, later.clone())],
+        );
+        assert_eq!(proc.exe(500), None);
+        assert_eq!(proc.cmdline(500), None);
+
+        // Without a time for the access the order is unknown.
+        let mut earlier = later;
+        earlier.exec_ns = EXEC_NS;
+        let mut proc = with(Live(vec![]), "cat", Some(START_NS), vec![(500, earlier)]);
+        assert_eq!(proc.exe(500).as_deref(), Some("/tmp/cat"));
+        proc.accessed_ns = None;
+        assert_eq!(proc.exe(500), None);
     }
 
     #[test]

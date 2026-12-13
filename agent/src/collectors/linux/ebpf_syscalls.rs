@@ -664,6 +664,7 @@ impl EbpfSyscallCollector {
                             hit.pid,
                             &comm,
                             honeytoken_start_ns(&item),
+                            hit.observed_monotonic_ns,
                         );
                         if let Some(event) = honeytoken::build_access_event(
                             &agent_id, &hostname, &hit, &allowlist, &proc,

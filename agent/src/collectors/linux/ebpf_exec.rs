@@ -656,15 +656,34 @@ impl EbpfExecCollector {
                 // asked for, which the exec may never become, so it must not
                 // replace what is known about the caller.
                 if raw.ld_preload_len == 0 {
+                    use super::recent_exec::{proc_reads_are_of, tail_u64, ExecSnapshot};
                     let tail = bytes.get(std::mem::size_of::<RawExecEvent>()..);
+                    let start_ns = tail_u64(tail, 0).unwrap_or(0);
+                    // The parent PID, and at times the command line, were read
+                    // from /proc/<pid> above. If that PID changed owner before
+                    // or during those reads they describe another process, and
+                    // the record would bind them to this one's start time. Keep
+                    // them only when /proc showed this generation around the
+                    // reads; otherwise keep what the kernel captured itself.
+                    let (ppid, cmdline) = if proc_reads_are_of(
+                        start_ns,
+                        process_start_time,
+                        crate::telemetry::identity::process_start_time(pid as i32),
+                    ) {
+                        (ppid as i32, cmdline.clone())
+                    } else {
+                        let kernel = kernel_argv(&raw).map(|k| k.cmdline.0).unwrap_or_default();
+                        (0, kernel)
+                    };
                     super::recent_exec::record(
                         pid as i32,
-                        super::recent_exec::ExecSnapshot {
-                            ppid: ppid as i32,
+                        ExecSnapshot {
+                            ppid,
                             comm: comm.clone(),
                             exe: exe.clone(),
-                            cmdline: cmdline.clone(),
-                            start_ns: super::recent_exec::start_ns_from_tail(tail).unwrap_or(0),
+                            cmdline,
+                            start_ns,
+                            exec_ns: tail_u64(tail, 1).unwrap_or(0),
                         },
                     );
                 }
