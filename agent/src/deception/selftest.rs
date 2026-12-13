@@ -149,8 +149,20 @@ pub async fn run(
     path: &str,
     command_id: Option<&str>,
 ) -> Result<Duration, Failure> {
+    run_with(store, audit, path, command_id, host_read_sensor_ready).await
+}
+
+/// `run` with the read-sensor check injected, so tests do not depend on the
+/// audit policy of the machine they run on.
+async fn run_with(
+    store: &HoneytokenStore,
+    audit: &AuditEmitter,
+    path: &str,
+    command_id: Option<&str>,
+    read_sensor_ready: fn(&str) -> bool,
+) -> Result<Duration, Failure> {
     let started = Instant::now();
-    let result = execute(store, path).await;
+    let result = execute_with(store, path, OBSERVE_TIMEOUT, read_sensor_ready).await;
     let latency_ms = started.elapsed().as_millis() as u64;
     let target = targets(store).into_iter().find(|t| t.path == path);
     let kind = target.as_ref().map(|t| t.kind.clone()).unwrap_or_default();
@@ -198,14 +210,11 @@ pub async fn run(
     result.map(|_| started.elapsed())
 }
 
-async fn execute(store: &HoneytokenStore, path: &str) -> Result<(), Failure> {
-    execute_with(store, path, OBSERVE_TIMEOUT).await
-}
-
 async fn execute_with(
     store: &HoneytokenStore,
     path: &str,
     observe_timeout: Duration,
+    read_sensor_ready: fn(&str) -> bool,
 ) -> Result<(), Failure> {
     let rec = targets(store)
         .into_iter()
@@ -231,13 +240,9 @@ async fn execute_with(
     if !present {
         return Err(Failure::FileMissing);
     }
-    // On Windows only the 4663 audit path marks the child's read; without it the
-    // test would always end as `sensor_silent` and raise a false alarm.
-    #[cfg(windows)]
-    if !read_sensor_ready(
-        trapd_detection::windows_decoy::lookup_decoy(&rec.path).map(|d| d.audit_ready),
-        crate::collectors::windows::decoy_audit::file_audit_enabled(),
-    ) {
+    // Without a sensor that can mark the child's read, the test would always
+    // end as `sensor_silent` and raise a false alarm.
+    if !read_sensor_ready(&rec.path) {
         return Err(Failure::NoReadSensor);
     }
 
@@ -276,10 +281,31 @@ async fn execute_with(
     }
 }
 
+/// Whether this host has a sensor that can mark the test child's read of `path`.
+/// On Windows only the 4663 audit path does (see `windows_read_sensor_ready`);
+/// elsewhere the eBPF/fanotify sensors always see it.
+fn host_read_sensor_ready(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows_read_sensor_ready(
+            trapd_detection::windows_decoy::lookup_decoy(path).map(|d| d.audit_ready),
+            crate::collectors::windows::decoy_audit::file_audit_enabled(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// Windows: a self-test can pass only when the decoy carries the read-audit SACL
 /// and the "File System" audit subcategory is on, so 4663 events reach the agent.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn read_sensor_ready(decoy_audit_ready: Option<bool>, file_audit_policy: Option<bool>) -> bool {
+fn windows_read_sensor_ready(
+    decoy_audit_ready: Option<bool>,
+    file_audit_policy: Option<bool>,
+) -> bool {
     decoy_audit_ready == Some(true) && file_audit_policy == Some(true)
 }
 
@@ -335,12 +361,12 @@ mod tests {
 
     #[test]
     fn windows_self_test_needs_both_the_sacl_and_the_audit_policy() {
-        assert!(read_sensor_ready(Some(true), Some(true)));
-        assert!(!read_sensor_ready(Some(true), Some(false)));
-        assert!(!read_sensor_ready(Some(true), None));
-        assert!(!read_sensor_ready(Some(false), Some(true)));
+        assert!(windows_read_sensor_ready(Some(true), Some(true)));
+        assert!(!windows_read_sensor_ready(Some(true), Some(false)));
+        assert!(!windows_read_sensor_ready(Some(true), None));
+        assert!(!windows_read_sensor_ready(Some(false), Some(true)));
         // Not registered as a decoy: nothing would mark the child's read.
-        assert!(!read_sensor_ready(None, Some(true)));
+        assert!(!windows_read_sensor_ready(None, Some(true)));
     }
 
     #[test]
@@ -441,7 +467,7 @@ mod tests {
             panic!("the test never armed the registry");
         });
         let path = f.file.display().to_string();
-        let result = run(&f.store, &f.audit, &path, Some("cmd-1")).await;
+        let result = run_with(&f.store, &f.audit, &path, Some("cmd-1"), |_| true).await;
         sensor.await.unwrap();
         assert!(result.is_ok(), "{result:?}");
         let details = selftest_details(&mut f.rx);
@@ -459,7 +485,8 @@ mod tests {
         let mut f = fixture();
         let path = f.file.display().to_string();
         // No sensor: `execute` waits for the real timeout, so use the short one.
-        let result = super::execute_with(&f.store, &path, Duration::from_millis(400)).await;
+        let result =
+            super::execute_with(&f.store, &path, Duration::from_millis(400), |_| true).await;
         assert_eq!(result, Err(Failure::SensorSilent));
         assert!(
             !trapd_detection::selftest::observed(),
@@ -470,6 +497,20 @@ mod tests {
             f.rx.try_recv().is_err(),
             "execute_with reports nothing itself"
         );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[tokio::test]
+    async fn a_host_without_a_read_sensor_skips_the_test() {
+        let _g = SERIAL.lock().await;
+        let mut f = fixture();
+        let path = f.file.display().to_string();
+        let result = run_with(&f.store, &f.audit, &path, None, |_| false).await;
+        assert_eq!(result, Err(Failure::NoReadSensor));
+        assert!(trapd_detection::selftest::armed().is_none(), "never armed");
+        let details = selftest_details(&mut f.rx);
+        assert!(details["selftest"].is_null(), "no health claim");
+        assert_eq!(details["reason"], json!("no_read_sensor"));
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
