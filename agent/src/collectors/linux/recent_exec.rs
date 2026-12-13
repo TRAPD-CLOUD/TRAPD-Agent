@@ -157,6 +157,12 @@ pub struct ProcReads {
     pub exe: Option<String>,
     pub cmdline: Option<String>,
     pub ppid: Option<i32>,
+    /// Whether the process, or one of its threads, bore the reader's name
+    /// during the reads. An exec renames the process and ends its other
+    /// threads, so this is what ties the image `/proc` shows to the one that
+    /// opened the file; the exec tracer's record of a later exec can still be
+    /// on its way.
+    pub bears_reader_name: bool,
     pub start_ticks_after: Option<u64>,
 }
 
@@ -173,8 +179,9 @@ pub struct Identity {
 /// both (a sensitive-file open).
 ///
 /// `/proc` answers when it shows that same generation before and after the
-/// reads, unless the process is known to have exec'd after `at_ns`: its
-/// image and command line are then those of the later program. The exec record
+/// reads and the process still bears the reader's name, unless it is known
+/// to have exec'd after `at_ns`: its image and command line are then those of
+/// a later program. The exec record
 /// fills what `/proc` does not have, under the conditions of
 /// [`WithExecFallback`]. Whatever neither can prove stays `None`: an unknown reader is reported as unknown, never as the
 /// process that holds the PID now.
@@ -204,7 +211,7 @@ fn identify_with(
     // What /proc says about the image counts while the process is of this
     // generation and has not exec'd since. The parent does not change with an
     // exec, so a live process of this generation names it either way.
-    let (live_exe, live_cmdline) = if alive && !execed_since {
+    let (live_exe, live_cmdline) = if alive && !execed_since && proc.bears_reader_name {
         (proc.exe, proc.cmdline)
     } else {
         (None, None)
@@ -592,8 +599,35 @@ mod tests {
             exe: Some(exe.into()),
             cmdline: Some(cmdline.into()),
             ppid: Some(ppid),
+            bears_reader_name: true,
             start_ticks_after: ticks,
         }
+    }
+
+    #[test]
+    fn an_exec_the_tracer_has_not_reported_yet_does_not_describe_the_reader() {
+        // bash opened the file and exec'd sleep; the record of that exec is
+        // still on its way, the one of bash is there.
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/sleep", "sleep 3", 700);
+        proc.bears_reader_name = false;
+        let mut earlier = snapshot(700, "bash", "bash -c exec 3</etc/shadow; exec sleep 3");
+        earlier.exe = "/usr/bin/bash".into();
+        let id = identify_with(
+            "bash",
+            START_NS,
+            ACCESS_NS,
+            proc.clone(),
+            Some(earlier),
+            TICK,
+        );
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/bash"));
+        assert_eq!(
+            id.cmdline.as_deref(),
+            Some("bash -c exec 3</etc/shadow; exec sleep 3")
+        );
+        // Without a record the image is unknown, not sleep's.
+        let id = identify_with("bash", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!((id.exe, id.cmdline, id.ppid), (None, None, Some(700)));
     }
 
     #[test]
@@ -640,6 +674,7 @@ mod tests {
             exe: None,
             cmdline: None,
             ppid: Some(700),
+            bears_reader_name: true,
             start_ticks_after: Some(START_TICKS),
         };
         let mut record = snapshot(0, "cat", "cat /etc/shadow");

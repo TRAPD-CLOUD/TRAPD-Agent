@@ -507,6 +507,27 @@ fn proc_exe(pid: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Threads looked at when the process itself does not bear the reader's name.
+const MAX_THREADS_CHECKED: usize = 512;
+
+/// Whether process `pid` or one of its threads is named `comm` (the kernel
+/// reports the name of the thread that opened the file).
+fn bears_name(pid: i32, comm: &str) -> bool {
+    let named = |path: String| {
+        std::fs::read_to_string(path).is_ok_and(|name| name.trim_end_matches('\n') == comm)
+    };
+    if named(format!("/proc/{pid}/comm")) {
+        return true;
+    }
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    tasks
+        .flatten()
+        .take(MAX_THREADS_CHECKED)
+        .any(|task| named(format!("{}/comm", task.path().display())))
+}
+
 /// Identify the opener of an event that carries the task's start time.
 ///
 /// Everything reported is bound to that start time: `/proc` is believed only
@@ -529,6 +550,7 @@ fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Ope
         ppid: super::ebpf_exec::proc_ppid(pid as u32)
             .ok()
             .and_then(|ppid| i32::try_from(ppid).ok()),
+        bears_reader_name: bears_name(pid, comm),
         start_ticks_after: process_start_time(pid),
     };
     let who = recent_exec::identify(pid, comm, start_ns, observed_ns, proc);
