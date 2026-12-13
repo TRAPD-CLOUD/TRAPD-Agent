@@ -175,8 +175,8 @@ pub struct Identity {
 /// `/proc` answers when it shows that same generation before and after the
 /// reads, unless the process is known to have exec'd after `at_ns`: its
 /// image and command line are then those of the later program. The exec record
-/// answers under the conditions of [`WithExecFallback`]. Whatever neither can
-/// prove stays `None`: an unknown reader is reported as unknown, never as the
+/// fills what `/proc` does not have, under the conditions of
+/// [`WithExecFallback`]. Whatever neither can prove stays `None`: an unknown reader is reported as unknown, never as the
 /// process that holds the PID now.
 pub fn identify(pid: i32, comm: &str, start_ns: u64, at_ns: u64, proc: ProcReads) -> Identity {
     identify_with(comm, start_ns, at_ns, proc, lookup(pid), ns_per_tick())
@@ -201,26 +201,28 @@ fn identify_with(
         ns_per_tick,
     );
     let execed_since = record.as_ref().is_some_and(|r| r.exec_ns > at_ns);
-    if alive && !execed_since {
-        return Identity {
-            exe: proc.exe,
-            cmdline: proc.cmdline,
-            ppid: proc.ppid.filter(|ppid| *ppid > 0),
-        };
-    }
-    // The parent does not change with an exec: a live process of this
-    // generation still names it, whatever image it runs now.
-    let live_ppid = alive.then_some(proc.ppid).flatten().filter(|p| *p > 0);
-    match record.filter(|r| r.exec_ns <= at_ns && r.comm == comm) {
-        Some(r) => Identity {
-            exe: Some(r.exe).filter(|exe| !exe.is_empty()),
-            cmdline: Some(r.cmdline).filter(|cmdline| !cmdline.is_empty()),
-            ppid: live_ppid.or(Some(r.ppid).filter(|ppid| *ppid > 0)),
-        },
-        None => Identity {
-            ppid: live_ppid,
-            ..Identity::default()
-        },
+    // What /proc says about the image counts while the process is of this
+    // generation and has not exec'd since. The parent does not change with an
+    // exec, so a live process of this generation names it either way.
+    let (live_exe, live_cmdline) = if alive && !execed_since {
+        (proc.exe, proc.cmdline)
+    } else {
+        (None, None)
+    };
+    let live_ppid = alive.then_some(proc.ppid).flatten();
+    // The exec record fills what /proc no longer has. A process that is
+    // exiting still has its stat line but neither image link nor command line.
+    let record = record.filter(|r| r.exec_ns <= at_ns && r.comm == comm);
+    let (rec_exe, rec_cmdline, rec_ppid) = match record {
+        Some(r) => (Some(r.exe), Some(r.cmdline), Some(r.ppid)),
+        None => (None, None, None),
+    };
+    Identity {
+        exe: live_exe.or(rec_exe).filter(|exe| !exe.is_empty()),
+        cmdline: live_cmdline
+            .or(rec_cmdline)
+            .filter(|cmdline| !cmdline.is_empty()),
+        ppid: live_ppid.or(rec_ppid).filter(|ppid| *ppid > 0),
     }
 }
 
@@ -628,6 +630,28 @@ mod tests {
             Some("perl -w /usr/sbin/dpkg-preconfigure")
         );
         assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn an_exiting_reader_is_completed_from_its_exec_record() {
+        // A zombie: the stat line is still there, image and command line are not.
+        let proc = ProcReads {
+            start_ticks_before: Some(START_TICKS),
+            exe: None,
+            cmdline: None,
+            ppid: Some(700),
+            start_ticks_after: Some(START_TICKS),
+        };
+        let mut record = snapshot(0, "cat", "cat /etc/shadow");
+        record.exe = "/usr/bin/cat".into();
+        let id = identify_with("cat", START_NS, ACCESS_NS, proc.clone(), Some(record), TICK);
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/cat"));
+        assert_eq!(id.cmdline.as_deref(), Some("cat /etc/shadow"));
+        assert_eq!(id.ppid, Some(700));
+
+        // Without a record only the parent is known.
+        let id = identify_with("cat", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!((id.exe, id.cmdline, id.ppid), (None, None, Some(700)));
     }
 
     #[test]

@@ -450,6 +450,39 @@ fn cstr(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+/// How long the consumer waits for the exec tracer's record of a reader that
+/// `/proc` can no longer describe.
+const RECORD_WAIT: Duration = Duration::from_millis(20);
+/// Such waits per second, at most: half a second of every second.
+const RECORD_WAITS_PER_SECOND: u32 = 25;
+
+/// Fixed one-second windows of [`RECORD_WAITS_PER_SECOND`] waits.
+struct WaitBudget {
+    window: Instant,
+    used: u32,
+}
+
+impl WaitBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            window: now,
+            used: 0,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.used = 0;
+        }
+        let granted = self.used < RECORD_WAITS_PER_SECOND;
+        if granted {
+            self.used += 1;
+        }
+        granted
+    }
+}
+
 /// Start time of the opening task, appended to the kernel record. `None` for
 /// an older eBPF object and when the kernel side could not read it.
 fn start_ns_of(bytes: &[u8]) -> Option<u64> {
@@ -686,6 +719,7 @@ pub fn spawn(
         tokio::spawn(async move {
             let agent_pid = std::process::id();
             let mut limiter = ReadLimiter::new(Instant::now());
+            let mut record_waits = WaitBudget::new(Instant::now());
             let mut summary = tokio::time::interval(SUMMARY_INTERVAL);
             summary.tick().await;
             loop {
@@ -738,7 +772,9 @@ pub fn spawn(
                             // identified against it. Without (no kernel BTF,
                             // older eBPF object) the /proc lookup is all there
                             // is, as before.
-                            let opener = match start_ns_of(&item) {
+                            let start_ns = start_ns_of(&item);
+                            drop(item);
+                            let mut opener = match start_ns {
                                 Some(start_ns) => identify_opener(
                                     ev.pid,
                                     &cstr(&ev.comm),
@@ -747,6 +783,23 @@ pub fn spawn(
                                 ),
                                 None => lookup_opener(ev.pid, ev.observed_monotonic_ns),
                             };
+                            // A reader that is already exiting has no image in
+                            // /proc, and the exec tracer reports on its own
+                            // channel: its record of this process may be a few
+                            // milliseconds behind. Look once more, within a
+                            // budget so that a burst of such readers cannot
+                            // hold the sensor back.
+                            if let (None, Some(start_ns)) = (&opener.exe, start_ns) {
+                                if record_waits.take(Instant::now()) {
+                                    tokio::time::sleep(RECORD_WAIT).await;
+                                    opener = identify_opener(
+                                        ev.pid,
+                                        &cstr(&ev.comm),
+                                        start_ns,
+                                        ev.observed_monotonic_ns,
+                                    );
+                                }
+                            }
                             let exe_hint = limiter_key(opener.exe.clone(), ev.uid);
                             let suppressed_before = match limiter.check(&exe_hint, &armed.path, Instant::now()) {
                                 Verdict::Emit { suppressed_before } => suppressed_before,
@@ -1054,6 +1107,17 @@ mod tests {
         assert!(decode(&[0u8; 8]).is_none());
         assert!(decode(&[0u8; std::mem::size_of::<RawSensitiveReadEvent>()]).is_none());
         assert_eq!(std::mem::size_of::<RawSensitiveReadEvent>(), 64);
+    }
+
+    #[test]
+    fn waits_for_an_exec_record_are_budgeted_per_second() {
+        let t0 = Instant::now();
+        let mut budget = WaitBudget::new(t0);
+        for _ in 0..RECORD_WAITS_PER_SECOND {
+            assert!(budget.take(t0));
+        }
+        assert!(!budget.take(t0 + Duration::from_millis(999)));
+        assert!(budget.take(t0 + Duration::from_secs(1)));
     }
 
     #[test]
