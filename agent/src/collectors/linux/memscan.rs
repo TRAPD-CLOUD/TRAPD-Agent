@@ -289,6 +289,21 @@ pub fn is_jit_runtime(exe: &str) -> bool {
         || exe.contains("/electron")
 }
 
+/// The .NET runtime's own executable memfd.
+///
+/// With W^X enabled (the default since .NET 7) the runtime backs all JIT code
+/// with one memfd named `doublemapper` and maps it twice, once writable and
+/// once executable. Every `dotnet` and `pwsh` process therefore shows
+/// `r-xs /memfd:doublemapper (deleted)`, which is otherwise the footprint of a
+/// fileless payload. The caller exempts it only for a trusted runtime image
+/// (see [`is_trusted_jit_image`]); the name alone, which any process can choose,
+/// exempts nothing. Other memfd names in the same process still alert.
+pub fn is_dotnet_doublemapper(exe: &str, region: &MapRegion) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    matches!(base, "dotnet" | "pwsh")
+        && region.path.trim_end_matches(" (deleted)") == "/memfd:doublemapper"
+}
+
 /// Roots under which a JIT runtime image may be allowlisted. Anything else
 /// (`/tmp`, `/home`, `/dev/shm`, `/var/tmp`, …) is never trusted by name.
 const TRUSTED_IMAGE_ROOTS: &[&str] = &[
@@ -602,7 +617,9 @@ impl MemScanCollector {
             let mut pending: HashSet<String> = HashSet::new();
             for region in &regions {
                 if let Some(f) = classify_region(region) {
-                    if jit && f.rule_id == "memory.anon_exec" {
+                    if jit
+                        && (f.rule_id == "memory.anon_exec" || is_dotnet_doublemapper(&exe, region))
+                    {
                         continue;
                     }
                     #[cfg(feature = "yara")]
@@ -1161,6 +1178,33 @@ mod tests {
         let f = classify_region(&r).unwrap();
         assert_eq!(f.rule_id, "memory.memfd_exec");
         assert_eq!(f.severity, Severity::Critical);
+    }
+
+    #[test]
+    fn the_dotnet_jit_memfd_is_recognised_only_for_a_dotnet_host() {
+        let region = |name: &str| {
+            parse_maps_line(&format!(
+                "7f0000000000-7f0000005000 r-xs 00000000 00:01 1234 /memfd:{name} (deleted)"
+            ))
+            .unwrap()
+        };
+        let jit = region("doublemapper");
+        // Still a memfd finding by itself: the exemption is the caller's, and
+        // it also requires a trusted runtime image.
+        assert_eq!(classify_region(&jit).unwrap().rule_id, "memory.memfd_exec");
+
+        assert!(is_dotnet_doublemapper("/usr/bin/pwsh", &jit));
+        assert!(is_dotnet_doublemapper("/usr/share/dotnet/dotnet", &jit));
+        // Another memfd in the same runtime is a payload, not the JIT.
+        assert!(!is_dotnet_doublemapper("/usr/bin/pwsh", &region("payload")));
+        assert!(!is_dotnet_doublemapper(
+            "/usr/bin/pwsh",
+            &region("doublemapper2")
+        ));
+        // The name does not help a process that is not the .NET host.
+        assert!(!is_dotnet_doublemapper("/usr/bin/node", &jit));
+        assert!(!is_dotnet_doublemapper("/tmp/payload", &jit));
+        assert!(!is_dotnet_doublemapper("/usr/bin/pwsh-preview", &jit));
     }
 
     #[test]
