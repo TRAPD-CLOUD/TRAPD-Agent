@@ -791,6 +791,19 @@ pub struct FileOpenData {
     /// identity); absent means "cannot correlate", never a guess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// Opener's command line. Set by the sensitive-file sensor only, and only
+    /// when it provably belongs to the process generation and image that
+    /// opened the file; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
+    /// Opener's parent PID, under the same condition as `cmdline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<i32>,
+    /// Executable of the opener's parent, read while a process that started
+    /// no later than the opener held `ppid`. It is the parent's image at the
+    /// time of the read, which a later exec of the parent can have changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_exe: Option<String>,
     /// Credential class of an inode-matched sensitive file (`shadow`,
     /// `sudoers`, `ssh_host_key`, ...). `None` for ordinary opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]

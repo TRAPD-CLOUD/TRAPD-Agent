@@ -296,7 +296,7 @@ fn exec_path_names_image(pid: u32, path: &str) -> bool {
     }
 }
 
-fn proc_ppid(pid: u32) -> Result<u32, EnrichmentError> {
+pub(super) fn proc_ppid(pid: u32) -> Result<u32, EnrichmentError> {
     let status = crate::collectors::read_text_capped(format!("/proc/{pid}/status"), 256 * 1024)
         .map_err(|e| EnrichmentError::from_io(&e))?;
     status

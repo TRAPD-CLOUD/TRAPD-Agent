@@ -149,6 +149,92 @@ fn ns_per_tick() -> u64 {
     1_000_000_000 / u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100)
 }
 
+/// What `/proc/<pid>` said about a process, with the start time read before
+/// and after the other fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcReads {
+    pub start_ticks_before: Option<u64>,
+    pub exe: Option<String>,
+    pub cmdline: Option<String>,
+    pub ppid: Option<i32>,
+    pub start_ticks_after: Option<u64>,
+}
+
+/// Who a process was at a moment the kernel reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub exe: Option<String>,
+    pub cmdline: Option<String>,
+    pub ppid: Option<i32>,
+}
+
+/// Identify the process `pid` that the kernel saw at `at_ns` with the name
+/// `comm` and the task start time `start_ns`, for sensors whose events carry
+/// both (a sensitive-file open).
+///
+/// `/proc` answers when it shows that same generation before and after the
+/// reads, unless the process is known to have exec'd after `at_ns`: its
+/// image and command line are then those of the later program. The exec record
+/// answers under the conditions of [`WithExecFallback`]. Whatever neither can
+/// prove stays `None`: an unknown reader is reported as unknown, never as the
+/// process that holds the PID now.
+pub fn identify(pid: i32, comm: &str, start_ns: u64, at_ns: u64, proc: ProcReads) -> Identity {
+    identify_with(comm, start_ns, at_ns, proc, lookup(pid), ns_per_tick())
+}
+
+fn identify_with(
+    comm: &str,
+    start_ns: u64,
+    at_ns: u64,
+    proc: ProcReads,
+    record: Option<ExecSnapshot>,
+    ns_per_tick: u64,
+) -> Identity {
+    if start_ns == 0 || at_ns == 0 {
+        return Identity::default();
+    }
+    let record = record.filter(|r| r.start_ns == start_ns);
+    let alive = same_generation(
+        start_ns,
+        proc.start_ticks_before,
+        proc.start_ticks_after,
+        ns_per_tick,
+    );
+    let execed_since = record.as_ref().is_some_and(|r| r.exec_ns > at_ns);
+    if alive && !execed_since {
+        return Identity {
+            exe: proc.exe,
+            cmdline: proc.cmdline,
+            ppid: proc.ppid.filter(|ppid| *ppid > 0),
+        };
+    }
+    // The parent does not change with an exec: a live process of this
+    // generation still names it, whatever image it runs now.
+    let live_ppid = alive.then_some(proc.ppid).flatten().filter(|p| *p > 0);
+    match record.filter(|r| r.exec_ns <= at_ns && r.comm == comm) {
+        Some(r) => Identity {
+            exe: Some(r.exe).filter(|exe| !exe.is_empty()),
+            cmdline: Some(r.cmdline).filter(|cmdline| !cmdline.is_empty()),
+            ppid: live_ppid.or(Some(r.ppid).filter(|ppid| *ppid > 0)),
+        },
+        None => Identity {
+            ppid: live_ppid,
+            ..Identity::default()
+        },
+    }
+}
+
+/// `/proc` field 22 for a kernel task start time.
+pub fn start_ticks(start_ns: u64) -> u64 {
+    start_ns / ns_per_tick()
+}
+
+/// Whether a process whose `/proc` start time is `parent_ticks` can be the
+/// parent of one the kernel started at `child_start_ns`.
+pub fn can_be_parent(parent_ticks: u64, child_start_ns: u64) -> bool {
+    parent_ticks.saturating_mul(ns_per_tick()) <= child_start_ns
+}
+
 /// `/proc` first; for the accessor, its exec record when the process is gone.
 pub struct WithExecFallback<'a, P, L = fn(i32) -> Option<ExecSnapshot>> {
     live: P,
@@ -494,6 +580,118 @@ mod tests {
         assert_eq!(proc.exe(500), None);
         assert_eq!(proc.cmdline(500), None);
         assert_eq!(proc.ppid(500), None);
+    }
+
+    const TICK: u64 = 10_000_000;
+
+    fn reads(ticks: Option<u64>, exe: &str, cmdline: &str, ppid: i32) -> ProcReads {
+        ProcReads {
+            start_ticks_before: ticks,
+            exe: Some(exe.into()),
+            cmdline: Some(cmdline.into()),
+            ppid: Some(ppid),
+            start_ticks_after: ticks,
+        }
+    }
+
+    #[test]
+    fn a_live_process_of_the_reported_generation_is_identified_from_proc() {
+        let proc = reads(
+            Some(START_TICKS),
+            "/usr/bin/perl",
+            "perl -w /usr/sbin/dpkg-preconfigure",
+            700,
+        );
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/perl"));
+        assert_eq!(
+            id.cmdline.as_deref(),
+            Some("perl -w /usr/sbin/dpkg-preconfigure")
+        );
+        assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn the_new_owner_of_a_reused_pid_is_not_the_reader() {
+        // perl opened the file and exited; mandb holds the PID now.
+        let proc = reads(Some(START_TICKS + 40), "/usr/bin/mandb", "mandb --quiet", 1);
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc.clone(), None, TICK);
+        assert_eq!(id, Identity::default());
+
+        // The exec record of the reader still answers.
+        let mut record = snapshot(700, "perl", "perl -w /usr/sbin/dpkg-preconfigure");
+        record.exe = "/usr/bin/perl".into();
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, Some(record), TICK);
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/perl"));
+        assert_eq!(
+            id.cmdline.as_deref(),
+            Some("perl -w /usr/sbin/dpkg-preconfigure")
+        );
+        assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn a_pid_that_changed_owner_during_the_reads_is_not_the_reader() {
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/mandb", "mandb", 1);
+        proc.start_ticks_after = Some(START_TICKS + 40);
+        assert_eq!(
+            identify_with("perl", START_NS, ACCESS_NS, proc.clone(), None, TICK),
+            Identity::default()
+        );
+        proc.start_ticks_after = None;
+        assert_eq!(
+            identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK),
+            Identity::default()
+        );
+    }
+
+    #[test]
+    fn a_reader_that_execed_since_is_not_described_by_its_new_image() {
+        // sh opened the file, then exec'd nc: /proc shows nc.
+        let proc = reads(Some(START_TICKS), "/usr/bin/nc", "nc 203.0.113.9 443", 700);
+        let mut later = snapshot(700, "nc", "nc 203.0.113.9 443");
+        later.exec_ns = ACCESS_NS + 5;
+        let id = identify_with("sh", START_NS, ACCESS_NS, proc, Some(later), TICK);
+        assert_eq!(id.exe, None);
+        assert_eq!(id.cmdline, None);
+        // Still the same process: its parent is known.
+        assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn a_record_of_another_generation_or_name_is_not_the_reader() {
+        let gone = ProcReads::default();
+        let mut other = snapshot(700, "perl", "perl x");
+        other.start_ns = START_NS + TICK;
+        assert_eq!(
+            identify_with("perl", START_NS, ACCESS_NS, gone.clone(), Some(other), TICK),
+            Identity::default()
+        );
+        let renamed = snapshot(700, "python3", "python3 x");
+        assert_eq!(
+            identify_with(
+                "perl",
+                START_NS,
+                ACCESS_NS,
+                gone.clone(),
+                Some(renamed),
+                TICK
+            ),
+            Identity::default()
+        );
+        // Without a start time from the kernel nothing can be proven.
+        let live = reads(Some(START_TICKS), "/usr/bin/perl", "perl x", 700);
+        assert_eq!(
+            identify_with(
+                "perl",
+                0,
+                ACCESS_NS,
+                live,
+                Some(snapshot(700, "perl", "perl x")),
+                TICK
+            ),
+            Identity::default()
+        );
     }
 
     #[test]
