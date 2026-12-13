@@ -72,6 +72,9 @@ pub struct HoneytokenAccessEvent {
     pub access_kind:  u32,
     /// Original access timestamp; appended so older userspace field offsets remain valid.
     pub observed_monotonic_ns: u64,
+    /// Start time of the accessing task (see `task::current_start_ns`), 0 when
+    /// unknown. Appended for the same reason.
+    pub start_ns: u64,
 }
 
 /// 512 KiB – openat is frequent; ring buffer drops gracefully under load.
@@ -216,6 +219,7 @@ pub(crate) fn emit_honeytoken_buf(
             ev.filename_len = path_len;
             ev.access_kind  = access_kind;
             ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
+            ev.start_ns = crate::task::current_start_ns();
             entry.submit(0);
         } else {
             crate::dropcount::record_drop(crate::dropcount::SLOT_HONEYTOKEN);
@@ -363,6 +367,7 @@ fn emit_honeytoken_token(token_id: u64, flags: u64, ino: u64, access_kind: u32) 
         ev.filename_len = 0;
         ev.access_kind  = access_kind;
         ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
+        ev.start_ns = crate::task::current_start_ns();
         entry.submit(0);
     } else {
         crate::dropcount::record_drop(crate::dropcount::SLOT_HONEYTOKEN);

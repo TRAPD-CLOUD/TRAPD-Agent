@@ -337,6 +337,15 @@ fn honeytoken_observed_ns(bytes: &[u8]) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
+/// Start time of the accessing task, the second extension of the honeytoken
+/// kernel ABI. `None` for older records and when the kernel side could not
+/// read it: the accessor's process generation is then unknown.
+fn honeytoken_start_ns(bytes: &[u8]) -> Option<u64> {
+    let offset = std::mem::size_of::<RawHoneytokenAccessEvent>() + 8;
+    let value = u64::from_ne_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
+    (value > 0).then_some(value)
+}
+
 // ── Event validation ──────────────────────────────────────────────────────────
 // Each event exposes its primary PID field so `read_raw` can reject records
 // whose decoded layout is implausible (see `RawEbpfEvent`).
@@ -649,9 +658,13 @@ impl EbpfSyscallCollector {
                             access_kind: AccessKind::from_u32(ev.access_kind),
                         };
                         // A reader that has already exited is described by
-                        // what the exec tracer recorded of it.
-                        let proc =
-                            super::recent_exec::WithExecFallback::new(RealProc, hit.pid, &comm);
+                        // what the exec tracer recorded of that very process.
+                        let proc = super::recent_exec::WithExecFallback::new(
+                            RealProc,
+                            hit.pid,
+                            &comm,
+                            honeytoken_start_ns(&item),
+                        );
                         if let Some(event) = honeytoken::build_access_event(
                             &agent_id, &hostname, &hit, &allowlist, &proc,
                         ) {
@@ -1469,6 +1482,9 @@ impl Collector for EbpfSyscallCollector {
             c.ebpf_honeytoken_programs
                 .insert("sys_enter_openat".into(), true);
         });
+        if !super::task_layout::enable_start_time(&mut bpf) {
+            warn!("kernel BTF layout for the task start time unavailable; exited decoy readers stay unattributed");
+        }
         // Old objects or missing BTF must never run a guessed inode walk.
         let layout_ready = super::honeytoken_layout::running_offsets().is_some_and(|offsets| {
             bpf.map_mut("HONEYTOKEN_LAYOUT")
@@ -2277,8 +2293,14 @@ mod lifecycle_tests {
                 .pid,
             123
         );
+        assert_eq!(honeytoken_start_ns(&current), None);
+        current.extend_from_slice(&7_000_000_u64.to_ne_bytes());
+        assert_eq!(honeytoken_observed_ns(&current), Some(42_000_000));
+        assert_eq!(honeytoken_start_ns(&current), Some(7_000_000));
         old.extend_from_slice(&0_u64.to_ne_bytes());
         assert_eq!(honeytoken_observed_ns(&old), None);
+        old.extend_from_slice(&0_u64.to_ne_bytes());
+        assert_eq!(honeytoken_start_ns(&old), None);
     }
 
     #[tokio::test]

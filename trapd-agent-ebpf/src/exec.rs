@@ -47,6 +47,10 @@ pub struct ExecEvent {
     pub args_len:       u32,
     pub args_flags:     u32,
     pub args:           [u8; ARGS_BUF],
+    /// Start time of the process (see `task::current_start_ns`) as native-endian
+    /// bytes, all zero when unknown. Bytes keep the record's alignment, and the
+    /// field is last so older userspace field offsets remain valid.
+    pub start_ns:       [u8; 8],
 }
 
 /// argv captured at execve entry, waiting for `sched_process_exec`.
@@ -228,6 +232,7 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
     ev.filename_len   = written as u32;
     ev.args_len       = 0;
     ev.args_flags     = 0;
+    ev.start_ns       = crate::task::current_start_ns().to_ne_bytes();
 
     let from_image = match exec_layout() {
         Some(layout) => argv_from_image(ev, layout),
@@ -459,6 +464,8 @@ fn try_execve_ld_preload(ctx: &TracePointContext) -> Result<(), i64> {
     ev.ld_preload_len = ld_written as u32;
     ev.args_len       = 0;
     ev.args_flags     = 0;
+    // Before the exec: this is not yet the image the event names.
+    ev.start_ns       = [0u8; 8];
 
     entry.submit(0);
     Ok(())

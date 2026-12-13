@@ -7,11 +7,18 @@
 //! process moments earlier with all of it. This module keeps those records for
 //! [`TTL`] so the honeytoken path can fall back to them.
 //!
-//! PID reuse: a record is only used when `/proc` has nothing for the PID, it
-//! is younger than [`TTL`], and (for the accessor) its `comm` equals the one
-//! the kernel reported with the access. An ancestor that has exited is taken
-//! from its record without that check; there is no kernel-side name to compare
-//! it with, and the alternative is a chain that ends one step early.
+//! PID reuse: the kernel recycles PIDs, so a record stands in only for the
+//! accessor, and only when it is proven to be the same process: the kernel
+//! reported the same task start time with the exec and with the access. The
+//! `comm` must match too (a process keeps its start time across a second
+//! exec), `/proc` must have nothing for the PID and the record must be younger
+//! than [`TTL`]. Without a start time on either side the generation is unknown
+//! and the record is not used.
+//!
+//! Ancestors are never taken from records: there is nothing to prove their
+//! generation with. The accessor's recorded parent PID is passed on only while
+//! a live process holds it that started no later than the accessor; otherwise
+//! the chain ends at the accessor.
 //!
 //! The process start time is never answered from here. It binds response
 //! actions to a live process and stays a `/proc` read.
@@ -38,6 +45,16 @@ pub struct ExecSnapshot {
     pub comm: String,
     pub exe: String,
     pub cmdline: String,
+    /// Kernel start time of the process in ns since boot; 0 when the tracer
+    /// could not report it. A record without it is never used.
+    pub start_ns: u64,
+}
+
+/// Start time from the trailing bytes of an exec record, `None` for an older
+/// eBPF object or an unknown start time.
+pub fn start_ns_from_tail(tail: Option<&[u8]>) -> Option<u64> {
+    let value = u64::from_ne_bytes(tail?.get(..8)?.try_into().ok()?);
+    (value > 0).then_some(value)
 }
 
 struct RecentExecs {
@@ -46,6 +63,12 @@ struct RecentExecs {
 
 impl RecentExecs {
     fn record(&mut self, pid: i32, mut snapshot: ExecSnapshot, now: Instant) {
+        if snapshot.start_ns == 0 {
+            // Unusable later, and it must not outlive what it replaces: this
+            // PID now runs something the table cannot vouch for.
+            self.entries.remove(&pid);
+            return;
+        }
         if snapshot.cmdline.len() > MAX_CMDLINE {
             let cut = snapshot.cmdline.floor_char_boundary(MAX_CMDLINE);
             snapshot.cmdline.truncate(cut);
@@ -88,21 +111,39 @@ fn lookup(pid: i32) -> Option<ExecSnapshot> {
     table().lock().ok()?.lookup(pid, Instant::now())
 }
 
-/// `/proc` first; the exec record of the same PID when the process is gone.
+/// `/proc` field 22 counts in these units since boot.
+fn ns_per_tick() -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    1_000_000_000 / u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100)
+}
+
+/// `/proc` first; for the accessor, its exec record when the process is gone.
 pub struct WithExecFallback<'a, P, L = fn(i32) -> Option<ExecSnapshot>> {
     live: P,
     accessor_pid: i32,
     accessor_comm: &'a str,
+    /// Start time the kernel reported with the access.
+    accessor_start_ns: Option<u64>,
+    ns_per_tick: u64,
     lookup: L,
 }
 
 impl<'a, P: ProcInfo> WithExecFallback<'a, P> {
-    /// `accessor_comm` is the name the kernel reported with the access.
-    pub fn new(live: P, accessor_pid: i32, accessor_comm: &'a str) -> Self {
+    /// `accessor_comm` and `accessor_start_ns` are what the kernel reported
+    /// with the access.
+    pub fn new(
+        live: P,
+        accessor_pid: i32,
+        accessor_comm: &'a str,
+        accessor_start_ns: Option<u64>,
+    ) -> Self {
         Self {
             live,
             accessor_pid,
             accessor_comm,
+            accessor_start_ns,
+            ns_per_tick: ns_per_tick(),
             lookup,
         }
     }
@@ -110,12 +151,22 @@ impl<'a, P: ProcInfo> WithExecFallback<'a, P> {
 
 impl<P: ProcInfo, L: Fn(i32) -> Option<ExecSnapshot>> WithExecFallback<'_, P, L> {
     fn snapshot(&self, pid: i32) -> Option<ExecSnapshot> {
-        let snapshot = (self.lookup)(pid)?;
-        if pid == self.accessor_pid && snapshot.comm != self.accessor_comm {
-            // Another process owned this PID when the record was taken.
+        if pid != self.accessor_pid {
             return None;
         }
-        Some(snapshot)
+        let start_ns = self.accessor_start_ns.filter(|start| *start > 0)?;
+        let snapshot = (self.lookup)(pid)?;
+        // Same PID and same start time: the same process. The same name on
+        // top: the image the record describes is the one that read the decoy.
+        (snapshot.start_ns == start_ns && snapshot.comm == self.accessor_comm).then_some(snapshot)
+    }
+
+    /// The accessor's recorded parent, while a live process that can be its
+    /// parent holds that PID: one that started no later than the accessor.
+    fn recorded_parent(&self, snapshot: &ExecSnapshot) -> Option<i32> {
+        let ppid = Some(snapshot.ppid).filter(|ppid| *ppid > 0)?;
+        let parent_ticks = self.live.process_start_time(ppid)?;
+        (parent_ticks.saturating_mul(self.ns_per_tick) <= snapshot.start_ns).then_some(ppid)
     }
 }
 
@@ -124,9 +175,10 @@ impl<P: ProcInfo, L: Fn(i32) -> Option<ExecSnapshot>> ProcInfo for WithExecFallb
         self.live.process_start_time(pid)
     }
     fn ppid(&self, pid: i32) -> Option<i32> {
-        self.live
-            .ppid(pid)
-            .or_else(|| self.snapshot(pid).map(|s| s.ppid).filter(|ppid| *ppid > 0))
+        self.live.ppid(pid).or_else(|| {
+            self.snapshot(pid)
+                .and_then(|snapshot| self.recorded_parent(&snapshot))
+        })
     }
     fn comm(&self, pid: i32) -> Option<String> {
         self.live
@@ -159,12 +211,17 @@ impl<P: ProcInfo, L: Fn(i32) -> Option<ExecSnapshot>> ProcInfo for WithExecFallb
 mod tests {
     use super::*;
 
+    /// 10 s after boot, in the kernel's ns and in `/proc` ticks (100 Hz).
+    const START_NS: u64 = 10_000_000_000;
+    const START_TICKS: u64 = 1_000;
+
     fn snapshot(ppid: i32, comm: &str, cmdline: &str) -> ExecSnapshot {
         ExecSnapshot {
             ppid,
             comm: comm.to_string(),
             exe: format!("/usr/bin/{comm}"),
             cmdline: cmdline.to_string(),
+            start_ns: START_NS,
         }
     }
 
@@ -185,6 +242,28 @@ mod tests {
 
         table.record(10, snapshot(1, "head", "head x"), t0 + TTL / 2);
         assert_eq!(table.lookup(10, t0 + TTL).unwrap().comm, "head");
+    }
+
+    #[test]
+    fn an_exec_without_a_start_time_is_not_kept_and_drops_the_older_record() {
+        let mut table = empty();
+        let t0 = Instant::now();
+        table.record(10, snapshot(1, "cat", "cat x"), t0);
+        let mut unknown = snapshot(1, "head", "head x");
+        unknown.start_ns = 0;
+        table.record(10, unknown, t0);
+        assert!(table.lookup(10, t0).is_none());
+    }
+
+    #[test]
+    fn the_start_time_is_read_from_the_record_tail() {
+        assert_eq!(start_ns_from_tail(None), None);
+        assert_eq!(start_ns_from_tail(Some(&[1, 2, 3])), None);
+        assert_eq!(start_ns_from_tail(Some(&0_u64.to_ne_bytes())), None);
+        assert_eq!(
+            start_ns_from_tail(Some(&START_NS.to_ne_bytes())),
+            Some(START_NS)
+        );
     }
 
     #[test]
@@ -214,10 +293,13 @@ mod tests {
         assert!(kept.len() <= MAX_CMDLINE && long.starts_with(&kept));
     }
 
-    /// A `/proc` that knows only the listed PIDs.
-    struct Live(Vec<(i32, i32, &'static str)>);
+    /// A `/proc` that knows only the listed PIDs: (pid, ppid, comm, start ticks).
+    struct Live(Vec<(i32, i32, &'static str, u64)>);
 
     impl ProcInfo for Live {
+        fn process_start_time(&self, pid: i32) -> Option<u64> {
+            self.0.iter().find(|p| p.0 == pid).map(|p| p.3)
+        }
         fn ppid(&self, pid: i32) -> Option<i32> {
             self.0.iter().find(|p| p.0 == pid).map(|p| p.1)
         }
@@ -238,25 +320,31 @@ mod tests {
         }
     }
 
+    /// The accessor is PID 500, reported by the kernel as `accessor_comm`
+    /// started at `accessor_start_ns`.
     fn with<'a>(
         live: Live,
         accessor_comm: &'a str,
+        accessor_start_ns: Option<u64>,
         records: Vec<(i32, ExecSnapshot)>,
     ) -> WithExecFallback<'a, Live, impl Fn(i32) -> Option<ExecSnapshot>> {
         WithExecFallback {
             live,
             accessor_pid: 500,
             accessor_comm,
+            accessor_start_ns,
+            ns_per_tick: 10_000_000,
             lookup: move |pid| records.iter().find(|r| r.0 == pid).map(|r| r.1.clone()),
         }
     }
 
     #[test]
     fn an_exited_accessor_is_described_by_its_exec_record() {
-        // PID 500 (cat) is gone; its shell 400 is still there.
+        // PID 500 (cat) is gone; its shell 400 is still there and older.
         let proc = with(
-            Live(vec![(400, 1, "bash")]),
+            Live(vec![(400, 1, "bash", START_TICKS - 500)]),
             "cat",
+            Some(START_NS),
             vec![(500, snapshot(400, "cat", "cat /srv/app/.env"))],
         );
         assert_eq!(proc.exe(500).as_deref(), Some("/usr/bin/cat"));
@@ -265,14 +353,16 @@ mod tests {
         // The parent is alive: /proc answers.
         assert_eq!(proc.exe(400).as_deref(), Some("/live/bash"));
         assert_eq!(proc.ppid(400), Some(1));
+        // Response actions bind to a live process only.
         assert_eq!(proc.process_start_time(500), None);
     }
 
     #[test]
     fn a_live_process_is_never_answered_from_a_record() {
         let proc = with(
-            Live(vec![(500, 400, "cat")]),
+            Live(vec![(500, 400, "cat", START_TICKS)]),
             "cat",
+            Some(START_NS),
             vec![(500, snapshot(7, "cat", "cat old"))],
         );
         assert_eq!(proc.exe(500).as_deref(), Some("/live/cat"));
@@ -281,11 +371,43 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_another_program_on_the_accessors_pid_is_not_used() {
-        // The record says PID 500 was `ls`; the kernel says `cat` read the decoy.
+    fn a_record_of_another_generation_of_the_pid_is_not_used() {
+        // A fork-only child reused PID 500 and inherited the name `cat`: the
+        // record of the earlier `cat` carries another start time.
         let proc = with(
             Live(vec![]),
             "cat",
+            Some(START_NS + 2_000_000_000),
+            vec![(500, snapshot(400, "cat", "cat /etc/hostname"))],
+        );
+        assert_eq!(proc.exe(500), None);
+        assert_eq!(proc.cmdline(500), None);
+        assert_eq!(proc.ppid(500), None);
+        assert_eq!(proc.comm(500), None);
+    }
+
+    #[test]
+    fn without_a_start_time_from_the_access_the_generation_is_unknown() {
+        for unknown in [None, Some(0)] {
+            let proc = with(
+                Live(vec![]),
+                "cat",
+                unknown,
+                vec![(500, snapshot(400, "cat", "cat x"))],
+            );
+            assert_eq!(proc.exe(500), None);
+            assert_eq!(proc.cmdline(500), None);
+        }
+    }
+
+    #[test]
+    fn a_record_of_another_image_of_the_same_process_is_not_used() {
+        // Same process, but the record says `ls`; the kernel says `cat` read
+        // the decoy (it exec'd again in between).
+        let proc = with(
+            Live(vec![]),
+            "cat",
+            Some(START_NS),
             vec![(500, snapshot(400, "ls", "ls -la"))],
         );
         assert_eq!(proc.exe(500), None);
@@ -294,10 +416,49 @@ mod tests {
     }
 
     #[test]
+    fn an_ancestor_is_never_taken_from_a_record() {
+        // The parent 400 is gone too and has a record: the chain ends at the
+        // accessor instead of naming whatever exec'd as PID 400 last.
+        let proc = with(
+            Live(vec![]),
+            "cat",
+            Some(START_NS),
+            vec![
+                (500, snapshot(400, "cat", "cat x")),
+                (400, snapshot(1, "bash", "bash")),
+            ],
+        );
+        assert_eq!(proc.exe(500).as_deref(), Some("/usr/bin/cat"));
+        assert_eq!(proc.ppid(500), None);
+        assert_eq!(proc.exe(400), None);
+        assert_eq!(proc.comm(400), None);
+    }
+
+    #[test]
+    fn a_recorded_parent_pid_held_by_a_younger_process_is_not_passed_on() {
+        // PID 400 now belongs to a process that started after the accessor.
+        let proc = with(
+            Live(vec![(400, 1, "nginx", START_TICKS + 1)]),
+            "cat",
+            Some(START_NS),
+            vec![(500, snapshot(400, "cat", "cat x"))],
+        );
+        assert_eq!(proc.ppid(500), None);
+        // Started within the same tick: can be the parent.
+        let proc = with(
+            Live(vec![(400, 1, "bash", START_TICKS)]),
+            "cat",
+            Some(START_NS),
+            vec![(500, snapshot(400, "cat", "cat x"))],
+        );
+        assert_eq!(proc.ppid(500), Some(400));
+    }
+
+    #[test]
     fn empty_fields_of_a_record_stay_unknown() {
         let mut record = snapshot(0, "cat", "");
         record.exe.clear();
-        let proc = with(Live(vec![]), "cat", vec![(500, record)]);
+        let proc = with(Live(vec![]), "cat", Some(START_NS), vec![(500, record)]);
         assert_eq!(proc.exe(500), None);
         assert_eq!(proc.cmdline(500), None);
         assert_eq!(proc.ppid(500), None);

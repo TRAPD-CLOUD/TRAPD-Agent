@@ -19,6 +19,7 @@ mod raw_syscalls;
 mod ptrace;
 mod setuid;
 mod shm;
+mod task;
 mod tp;
 mod write;
 
