@@ -57,6 +57,7 @@ pub mod windows_bait;
 pub mod activity;
 #[cfg(any(windows, test))]
 pub mod naming;
+pub mod placement;
 #[cfg(any(windows, test))]
 pub mod windows_profiler;
 
@@ -493,6 +494,13 @@ pub fn verify_record(rec: &HoneytokenRecord) -> HealthCheck {
 /// Place one breadcrumb and return the record describing what was written.
 fn place_breadcrumb(bc: &Breadcrumb) -> Result<BreadcrumbRecord> {
     let target = validate_target(&bc.path)?;
+    // Appending is the only way a deploy changes a file that already exists.
+    if bc.append && !placement::is_history_file(&target) {
+        bail!(
+            "a breadcrumb may only append to a command history file: {}",
+            target.display()
+        );
+    }
     #[cfg(not(target_os = "linux"))]
     let parent = target
         .parent()
@@ -709,7 +717,8 @@ fn open_breadcrumb_for_cleanup(target: &Path) -> Result<fs::File> {
 
 // ── Internals ─────────────────────────────────────────────────────────────────
 
-/// Validate the destination path: absolute, no `..` traversal components.
+/// Validate the destination path: absolute, no `..` traversal components, and
+/// not a location the OS executes or trusts ([`placement`]).
 fn validate_target(path: &str) -> Result<PathBuf> {
     let p = PathBuf::from(path);
     if !p.is_absolute() {
@@ -717,6 +726,9 @@ fn validate_target(path: &str) -> Result<PathBuf> {
     }
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         bail!("honeytoken path must not contain '..': {path}");
+    }
+    if placement::is_os_trusted_path(&p) {
+        bail!("honeytoken path is a location the OS executes or trusts: {path}");
     }
     Ok(p)
 }
@@ -1309,6 +1321,52 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains(".."));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_locations_the_os_executes_or_trusts() {
+        let dir = scratch_dir();
+        let store = store_in(&dir);
+        for path in ["/etc/cron.d/trapd-test", "/root/.ssh/authorized_keys2"] {
+            assert!(deploy(&store, req(path, VALID_AWS))
+                .unwrap_err()
+                .to_string()
+                .contains("executes or trusts"));
+        }
+        // The same rule for a path below the scratch dir: nothing is written.
+        let startup = dir.join("home").join(".bashrc");
+        assert!(deploy(&store, req(&startup.to_string_lossy(), VALID_AWS)).is_err());
+        assert!(!startup.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breadcrumb_append_is_refused_outside_a_history_file() {
+        let dir = scratch_dir();
+        let store = store_in(&dir);
+        let token = dir.join(".aws").join("credentials");
+        let victim = dir.join("notes.txt");
+        fs::write(&victim, b"keep me\n").unwrap();
+        let trusted = dir.join(".ssh").join("authorized_keys");
+        fs::create_dir_all(trusted.parent().unwrap()).unwrap();
+        fs::write(&trusted, b"ssh-ed25519 AAAA owner\n").unwrap();
+
+        let mut r = req(&token.to_string_lossy(), VALID_AWS);
+        r.breadcrumbs = [&victim, &trusted]
+            .into_iter()
+            .map(|path| Breadcrumb {
+                path: path.to_string_lossy().into_owned(),
+                content: b"ssh-ed25519 AAAA attacker".to_vec(),
+                mode: 0o600,
+                append: true,
+            })
+            .collect();
+        // A refused breadcrumb is skipped; the token itself still deploys.
+        let rec = deploy(&store, r).unwrap();
+        assert!(rec.breadcrumbs.is_empty());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me\n");
+        assert_eq!(fs::read(&trusted).unwrap(), b"ssh-ed25519 AAAA owner\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
