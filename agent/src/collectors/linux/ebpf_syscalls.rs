@@ -648,8 +648,12 @@ impl EbpfSyscallCollector {
                             kind: &kind,
                             access_kind: AccessKind::from_u32(ev.access_kind),
                         };
+                        // A reader that has already exited is described by
+                        // what the exec tracer recorded of it.
+                        let proc =
+                            super::recent_exec::WithExecFallback::new(RealProc, hit.pid, &comm);
                         if let Some(event) = honeytoken::build_access_event(
-                            &agent_id, &hostname, &hit, &allowlist, &RealProc,
+                            &agent_id, &hostname, &hit, &allowlist, &proc,
                         ) {
                             if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls")
                                 && tx.is_closed()

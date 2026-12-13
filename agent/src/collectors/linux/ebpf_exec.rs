@@ -646,6 +646,19 @@ impl EbpfExecCollector {
                     });
                 }
 
+                // Kept before the slower enrichment below: a decoy read by this
+                // process can be reported within the same millisecond, and by
+                // then /proc may have nothing left to say about it.
+                super::recent_exec::record(
+                    pid as i32,
+                    super::recent_exec::ExecSnapshot {
+                        ppid: ppid as i32,
+                        comm: comm.clone(),
+                        exe: exe.clone(),
+                        cmdline: cmdline.clone(),
+                    },
+                );
+
                 let cwd = match proc_cwd(pid) {
                     Ok(v) => v,
                     Err(e) => {

@@ -18,6 +18,7 @@ pub mod perf_sysctl;
 pub mod privilege_change;
 pub mod proc_enrich;
 pub mod process;
+pub mod recent_exec;
 pub mod rootkit;
 pub mod sensitive_files;
 
