@@ -21,6 +21,10 @@ pub struct FileUnlinkEvent {
     pub comm:     [u8; COMM_LEN],
     pub path:     [u8; PATH_LEN],
     pub path_len: u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Bytes, so the record gains no padding. Appended:
+    /// userspace built against the shorter record ignores it.
+    pub start_ns: [u8; 8],
 }
 
 #[repr(C)]
@@ -34,6 +38,10 @@ pub struct FileRenameEvent {
     pub old_path_len: u32,
     pub new_path:     [u8; PATH_LEN],
     pub new_path_len: u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Bytes, so the record gains no padding. Appended:
+    /// userspace built against the shorter record ignores it.
+    pub start_ns: [u8; 8],
 }
 
 #[repr(C)]
@@ -45,6 +53,10 @@ pub struct FileChmodEvent {
     pub comm:     [u8; COMM_LEN],
     pub path:     [u8; PATH_LEN],
     pub path_len: u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Bytes, so the record gains no padding. Appended:
+    /// userspace built against the shorter record ignores it.
+    pub start_ns: [u8; 8],
 }
 
 #[repr(C)]
@@ -58,6 +70,10 @@ pub struct FileChownEvent {
     pub comm:     [u8; COMM_LEN],
     pub path:     [u8; PATH_LEN],
     pub path_len: u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Bytes, so the record gains no padding. Appended:
+    /// userspace built against the shorter record ignores it.
+    pub start_ns: [u8; 8],
 }
 
 // ── Maps ─────────────────────────────────────────────────────────────────────
@@ -173,6 +189,7 @@ pub(crate) fn unlink_enter(path_uptr: u64) -> Result<(), i64> {
     };
     ev.path_len = written as u32;
 
+    ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -224,6 +241,7 @@ pub(crate) fn rename_enter(old_uptr: u64, new_uptr: u64) -> Result<(), i64> {
     };
     ev.new_path_len = new_written as u32;
 
+    ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -265,6 +283,7 @@ pub(crate) fn chmod_enter(path_uptr: u64, mode: u64) -> Result<(), i64> {
     };
     ev.path_len = written as u32;
 
+    ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -309,6 +328,7 @@ pub(crate) fn chown_enter(path_uptr: u64, new_uid: u64, new_gid: u64) -> Result<
     };
     ev.path_len = written as u32;
 
+    ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }

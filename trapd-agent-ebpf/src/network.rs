@@ -31,6 +31,10 @@ pub struct NetEvent {
     pub _pad1:  [u8; 6],
     pub comm:   [u8; COMM_LEN],
     pub addr:   [u8; 16],
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Bytes, so the record gains no padding. Appended:
+    /// userspace built against the shorter record ignores it.
+    pub start_ns: [u8; 8],
 }
 
 /// 512 KiB – shared by connect/bind/accept.
@@ -156,6 +160,7 @@ fn try_net(ctx: &TracePointContext, op: u8) -> Result<(), i64> {
     ev.comm = comm;
     ev.addr = addr;
 
+    ev.start_ns = crate::task::current_start_ns().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -189,6 +194,7 @@ fn try_accept(ctx: &TracePointContext) -> Result<(), i64> {
     ev.comm = comm;
     ev.addr = [0u8; 16];
 
+    ev.start_ns = crate::task::current_start_ns().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }

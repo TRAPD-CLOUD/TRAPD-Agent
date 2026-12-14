@@ -31,6 +31,48 @@ const GROUP_LEADER: [Field; 1] = [Field {
     max_offset: 16384,
 }];
 
+const fn field(structure: &'static str, member: &'static str, ty: FieldType) -> Field {
+    Field {
+        structure,
+        member,
+        ty,
+        max_offset: 16384,
+    }
+}
+
+/// From a task to the file it runs and to its parent, in the order of
+/// `TASK_LAYOUT` slots 3 to 10 (trapd-agent-ebpf/src/task.rs).
+const IMAGE: [Field; 8] = [
+    field("task_struct", "mm", FieldType::Pointer),
+    field("mm_struct", "exe_file", FieldType::Pointer),
+    field("file", "f_inode", FieldType::Pointer),
+    field("inode", "i_ino", FieldType::Int(8)),
+    field("inode", "i_sb", FieldType::Pointer),
+    field("super_block", "s_dev", FieldType::Int(4)),
+    field("task_struct", "real_parent", FieldType::Pointer),
+    field("task_struct", "tgid", FieldType::Int(4)),
+];
+
+/// Let events name the program file and the parent of their process. Best
+/// effort: without it (older eBPF object, a kernel whose BTF lacks a field) a
+/// reader that has exited and never exec'd stays without a program path.
+fn enable_image(bpf: &mut Ebpf) -> bool {
+    let Some(offsets) = kernel_btf::running_offsets(&IMAGE) else {
+        return false;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("TASK_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return false;
+    };
+    // The offsets first, the activation slot last.
+    (3u32..)
+        .zip(offsets)
+        .all(|(slot, offset)| layout.set(slot, offset, 0).is_ok())
+        && layout.set(11, 1, 0).is_ok()
+}
+
 fn start_offset(resolve: impl Fn(&[Field; 1]) -> Option<[u32; 1]>) -> Option<u32> {
     CANDIDATES
         .iter()
@@ -56,9 +98,13 @@ pub fn enable_start_time(bpf: &mut Ebpf) -> bool {
         return false;
     };
     // The offsets first, the activation slot last.
-    layout.set(0, offset, 0).is_ok()
+    let enabled = layout.set(0, offset, 0).is_ok()
         && layout.set(2, leader, 0).is_ok()
-        && layout.set(1, 1, 0).is_ok()
+        && layout.set(1, 1, 0).is_ok();
+    if enabled && !enable_image(bpf) {
+        tracing::debug!("program file identity not available for eBPF events");
+    }
+    enabled
 }
 
 #[cfg(test)]
@@ -76,6 +122,15 @@ mod tests {
         assert_eq!(start_offset(|_| None), None);
         // Offset 0 is the eBPF side's "unset".
         assert_eq!(start_offset(|_| Some([0])), None);
+    }
+
+    #[test]
+    fn the_running_kernel_describes_the_program_file() {
+        if std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
+            let offsets = kernel_btf::running_offsets(&IMAGE).expect("all eight fields");
+            // mm and real_parent lie well inside task_struct, never at its start.
+            assert!(offsets[0] != 0 && offsets[6] != 0 && offsets[7] != 0);
+        }
     }
 
     #[test]

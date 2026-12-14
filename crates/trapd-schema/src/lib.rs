@@ -858,6 +858,11 @@ pub struct NetworkSocketData {
     pub family: String,
     pub addr: String,
     pub port: u16,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with `pid` it names one process. Absent
+    /// without kernel BTF or with an older eBPF object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -876,6 +881,11 @@ pub struct FileUnlinkData {
     pub username: String,
     pub comm: String,
     pub path: String,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with `pid` it names one process. Absent
+    /// without kernel BTF or with an older eBPF object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -887,6 +897,11 @@ pub struct FileRenameData {
     pub comm: String,
     pub old_path: String,
     pub new_path: String,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with `pid` it names one process. Absent
+    /// without kernel BTF or with an older eBPF object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -898,6 +913,11 @@ pub struct FileChmodData {
     pub comm: String,
     pub path: String,
     pub mode: u32,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with `pid` it names one process. Absent
+    /// without kernel BTF or with an older eBPF object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -910,6 +930,11 @@ pub struct FileChownData {
     pub path: String,
     pub new_uid: u32,
     pub new_gid: u32,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with `pid` it names one process. Absent
+    /// without kernel BTF or with an older eBPF object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
