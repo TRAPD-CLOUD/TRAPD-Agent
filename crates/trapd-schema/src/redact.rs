@@ -50,10 +50,12 @@ impl Token<'_> {
 }
 
 /// Whitespace-separated arguments; double quotes keep whitespace inside one.
-/// Unquoted `&` and `|` (also doubled) are tokens of their own even without
-/// surrounding whitespace, as cmd splits commands there; `^` escapes the
-/// next character.
-fn tokenize(text: &str) -> Vec<Token<'_>> {
+/// In a shell command body (`shell`), unquoted `&` and `|` (also doubled)
+/// are tokens of their own even without surrounding whitespace, as cmd
+/// splits commands there, and `^` escapes the next character. Elsewhere they
+/// are literal: an argument vector or a program's own command line may
+/// carry them inside a password.
+fn tokenize(text: &str, shell: bool) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut start: Option<usize> = None;
     let mut quoted = false;
@@ -75,12 +77,12 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
         if c == '"' {
             quoted = !quoted;
         }
-        if !quoted && c == '^' {
+        if shell && !quoted && c == '^' {
             escaped = true;
             start.get_or_insert(at);
             continue;
         }
-        if !quoted && (c == '&' || c == '|') {
+        if shell && !quoted && (c == '&' || c == '|') {
             if let Some(s) = start.take() {
                 push(&mut tokens, text, s..at, false);
             }
@@ -138,8 +140,8 @@ fn ends_command(token: &Token<'_>) -> bool {
     token.line_break || matches!(token.raw, "&" | "&&" | "|" | "||")
 }
 
-fn collect(text: &str, offset: usize, depth: u8, secrets: &mut Vec<Range<usize>>) {
-    let tokens = tokenize(text);
+fn collect(text: &str, offset: usize, depth: u8, shell: bool, secrets: &mut Vec<Range<usize>>) {
+    let tokens = tokenize(text, shell);
     let mut i = 0;
     while i < tokens.len() {
         let token = &tokens[i];
@@ -178,13 +180,14 @@ fn collect(text: &str, offset: usize, depth: u8, secrets: &mut Vec<Range<usize>>
             if let Some(rest) = run.and_then(|at| tokens.get(i + at + 2)) {
                 let start = rest.range.start;
                 let tail = &text[start..];
-                collect(tail, offset + start, depth + 1, secrets);
+                collect(tail, offset + start, depth + 1, true, secrets);
                 if let (Some(stripped), Some(close)) = (tail.strip_prefix('"'), tail.rfind('"')) {
                     if close > 0 {
                         collect(
                             &stripped[..close - 1],
                             offset + start + 1,
                             depth + 1,
+                            true,
                             secrets,
                         );
                     }
@@ -195,7 +198,13 @@ fn collect(text: &str, offset: usize, depth: u8, secrets: &mut Vec<Range<usize>>
         if depth < MAX_NESTING {
             if let Some(inner) = token.quoted_inner() {
                 if inner.contains(char::is_whitespace) {
-                    collect(inner, offset + token.range.start + 1, depth + 1, secrets);
+                    collect(
+                        inner,
+                        offset + token.range.start + 1,
+                        depth + 1,
+                        shell,
+                        secrets,
+                    );
                 }
             }
         }
@@ -215,7 +224,7 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
         return Cow::Borrowed(cmdline);
     }
     let mut secrets = Vec::new();
-    collect(cmdline, 0, 0, &mut secrets);
+    collect(cmdline, 0, 0, false, &mut secrets);
     if secrets.is_empty() {
         return Cow::Borrowed(cmdline);
     }
@@ -400,8 +409,13 @@ mod tests {
             r#"cmd.exe /d /s /c "whoami&net user svc ***redacted*** /add""#
         );
         assert_eq!(
-            redacted("net user svc pw&&whoami"),
-            "net user svc ***redacted***&&whoami"
+            redacted("cmd /c net user svc pw&&whoami"),
+            "cmd /c net user svc ***redacted***&&whoami"
+        );
+        // Outside a shell body & is part of the argument.
+        assert_eq!(
+            redacted("net user svc P@ss&word /add"),
+            "net user svc ***redacted*** /add"
         );
         assert_eq!(
             redacted("echo a^&net user svc pw"),
@@ -421,6 +435,10 @@ mod tests {
         assert_eq!(
             argv(&["net", "user", "John Doe", "two words", "/add"]),
             r#"net user "John Doe" ***redacted*** /add"#
+        );
+        assert_eq!(
+            argv(&["net", "user", "svc", "P@ss&word", "/add"]),
+            "net user svc ***redacted*** /add"
         );
         assert_eq!(argv(&["svc.exe", ""]), r#"svc.exe """#);
         assert_eq!(argv::<&str>(&[]), "");
