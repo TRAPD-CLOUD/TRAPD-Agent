@@ -278,7 +278,7 @@ pub fn system_candidates(root: &Path) -> Vec<Candidate> {
 /// home directory can be on a network filesystem that does not answer.
 pub fn home_candidates(root: &Path) -> Vec<Candidate> {
     let mut out = Vec::new();
-    // Built on the canonical root: see `is_link_free`.
+    // Built on the canonical root: `inode_without_links` follows no link.
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     push_home_files(&real_root, "/root", false, &mut out);
     for home in home_dirs(&real_root) {
@@ -362,7 +362,8 @@ pub struct Armed {
 /// armed); missing or unreadable candidates are skipped. Deterministic: when two
 /// candidates share an inode (hard link) the first in list order wins.
 ///
-/// A file in a home directory is armed only when no link is on the way to it:
+/// A file in a home directory is armed only when no link is on the way to it
+/// (see [`inode_without_links`]):
 /// the owner of the home directory would otherwise choose the inode, and reads
 /// of any file on the host would be reported as reads of their key.
 pub fn resolve(cands: &[Candidate]) -> BTreeMap<[u64; 2], Armed> {
@@ -371,16 +372,18 @@ pub fn resolve(cands: &[Candidate]) -> BTreeMap<[u64; 2], Armed> {
         if out.len() >= MAX_ARMED {
             break;
         }
-        if c.class.user_level() && !is_link_free(&c.fs_path) {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&c.fs_path) else {
+        let found = if c.class.user_level() {
+            inode_without_links(&c.fs_path)
+        } else {
+            std::fs::metadata(&c.fs_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (m.dev(), m.ino()))
+        };
+        let Some((dev, ino)) = found else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        out.entry(super::honeytoken_layout::inode_key(meta.dev(), meta.ino()))
+        out.entry(super::honeytoken_layout::inode_key(dev, ino))
             .or_insert_with(|| Armed {
                 path: c.display.clone(),
                 class: c.class,
@@ -389,12 +392,48 @@ pub fn resolve(cands: &[Candidate]) -> BTreeMap<[u64; 2], Armed> {
     out
 }
 
-/// Whether `path` names a regular file directly, with no symbolic link in any
-/// of its components. Candidates in home directories are built on the
-/// canonical root, so the canonical form of a link-free path is the path.
-fn is_link_free(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-        && std::fs::canonicalize(path).is_ok_and(|real| real == path)
+/// A descriptor closed on drop.
+struct Fd(std::os::fd::RawFd);
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.0);
+    }
+}
+
+/// `(dev, ino)` of the regular file `path` names, reached without following a
+/// symbolic link in any component. Each component is opened relative to the
+/// one before it with `O_NOFOLLOW`, and the inode is read from the descriptor
+/// that was opened, so there is no moment at which the owner of the home
+/// directory can put a link in place between a check and the stat.
+fn inode_without_links(path: &Path) -> Option<(u64, u64)> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{fstat, Mode, SFlag};
+    use std::path::Component;
+
+    let step = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let names: Vec<_> = parts
+        .map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let (file, dirs) = names.split_last()?;
+    let mut dir = Fd(open("/", step | OFlag::O_DIRECTORY, Mode::empty()).ok()?);
+    for name in dirs {
+        // A link here fails with ENOTDIR: O_PATH | O_NOFOLLOW opens the link
+        // itself, which is not a directory.
+        dir = Fd(openat(Some(dir.0), *name, step | OFlag::O_DIRECTORY, Mode::empty()).ok()?);
+    }
+    let fd = Fd(openat(Some(dir.0), *file, step, Mode::empty()).ok()?);
+    let st = fstat(fd.0).ok()?;
+    let regular = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG;
+    #[allow(clippy::unnecessary_cast)]
+    regular.then_some((st.st_dev as u64, st.st_ino as u64))
 }
 
 /// Difference between the armed and the desired inode sets.
