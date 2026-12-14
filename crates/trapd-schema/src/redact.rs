@@ -51,8 +51,8 @@ impl Token<'_> {
 
 /// Whitespace-separated arguments; double quotes keep whitespace inside one.
 /// In a shell command body (`shell`), unquoted `&` and `|` (also doubled)
-/// are tokens of their own even without surrounding whitespace, as cmd
-/// splits commands there, and `^` escapes the next character. Elsewhere they
+/// and the command-group parentheses are tokens of their own even without
+/// surrounding whitespace, as cmd splits commands there, and `^` escapes the next character. Elsewhere they
 /// are literal: an argument vector or a program's own command line may
 /// carry them inside a password.
 fn tokenize(text: &str, shell: bool) -> Vec<Token<'_>> {
@@ -80,6 +80,13 @@ fn tokenize(text: &str, shell: bool) -> Vec<Token<'_>> {
         if shell && !quoted && c == '^' {
             escaped = true;
             start.get_or_insert(at);
+            continue;
+        }
+        if shell && !quoted && (c == '(' || c == ')') {
+            if let Some(s) = start.take() {
+                push(&mut tokens, text, s..at, false);
+            }
+            push(&mut tokens, text, at..at + 1, false);
             continue;
         }
         if shell && !quoted && (c == '&' || c == '|') {
@@ -137,7 +144,7 @@ fn is_cmd_run_switch(value: &str) -> bool {
 }
 
 fn ends_command(token: &Token<'_>) -> bool {
-    token.line_break || matches!(token.raw, "&" | "&&" | "|" | "||")
+    token.line_break || matches!(token.raw, "&" | "&&" | "|" | "||" | "(" | ")")
 }
 
 fn collect(text: &str, offset: usize, depth: u8, shell: bool, secrets: &mut Vec<Range<usize>>) {
@@ -412,7 +419,19 @@ mod tests {
             redacted("cmd /c net user svc pw&&whoami"),
             "cmd /c net user svc ***redacted***&&whoami"
         );
-        // Outside a shell body & is part of the argument.
+        assert_eq!(
+            redacted(r#"cmd.exe /d /s /c "(net user svc Secret1 /add)""#),
+            r#"cmd.exe /d /s /c "(net user svc ***redacted*** /add)""#
+        );
+        assert_eq!(
+            redacted("cmd /c (whoami)&(net user svc pw)"),
+            "cmd /c (whoami)&(net user svc ***redacted***)"
+        );
+        // Outside a shell body ( and & are part of the argument.
+        assert_eq!(
+            argv(&["net", "user", "svc", "(pw)"]),
+            "net user svc ***redacted***"
+        );
         assert_eq!(
             redacted("net user svc P@ss&word /add"),
             "net user svc ***redacted*** /add"
