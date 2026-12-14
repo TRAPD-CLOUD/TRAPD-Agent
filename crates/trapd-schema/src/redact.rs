@@ -50,39 +50,63 @@ impl Token<'_> {
 }
 
 /// Whitespace-separated arguments; double quotes keep whitespace inside one.
+/// Unquoted `&` and `|` (also doubled) are tokens of their own even without
+/// surrounding whitespace, as cmd splits commands there; `^` escapes the
+/// next character.
 fn tokenize(text: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
-    let mut start = None;
+    let mut start: Option<usize> = None;
     let mut quoted = false;
-    for (at, c) in text.char_indices() {
+    let mut escaped = false;
+    let mut chars = text.char_indices().peekable();
+    fn push<'a>(tokens: &mut Vec<Token<'a>>, text: &'a str, range: Range<usize>, line_break: bool) {
+        tokens.push(Token {
+            raw: &text[range.clone()],
+            range,
+            line_break,
+        });
+    }
+    while let Some((at, c)) = chars.next() {
+        if escaped {
+            escaped = false;
+            start.get_or_insert(at);
+            continue;
+        }
         if c == '"' {
             quoted = !quoted;
         }
+        if !quoted && c == '^' {
+            escaped = true;
+            start.get_or_insert(at);
+            continue;
+        }
+        if !quoted && (c == '&' || c == '|') {
+            if let Some(s) = start.take() {
+                push(&mut tokens, text, s..at, false);
+            }
+            let end = match chars.peek() {
+                Some(&(next_at, next)) if next == c => {
+                    chars.next();
+                    next_at + 1
+                }
+                _ => at + 1,
+            };
+            push(&mut tokens, text, at..end, false);
+            continue;
+        }
         if c.is_whitespace() && !quoted {
             if let Some(s) = start.take() {
-                tokens.push(Token {
-                    range: s..at,
-                    raw: &text[s..at],
-                    line_break: false,
-                });
+                push(&mut tokens, text, s..at, false);
             }
             if c == '\n' || c == '\r' {
-                tokens.push(Token {
-                    range: at..at + c.len_utf8(),
-                    raw: &text[at..at + c.len_utf8()],
-                    line_break: true,
-                });
+                push(&mut tokens, text, at..at + c.len_utf8(), true);
             }
         } else if start.is_none() {
             start = Some(at);
         }
     }
     if let Some(s) = start {
-        tokens.push(Token {
-            range: s..text.len(),
-            raw: &text[s..],
-            line_break: false,
-        });
+        push(&mut tokens, text, s..text.len(), false);
     }
     tokens
 }
@@ -371,6 +395,18 @@ mod tests {
         ] {
             assert_eq!(redacted(input), expected, "{input}");
         }
+        assert_eq!(
+            redacted(r#"cmd.exe /d /s /c "whoami&net user svc Secret1 /add""#),
+            r#"cmd.exe /d /s /c "whoami&net user svc ***redacted*** /add""#
+        );
+        assert_eq!(
+            redacted("net user svc pw&&whoami"),
+            "net user svc ***redacted***&&whoami"
+        );
+        assert_eq!(
+            redacted("echo a^&net user svc pw"),
+            "echo a^&net user svc pw"
+        );
         // No credential: unchanged.
         let plain = r#"cmd.exe /c "net user "John Doe" /delete""#;
         assert_eq!(redacted(plain), plain);
