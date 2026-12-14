@@ -719,7 +719,7 @@ fn is_image(image: KernelImage, st_dev: u64, st_ino: u64) -> bool {
 ///
 /// A process runs its parent's program until it execs. Nothing a process says
 /// about itself is believed for this: the kernel reported which file the
-/// opener ran, and the parent's path is taken only when the parent runs that
+/// opener ran, and the parent's path is taken only when that path names the
 /// same file (device and inode) and is of a generation that can be the
 /// parent, before and after the reads. A file system whose `stat` reports
 /// another device than its superblock (btrfs subvolumes, overlayfs) fails the
@@ -733,8 +733,12 @@ fn inherited_image(image: KernelImage, ppid: i32, start_ns: u64) -> Option<(i32,
     if !can_be_parent(ticks, start_ns) {
         return None;
     }
-    let file = std::fs::metadata(format!("/proc/{ppid}/exe")).ok()?;
     let exe = proc_exe(ppid)?;
+    // The path is checked itself, not `/proc/<ppid>/exe`: a parent that execs
+    // between the two reads would otherwise pair the old image's inode with
+    // the new image's path. A path that names the kernel-reported file is the
+    // opener's program whatever the parent runs now.
+    let file = std::fs::metadata(&exe).ok()?;
     (is_image(image, file.dev(), file.ino()) && process_start_time(ppid) == Some(ticks))
         .then_some((ppid, exe))
 }
