@@ -226,7 +226,9 @@ async fn run_file_source(
     const MAX_TAILS: usize = 8;
     let mut watches: Vec<FileWatch> = Vec::new();
     let mut limiter = RateLimiter::new(src.max_eps);
-    let mut last_glob = std::time::Instant::now() - GLOB_REFRESH;
+    // `None`: refresh at once. `now - GLOB_REFRESH` would panic when the agent
+    // starts within 15 s of boot (`Instant` counts from boot on Linux).
+    let mut last_glob: Option<std::time::Instant> = None;
     let mut ticker = tokio::time::interval(FILE_POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -236,8 +238,8 @@ async fn run_file_source(
         }
         ticker.tick().await;
 
-        if last_glob.elapsed() >= GLOB_REFRESH {
-            last_glob = std::time::Instant::now();
+        if last_glob.is_none_or(|t| t.elapsed() >= GLOB_REFRESH) {
+            last_glob = Some(std::time::Instant::now());
             let paths = expand_paths(&src.path, &src.exclude);
             watches.retain(|w| {
                 !w.tail.can_retire() || paths.contains(&w.tail.path) || w.framer.has_pending()
