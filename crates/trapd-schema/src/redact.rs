@@ -97,6 +97,19 @@ fn is_net(value: &str) -> bool {
     name.eq_ignore_ascii_case("net") || name.eq_ignore_ascii_case("net1")
 }
 
+/// `cmd`, with or without a path and `.exe`.
+fn is_cmd(value: &str) -> bool {
+    let name = value.rsplit(['\\', '/']).next().unwrap_or(value);
+    name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+}
+
+/// `/c`, `/k` or `/r`: the rest of the line is the command to run.
+fn is_cmd_run_switch(value: &str) -> bool {
+    ["/c", "/k", "/r"]
+        .iter()
+        .any(|switch| value.eq_ignore_ascii_case(switch))
+}
+
 fn ends_command(token: &Token<'_>) -> bool {
     token.line_break || matches!(token.raw, "&" | "&&" | "|" | "||")
 }
@@ -128,6 +141,33 @@ fn collect(text: &str, offset: usize, depth: u8, secrets: &mut Vec<Range<usize>>
             }
             continue;
         }
+        if depth < MAX_NESTING && is_cmd(&token.value()) {
+            // `cmd [switches] /c <command>`: cmd takes the rest of the line
+            // as the command and may strip its outer quotes, leaving quotes
+            // inside it as they are. Tokenising the whole line pairs the
+            // outer quotes with the inner ones, so the rest is scanned on its
+            // own, once as written and once without the outer pair.
+            let run = tokens[i + 1..]
+                .iter()
+                .take_while(|t| !ends_command(t))
+                .position(|t| is_cmd_run_switch(t.raw));
+            if let Some(rest) = run.and_then(|at| tokens.get(i + at + 2)) {
+                let start = rest.range.start;
+                let tail = &text[start..];
+                collect(tail, offset + start, depth + 1, secrets);
+                if let (Some(stripped), Some(close)) = (tail.strip_prefix('"'), tail.rfind('"')) {
+                    if close > 0 {
+                        collect(
+                            &stripped[..close - 1],
+                            offset + start + 1,
+                            depth + 1,
+                            secrets,
+                        );
+                    }
+                }
+                return;
+            }
+        }
         if depth < MAX_NESTING {
             if let Some(inner) = token.quoted_inner() {
                 if inner.contains(char::is_whitespace) {
@@ -155,15 +195,45 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
     if secrets.is_empty() {
         return Cow::Borrowed(cmdline);
     }
+    // The two readings of a `cmd /c` line can find the same argument.
+    secrets.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     let mut out = String::with_capacity(cmdline.len());
     let mut copied = 0;
     for secret in secrets {
+        if secret.start < copied {
+            continue;
+        }
         out.push_str(&cmdline[copied..secret.start]);
         out.push_str(MARKER);
         copied = secret.end;
     }
     out.push_str(&cmdline[copied..]);
     Cow::Owned(out)
+}
+
+/// An argument vector joined to one command line, with credential arguments
+/// replaced. Arguments that contain whitespace or are empty are quoted, so
+/// the boundaries the program received survive the join (`net user "John
+/// Doe" /delete` names one account, not an account and a password).
+pub fn argv<S: AsRef<str>>(args: &[S]) -> String {
+    let mut line = String::new();
+    for (index, arg) in args.iter().enumerate() {
+        let arg = arg.as_ref();
+        if index > 0 {
+            line.push(' ');
+        }
+        if arg.is_empty() || (arg.contains(char::is_whitespace) && !arg.contains('"')) {
+            line.push('"');
+            line.push_str(arg);
+            line.push('"');
+        } else {
+            line.push_str(arg);
+        }
+    }
+    match command_line(&line) {
+        Cow::Borrowed(_) => line,
+        Cow::Owned(clean) => clean,
+    }
 }
 
 #[cfg(test)]
@@ -281,5 +351,42 @@ mod tests {
             redacted("net user \"unterminated secret"),
             "net user \"unterminated secret"
         );
+    }
+
+    #[test]
+    fn a_password_inside_a_cmd_wrapper_with_inner_quotes_is_replaced() {
+        for (input, expected) in [
+            (
+                r#"cmd.exe /d /s /c "net user svc "Secret pass" /add""#,
+                r#"cmd.exe /d /s /c "net user svc ***redacted*** /add""#,
+            ),
+            (
+                r#"C:\Windows\system32\cmd.exe /c "C:\Windows\system32\net.exe" user svc pw /add"#,
+                r#"C:\Windows\system32\cmd.exe /c "C:\Windows\system32\net.exe" user svc ***redacted*** /add"#,
+            ),
+            (
+                r#"cmd /C "net user svc pw /add""#,
+                r#"cmd /C "net user svc ***redacted*** /add""#,
+            ),
+        ] {
+            assert_eq!(redacted(input), expected, "{input}");
+        }
+        // No credential: unchanged.
+        let plain = r#"cmd.exe /c "net user "John Doe" /delete""#;
+        assert_eq!(redacted(plain), plain);
+    }
+
+    #[test]
+    fn argv_keeps_argument_boundaries() {
+        assert_eq!(
+            argv(&["net", "user", "John Doe", "/delete"]),
+            r#"net user "John Doe" /delete"#
+        );
+        assert_eq!(
+            argv(&["net", "user", "John Doe", "two words", "/add"]),
+            r#"net user "John Doe" ***redacted*** /add"#
+        );
+        assert_eq!(argv(&["svc.exe", ""]), r#"svc.exe """#);
+        assert_eq!(argv::<&str>(&[]), "");
     }
 }
