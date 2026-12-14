@@ -474,14 +474,17 @@ fn encode_event_batch(
     let mut unconvertible = Vec::new();
     let mut raw = vec![b'['];
     for entry in batch {
-        let wire = serde_json::to_value(&entry.event).ok().and_then(|legacy| {
-            if ocsf {
-                to_ocsf(&legacy).ok()
-            } else {
-                Some(legacy)
-            }
-        });
-        let Some(encoded) = wire.and_then(|w| serde_json::to_vec(&w).ok()) else {
+        // The legacy form serializes straight to bytes; only OCSF needs the
+        // intermediate `Value` tree (one full extra serialization per event).
+        let encoded = if ocsf {
+            serde_json::to_value(&entry.event)
+                .ok()
+                .and_then(|legacy| to_ocsf(&legacy).ok())
+                .and_then(|w| serde_json::to_vec(&w).ok())
+        } else {
+            serde_json::to_vec(&entry.event).ok()
+        };
+        let Some(encoded) = encoded else {
             unconvertible.push(entry.seq);
             continue;
         };
@@ -1320,6 +1323,18 @@ mod tests {
         let (selected, _, unconvertible) = encode_event_batch(&batch, false, usize::MAX).unwrap();
         assert_eq!(selected.len(), 3);
         assert!(unconvertible.is_empty());
+    }
+
+    #[test]
+    fn the_legacy_wire_form_carries_the_same_json_as_before() {
+        let batch: Vec<_> = (1..=5).map(entry).collect();
+        let (_, raw, _) = encode_event_batch(&batch, false, usize::MAX).unwrap();
+        let wire: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+        let expected: Vec<serde_json::Value> = batch
+            .iter()
+            .map(|e| serde_json::to_value(&e.event).unwrap())
+            .collect();
+        assert_eq!(wire, expected);
     }
 
     #[test]
