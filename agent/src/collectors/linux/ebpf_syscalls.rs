@@ -557,6 +557,12 @@ impl EbpfSyscallCollector {
                                 .unwrap_or(true)
                         })
                         .unwrap_or(false);
+                    // File I/O off the async workers; the lock is held only
+                    // for the map updates.
+                    let want = tokio::task::spawn_blocking(move || desired_tokens(enabled))
+                        .await
+                        .ok()
+                        .flatten();
                     let Ok(active) = active.lock() else {
                         return;
                     };
@@ -564,16 +570,18 @@ impl EbpfSyscallCollector {
                         return;
                     }
                     honeytoken::set_kernel_arming_enabled(enabled);
-                    reconcile_honeytokens(
-                        &mut paths_map,
-                        dirs_map.as_mut(),
-                        inodes_map.as_mut(),
-                        &token_index,
-                        &mut armed,
-                        &mut armed_dirs,
-                        &mut armed_inodes,
-                        enabled,
-                    );
+                    if let Some(want) = want {
+                        apply_honeytokens(
+                            want,
+                            &mut paths_map,
+                            dirs_map.as_mut(),
+                            inodes_map.as_mut(),
+                            &token_index,
+                            &mut armed,
+                            &mut armed_dirs,
+                            &mut armed_inodes,
+                        );
+                    }
                 }
             });
             owner.tasks.push(task.abort_handle());
@@ -985,33 +993,27 @@ fn path_key(path: &str) -> [u8; PATH_LEN] {
     key
 }
 
-/// Bring the in-kernel honeytoken tables in line with the on-disk register:
-/// arm newly-deployed tokens (by path, by parent directory, and by inode), drop
-/// revoked ones, and rebuild the `token_id → (uuid, path, kind)` index used to
-/// enrich access events. When detection is disabled every table is cleared so
-/// nothing is armed.
-///
-/// Three kernel tables, each gating a different mechanism:
-///   * `HONEYTOKEN_PATHS` (by path) — recon/tamper/linkat gates + open-time fd
-///     stash for mmap/getdents;
-///   * `HONEYTOKEN_DIRS` (by parent dir) — getdents directory recon;
-///   * `HONEYTOKEN_INODES` (by filesystem and inode) — the `vfs_open` content-read detector,
-///     robust against symlinks/relative/hardlinks.
-#[allow(clippy::too_many_arguments)]
-fn reconcile_honeytokens(
-    map: &mut BpfHashMap<MapData, [u8; PATH_LEN], u64>,
-    mut dirs_map: Option<&mut BpfHashMap<MapData, [u8; PATH_LEN], u64>>,
-    mut inodes_map: Option<&mut BpfHashMap<MapData, [u64; 2], u64>>,
-    token_index: &TokenIndex,
-    armed: &mut HashSet<[u8; PATH_LEN]>,
-    armed_dirs: &mut HashSet<[u8; PATH_LEN]>,
-    armed_inodes: &mut HashSet<[u64; 2]>,
-    enabled: bool,
-) {
-    let mut desired: StdHashMap<[u8; PATH_LEN], u64> = StdHashMap::new();
-    let mut desired_dirs: StdHashMap<[u8; PATH_LEN], u64> = StdHashMap::new();
-    let mut desired_inodes: StdHashMap<[u64; 2], u64> = StdHashMap::new();
-    let mut index: StdHashMap<u64, (String, String, String)> = StdHashMap::new();
+/// What the BPF tables should hold, read from the register and the disk.
+#[derive(Default)]
+struct DesiredTokens {
+    paths: StdHashMap<[u8; PATH_LEN], u64>,
+    dirs: StdHashMap<[u8; PATH_LEN], u64>,
+    inodes: StdHashMap<[u64; 2], u64>,
+    index: StdHashMap<u64, (String, String, String)>,
+}
+
+/// Blocking part of a reconcile: load the register and `lstat` every token.
+/// Runs on the blocking pool (tokens may live on a slow or hung network
+/// home directory). `None`: the register exists but is unreadable — keep
+/// what is armed.
+fn desired_tokens(enabled: bool) -> Option<DesiredTokens> {
+    let mut want = DesiredTokens::default();
+    let DesiredTokens {
+        paths: desired,
+        dirs: desired_dirs,
+        inodes: desired_inodes,
+        index,
+    } = &mut want;
 
     if enabled {
         // A register that exists but cannot be read right now (fd exhaustion,
@@ -1022,7 +1024,7 @@ fn reconcile_honeytokens(
             Ok(store) => store,
             Err(e) => {
                 warn!(error = %e, "honeytoken register unreadable — keeping the armed set");
-                return;
+                return None;
             }
         };
         for rec in store.list() {
@@ -1055,6 +1057,40 @@ fn reconcile_honeytokens(
             }
         }
     }
+    Some(want)
+}
+
+/// Bring the in-kernel honeytoken tables in line with the on-disk register:
+/// arm newly-deployed tokens (by path, by parent directory, and by inode), drop
+/// revoked ones, and rebuild the `token_id → (uuid, path, kind)` index used to
+/// enrich access events. When detection is disabled every table is cleared so
+/// nothing is armed.
+///
+/// Three kernel tables, each gating a different mechanism:
+///   * `HONEYTOKEN_PATHS` (by path) — recon/tamper/linkat gates + open-time fd
+///     stash for mmap/getdents;
+///   * `HONEYTOKEN_DIRS` (by parent dir) — getdents directory recon;
+///   * `HONEYTOKEN_INODES` (by filesystem and inode) — the `vfs_open` content-read detector,
+///     robust against symlinks/relative/hardlinks.
+///
+/// Map updates only, no file I/O: [`desired_tokens`] reads the disk.
+#[allow(clippy::too_many_arguments)]
+fn apply_honeytokens(
+    want: DesiredTokens,
+    map: &mut BpfHashMap<MapData, [u8; PATH_LEN], u64>,
+    mut dirs_map: Option<&mut BpfHashMap<MapData, [u8; PATH_LEN], u64>>,
+    mut inodes_map: Option<&mut BpfHashMap<MapData, [u64; 2], u64>>,
+    token_index: &TokenIndex,
+    armed: &mut HashSet<[u8; PATH_LEN]>,
+    armed_dirs: &mut HashSet<[u8; PATH_LEN]>,
+    armed_inodes: &mut HashSet<[u64; 2]>,
+) {
+    let DesiredTokens {
+        paths: desired,
+        dirs: desired_dirs,
+        inodes: desired_inodes,
+        index,
+    } = want;
 
     // Arm newly-desired paths.
     for (key, tid) in &desired {
