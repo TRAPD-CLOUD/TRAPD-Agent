@@ -999,11 +999,16 @@ struct Candidate {
 /// A watched value, case-folded the way the registry compares names.
 pub type ValueKey = (String, String);
 
+/// `(Default)` exactly is the unnamed value (`snapshot_value_name`); a
+/// literal name in any other case, like `(default)`, is a different value
+/// and must not fold onto it.
 fn folded(key: &EntryKey) -> ValueKey {
-    (
-        key.key_path.to_ascii_lowercase(),
-        key.value_name.to_ascii_lowercase(),
-    )
+    let name = if key.value_name == "(Default)" {
+        "\0".to_string()
+    } else {
+        key.value_name.to_ascii_lowercase()
+    };
+    (key.key_path.to_ascii_lowercase(), name)
 }
 
 /// The values whose state differs between two snapshots: what a poll
@@ -1905,6 +1910,18 @@ mod tests {
             drop_represented(other, &world.old, &reported, T0 + 1, &counters).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_literal_default_name_is_not_the_unnamed_value() {
+        let mut unnamed = op("x", OpKind::Delete, 100, T0);
+        unnamed.key.value_name = "(Default)".into();
+        let mut literal = unnamed.clone();
+        literal.key.value_name = "(default)".into();
+        assert_ne!(folded(&unnamed.key), folded(&literal.key));
+        let mut upper = literal.clone();
+        upper.key.value_name = "(DEFAULT)".into();
+        assert_eq!(folded(&literal.key), folded(&upper.key));
     }
 
     #[test]
