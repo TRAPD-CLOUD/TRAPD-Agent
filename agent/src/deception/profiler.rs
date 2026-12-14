@@ -548,16 +548,8 @@ fn first_private_ipv4(interfaces: &[NetInterface]) -> Option<String> {
 }
 
 fn is_private_ipv4(ip: &str) -> bool {
-    let o: Vec<u8> = ip.split('.').filter_map(|p| p.parse().ok()).collect();
-    if o.len() != 4 {
-        return false;
-    }
-    match (o[0], o[1]) {
-        (10, _) => true,
-        (172, b) if (16..=31).contains(&b) => true,
-        (192, 168) => true,
-        _ => false,
-    }
+    ip.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|a| a.is_private())
 }
 
 /// `a.b.c.d` → `a.b.c.0/24`.
@@ -602,6 +594,23 @@ fn webroot(fs: &dyn FsProbe) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_well_formed_rfc1918_addresses_are_private() {
+        for ok in ["10.0.0.1", "172.16.5.4", "172.31.255.255", "192.168.1.1"] {
+            assert!(super::is_private_ipv4(ok), "{ok}");
+        }
+        for bad in [
+            "10.x.1.2.3",
+            "10.1.2",
+            "172.32.0.1",
+            "8.8.8.8",
+            "192.168.1.1.1",
+            "",
+        ] {
+            assert!(!super::is_private_ipv4(bad), "{bad}");
+        }
+    }
+
     use super::*;
     use crate::inventory::{SoftwarePackage, UserAccount};
     use std::collections::HashSet;
