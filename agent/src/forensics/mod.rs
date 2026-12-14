@@ -159,7 +159,8 @@ pub(crate) fn username_for_uid(uid: u32) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::{Mutex, OnceLock};
     type Stamp = (u64, u64, i64, i64, u64);
-    static CACHE: OnceLock<Mutex<Option<(Stamp, HashMap<u32, String>)>>> = OnceLock::new();
+    type Parsed = Option<(Stamp, HashMap<u32, String>)>;
+    static CACHE: OnceLock<Mutex<Parsed>> = OnceLock::new();
     const PASSWD: &str = "/etc/passwd";
 
     let meta = std::fs::metadata(PASSWD).ok()?;
