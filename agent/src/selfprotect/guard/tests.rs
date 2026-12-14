@@ -338,6 +338,11 @@ fn the_peer_lost_event_carries_the_agreed_fields() {
     assert_eq!(d.evidence["reason"], "hung");
     assert_eq!(d.evidence["announced_stop"], true);
     assert_eq!(d.evidence["maintenance_authorized"], false);
+    assert_eq!(
+        d.dedup_key.as_deref(),
+        Some("selfprotect.peer_lost:trapd-agent"),
+        "repeats fold into one open alert per lost service"
+    );
 }
 
 #[test]

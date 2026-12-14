@@ -627,6 +627,9 @@ pub fn record_event(record: &Record, agent_id: &str, hostname: &str) -> AgentEve
         subject: record.peer.service_name().into(),
         detail: detail.into(),
         evidence,
+        // One open alert per rule and lost service ("dedup": "subject" in the
+        // catalog); repeats raise its count instead of opening new alerts.
+        dedup_key: Some(format!("{rule_id}:{}", record.peer.service_name())),
         ..Default::default()
     };
     let mut event = AgentEvent::new(
