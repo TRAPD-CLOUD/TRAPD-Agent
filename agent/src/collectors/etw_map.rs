@@ -186,6 +186,12 @@ pub fn same_process_generation(start: Option<u64>, current: Option<u64>, observe
     start.is_some_and(|s| s > 0 && current == Some(s) && observed >= 0 && observed as u64 >= s)
 }
 
+/// The image path a Kernel-Process start record carries itself, if any.
+pub fn start_image_name(rec: &EtwRecord) -> Option<String> {
+    rec.str(&["ImageName", "ImageFileName"])
+        .filter(|image| !image.is_empty())
+}
+
 /// Kernel-Process event 1 → process create.
 pub fn process_start(
     rec: &EtwRecord,
@@ -200,12 +206,17 @@ pub fn process_start(
         .int(&["ParentProcessID", "ParentId", "ParentProcessId"])
         .and_then(|p| i32::try_from(p).ok())
         .unwrap_or(0);
-    let image = rec
-        .str(&["ImageName", "ImageFileName"])
+    let image = start_image_name(rec)
         .map(|p| device_to_dos(&p, devices))
         .unwrap_or_default();
     let exe = enrich.exe.filter(|e| !e.is_empty()).unwrap_or(image);
     let mut notes = crate::telemetry::Enrichment::new();
+    if exe.is_empty() {
+        // Neither the record nor a lookup of the live process named the
+        // image. The start is still recorded (pid, parent, creation time) and
+        // marked, so a consumer does not take the empty name for a fact.
+        notes.fail("exe", crate::telemetry::EnrichmentError::IoError);
+    }
     // Source order: the kernel's own payload (authoritative, race-free, when
     // the manifest carries it), then what the callback read at start, then a
     // late lookup. The cap matches the polling collector's contract.
@@ -1526,6 +1537,46 @@ mod tests {
         );
     }
 
+    /// Field test 2026-12-14: during `shutdown /r` four creates arrived with
+    /// an empty name and command line. A start whose record carries no image
+    /// and whose process is already gone must say that the image is unknown.
+    #[test]
+    fn process_start_without_any_image_is_marked_not_silently_empty() {
+        let base = [
+            ("ProcessID", int(9120, 4)),
+            ("ParentProcessID", int(668, 4)),
+            ("CreateTime", int(134_100_000_000_000_000, 8)),
+        ];
+        for props in [base.to_vec(), [&base[..], &[("ImageName", s(""))]].concat()] {
+            let r = rec(KERNEL_PROCESS, 1, &props);
+            assert_eq!(start_image_name(&r), None);
+            let p = process_start(&r, &devices(), ProcessEnrichment::default()).unwrap();
+            assert_eq!((p.pid, p.ppid), (9120, 668));
+            assert_eq!(p.process_start_time, Some(134_100_000_000_000_000));
+            assert!(p.exe.is_empty() && p.name.is_empty());
+            assert_eq!(
+                p.enrichment.enrichment_errors["exe"],
+                crate::telemetry::EnrichmentError::IoError
+            );
+            assert_eq!(
+                p.enrichment.enrichment_status,
+                Some(crate::telemetry::enrichment::EnrichmentStatus::Partial)
+            );
+            // An image read from the live process at delivery fills the gap.
+            let p = process_start(
+                &r,
+                &devices(),
+                ProcessEnrichment {
+                    exe: Some("C:\\Windows\\System32\\wlrmdr.exe".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p.name, "wlrmdr.exe");
+            assert!(!p.enrichment.enrichment_errors.contains_key("exe"));
+        }
+    }
+
     #[test]
     fn process_start_uses_enrichment_and_survives_without_it() {
         let r = rec(
@@ -1557,10 +1608,14 @@ mod tests {
         assert_eq!(p.process_start_time, Some(133_000_000_000_000_000));
         assert_eq!(p.username, "CORP\\anna");
 
-        // A process gone before enrichment still yields an event.
+        // A process gone before enrichment still yields an event, named by
+        // the record's own image.
         let p = process_start(&r, &devices(), ProcessEnrichment::default()).unwrap();
         assert!(p.cmdline.is_empty());
         assert_eq!(p.username, "unknown");
+        assert_eq!(p.exe, "C:\\Windows\\System32\\certutil.exe");
+        assert_eq!(p.name, "certutil.exe");
+        assert!(!p.enrichment.enrichment_errors.contains_key("exe"));
 
         // An image that could not be hashed is recorded, not silently omitted.
         let p = process_start(

@@ -450,6 +450,11 @@ instead of being silently emitted as empty:
   `process_exited` is expected and benign; `permission_denied` is a deployment
   problem.
 - An empty `cmdline` with no error means the command line really was empty.
+- Windows: an ETW process start whose record names no image, for a process
+  that is already gone, ships with `name == ""`, `exe == ""` and
+  `enrichment_errors.exe = "io_error"`. Such a start has no command line
+  either and is held for the merge grace; a Security 4688 record of the same
+  process that arrives in that time fills name and image.
 
 ### Truncation
 

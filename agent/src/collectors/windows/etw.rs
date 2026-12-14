@@ -701,6 +701,22 @@ unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
     }
 }
 
+/// A process start without an image is forwarded marked (`enrichment_errors.exe`).
+/// Say once per run which properties the record did carry, so a host that
+/// shows such starts can be diagnosed from its log; names only, no values.
+fn warn_unnamed_start(rec: &EtwRecord) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        let mut properties: Vec<&str> = rec.props.keys().map(String::as_str).collect();
+        properties.sort_unstable();
+        tracing::warn!(
+            ?properties,
+            "process start without an image name in the ETW record and no live process to ask; \
+             forwarded with the image marked unknown (logged once)"
+        );
+    });
+}
+
 /// Reads command line and account of a just-started process on the ETW
 /// delivery thread, the earliest user-mode point and before the record waits
 /// in the channel behind other events. A one-shot `cmd /c echo` can exit within
@@ -722,10 +738,18 @@ fn capture_at_start(rec: &EtwRecord) -> ProcessEnrichment {
     }
     let cmdline = windows_process_command_line(pid);
     let username = windows_process_account(pid);
+    // Normally the record names the image. When it does not, this is the last
+    // point at which the process may still be asked for it.
+    let exe = if etw_map::start_image_name(rec).is_none() {
+        crate::telemetry::identity::windows_process_image(pid)
+    } else {
+        None
+    };
     if process_start_time(pid) != event_start {
         return ProcessEnrichment::default();
     }
     ProcessEnrichment {
+        exe,
         cmdline,
         username,
         ..Default::default()
@@ -995,6 +1019,9 @@ impl DecodeState {
                     // early read could not get).
                     let enrich = rec.captured.clone().unwrap_or_default().prefer_over(late);
                     if let Some(mut data) = etw_map::process_start(rec, &self.devices, enrich) {
+                        if data.exe.is_empty() {
+                            warn_unnamed_start(rec);
+                        }
                         data.parent_start_time =
                             crate::telemetry::identity::parent_generation_before_child(
                                 data.process_start_time,
