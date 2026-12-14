@@ -53,6 +53,8 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 /// Per-directory cap on enumerated entries (bounds map use and stat cost).
 const MAX_DIR_ENTRIES: usize = 64;
+/// How long one reconciliation waits for the scan of the home directories.
+const HOME_SCAN_WAIT: Duration = Duration::from_secs(2);
 /// Upper bound on armed inodes; the BPF map holds 256.
 const MAX_ARMED: usize = 200;
 
@@ -261,6 +263,21 @@ pub fn candidates(root: &Path) -> Vec<Candidate> {
         is_ssh_private_key,
         &mut out,
     );
+    out.extend(home_candidates(root));
+    out
+}
+
+/// The system stores only: local files under `/etc` and `/root/.ssh`.
+pub fn system_candidates(root: &Path) -> Vec<Candidate> {
+    let mut out = candidates(root);
+    out.retain(|c| !c.class.user_level());
+    out
+}
+
+/// The files in home directories. Separate from the system stores because a
+/// home directory can be on a network filesystem that does not answer.
+pub fn home_candidates(root: &Path) -> Vec<Candidate> {
+    let mut out = Vec::new();
     // Built on the canonical root: see `is_link_free`.
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     push_home_files(&real_root, "/root", false, &mut out);
@@ -268,6 +285,20 @@ pub fn candidates(root: &Path) -> Vec<Candidate> {
         push_home_files(&real_root, &home, true, &mut out);
     }
     out
+}
+
+/// The system stores plus as many home-directory files as still fit.
+pub fn merge(
+    mut system: BTreeMap<[u64; 2], Armed>,
+    home: &BTreeMap<[u64; 2], Armed>,
+) -> BTreeMap<[u64; 2], Armed> {
+    for (key, armed) in home {
+        if system.len() >= MAX_ARMED {
+            break;
+        }
+        system.entry(*key).or_insert_with(|| armed.clone());
+    }
+    system
 }
 
 /// Home directories below `/home`, by name, at most [`MAX_HOMES`]. A link is
@@ -827,15 +858,31 @@ pub fn spawn(
             tokio::spawn(async move {
                 let mut armed: BTreeMap<[u64; 2], SensitiveClass> = BTreeMap::new();
                 let mut watcher = DirWatcher::new();
+                let mut home: BTreeMap<[u64; 2], Armed> = BTreeMap::new();
+                let mut home_scan: Option<tokio::task::JoinHandle<BTreeMap<[u64; 2], Armed>>> =
+                    None;
                 let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
                 loop {
                     let on = enabled(&cfg);
-                    // Off the async workers: home directories can sit on a
-                    // network filesystem, where a stat may block for long.
+                    // The home directories are scanned on the blocking pool
+                    // and given HOME_SCAN_WAIT: one on a network filesystem
+                    // that does not answer must not hold back the system
+                    // stores. A scan still running is picked up by a later
+                    // round; until then the last result stands.
                     let desired = if on {
-                        tokio::task::spawn_blocking(|| resolve(&candidates(Path::new("/"))))
-                            .await
-                            .unwrap_or_default()
+                        let system = resolve(&system_candidates(Path::new("/")));
+                        let scan = home_scan.get_or_insert_with(|| {
+                            tokio::task::spawn_blocking(|| {
+                                resolve(&home_candidates(Path::new("/")))
+                            })
+                        });
+                        if let Ok(done) = tokio::time::timeout(HOME_SCAN_WAIT, &mut *scan).await {
+                            home_scan = None;
+                            if let Ok(found) = done {
+                                home = found;
+                            }
+                        }
+                        merge(system, &home)
                     } else {
                         BTreeMap::new()
                     };
@@ -1203,6 +1250,14 @@ mod tests {
             assert_eq!(SensitiveClass::from_id(class as u32), Some(class));
         }
         assert!(!SensitiveClass::SshPrivateKey.user_level());
+        // The two halves the reconciler resolves separately add up to the list.
+        assert!(system_candidates(&r).iter().all(|c| !c.class.user_level()));
+        assert!(home_candidates(&r).iter().all(|c| c.class.user_level()));
+        let merged = merge(
+            resolve(&system_candidates(&r)),
+            &resolve(&home_candidates(&r)),
+        );
+        assert_eq!(merged, resolve(&c));
         let _ = fs::remove_dir_all(r);
     }
 
