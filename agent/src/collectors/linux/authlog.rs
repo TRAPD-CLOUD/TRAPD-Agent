@@ -254,6 +254,8 @@ fn journalctl_args(cursor: Option<&str>) -> Vec<String> {
 #[derive(Debug, PartialEq, Eq)]
 struct JournalRecord {
     identifier: String,
+    /// `_PID`: set by journald from the writer's credentials, not by the writer.
+    pid: Option<i32>,
     message: String,
     cursor: Option<String>,
 }
@@ -277,8 +279,14 @@ fn parse_journal_record(line: &str) -> Option<JournalRecord> {
         .and_then(|c| c.as_str())
         .filter(|c| is_valid_cursor(c))
         .map(String::from);
+    let pid = v
+        .get("_PID")
+        .and_then(|p| p.as_str())
+        .and_then(|p| p.parse::<i32>().ok())
+        .filter(|p| *p > 0);
     Some(JournalRecord {
         identifier: ident.to_string(),
+        pid,
         message,
         cursor,
     })
@@ -434,6 +442,7 @@ async fn follow_journal_once(
             agent_id.into(),
             hostname.into(),
         ) {
+            let event = with_reporter(event, &rec.identifier, rec.pid);
             if tx.send(event).await.is_err() {
                 return Ok(true);
             }
@@ -471,7 +480,27 @@ fn split_syslog_line(line: &str) -> Option<(&str, &str)> {
 /// preferred source; here we at least require a well-formed tag.
 fn parse_auth_line(line: &str, agent_id: String, hostname: String) -> Option<AgentEvent> {
     let (program, message) = split_syslog_line(line)?;
-    parse_auth_message(program, message, agent_id, hostname)
+    let event = parse_auth_message(program, message, agent_id, hostname)?;
+    Some(with_reporter(event, program, syslog_tag_pid(line)))
+}
+
+/// The pid in the `<program>[<pid>]` tag of a syslog file line.
+fn syslog_tag_pid(line: &str) -> Option<i32> {
+    let (header, _) = line.split_once(": ")?;
+    let tag = header.rsplit(' ').next()?;
+    let (_, pid) = tag.strip_suffix(']')?.split_once('[')?;
+    pid.parse::<i32>().ok().filter(|pid| *pid > 0)
+}
+
+/// Put the reporting sshd's pid on a logon. The session's shell descends from
+/// that process, which is what ties a session to the address it came from.
+fn with_reporter(mut event: AgentEvent, program: &str, pid: Option<i32>) -> AgentEvent {
+    if is_sshd(program) {
+        if let EventData::UserLogon(logon) = &mut event.data {
+            logon.pid = pid;
+        }
+    }
+    event
 }
 
 fn is_sshd(program: &str) -> bool {
@@ -821,6 +850,28 @@ mod tests {
         assert_eq!(
             read_bounded_line(&mut r, &mut buf, 100).await.unwrap(),
             BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn a_logon_names_the_sshd_that_reported_it() {
+        // Journal: the pid journald took from the writer's credentials.
+        let line = r#"{"_UID":"0","_PID":"4711","SYSLOG_IDENTIFIER":"sshd-session","MESSAGE":"Accepted publickey for alice from 203.0.113.5 port 5000 ssh2"}"#;
+        let rec = parse_journal_record(line).expect("record");
+        assert_eq!(rec.pid, Some(4711));
+        let ev = parse_auth_message(&rec.identifier, &rec.message, "a".into(), "h".into())
+            .expect("event");
+        assert_eq!(
+            logon(with_reporter(ev, &rec.identifier, rec.pid)).pid,
+            Some(4711)
+        );
+        let odd = r#"{"_UID":"0","_PID":"-3","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"x"}"#;
+        assert_eq!(parse_journal_record(odd).expect("record").pid, None);
+        // File mode: the pid of the tag.
+        let file = "2026-06-05T12:00:00+00:00 victim sshd[42]: Accepted publickey for bob from 10.0.0.2 port 2222 ssh2";
+        assert_eq!(
+            logon(parse_auth_line(file, "a".into(), "h".into()).expect("event")).pid,
+            Some(42)
         );
     }
 

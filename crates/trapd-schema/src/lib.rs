@@ -649,6 +649,10 @@ pub struct UserLogonData {
     /// Process that requested the logon (`ProcessName`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_name: Option<String>,
+    /// The process that reported the logon: on Linux the sshd serving the
+    /// connection, whose descendants are the session's processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

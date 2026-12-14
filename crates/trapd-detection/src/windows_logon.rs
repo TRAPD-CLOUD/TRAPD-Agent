@@ -188,6 +188,8 @@ pub fn normalize(event_id: u32, fields: &Fields) -> Option<UserLogonData> {
         failure_reason: failure_reason.flatten(),
         workstation: opt("WorkstationName"),
         process_name: opt("ProcessName"),
+        // A Windows session does not descend from the process that logged it.
+        pid: None,
     })
 }
 
