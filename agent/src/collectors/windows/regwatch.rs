@@ -124,6 +124,9 @@ impl Collector for RegistryWatchCollector {
         // queued write.
         let mut represented_until = i64::MIN;
         let mut pending_represented_until = i64::MIN;
+        // The values the committed poll reported as snapshot changes.
+        let mut reported = std::collections::HashSet::new();
+        let mut pending_reported = std::collections::HashSet::new();
         // Change notifications wake the loop early; the interval stays as the
         // safety net (hives loaded later, keys over the handle cap, failures).
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -224,6 +227,7 @@ impl Collector for RegistryWatchCollector {
                     Some(prev) => registry_writer::drop_represented(
                         writers.drain_until(cutoff),
                         prev,
+                        &reported,
                         represented_until,
                         &writers.counters,
                     ),
@@ -286,6 +290,10 @@ impl Collector for RegistryWatchCollector {
                         event
                     })
                     .collect();
+                pending_reported = previous
+                    .as_ref()
+                    .map(|prev| registry_writer::changed_values(prev, &next))
+                    .unwrap_or_default();
                 pending = Some(PendingRegistryPoll::new(next, saved, next_gate, events));
                 pending_shadow = next_shadow;
                 pending_represented_until = snapshot_done;
@@ -309,6 +317,7 @@ impl Collector for RegistryWatchCollector {
             gate = next_gate;
             shadow = std::mem::take(&mut pending_shadow);
             represented_until = pending_represented_until;
+            reported = std::mem::take(&mut pending_reported);
             if next.evicted_users > 0 {
                 warn!(evicted_users = next.evicted_users, "registry baseline capacity discarded inactive user hives; reloaded evicted hives establish a new silent baseline");
             }

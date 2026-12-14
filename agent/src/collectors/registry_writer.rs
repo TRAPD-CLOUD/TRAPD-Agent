@@ -996,6 +996,35 @@ struct Candidate {
     writer: Writer,
 }
 
+/// A watched value, case-folded the way the registry compares names.
+pub type ValueKey = (String, String);
+
+fn folded(key: &EntryKey) -> ValueKey {
+    (
+        key.key_path.to_ascii_lowercase(),
+        key.value_name.to_ascii_lowercase(),
+    )
+}
+
+/// The values whose state differs between two snapshots: what a poll
+/// reports as snapshot changes.
+pub fn changed_values(old: &Snapshot, new: &Snapshot) -> HashSet<ValueKey> {
+    let index = |snapshot: &Snapshot| -> HashMap<ValueKey, String> {
+        snapshot
+            .entries
+            .iter()
+            .map(|(key, value)| (folded(key), value.clone()))
+            .collect()
+    };
+    let (before, after) = (index(old), index(new));
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .cloned()
+        .collect()
+}
+
 /// Drops writes that the previous snapshot already shows. A write stamped
 /// before that snapshot finished reading may be in it (it was read after
 /// the cutoff) or arrive only now (ETW delivered it late). Per value, the
@@ -1006,15 +1035,10 @@ struct Candidate {
 pub fn drop_represented(
     ops: Vec<WriteOp>,
     old: &Snapshot,
+    reported: &HashSet<ValueKey>,
     represented_until: i64,
     counters: &Counters,
 ) -> Vec<WriteOp> {
-    let folded = |key: &EntryKey| {
-        (
-            key.key_path.to_ascii_lowercase(),
-            key.value_name.to_ascii_lowercase(),
-        )
-    };
     let stored: HashMap<(String, String), &String> = old
         .entries
         .iter()
@@ -1032,9 +1056,12 @@ pub fn drop_represented(
     }
     let represented: HashSet<(String, String)> = early_end
         .into_iter()
+        // Only a change the previous poll reported stands for these writes:
+        // a cycle that ends where it began (set then deleted) left the
+        // snapshot untouched and was never reported.
         .filter(|(key, end)| {
             let now = stored.get(key).map(|value| (*value).clone());
-            end.as_ref() == Some(&now)
+            reported.contains(key) && end.as_ref() == Some(&now)
         })
         .map(|(key, _)| key)
         .collect();
@@ -1867,20 +1894,38 @@ mod tests {
             op("x", OpKind::Set(Some("intermediate.exe".into())), 100, T0),
             op("x", OpKind::Set(Some("final.exe".into())), 100, T0 + 1),
         ];
-        let kept = drop_represented(late.clone(), &world.old, T0 + 1, &counters);
+        let reported = changed_values(&Snapshot::default(), &world.old);
+        let kept = drop_represented(late.clone(), &world.old, &reported, T0 + 1, &counters);
         assert!(kept.is_empty());
         assert!(world.poll(kept).is_empty());
         // Writes after the previous snapshot are new and stay.
         assert_eq!(
-            drop_represented(late.clone(), &world.old, T0 - 1, &counters).len(),
+            drop_represented(late.clone(), &world.old, &reported, T0 - 1, &counters).len(),
             2
         );
         // Early writes that end elsewhere are not what the snapshot shows.
         let other = vec![op("x", OpKind::Set(Some("other.exe".into())), 100, T0)];
         assert_eq!(
-            drop_represented(other, &world.old, T0 + 1, &counters).len(),
+            drop_represented(other, &world.old, &reported, T0 + 1, &counters).len(),
             1
         );
+    }
+
+    #[test]
+    fn an_unreported_cycle_before_the_snapshot_is_kept() {
+        let counters = Counters::default();
+        let mut world = World::new();
+        // Nothing changed in the snapshot: the value was set and deleted
+        // between the cutoff and the end of the read.
+        assert!(world.poll(Vec::new()).is_empty());
+        let reported = changed_values(&world.old, &world.old);
+        let cycle = vec![
+            op("x", OpKind::Set(Some("evil.exe".into())), 100, T0),
+            op("x", OpKind::Delete, 100, T0 + 1),
+        ];
+        let kept = drop_represented(cycle, &world.old, &reported, T0 + 1, &counters);
+        assert_eq!(kept.len(), 2);
+        assert!(!world.poll(kept).is_empty());
     }
 
     #[test]
