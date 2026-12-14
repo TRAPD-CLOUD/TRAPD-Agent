@@ -158,46 +158,6 @@ fn subkeys_read(hive: Hive, path: &str, view: u32, strict: bool) -> Result<Vec<S
     Err(234)
 }
 
-/// Render one raw registry value for telemetry. Text types are decoded
-/// (`REG_MULTI_SZ` joined with `|`), numbers printed, anything else
-/// hex-encoded. The caller truncates.
-fn render_value(kind: u32, data: &[u8]) -> String {
-    const REG_SZ: u32 = 1;
-    const REG_EXPAND_SZ: u32 = 2;
-    const REG_DWORD: u32 = 4;
-    const REG_MULTI_SZ: u32 = 7;
-    const REG_QWORD: u32 = 11;
-    let wide = |bytes: &[u8]| -> Vec<u16> {
-        bytes
-            .chunks(2)
-            .filter(|c| c.len() == 2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect()
-    };
-    match kind {
-        REG_SZ | REG_EXPAND_SZ => {
-            let w = wide(data);
-            let end = w.iter().position(|c| *c == 0).unwrap_or(w.len());
-            String::from_utf16_lossy(&w[..end])
-        }
-        REG_MULTI_SZ => wide(data)
-            .split(|c| *c == 0)
-            .filter(|part| !part.is_empty())
-            .map(String::from_utf16_lossy)
-            .collect::<Vec<_>>()
-            .join("|"),
-        REG_DWORD if data.len() == 4 => {
-            u32::from_le_bytes([data[0], data[1], data[2], data[3]]).to_string()
-        }
-        REG_QWORD if data.len() == 8 => {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(data);
-            u64::from_le_bytes(b).to_string()
-        }
-        _ => data.iter().take(64).map(|b| format!("{b:02x}")).collect(),
-    }
-}
-
 /// All values of a key as `(name, rendered data)`; the unnamed value has the
 /// name `""`. Bounded: at most 1024 values, 256 KiB of data each (larger values
 /// are reported as `<value too large>`). Missing or unreadable keys yield an
@@ -258,7 +218,10 @@ fn values_read(
                     &mut data_len,
                 );
                 if status == 0 {
-                    break render_value(kind, &data[..(data_len as usize).min(capacity)]);
+                    break crate::collectors::registry_watch::render_value(
+                        kind,
+                        &data[..(data_len as usize).min(capacity)],
+                    );
                 }
                 if status == 259 {
                     RegCloseKey(key);
@@ -315,32 +278,6 @@ fn values_read(
         RegCloseKey(key);
     }
     Err(MORE_DATA)
-}
-
-#[cfg(test)]
-mod render_tests {
-    use super::render_value;
-
-    fn utf16(s: &str) -> Vec<u8> {
-        s.encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect()
-    }
-
-    #[test]
-    fn renders_text_numbers_and_binary() {
-        assert_eq!(render_value(1, &utf16(r"C:.exe")), r"C:.exe");
-        assert_eq!(render_value(4, &1u32.to_le_bytes()), "1");
-        assert_eq!(render_value(3, &[0xde, 0xad]), "dead");
-        // REG_MULTI_SZ: each entry ends in a UTF-16 NUL; a second NUL
-        // terminates the list. Keep the separator between "a" and "b".
-        let multi = [b'a', 0, 0, 0, b'b', 0, 0, 0, 0, 0];
-        assert_eq!(render_value(7, &multi), "a|b");
-        let single = [b'a', 0, b'b', 0, 0, 0, 0, 0];
-        assert_eq!(render_value(7, &single), "ab");
-        assert_eq!(render_value(7, &[0, 0, 0, 0]), "");
-    }
 }
 
 #[cfg(test)]
