@@ -288,6 +288,7 @@ mod tests {
                 exe: None,
                 process_start_time: None,
                 cmdline: None,
+                cmdline_evidence: None,
                 truncated_fields: None,
                 ppid: None,
                 parent_exe: None,

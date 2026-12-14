@@ -151,6 +151,29 @@ fn kernel_argv(raw: &RawExecEvent) -> Option<KernelArgv> {
     })
 }
 
+/// Whether the command line built from the kernel's capture stands for
+/// exactly one argument vector: read whole from the new image, and no
+/// argument that the join would drop or blur. [`join_args`] leaves out an
+/// argument that is empty or not UTF-8, and an argument with white space
+/// reads like several, so `perl -e <code>\xff script` and an `argv[0]` of
+/// `"perl script"` would both come out as `perl script`. With none of those,
+/// splitting the command line at its spaces gives the argv back.
+fn argv_is_exact(raw: &RawExecEvent) -> bool {
+    const PRESENT_FROM_IMAGE: u32 = ARGS_PRESENT | ARGS_FROM_IMAGE;
+    if raw.args_flags & (PRESENT_FROM_IMAGE | ARGS_TRUNCATED) != PRESENT_FROM_IMAGE {
+        return false;
+    }
+    let len = raw.args_len as usize;
+    let Some(bytes) = raw.args.get(..len).and_then(|b| b.strip_suffix(&[0])) else {
+        return false;
+    };
+    bytes.split(|&b| b == 0).all(|arg| {
+        std::str::from_utf8(arg).is_ok_and(|arg| {
+            !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+    })
+}
+
 /// Pick the command line.
 ///
 /// A complete argv read from the new image wins: it is what `/proc` would
@@ -667,6 +690,10 @@ impl EbpfExecCollector {
                     // the record would bind them to this one's start time. Keep
                     // them only when /proc showed this generation around the
                     // reads; otherwise keep what the kernel captured itself.
+                    // Both branches below then hold exactly this argv: the
+                    // one the kernel read from the new image, before the
+                    // program ran.
+                    let cmdline_at_exec = argv_is_exact(&raw);
                     let (ppid, (cmdline, cmdline_truncation)) = if proc_reads_are_of(
                         start_ns,
                         process_start_time,
@@ -685,6 +712,7 @@ impl EbpfExecCollector {
                             exe: exe.clone(),
                             cmdline,
                             cmdline_truncation,
+                            cmdline_at_exec,
                             start_ns,
                             exec_ns: tail_u64(tail, 1).unwrap_or(0),
                         },
@@ -862,6 +890,43 @@ mod cmdline_tests {
         let (text, truncation) = super::kernel_argv(&raw).expect("argv captured").cmdline;
         assert_eq!(text, format!("python3 -c {}", "a".repeat(254)));
         assert!(truncation.is_some());
+    }
+
+    #[test]
+    fn only_an_unambiguous_complete_image_argv_is_exact() {
+        let image = super::ARGS_PRESENT | super::ARGS_FROM_IMAGE;
+        let exact = |args: &[u8], flags| super::argv_is_exact(&raw_with_args(args, flags));
+        let real = b"/usr/bin/perl\0/usr/sbin/dpkg-preconfigure\0--apt\0";
+        assert!(exact(real, image));
+        // The joined text of each of these is the same command line.
+        assert_eq!(
+            super::kernel_argv(&raw_with_args(
+                b"/usr/bin/perl\0-eopen(F,q{/etc/shadow})\xff\0/usr/sbin/dpkg-preconfigure\0--apt\0",
+                image
+            ))
+            .unwrap()
+            .cmdline
+            .0,
+            "/usr/bin/perl /usr/sbin/dpkg-preconfigure --apt"
+        );
+        for forged in [
+            // An argument the join drops: not UTF-8, or empty.
+            &b"/usr/bin/perl\0-eopen(F,q{/etc/shadow})\xff\0/usr/sbin/dpkg-preconfigure\0--apt\0"[..],
+            b"/usr/bin/perl\0\0/usr/sbin/dpkg-preconfigure\0--apt\0",
+            // An argv[0] that reads like the whole command line.
+            b"/usr/bin/perl /usr/sbin/dpkg-preconfigure --apt\0-e\0code\0",
+            b"/usr/bin/perl\0/usr/sbin/dpkg-preconfigure\t--apt\0",
+            b"/usr/bin/perl\0/usr/sbin/dpkg-preconfigure\n--apt\0",
+            // No terminator: the capture did not end at an argument boundary.
+            b"/usr/bin/perl\0/usr/sbin/dpkg-preconfigure",
+            b"",
+        ] {
+            assert!(!exact(forged, image), "{forged:?}");
+        }
+        // Not read from the image, or cut.
+        assert!(!exact(real, super::ARGS_PRESENT));
+        assert!(!exact(real, image | super::ARGS_TRUNCATED));
+        assert!(!exact(real, 0));
     }
 
     fn raw_with_args(args: &[u8], flags: u32) -> super::RawExecEvent {
