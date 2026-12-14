@@ -7,7 +7,9 @@
 //! same mechanism:
 //!
 //! * a **fixed, built-in** list of paths is resolved to `(dev, ino)` and armed in
-//!   the `SENSITIVE_INODES` BPF map;
+//!   the `SENSITIVE_INODES` BPF map: the system stores, and in every home
+//!   directory the SSH private keys and a few credential files (classes
+//!   `user_ssh_private_key` and `user_credential`);
 //! * the existing `vfs_open` kprobe checks the opened inode against the map in
 //!   kernel space, so an ordinary open costs one extra hash lookup and never
 //!   reaches userspace;
@@ -75,6 +77,12 @@ pub enum SensitiveClass {
     SshHostKey = 5,
     SshPrivateKey = 6,
     Keytab = 7,
+    /// A user's SSH private key (`/home/<user>/.ssh/id_*`). Its own class:
+    /// `ssh` reads these all day, so rules written for root's keys must not
+    /// start matching them.
+    UserSshPrivateKey = 8,
+    /// A credential file in a home directory ([`HOME_CREDENTIAL_FILES`]).
+    UserCredential = 9,
 }
 
 impl SensitiveClass {
@@ -87,7 +95,16 @@ impl SensitiveClass {
             Self::SshHostKey => "ssh_host_key",
             Self::SshPrivateKey => "ssh_private_key",
             Self::Keytab => "keytab",
+            Self::UserSshPrivateKey => "user_ssh_private_key",
+            Self::UserCredential => "user_credential",
         }
+    }
+
+    /// Whether the file lives in a home directory. Its owner decides what the
+    /// path points to and how often it is read, so these classes are resolved
+    /// without following links and have their own rate-limit budget.
+    pub fn user_level(self) -> bool {
+        matches!(self, Self::UserSshPrivateKey | Self::UserCredential)
     }
 
     fn from_id(id: u32) -> Option<Self> {
@@ -99,6 +116,8 @@ impl SensitiveClass {
             Self::SshHostKey,
             Self::SshPrivateKey,
             Self::Keytab,
+            Self::UserSshPrivateKey,
+            Self::UserCredential,
         ]
         .into_iter()
         .find(|c| *c as u32 == id)
@@ -112,6 +131,20 @@ const WATCHED_DIRS: [(&str, bool); 4] = [
     ("/etc/sudoers.d", true),
     ("/etc/ssh", false),
     ("/root/.ssh", false),
+];
+
+/// Home directories read below `/home`. More are not armed.
+const MAX_HOMES: usize = 32;
+/// SSH private keys armed per home directory.
+const MAX_HOME_KEYS: usize = 8;
+/// Credential files armed in every home directory, `/root` included: the AWS
+/// CLI, kubectl, gcloud application-default, git and netrc credential stores.
+const HOME_CREDENTIAL_FILES: [&str; 5] = [
+    ".aws/credentials",
+    ".kube/config",
+    ".config/gcloud/application_default_credentials.json",
+    ".git-credentials",
+    ".netrc",
 ];
 
 /// One resolvable candidate: the absolute path reported in events and the
@@ -149,6 +182,17 @@ fn push_dir(
     accept: impl Fn(&str) -> bool,
     out: &mut Vec<Candidate>,
 ) {
+    push_dir_capped(root, dir, class, MAX_DIR_ENTRIES, accept, out);
+}
+
+fn push_dir_capped(
+    root: &Path,
+    dir: &str,
+    class: SensitiveClass,
+    cap: usize,
+    accept: impl Fn(&str) -> bool,
+    out: &mut Vec<Candidate>,
+) {
     let rel = dir.trim_start_matches('/');
     let Ok(read) = std::fs::read_dir(root.join(rel)) else {
         return;
@@ -161,7 +205,7 @@ fn push_dir(
         .filter(|n| accept(n))
     {
         names.insert(name);
-        if names.len() > MAX_DIR_ENTRIES {
+        if names.len() > cap {
             names.pop_last();
             omitted += 1;
         }
@@ -179,7 +223,8 @@ fn push_dir(
 /// The built-in path list, expanded against `root` (`/` in production).
 /// Deliberately fixed: no operator-supplied paths, so the map content cannot be
 /// steered by a config change. `/etc/passwd` is world-readable and far too
-/// noisy; user-level keys are out of scope (see AGENTS.md).
+/// noisy. The system stores come first, so that files in home directories can
+/// never take their place in the bounded map.
 pub fn candidates(root: &Path) -> Vec<Candidate> {
     let mut out = Vec::new();
     for (path, class) in [
@@ -216,7 +261,62 @@ pub fn candidates(root: &Path) -> Vec<Candidate> {
         is_ssh_private_key,
         &mut out,
     );
+    // Built on the canonical root: see `is_link_free`.
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    push_home_files(&real_root, "/root", false, &mut out);
+    for home in home_dirs(&real_root) {
+        push_home_files(&real_root, &home, true, &mut out);
+    }
     out
+}
+
+/// Home directories below `/home`, by name, at most [`MAX_HOMES`]. A link is
+/// not a home directory: following it would let its owner point the sensor at
+/// another tree.
+fn home_dirs(root: &Path) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(root.join("home")) else {
+        return Vec::new();
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut omitted = 0;
+    for entry in read.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        names.insert(name);
+        if names.len() > MAX_HOMES {
+            names.pop_last();
+            omitted += 1;
+        }
+    }
+    crate::telemetry::metrics::metrics().state_capacity_dropped(omitted);
+    names.into_iter().map(|n| format!("/home/{n}")).collect()
+}
+
+/// The credential files of one home directory. Root's SSH keys are already
+/// armed as `ssh_private_key`, so `/root` only adds the credential files.
+fn push_home_files(root: &Path, home: &str, ssh_keys: bool, out: &mut Vec<Candidate>) {
+    if ssh_keys {
+        push_dir_capped(
+            root,
+            &format!("{home}/.ssh"),
+            SensitiveClass::UserSshPrivateKey,
+            MAX_HOME_KEYS,
+            is_ssh_private_key,
+            out,
+        );
+    }
+    for file in HOME_CREDENTIAL_FILES {
+        let display = format!("{home}/{file}");
+        out.push(Candidate {
+            fs_path: root.join(display.trim_start_matches('/')),
+            display,
+            class: SensitiveClass::UserCredential,
+        });
+    }
 }
 
 /// What an armed inode stands for.
@@ -230,11 +330,18 @@ pub struct Armed {
 /// symlink is followed so the *target* inode, which is what `vfs_open` sees, is
 /// armed); missing or unreadable candidates are skipped. Deterministic: when two
 /// candidates share an inode (hard link) the first in list order wins.
+///
+/// A file in a home directory is armed only when no link is on the way to it:
+/// the owner of the home directory would otherwise choose the inode, and reads
+/// of any file on the host would be reported as reads of their key.
 pub fn resolve(cands: &[Candidate]) -> BTreeMap<[u64; 2], Armed> {
     let mut out = BTreeMap::new();
     for c in cands {
         if out.len() >= MAX_ARMED {
             break;
+        }
+        if c.class.user_level() && !is_link_free(&c.fs_path) {
+            continue;
         }
         let Ok(meta) = std::fs::metadata(&c.fs_path) else {
             continue;
@@ -249,6 +356,14 @@ pub fn resolve(cands: &[Candidate]) -> BTreeMap<[u64; 2], Armed> {
             });
     }
     out
+}
+
+/// Whether `path` names a regular file directly, with no symbolic link in any
+/// of its components. Candidates in home directories are built on the
+/// canonical root, so the canonical form of a link-free path is the path.
+fn is_link_free(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && std::fs::canonicalize(path).is_ok_and(|real| real == path)
 }
 
 /// Difference between the armed and the desired inode sets.
@@ -715,8 +830,12 @@ pub fn spawn(
                 let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
                 loop {
                     let on = enabled(&cfg);
+                    // Off the async workers: home directories can sit on a
+                    // network filesystem, where a stat may block for long.
                     let desired = if on {
-                        resolve(&candidates(Path::new("/")))
+                        tokio::task::spawn_blocking(|| resolve(&candidates(Path::new("/"))))
+                            .await
+                            .unwrap_or_default()
                     } else {
                         BTreeMap::new()
                     };
@@ -747,14 +866,21 @@ pub fn spawn(
     handles.push(
         tokio::spawn(async move {
             let agent_pid = std::process::id();
-            let mut limiter = ReadLimiter::new(Instant::now());
+            // Index 1 is for files in home directories: whoever owns one can
+            // read it as often as they like, and must not be able to use up
+            // the budget of the system credential stores that way.
+            let mut limiters = [ReadLimiter::new(Instant::now()), ReadLimiter::new(Instant::now())];
             let mut record_waits = WaitBudget::new(Instant::now());
             let mut summary = tokio::time::interval(SUMMARY_INTERVAL);
             summary.tick().await;
             loop {
                 tokio::select! {
                     _ = summary.tick() => {
-                        let (idle, global) = limiter.drain_idle(Instant::now());
+                        let now = Instant::now();
+                        let (mut idle, mut global) = limiters[0].drain_idle(now);
+                        let (user_idle, user_global) = limiters[1].drain_idle(now);
+                        idle.extend(user_idle);
+                        global += user_global;
                         if !idle.is_empty() || global > 0 {
                             let top: Vec<String> = idle
                                 .iter()
@@ -830,7 +956,7 @@ pub fn spawn(
                                 }
                             }
                             let exe_hint = limiter_key(opener.exe.clone(), ev.uid);
-                            let suppressed_before = match limiter.check(&exe_hint, &armed.path, Instant::now()) {
+                            let suppressed_before = match limiters[usize::from(armed.class.user_level())].check(&exe_hint, &armed.path, Instant::now()) {
                                 Verdict::Emit { suppressed_before } => suppressed_before,
                                 Verdict::Suppress => {
                                     metrics().event_dropped(DropReason::RateLimitApplied);
@@ -981,6 +1107,102 @@ mod tests {
         assert!(!shown.contains(&"/etc/ssh/sshd_config"));
         assert!(!shown.contains(&"/root/.ssh/known_hosts"));
         assert!(!shown.contains(&"/etc/passwd"));
+        let _ = fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn home_directories_add_keys_and_credential_files_in_their_own_classes() {
+        let r = tmp("home");
+        for f in [
+            "etc/shadow",
+            "root/.ssh/id_rsa",
+            "root/.aws/credentials",
+            "home/alice/.ssh/id_ed25519",
+            "home/alice/.ssh/id_ed25519.pub",
+            "home/alice/.ssh/known_hosts",
+            "home/alice/.kube/config",
+            "home/bob/.netrc",
+            "elsewhere/.ssh/id_rsa",
+        ] {
+            touch(&r, f);
+        }
+        // A home directory that is a link is not one.
+        std::os::unix::fs::symlink(r.join("elsewhere"), r.join("home/mallory")).unwrap();
+        let armed = resolve(&candidates(&r));
+        let mut got: Vec<(&str, SensitiveClass)> =
+            armed.values().map(|a| (a.path.as_str(), a.class)).collect();
+        got.sort_by_key(|(p, _)| *p);
+        assert_eq!(
+            got,
+            vec![
+                ("/etc/shadow", SensitiveClass::Shadow),
+                ("/home/alice/.kube/config", SensitiveClass::UserCredential),
+                (
+                    "/home/alice/.ssh/id_ed25519",
+                    SensitiveClass::UserSshPrivateKey
+                ),
+                ("/home/bob/.netrc", SensitiveClass::UserCredential),
+                ("/root/.aws/credentials", SensitiveClass::UserCredential),
+                ("/root/.ssh/id_rsa", SensitiveClass::SshPrivateKey),
+            ]
+        );
+        let _ = fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn a_link_in_a_home_directory_arms_nothing() {
+        let r = tmp("homelink");
+        for f in [
+            "etc/hostname",
+            "srv/keys/id_rsa",
+            "srv/aws/credentials",
+            "home/eve/x",
+        ] {
+            touch(&r, f);
+        }
+        fs::create_dir_all(r.join("home/eve/.ssh")).unwrap();
+        // The file itself is a link, a directory on the way is a link, and the
+        // key directory is a link: none may choose the armed inode.
+        std::os::unix::fs::symlink(r.join("etc/hostname"), r.join("home/eve/.ssh/id_rsa")).unwrap();
+        std::os::unix::fs::symlink(r.join("srv/aws"), r.join("home/eve/.aws")).unwrap();
+        fs::create_dir_all(r.join("home/dan")).unwrap();
+        std::os::unix::fs::symlink(r.join("srv/keys"), r.join("home/dan/.ssh")).unwrap();
+        assert!(candidates(&r)
+            .iter()
+            .any(|c| c.display == "/home/eve/.ssh/id_rsa"));
+        assert_eq!(resolve(&candidates(&r)), BTreeMap::new());
+
+        // The system stores keep following links, as before.
+        std::os::unix::fs::symlink(r.join("etc/hostname"), r.join("etc/shadow")).unwrap();
+        let armed = resolve(&candidates(&r));
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed.values().next().unwrap().path, "/etc/shadow");
+        let _ = fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn system_stores_come_before_home_files_and_keys_per_home_are_capped() {
+        let r = tmp("homecap");
+        touch(&r, "etc/shadow");
+        for i in 0..(MAX_HOME_KEYS + 5) {
+            touch(&r, &format!("home/alice/.ssh/id_k{i:02}"));
+        }
+        let c = candidates(&r);
+        let keys = c
+            .iter()
+            .filter(|c| c.class == SensitiveClass::UserSshPrivateKey)
+            .count();
+        assert_eq!(keys, MAX_HOME_KEYS);
+        let first_user = c.iter().position(|c| c.class.user_level()).unwrap();
+        assert!(c[first_user..].iter().all(|c| c.class.user_level()));
+        assert!(c[..first_user].iter().any(|c| c.display == "/etc/shadow"));
+        for class in [
+            SensitiveClass::UserSshPrivateKey,
+            SensitiveClass::UserCredential,
+        ] {
+            assert_eq!(SensitiveClass::from_id(class as u32), Some(class));
+        }
+        assert!(!SensitiveClass::SshPrivateKey.user_level());
         let _ = fs::remove_dir_all(r);
     }
 
