@@ -145,6 +145,11 @@ pub mod registry_watch;
 // (pure; the Windows collector supplies the RegNotifyChangeKeyValue backend).
 pub mod registry_notify;
 
+// Writer attribution for registry changes from Microsoft-Windows-Kernel-Registry
+// (pure: payload parsing, key tracking, reconciliation with the snapshot diff).
+#[cfg(any(target_os = "windows", test))]
+pub mod registry_writer;
+
 // Windows memory classification rules (pure; the scanner does the I/O).
 pub mod win_mem_rules;
 

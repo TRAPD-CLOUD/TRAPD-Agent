@@ -1,0 +1,2268 @@
+//! Registry writer attribution and short-lived changes: the pure core.
+//!
+//! `registry_watch.rs` finds changes by snapshot and diff. That cannot name
+//! the process that wrote a value, and it never sees a value that is set and
+//! removed between two snapshots. A user-mode ETW session on
+//! `Microsoft-Windows-Kernel-Registry` (`windows/regwriter.rs`) closes both
+//! gaps. This module holds everything that does not need Windows:
+//!
+//! * [`parse_key_open`], [`parse_value_set`], [`parse_value_delete`] read the
+//!   raw event payloads, so the hot path never pays for TDH decoding;
+//! * [`Tracker`] follows key objects to their names, keeps only keys on the
+//!   way to or inside the watch table, and turns a value write on a watched
+//!   value into a [`WriteOp`] with the writer's process identity;
+//! * [`WriterHub`] is the bounded, rate-limited queue between the ETW thread
+//!   and the snapshot poll;
+//! * [`plan_with_writers`] reconciles the queue with the snapshot diff: the
+//!   diff event of a change gains the writer, and writes the diff cannot see
+//!   become events of their own. One event per change.
+//!
+//! # What is verified and what is not
+//!
+//! Checked against the published provider manifest (Windows 10 builds 10240,
+//! 17134 and 18990, identical for this provider): the provider GUID, the
+//! keyword masks, the event ids and the field order of the templates used
+//! here. Windows 11 and Server manifests were not compared.
+//!
+//! Not field-verified on a Windows host (a wrong assumption costs the
+//! attribution or the short-lived event, the snapshot diff still reports the
+//! change):
+//!
+//! * `EVENT_HEADER.ProcessId` of events 5 and 6 is the process that issued
+//!   the write;
+//! * `KeyObject` is stable from the open that returned it until the handle is
+//!   closed, and every successful open or create of a key is logged as event
+//!   1 or 2, so a reused address is always seen again before it is used;
+//! * `RelativeName` is the name the caller passed: absolute
+//!   (`\REGISTRY\...`) when `BaseObject` is null, otherwise relative to the
+//!   key behind `BaseObject`; it may name a symbolic link
+//!   (`CurrentControlSet`, `Software\Classes`) instead of its target;
+//! * whether `BaseName` (events 1, 2) and `KeyName` (events 5, 6) are filled.
+//!   Both are used when they hold an absolute name and ignored otherwise;
+//! * `Status` is an `NTSTATUS` and `0` means success;
+//! * `CapturedData` holds the first `CapturedDataSize` bytes of the value.
+//! * pointer fields are 4 bytes when the header carries
+//!   `EVENT_HEADER_FLAG_32_BIT_HEADER` and 8 bytes otherwise;
+//! * `ControlTrace(EVENT_TRACE_CONTROL_FLUSH)` on the real-time session
+//!   delivers its buffered events within the settle time the poll waits;
+//!   if not, writes arrive up to the session's one-second flush timer late
+//!   and their change is reported without a writer (never twice);
+//! * Kernel-Process events 1 and 2 arrive on this second session with the
+//!   same `ProcessID` / `CreateTime` fields the main session decodes;
+//! * the event volume and CPU cost of the open/create keywords on a busy
+//!   host. This is the reason for the loss shed and the config switch.
+//!
+//! Known gap by design: a key opened before the session started has no name
+//! here. A process that kept such a handle (a shell that was already running
+//! with its `HKCU` open) writes through a base the tracker cannot resolve;
+//! those opens are counted as `unresolved_base` and the write falls back to
+//! the snapshot diff without a writer. The manifest has no rundown event for
+//! open keys.
+
+// Consumed only by the Windows collector; tests cover it on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use super::etw_map::RateGate;
+use super::registry_watch::{
+    category_for_path, diff, escaped_value_name, render_value, snapshot_value_name, storm_event,
+    truncate_value, valid_sid, Change, Comparable, EntryKey, Scope, Shape, Snapshot, Spec,
+    StormGate,
+};
+use crate::schema::{EventAction, RegistryEventData};
+
+/// Microsoft-Windows-Kernel-Registry.
+pub const KERNEL_REGISTRY: u128 = 0x70eb4f03_c1de_4f73_a051_33d13d5413bd;
+/// `SetValueKey` (0x100), `DeleteValueKey` (0x200), `CreateKey` (0x1000) and
+/// `OpenKey` (0x2000), from the provider manifest. `CloseKey` is left out on
+/// purpose: it would double the event volume, and a reused key object is
+/// corrected by the open that returns it (see the module notes). Not
+/// field-verified on a Windows host: a wrong mask yields no events and the
+/// sensor reports no writers, never wrong ones.
+pub const KERNEL_REGISTRY_KEYWORDS: u64 = 0x100 | 0x200 | 0x1000 | 0x2000;
+/// Kernel-Process `WINEVENT_KEYWORD_PROCESS`: starts and stops only, so the
+/// writer of a value can be named after it has exited.
+pub const PROCESS_LIFETIME_KEYWORDS: u64 = 0x10;
+
+pub const EVENT_CREATE_KEY: u16 = 1;
+pub const EVENT_OPEN_KEY: u16 = 2;
+pub const EVENT_SET_VALUE: u16 = 5;
+pub const EVENT_DELETE_VALUE: u16 = 6;
+
+/// Key objects followed at once. Cleared when full: attribution through
+/// handles opened before the clear is lost until they are opened again.
+pub const MAX_KEY_OBJECTS: usize = 8192;
+/// Addresses of keys known to be irrelevant. Eight bytes each.
+const MAX_OUTSIDE_OBJECTS: usize = 65_536;
+/// Recent process generations kept to name writers that already exited.
+pub const MAX_GENERATIONS: usize = 4096;
+/// Writes waiting for the next snapshot poll.
+pub const MAX_PENDING_OPS: usize = 2048;
+/// Entries whose reported state is ahead of the snapshot.
+pub const MAX_SHADOW: usize = 1024;
+/// Longest key name followed, in UTF-16 units. Watched keys are far shorter.
+const MAX_KEY_UNITS: usize = 1024;
+/// Registry value names are at most 16,383 UTF-16 units.
+const MAX_VALUE_NAME_UNITS: usize = 16_383;
+/// Values larger than this are named by size only, like the snapshot reader.
+const MAX_RENDERED_VALUE_BYTES: u32 = 256 * 1024;
+/// Sustained writes per second admitted to the queue, and the burst.
+const OPS_PER_SEC: u32 = 20;
+const OPS_BURST: u32 = 200;
+
+const FILETIME_TICKS_PER_MS: i64 = 10_000;
+/// 1601-01-01 to 1970-01-01 in 100 ns ticks.
+const FILETIME_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// The current time as FILETIME ticks, the clock the ETW session stamps with.
+pub fn filetime_now() -> i64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(unix.as_nanos() / 100)
+        .unwrap_or(i64::MAX)
+        .saturating_add(FILETIME_UNIX_EPOCH)
+}
+
+// ── Raw payloads ────────────────────────────────────────────────────────────
+
+struct Cursor<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.data.split_at_checked(len)?;
+        self.data = tail;
+        Some(head)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn pointer(&mut self, size: usize) -> Option<u64> {
+        match size {
+            4 => self.u32().map(u64::from),
+            8 => Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?)),
+            _ => None,
+        }
+    }
+
+    /// A NUL-terminated UTF-16LE string, returned without its terminator. A
+    /// string that runs to the end of the payload is accepted as it stands.
+    fn wide(&mut self) -> Option<&'a [u8]> {
+        let mut len = 0;
+        while len + 1 < self.data.len() {
+            if self.data[len] == 0 && self.data[len + 1] == 0 {
+                let text = &self.data[..len];
+                self.data = &self.data[len + 2..];
+                return Some(text);
+            }
+            len += 2;
+        }
+        let text = &self.data[..len];
+        self.data = &self.data[len..];
+        Some(text)
+    }
+}
+
+/// Events 1 (CreateKey) and 2 (OpenKey), template `CreateKeyArgs`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyOpen<'a> {
+    pub base_object: u64,
+    pub key_object: u64,
+    pub status: u32,
+    pub base_name: &'a [u8],
+    pub relative_name: &'a [u8],
+}
+
+pub fn parse_key_open(payload: &[u8], pointer_size: usize) -> Option<KeyOpen<'_>> {
+    let mut at = Cursor { data: payload };
+    let base_object = at.pointer(pointer_size)?;
+    let key_object = at.pointer(pointer_size)?;
+    let status = at.u32()?;
+    let _disposition = at.u32()?;
+    Some(KeyOpen {
+        base_object,
+        key_object,
+        status,
+        base_name: at.wide()?,
+        relative_name: at.wide()?,
+    })
+}
+
+/// Event 5 (SetValueKey), template `SetValueKeyArgs`, up to the captured data.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValueSet<'a> {
+    pub key_object: u64,
+    pub status: u32,
+    pub kind: u32,
+    pub data_size: u32,
+    pub key_name: &'a [u8],
+    pub value_name: &'a [u8],
+    /// At most `data_size` bytes; shorter when the kernel cut the capture.
+    pub captured: &'a [u8],
+}
+
+pub fn parse_value_set(payload: &[u8], pointer_size: usize) -> Option<ValueSet<'_>> {
+    let mut at = Cursor { data: payload };
+    let key_object = at.pointer(pointer_size)?;
+    let status = at.u32()?;
+    let kind = at.u32()?;
+    let data_size = at.u32()?;
+    let key_name = at.wide()?;
+    let value_name = at.wide()?;
+    let captured_size = usize::from(at.u16()?);
+    Some(ValueSet {
+        key_object,
+        status,
+        kind,
+        data_size,
+        key_name,
+        value_name,
+        captured: at.take(captured_size)?,
+    })
+}
+
+/// Event 6 (DeleteValueKey), template `DeleteValueKeyArgs`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValueDelete<'a> {
+    pub key_object: u64,
+    pub status: u32,
+    pub key_name: &'a [u8],
+    pub value_name: &'a [u8],
+}
+
+pub fn parse_value_delete(payload: &[u8], pointer_size: usize) -> Option<ValueDelete<'_>> {
+    let mut at = Cursor { data: payload };
+    Some(ValueDelete {
+        key_object: at.pointer(pointer_size)?,
+        status: at.u32()?,
+        key_name: at.wide()?,
+        value_name: at.wide()?,
+    })
+}
+
+fn units(wide: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    // Index steps rather than `chunks_exact(2)`, like the TDH decoder: clippy
+    // asks for `as_chunks` there, which the toolchain floor does not have.
+    (0..wide.len() / 2).map(|i| u16::from_le_bytes([wide[2 * i], wide[2 * i + 1]]))
+}
+
+fn key_text(wide: &[u8]) -> Option<String> {
+    (wide.len() / 2 <= MAX_KEY_UNITS)
+        .then(|| String::from_utf16_lossy(&units(wide).collect::<Vec<_>>()))
+}
+
+/// The value name as the snapshot spells it (`(Default)`, escaped forms).
+fn value_name_text(wide: &[u8]) -> Option<String> {
+    (wide.len() / 2 <= MAX_VALUE_NAME_UNITS)
+        .then(|| snapshot_value_name(escaped_value_name(&units(wide).collect::<Vec<_>>())))
+}
+
+/// The written data as the snapshot would render it, or `None` when the
+/// capture is too short to know: a guessed value would be reported as a
+/// change that never happened.
+fn rendered_value(set: &ValueSet<'_>) -> Option<String> {
+    if set.data_size > MAX_RENDERED_VALUE_BYTES {
+        return Some(format!("<value too large: {} bytes>", set.data_size));
+    }
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const REG_MULTI_SZ: u32 = 7;
+    const REG_QWORD: u32 = 11;
+    let complete = set.captured.len() == set.data_size as usize;
+    // Binary data is shown by its first 64 bytes only.
+    let prefix_is_enough = !matches!(
+        set.kind,
+        REG_SZ | REG_EXPAND_SZ | REG_DWORD | REG_MULTI_SZ | REG_QWORD
+    ) && set.captured.len() >= 64;
+    (complete || prefix_is_enough).then(|| truncate_value(&render_value(set.kind, set.captured)))
+}
+
+// ── Paths ───────────────────────────────────────────────────────────────────
+
+fn strip_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let head = path.get(..root.len())?;
+    if !head.eq_ignore_ascii_case(root) {
+        return None;
+    }
+    match path.as_bytes().get(root.len()) {
+        None => Some(""),
+        Some(b'\\') => Some(&path[root.len() + 1..]),
+        Some(_) => None,
+    }
+}
+
+fn numbered_control_set(component: &str) -> Option<u32> {
+    let digits = component
+        .get(..10)
+        .filter(|head| head.eq_ignore_ascii_case("ControlSet"))
+        .and_then(|_| component.get(10..))?;
+    (digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    /// Neither a watched key nor on the way to one.
+    Outside,
+    /// A parent of watched keys: other keys are opened relative to it.
+    Ancestor,
+    /// A key the watch table covers.
+    Inside,
+}
+
+/// A `Children` spec, lower-cased: watched keys sit `depth` levels below it.
+struct Subtree {
+    prefix: String,
+    child: Option<String>,
+}
+
+/// Which keys matter, derived from the watch table.
+pub struct PathRules {
+    /// `SYSTEM\Select\Current`; `None` when it could not be read.
+    current_control_set: Option<u32>,
+    machine_exact: BTreeMap<String, &'static str>,
+    user_exact: BTreeMap<String, &'static str>,
+    classes_exact: BTreeMap<String, &'static str>,
+    machine_ancestors: BTreeSet<String>,
+    user_ancestors: BTreeSet<String>,
+    classes_ancestors: BTreeSet<String>,
+    machine_subtrees: Vec<Subtree>,
+    user_subtrees: Vec<Subtree>,
+    classes_subtrees: Vec<Subtree>,
+}
+
+impl PathRules {
+    pub fn new(specs: &[Spec], current_control_set: Option<u32>) -> Self {
+        let mut rules = Self {
+            current_control_set,
+            machine_exact: BTreeMap::new(),
+            user_exact: BTreeMap::new(),
+            classes_exact: BTreeMap::new(),
+            machine_ancestors: BTreeSet::new(),
+            user_ancestors: BTreeSet::new(),
+            classes_ancestors: BTreeSet::new(),
+            machine_subtrees: Vec::new(),
+            user_subtrees: Vec::new(),
+            classes_subtrees: Vec::new(),
+        };
+        for spec in specs {
+            let (exact, ancestors, subtrees) = match spec.scope {
+                Scope::Machine => (
+                    &mut rules.machine_exact,
+                    &mut rules.machine_ancestors,
+                    &mut rules.machine_subtrees,
+                ),
+                Scope::User => (
+                    &mut rules.user_exact,
+                    &mut rules.user_ancestors,
+                    &mut rules.user_subtrees,
+                ),
+                Scope::UserClasses => (
+                    &mut rules.classes_exact,
+                    &mut rules.classes_ancestors,
+                    &mut rules.classes_subtrees,
+                ),
+            };
+            let lower = spec.path.to_ascii_lowercase();
+            let mut parent = lower.as_str();
+            while let Some((head, _)) = parent.rsplit_once('\\') {
+                ancestors.insert(head.to_string());
+                parent = head;
+            }
+            exact.insert(lower.clone(), spec.path);
+            if let Shape::Children { child, .. } = spec.shape {
+                subtrees.push(Subtree {
+                    prefix: format!("{lower}\\"),
+                    child: child.map(str::to_ascii_lowercase),
+                });
+            }
+        }
+        rules
+    }
+
+    /// `\REGISTRY\MACHINE\...` or `HKLM\...` to the spelling the snapshot
+    /// uses: `HKLM\` / `HKU\` roots, the current control set by its
+    /// `CurrentControlSet` alias, a per-user `Software\Classes` by its
+    /// `<sid>_Classes` hive and a watched location in the table's spelling.
+    /// `None` for anything that cannot be a watched key or one of its parents.
+    pub fn canonical(&self, raw: &str) -> Option<String> {
+        let raw = raw.strip_suffix('\\').unwrap_or(raw);
+        let (machine, tail) = if let Some(tail) =
+            strip_root(raw, r"\REGISTRY\MACHINE").or_else(|| strip_root(raw, "HKLM"))
+        {
+            (true, tail)
+        } else {
+            (
+                false,
+                strip_root(raw, r"\REGISTRY\USER").or_else(|| strip_root(raw, "HKU"))?,
+            )
+        };
+        if tail.is_empty() {
+            return Some(if machine { "HKLM" } else { "HKU" }.into());
+        }
+        let mut parts: Vec<&str> = tail.split('\\').collect();
+        if parts.iter().any(|part| part.is_empty()) {
+            return None;
+        }
+        if machine {
+            let mut relative = parts.join("\\");
+            if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("SYSTEM") {
+                if let Some(set) = numbered_control_set(parts[1]) {
+                    // Another control set is a different key; the snapshot
+                    // does not read it, so there is nothing to reconcile with.
+                    if self.current_control_set != Some(set) {
+                        return None;
+                    }
+                    parts[1] = "CurrentControlSet";
+                    relative = parts.join("\\");
+                }
+            }
+            return Some(format!("HKLM\\{}", respell(&relative, &self.machine_exact)));
+        }
+        let hive = parts.remove(0);
+        let (sid, mut classes) = match hive.strip_suffix("_Classes") {
+            Some(sid) => (sid, true),
+            None => (hive, false),
+        };
+        if !valid_sid(sid) {
+            return None;
+        }
+        if !classes
+            && parts.len() >= 2
+            && parts[0].eq_ignore_ascii_case("Software")
+            && parts[1].eq_ignore_ascii_case("Classes")
+        {
+            classes = true;
+            parts.drain(..2);
+        }
+        let hive = if classes {
+            format!("{sid}_Classes")
+        } else {
+            sid.to_string()
+        };
+        if parts.is_empty() {
+            return Some(format!("HKU\\{hive}"));
+        }
+        let relative = parts.join("\\");
+        let exact = if classes {
+            &self.classes_exact
+        } else {
+            &self.user_exact
+        };
+        Some(format!("HKU\\{hive}\\{}", respell(&relative, exact)))
+    }
+
+    /// Where a canonical path stands relative to the watch table.
+    pub fn relation(&self, canonical: &str) -> Relation {
+        let Some((root, tail)) = canonical.split_once('\\') else {
+            return Relation::Ancestor; // `HKLM` or `HKU`
+        };
+        let (exact, ancestors, subtrees, relative) = if root == "HKLM" {
+            (
+                &self.machine_exact,
+                &self.machine_ancestors,
+                &self.machine_subtrees,
+                tail,
+            )
+        } else {
+            let Some((hive, relative)) = tail.split_once('\\') else {
+                return Relation::Ancestor; // a user hive root
+            };
+            if hive.ends_with("_Classes") {
+                (
+                    &self.classes_exact,
+                    &self.classes_ancestors,
+                    &self.classes_subtrees,
+                    relative,
+                )
+            } else {
+                (
+                    &self.user_exact,
+                    &self.user_ancestors,
+                    &self.user_subtrees,
+                    relative,
+                )
+            }
+        };
+        let lower = relative.to_ascii_lowercase();
+        if exact.contains_key(&lower) {
+            return Relation::Inside;
+        }
+        if ancestors.contains(&lower) {
+            return Relation::Ancestor;
+        }
+        let inside = subtrees.iter().any(|subtree| {
+            let Some(rest) = lower.strip_prefix(&subtree.prefix) else {
+                return false;
+            };
+            match (rest.split_once('\\'), &subtree.child) {
+                (None, _) => !rest.is_empty(),
+                (Some((sub, tail)), Some(child)) => !sub.is_empty() && tail == child,
+                (Some(_), None) => false,
+            }
+        });
+        if inside {
+            Relation::Inside
+        } else {
+            Relation::Outside
+        }
+    }
+}
+
+/// Spell the watched prefix of `relative` as the table does, so an event
+/// about a key the snapshot never held still reads like the snapshot's.
+fn respell(relative: &str, exact: &BTreeMap<String, &'static str>) -> String {
+    let lower = relative.to_ascii_lowercase();
+    let mut prefix = lower.as_str();
+    loop {
+        if let Some(spelling) = exact.get(prefix) {
+            return format!("{spelling}{}", &relative[prefix.len()..]);
+        }
+        let Some((head, _)) = prefix.rsplit_once('\\') else {
+            return relative.to_string();
+        };
+        prefix = head;
+    }
+}
+
+// ── Process generations ─────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct Generation {
+    start: u64,
+    stopped_at: Option<i64>,
+}
+
+/// Start times of recent processes by pid, so a writer that exited before its
+/// write was delivered (`reg.exe`) still gets its generation.
+#[derive(Default)]
+struct Generations {
+    by_pid: HashMap<i32, Generation>,
+}
+
+impl Generations {
+    fn started(&mut self, pid: i32, start: u64) -> bool {
+        let reset = self.by_pid.len() >= MAX_GENERATIONS && !self.by_pid.contains_key(&pid);
+        if reset {
+            self.by_pid.clear();
+        }
+        self.by_pid.insert(
+            pid,
+            Generation {
+                start,
+                stopped_at: None,
+            },
+        );
+        reset
+    }
+
+    fn stopped(&mut self, pid: i32, at: i64) {
+        if let Some(generation) = self.by_pid.get_mut(&pid) {
+            if at >= 0 && at as u64 >= generation.start {
+                generation.stopped_at = Some(at);
+            }
+        }
+    }
+
+    /// The generation of `pid` that was alive at `at`, only when that is
+    /// proven: a start seen at or before `at` with no stop before it, or a
+    /// process still alive now that was created at or before `at` (it has
+    /// held the pid ever since). Anything else stays unknown.
+    fn at(&self, pid: i32, at: i64, live: &dyn Fn(i32) -> Option<u64>) -> Option<u64> {
+        let at_ticks = u64::try_from(at).ok()?;
+        if let Some(generation) = self.by_pid.get(&pid) {
+            if generation.start > 0
+                && generation.start <= at_ticks
+                && generation.stopped_at.is_none_or(|stop| stop >= at)
+            {
+                return Some(generation.start);
+            }
+        }
+        live(pid).filter(|start| *start > 0 && *start <= at_ticks)
+    }
+}
+
+// ── Tracker ─────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    /// The rendered data, `None` when the capture was too short to know it.
+    Set(Option<String>),
+    Delete,
+}
+
+/// One successful write to a watched value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteOp {
+    /// `EVENT_HEADER.TimeStamp`, FILETIME ticks.
+    pub at: i64,
+    pub key: EntryKey,
+    pub kind: OpKind,
+    pub pid: i32,
+    pub process_start_time: Option<u64>,
+}
+
+enum Opened {
+    /// A watched key or a parent of one, by canonical path.
+    Followed(String),
+    Outside,
+    /// The name could not be built (unknown base, oversized).
+    Unknown,
+}
+
+/// Follows key objects to names and turns value writes into [`WriteOp`]s.
+/// Owned by the ETW thread.
+pub struct Tracker {
+    rules: PathRules,
+    /// Followed keys: watched ones and their parents, by canonical path.
+    objects: HashMap<u64, Box<str>>,
+    /// Keys seen opened that lead nowhere watched. Kept only to tell "not
+    /// interesting" from "never seen" when one is used as a base.
+    outside: HashSet<u64>,
+    generations: Generations,
+}
+
+impl Tracker {
+    pub fn new(rules: PathRules) -> Self {
+        Self {
+            rules,
+            objects: HashMap::new(),
+            outside: HashSet::new(),
+            generations: Generations::default(),
+        }
+    }
+
+    /// Events 1 and 2.
+    pub fn key_opened(&mut self, open: &KeyOpen<'_>, counters: &Counters) {
+        if open.status != 0 || open.key_object == 0 {
+            return;
+        }
+        match self.opened_path(open, counters) {
+            Opened::Followed(path) => {
+                if self.objects.len() >= MAX_KEY_OBJECTS
+                    && !self.objects.contains_key(&open.key_object)
+                {
+                    self.objects.clear();
+                    counters.object_table_resets.fetch_add(1, Ordering::Relaxed);
+                }
+                self.outside.remove(&open.key_object);
+                self.objects.insert(open.key_object, path.into());
+            }
+            // The address now names another key: forget what it used to be.
+            Opened::Outside => {
+                self.objects.remove(&open.key_object);
+                if self.outside.len() >= MAX_OUTSIDE_OBJECTS {
+                    self.outside.clear();
+                }
+                self.outside.insert(open.key_object);
+            }
+            Opened::Unknown => {
+                self.objects.remove(&open.key_object);
+                self.outside.remove(&open.key_object);
+            }
+        }
+    }
+
+    fn opened_path(&self, open: &KeyOpen<'_>, counters: &Counters) -> Opened {
+        let followed = |raw: &str| match self.rules.canonical(raw) {
+            Some(path) if self.rules.relation(&path) != Relation::Outside => Opened::Followed(path),
+            _ => Opened::Outside,
+        };
+        let Some(relative) = key_text(open.relative_name) else {
+            counters.oversized.fetch_add(1, Ordering::Relaxed);
+            return Opened::Unknown;
+        };
+        if relative.starts_with('\\') {
+            return followed(&relative);
+        }
+        let base = match self.objects.get(&open.base_object) {
+            Some(base) => base.to_string(),
+            // Nothing below a key that leads nowhere watched is watched.
+            None if self.outside.contains(&open.base_object) => return Opened::Outside,
+            None => match key_text(open.base_name).filter(|name| name.starts_with('\\')) {
+                Some(named) => named,
+                None => {
+                    counters.unresolved_base.fetch_add(1, Ordering::Relaxed);
+                    return Opened::Unknown;
+                }
+            },
+        };
+        if relative.is_empty() {
+            followed(&base)
+        } else {
+            followed(&format!("{base}\\{relative}"))
+        }
+    }
+
+    /// Kernel-Process event 1.
+    pub fn process_started(&mut self, pid: i32, start: u64, counters: &Counters) {
+        if pid > 0 && start > 0 && self.generations.started(pid, start) {
+            counters
+                .generation_table_resets
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Kernel-Process event 2.
+    pub fn process_stopped(&mut self, pid: i32, at: i64) {
+        self.generations.stopped(pid, at);
+    }
+
+    /// The session lost events: a missed open could leave a reused address
+    /// under its old name, so every name is dropped.
+    pub fn events_lost(&mut self) {
+        self.objects.clear();
+        self.outside.clear();
+    }
+
+    /// Event 5. `live` reads the creation time of a running process.
+    pub fn value_set(
+        &self,
+        set: &ValueSet<'_>,
+        pid: u32,
+        at: i64,
+        live: &dyn Fn(i32) -> Option<u64>,
+    ) -> Option<WriteOp> {
+        if set.status != 0 {
+            return None;
+        }
+        let key = self.entry(set.key_object, set.key_name, set.value_name)?;
+        Some(self.op(key, OpKind::Set(rendered_value(set)), pid, at, live))
+    }
+
+    /// Event 6.
+    pub fn value_deleted(
+        &self,
+        delete: &ValueDelete<'_>,
+        pid: u32,
+        at: i64,
+        live: &dyn Fn(i32) -> Option<u64>,
+    ) -> Option<WriteOp> {
+        if delete.status != 0 {
+            return None;
+        }
+        let key = self.entry(delete.key_object, delete.key_name, delete.value_name)?;
+        Some(self.op(key, OpKind::Delete, pid, at, live))
+    }
+
+    fn entry(&self, key_object: u64, key_name: &[u8], value_name: &[u8]) -> Option<EntryKey> {
+        // An absolute name in the event itself wins over the followed object.
+        let named = key_text(key_name)
+            .filter(|name| name.starts_with('\\'))
+            .and_then(|name| self.rules.canonical(&name));
+        let key_path = match named {
+            Some(path) => path,
+            None => self.objects.get(&key_object)?.to_string(),
+        };
+        let value_name = value_name_text(value_name)?;
+        let category = category_for_path(&key_path, &value_name)?;
+        let user_sid = key_path
+            .strip_prefix("HKU\\")
+            .and_then(|tail| tail.split('\\').next())
+            .map(|hive| hive.strip_suffix("_Classes").unwrap_or(hive).to_string());
+        Some(EntryKey {
+            category,
+            user_sid,
+            key_path,
+            value_name,
+        })
+    }
+
+    fn op(
+        &self,
+        key: EntryKey,
+        kind: OpKind,
+        pid: u32,
+        at: i64,
+        live: &dyn Fn(i32) -> Option<u64>,
+    ) -> WriteOp {
+        let pid = i32::try_from(pid).unwrap_or(0);
+        WriteOp {
+            at,
+            key,
+            kind,
+            pid,
+            process_start_time: (pid > 0)
+                .then(|| self.generations.at(pid, at, live))
+                .flatten(),
+        }
+    }
+}
+
+// ── Hub ─────────────────────────────────────────────────────────────────────
+
+/// Counters of everything the sensor drops, suppresses or cannot resolve.
+/// Published through `telemetry::coverage` by the Windows collector.
+#[derive(Default)]
+pub struct Counters {
+    /// Kernel-Registry events delivered to the callback.
+    pub events_seen: AtomicU64,
+    /// Events the session dropped before delivery.
+    pub events_lost: AtomicU64,
+    /// Payloads that did not match the manifest layout.
+    pub malformed: AtomicU64,
+    /// Key names longer than the bound.
+    pub oversized: AtomicU64,
+    /// Opens relative to a key whose name is not known.
+    pub unresolved_base: AtomicU64,
+    pub object_table_resets: AtomicU64,
+    pub generation_table_resets: AtomicU64,
+    /// Writes to watched values accepted into the queue.
+    pub writes_recorded: AtomicU64,
+    /// The same write by the same process again, folded into the first.
+    pub repeats_folded: AtomicU64,
+    pub rate_limited: AtomicU64,
+    pub queue_full: AtomicU64,
+    /// Writes to a hive the snapshot does not compare right now.
+    pub not_comparable: AtomicU64,
+    /// Writes that left the value as the snapshot already knew it.
+    pub unchanged_writes: AtomicU64,
+    /// A reported state the next snapshot neither confirmed nor explained.
+    pub unreconciled: AtomicU64,
+    /// Snapshot changes dropped because the write was reported already.
+    pub already_reported: AtomicU64,
+    pub shadow_overflow: AtomicU64,
+}
+
+impl Counters {
+    /// Non-zero counters by their stable label.
+    pub fn snapshot(&self) -> BTreeMap<String, u64> {
+        [
+            ("events_seen", &self.events_seen),
+            ("events_lost", &self.events_lost),
+            ("malformed", &self.malformed),
+            ("oversized", &self.oversized),
+            ("unresolved_base", &self.unresolved_base),
+            ("object_table_resets", &self.object_table_resets),
+            ("generation_table_resets", &self.generation_table_resets),
+            ("writes_recorded", &self.writes_recorded),
+            ("repeats_folded", &self.repeats_folded),
+            ("rate_limited", &self.rate_limited),
+            ("queue_full", &self.queue_full),
+            ("not_comparable", &self.not_comparable),
+            ("unchanged_writes", &self.unchanged_writes),
+            ("unreconciled", &self.unreconciled),
+            ("already_reported", &self.already_reported),
+            ("shadow_overflow", &self.shadow_overflow),
+        ]
+        .into_iter()
+        .map(|(label, counter)| (label.to_string(), counter.load(Ordering::Relaxed)))
+        .filter(|(_, count)| *count > 0)
+        .collect()
+    }
+}
+
+struct Queue {
+    ops: VecDeque<WriteOp>,
+    gate: RateGate,
+}
+
+/// The bounded queue between the ETW thread and the snapshot poll.
+pub struct WriterHub {
+    queue: Mutex<Queue>,
+    active: AtomicBool,
+    pub counters: Counters,
+}
+
+impl Default for WriterHub {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                ops: VecDeque::new(),
+                gate: RateGate::new(OPS_PER_SEC, OPS_BURST),
+            }),
+            active: AtomicBool::new(false),
+            counters: Counters::default(),
+        }
+    }
+}
+
+impl WriterHub {
+    /// Whether a session is delivering right now.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Release);
+    }
+
+    /// Queue a write. Returns `false` when it was folded, rate limited or the
+    /// queue is full; each is counted.
+    pub fn record(&self, op: WriteOp) -> bool {
+        let Ok(mut queue) = self.queue.lock() else {
+            return false;
+        };
+        // A process rewriting one value in a loop is one write, not a storm.
+        if queue.ops.back().is_some_and(|last| {
+            last.key == op.key
+                && last.kind == op.kind
+                && last.pid == op.pid
+                && last.process_start_time == op.process_start_time
+        }) {
+            self.counters.repeats_folded.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let now_ms = u64::try_from(op.at / FILETIME_TICKS_PER_MS).unwrap_or(0);
+        if !queue.gate.allow(now_ms) {
+            self.counters.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if queue.ops.len() >= MAX_PENDING_OPS {
+            self.counters.queue_full.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        queue.ops.push_back(op);
+        self.counters
+            .writes_recorded
+            .fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Take the writes stamped at or before `cutoff`, oldest first. Later
+    /// ones stay for the next poll: the snapshot may not hold their effect.
+    pub fn drain_until(&self, cutoff: i64) -> Vec<WriteOp> {
+        let Ok(mut queue) = self.queue.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while queue.ops.front().is_some_and(|op| op.at <= cutoff) {
+            out.extend(queue.ops.pop_front());
+        }
+        out
+    }
+}
+
+/// The process-wide hub: written by the Kernel-Registry session, drained by
+/// the registry watcher.
+pub fn hub() -> &'static WriterHub {
+    static HUB: OnceLock<WriterHub> = OnceLock::new();
+    HUB.get_or_init(WriterHub::default)
+}
+
+// ── Reconciliation with the snapshot diff ───────────────────────────────────
+
+/// The process that wrote a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Writer {
+    pub pid: i32,
+    pub process_start_time: Option<u64>,
+}
+
+/// One event to emit. `data` never carries the writer: the stable id of a
+/// snapshot event is computed over it and must not depend on attribution.
+#[derive(Clone, Debug)]
+pub struct Planned {
+    pub action: EventAction,
+    pub data: RegistryEventData,
+    pub writer: Option<Writer>,
+    /// `Some` for a write only ETW saw (FILETIME ticks); `None` for a
+    /// snapshot change.
+    pub observed_at: Option<i64>,
+}
+
+/// What the event stream has said about values whose snapshot state differs:
+/// a write was reported, the snapshot did not show it (yet).
+pub type Shadow = BTreeMap<EntryKey, Option<String>>;
+
+#[derive(Clone, PartialEq, Eq)]
+enum State {
+    Known(Option<String>),
+    Unknown,
+}
+
+struct Candidate {
+    action: EventAction,
+    old: Option<String>,
+    new: Option<String>,
+    at: i64,
+    writer: Writer,
+}
+
+/// One poll with writer evidence: the snapshot diff, the writes ETW saw up
+/// to the snapshot and the storm budget. Returns the events and the next
+/// [`Shadow`]; the caller commits the shadow together with the baseline.
+///
+/// * A snapshot change whose last write was seen gains that writer.
+/// * Writes the diff does not show (set then deleted, changed and changed
+///   back, an intermediate value) become events of their own.
+/// * A write is never reported twice: one that only repeats the known state
+///   is dropped, and a snapshot change that an earlier write event already
+///   reported is dropped.
+///
+/// Snapshot changes are admitted to the storm budget first, in diff order, so
+/// writer evidence never changes which of them are emitted.
+pub fn plan_with_writers(
+    old: &Snapshot,
+    new: &Snapshot,
+    gate: &mut StormGate,
+    now: Instant,
+    ops: Vec<WriteOp>,
+    shadow: &Shadow,
+    counters: &Counters,
+) -> (Vec<Planned>, Shadow) {
+    let mut out: Vec<Planned> = gate
+        .flush(now)
+        .into_iter()
+        .map(|(category, suppressed)| Planned {
+            action: EventAction::Modify,
+            data: storm_event(category, suppressed),
+            writer: None,
+            observed_at: None,
+        })
+        .collect();
+    let changes = diff(old, new);
+    let mut writers: Vec<Option<Writer>> = vec![None; changes.len()];
+    let mut reported_already = vec![false; changes.len()];
+    let mut transients: Vec<(EntryKey, Candidate)> = Vec::new();
+    let mut next_shadow = Shadow::new();
+
+    if !ops.is_empty() || !shadow.is_empty() {
+        let comparable = Comparable::new(old, new);
+        let change_at: BTreeMap<&EntryKey, usize> = changes
+            .iter()
+            .enumerate()
+            .map(|(index, change)| (&change.key, index))
+            .collect();
+        // The caller of the registry API chooses the case of a key name; the
+        // snapshot holds the stored one.
+        let folded = |key: &EntryKey| {
+            (
+                key.key_path.to_ascii_lowercase(),
+                key.value_name.to_ascii_lowercase(),
+            )
+        };
+        let known: HashMap<(String, String), &EntryKey> = old
+            .entries
+            .keys()
+            .chain(new.entries.keys())
+            .chain(shadow.keys())
+            .map(|key| (folded(key), key))
+            .collect();
+        let mut by_entry: BTreeMap<EntryKey, Vec<WriteOp>> = BTreeMap::new();
+        for op in ops {
+            let key = known
+                .get(&folded(&op.key))
+                .map_or_else(|| op.key.clone(), |key| (*key).clone());
+            if !comparable.check(&key) {
+                counters.not_comparable.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            by_entry.entry(key).or_default().push(op);
+        }
+        for key in shadow.keys() {
+            by_entry.entry(key.clone()).or_default();
+        }
+        for (key, ops) in by_entry {
+            let snapshot_now = new.entries.get(&key).cloned();
+            let change = change_at.get(&key).copied();
+            let shadowed = shadow.get(&key);
+            if ops.is_empty() {
+                // A reported state with no follow-up write.
+                match (change, shadowed) {
+                    (Some(index), Some(reported)) if *reported == changes[index].new => {
+                        reported_already[index] = true;
+                        counters.already_reported.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (None, Some(reported)) if *reported != snapshot_now => {
+                        counters.unreconciled.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let mut state = State::Known(match shadowed {
+                Some(reported) => reported.clone(),
+                None => old.entries.get(&key).cloned(),
+            });
+            let mut candidates: Vec<Candidate> = Vec::new();
+            for op in &ops {
+                let writer = Writer {
+                    pid: op.pid,
+                    process_start_time: op.process_start_time,
+                };
+                let known_old = match &state {
+                    State::Known(value) => value.clone(),
+                    State::Unknown => None,
+                };
+                match &op.kind {
+                    OpKind::Set(Some(value)) if state == State::Known(Some(value.clone())) => {
+                        counters.unchanged_writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    OpKind::Set(Some(value)) => {
+                        candidates.push(Candidate {
+                            action: if state == State::Known(None) {
+                                EventAction::Create
+                            } else {
+                                EventAction::Modify
+                            },
+                            old: known_old,
+                            new: Some(value.clone()),
+                            at: op.at,
+                            writer,
+                        });
+                        state = State::Known(Some(value.clone()));
+                    }
+                    // Data that was not captured in full cannot be told from
+                    // a rewrite of the same data: it can explain a snapshot
+                    // change but is no event by itself.
+                    OpKind::Set(None) => state = State::Unknown,
+                    OpKind::Delete if state == State::Known(None) => {
+                        counters.unchanged_writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    OpKind::Delete => {
+                        candidates.push(Candidate {
+                            action: EventAction::Delete,
+                            old: known_old,
+                            new: None,
+                            at: op.at,
+                            writer,
+                        });
+                        state = State::Known(None);
+                    }
+                }
+            }
+            if let Some(index) = change {
+                let change: &Change = &changes[index];
+                if state == State::Known(change.new.clone()) {
+                    // The writes end where the snapshot does. The write that
+                    // got there is this change: it carries the writer, and
+                    // the snapshot event stands for both.
+                    match candidates.pop() {
+                        Some(last) => writers[index] = Some(last.writer),
+                        // Reported by an earlier poll already.
+                        None => {
+                            reported_already[index] = true;
+                            counters.already_reported.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else if let (State::Unknown, Some(last), true) =
+                    (&state, ops.last(), change.new.is_some())
+                {
+                    if last.kind == OpKind::Set(None) {
+                        writers[index] = Some(Writer {
+                            pid: last.pid,
+                            process_start_time: last.process_start_time,
+                        });
+                    }
+                }
+            }
+            // What the event stream now says about this value. A snapshot
+            // change, when there is one, has the last word.
+            let reported = if change.is_some() {
+                State::Known(snapshot_now.clone())
+            } else {
+                state
+            };
+            if let State::Known(reported) = reported {
+                if reported != snapshot_now {
+                    if next_shadow.len() < MAX_SHADOW {
+                        next_shadow.insert(key.clone(), reported);
+                    } else {
+                        counters.shadow_overflow.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            transients.extend(candidates.into_iter().map(|c| (key.clone(), c)));
+        }
+    }
+
+    let mut from_diff = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        if reported_already[index] {
+            continue;
+        }
+        if gate.admit(change.key.category, now) {
+            from_diff.push(Planned {
+                action: change.action(),
+                data: RegistryEventData::from(change),
+                writer: writers[index],
+                observed_at: None,
+            });
+        }
+    }
+    transients.sort_by_key(|(_, candidate)| candidate.at);
+    for (key, candidate) in transients {
+        if gate.admit(key.category, now) {
+            out.push(Planned {
+                action: candidate.action,
+                data: RegistryEventData {
+                    key_path: key.key_path,
+                    value_name: key.value_name,
+                    category: key.category.to_string(),
+                    user_sid: key.user_sid,
+                    old_value: candidate.old,
+                    new_value: candidate.new,
+                    rename_from: None,
+                    suppressed: None,
+                    pid: None,
+                    process_start_time: None,
+                },
+                writer: Some(candidate.writer),
+                observed_at: Some(candidate.at),
+            });
+        }
+    }
+    out.extend(from_diff);
+    (out, next_shadow)
+}
+
+/// Identity of an event only ETW saw. Deterministic over what was observed,
+/// so a retried handoff repeats the id and the backend stores it once.
+pub fn writer_event_id(
+    observed_at: i64,
+    writer: Writer,
+    action: &EventAction,
+    data: &RegistryEventData,
+) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"trapd/registry-writer-event/v1\0");
+    hasher.update(observed_at.to_le_bytes());
+    hasher.update(writer.pid.to_le_bytes());
+    hasher.update(writer.process_start_time.unwrap_or(0).to_le_bytes());
+    hasher.update(serde_json::to_vec(&(action, data)).unwrap_or_default());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collectors::registry_watch::tests::FakeReg;
+    use crate::collectors::registry_watch::{
+        category_for_key_path, plan_events, snapshot, stable_event_id, RegRoot, SPECS,
+        STORM_MAX_PER_WINDOW,
+    };
+
+    const SID: &str = "S-1-5-21-1-2-3-1001";
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const T0: i64 = 134_000_000_000_000_000;
+    const SECOND: i64 = 10_000_000;
+
+    fn wide(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    fn open_payload(base: u64, key: u64, status: u32, base_name: &str, relative: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(base.to_le_bytes());
+        out.extend(key.to_le_bytes());
+        out.extend(status.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(wide(base_name));
+        out.extend(wide(relative));
+        out
+    }
+
+    fn set_payload(
+        key: u64,
+        status: u32,
+        kind: u32,
+        data_size: u32,
+        key_name: &str,
+        value: &str,
+        captured: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(key.to_le_bytes());
+        out.extend(status.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(data_size.to_le_bytes());
+        out.extend(wide(key_name));
+        out.extend(wide(value));
+        out.extend((captured.len() as u16).to_le_bytes());
+        out.extend(captured);
+        // Previous data: type, size, captured size, no bytes.
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    fn delete_payload(key: u64, status: u32, key_name: &str, value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(key.to_le_bytes());
+        out.extend(status.to_le_bytes());
+        out.extend(wide(key_name));
+        out.extend(wide(value));
+        out
+    }
+
+    fn rules() -> PathRules {
+        PathRules::new(SPECS, Some(1))
+    }
+
+    fn no_live(_: i32) -> Option<u64> {
+        None
+    }
+
+    fn open(tracker: &mut Tracker, counters: &Counters, base: u64, key: u64, relative: &str) {
+        let payload = open_payload(base, key, 0, "", relative);
+        tracker.key_opened(&parse_key_open(&payload, 8).unwrap(), counters);
+    }
+
+    fn set_sz(
+        tracker: &Tracker,
+        key: u64,
+        value: &str,
+        data: &str,
+        pid: u32,
+        at: i64,
+    ) -> Option<WriteOp> {
+        let data = wide(data);
+        let payload = set_payload(key, 0, 1, data.len() as u32, "", value, &data);
+        tracker.value_set(&parse_value_set(&payload, 8).unwrap(), pid, at, &no_live)
+    }
+
+    fn delete(tracker: &Tracker, key: u64, value: &str, pid: u32, at: i64) -> Option<WriteOp> {
+        let payload = delete_payload(key, 0, "", value);
+        tracker.value_deleted(&parse_value_delete(&payload, 8).unwrap(), pid, at, &no_live)
+    }
+
+    // ── payloads ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn payloads_parse_with_both_pointer_sizes_and_reject_short_input() {
+        let payload = open_payload(0x11, 0x22, 0, "", r"\REGISTRY\MACHINE\SOFTWARE");
+        let open = parse_key_open(&payload, 8).unwrap();
+        assert_eq!(
+            (open.base_object, open.key_object, open.status),
+            (0x11, 0x22, 0)
+        );
+        assert_eq!(
+            key_text(open.relative_name).unwrap(),
+            r"\REGISTRY\MACHINE\SOFTWARE"
+        );
+        assert!(open.base_name.is_empty());
+
+        let mut narrow = Vec::new();
+        narrow.extend(0x11u32.to_le_bytes());
+        narrow.extend(0x22u32.to_le_bytes());
+        narrow.extend(0u32.to_le_bytes());
+        narrow.extend(2u32.to_le_bytes());
+        narrow.extend(wide("Base"));
+        narrow.extend(wide("Rel"));
+        let open = parse_key_open(&narrow, 4).unwrap();
+        assert_eq!((open.base_object, open.key_object), (0x11, 0x22));
+        assert_eq!(key_text(open.base_name).unwrap(), "Base");
+        assert_eq!(key_text(open.relative_name).unwrap(), "Rel");
+
+        let data = wide("calc.exe");
+        let payload = set_payload(0x22, 0, 1, data.len() as u32, "", "x", &data);
+        let set = parse_value_set(&payload, 8).unwrap();
+        assert_eq!(set.captured, &data[..]);
+        assert_eq!(value_name_text(set.value_name).unwrap(), "x");
+
+        // Every truncation is refused or parsed, never a panic.
+        for payload in [
+            open_payload(1, 2, 0, "a", "b"),
+            set_payload(2, 0, 1, 4, "k", "v", &[1, 2, 3, 4]),
+            delete_payload(2, 0, "k", "v"),
+        ] {
+            for cut in 0..payload.len() {
+                let _ = parse_key_open(&payload[..cut], 8);
+                let _ = parse_value_set(&payload[..cut], 8);
+                let _ = parse_value_delete(&payload[..cut], 8);
+                let _ = parse_key_open(&payload[..cut], 4);
+            }
+        }
+        assert!(parse_key_open(&[0; 19], 8).is_none());
+        assert!(parse_key_open(&[0; 64], 2).is_none());
+        // A capture length beyond the payload is refused.
+        let mut lying = set_payload(2, 0, 1, 4, "", "v", &[]);
+        let at = lying.len() - 12;
+        lying[at..at + 2].copy_from_slice(&500u16.to_le_bytes());
+        assert!(parse_value_set(&lying, 8).is_none());
+    }
+
+    #[test]
+    fn values_render_like_the_snapshot_or_stay_unknown() {
+        let text = wide("calc.exe");
+        let payload = set_payload(1, 0, 1, text.len() as u32, "", "v", &text);
+        assert_eq!(
+            rendered_value(&parse_value_set(&payload, 8).unwrap()).as_deref(),
+            Some("calc.exe")
+        );
+        // A cut text capture is not a value.
+        let payload = set_payload(1, 0, 1, text.len() as u32 + 40, "", "v", &text);
+        assert_eq!(rendered_value(&parse_value_set(&payload, 8).unwrap()), None);
+        let payload = set_payload(1, 0, 4, 4, "", "v", &7u32.to_le_bytes());
+        assert_eq!(
+            rendered_value(&parse_value_set(&payload, 8).unwrap()).as_deref(),
+            Some("7")
+        );
+        // Binary data is shown by its first 64 bytes, so a longer value is
+        // known from a 64-byte capture and unknown from a shorter one.
+        let blob = [0xabu8; 64];
+        let payload = set_payload(1, 0, 3, 4096, "", "v", &blob);
+        assert_eq!(
+            rendered_value(&parse_value_set(&payload, 8).unwrap()),
+            Some("ab".repeat(64))
+        );
+        let payload = set_payload(1, 0, 3, 4096, "", "v", &blob[..63]);
+        assert_eq!(rendered_value(&parse_value_set(&payload, 8).unwrap()), None);
+        let payload = set_payload(1, 0, 3, 300_000, "", "v", &blob);
+        assert_eq!(
+            rendered_value(&parse_value_set(&payload, 8).unwrap()).as_deref(),
+            Some("<value too large: 300000 bytes>")
+        );
+    }
+
+    // ── paths ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn kernel_names_become_snapshot_paths() {
+        let rules = rules();
+        assert_eq!(
+            rules
+                .canonical(r"\REGISTRY\MACHINE\software\microsoft\windows\currentversion\run")
+                .as_deref(),
+            Some(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
+        );
+        assert_eq!(
+            rules
+                .canonical(&format!(r"\Registry\User\{SID}\{}\", RUN.to_uppercase()))
+                .as_deref(),
+            Some(format!(r"HKU\{SID}\{RUN}").as_str())
+        );
+        // The per-user classes link and its target are one key.
+        let via_link = rules
+            .canonical(&format!(
+                r"\REGISTRY\USER\{SID}\Software\Classes\ms-settings\shell\open\command"
+            ))
+            .unwrap();
+        assert_eq!(
+            via_link,
+            format!(r"HKU\{SID}_Classes\ms-settings\Shell\Open\command")
+        );
+        assert_eq!(
+            rules.canonical(&format!(
+                r"\REGISTRY\USER\{SID}_Classes\MS-SETTINGS\Shell\Open\Command"
+            )),
+            Some(via_link)
+        );
+        // Only the current control set is the one the snapshot reads.
+        assert_eq!(
+            rules
+                .canonical(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\demo")
+                .as_deref(),
+            Some(r"HKLM\SYSTEM\CurrentControlSet\Services\demo")
+        );
+        assert_eq!(
+            rules.canonical(r"\REGISTRY\MACHINE\SYSTEM\ControlSet002\Services\demo"),
+            None
+        );
+        assert_eq!(
+            PathRules::new(SPECS, None)
+                .canonical(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\demo"),
+            None
+        );
+        assert_eq!(
+            rules
+                .canonical(r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\demo")
+                .as_deref(),
+            Some(r"HKLM\SYSTEM\CurrentControlSet\Services\demo")
+        );
+        for refused in [
+            r"\REGISTRY\A\{app-hive}\Software",
+            r"\REGISTRY\USER\.DEFAULT\Software",
+            r"\REGISTRY\USER\S-1-5-18\Software",
+            r"\REGISTRY\MACHINEX\SOFTWARE",
+            r"\REGISTRY\MACHINE\SOFTWARE\\Microsoft",
+            r"C:\Windows",
+            "",
+        ] {
+            assert_eq!(rules.canonical(refused), None, "{refused}");
+        }
+        assert_eq!(
+            rules.canonical(r"\REGISTRY\MACHINE").as_deref(),
+            Some("HKLM")
+        );
+        assert_eq!(rules.canonical(r"\REGISTRY\USER\").as_deref(), Some("HKU"));
+    }
+
+    #[test]
+    fn relation_agrees_with_the_watch_table() {
+        let rules = rules();
+        let classes = format!(r"HKU\{SID}_Classes");
+        let user = format!(r"HKU\{SID}");
+        let inside = [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            r"HKLM\SYSTEM\CurrentControlSet\Services".to_string(),
+            r"HKLM\SYSTEM\CurrentControlSet\Services\demo".to_string(),
+            r"HKLM\SYSTEM\CurrentControlSet\Services\demo\Parameters".to_string(),
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\a.exe"
+                .to_string(),
+            format!(r"{user}\{RUN}"),
+            format!(r"{user}\Environment"),
+            format!(r"{classes}\CLSID"),
+            format!(r"{classes}\CLSID\{{1}}"),
+            format!(r"{classes}\CLSID\{{1}}\InprocServer32"),
+            format!(r"{classes}\ms-settings\Shell\Open\command"),
+            format!(r"{classes}\Folder\shell\open\command"),
+        ];
+        let ancestors = [
+            "HKLM".to_string(),
+            "HKU".to_string(),
+            r"HKLM\SOFTWARE".to_string(),
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion".to_string(),
+            r"HKLM\SYSTEM\CurrentControlSet".to_string(),
+            user.clone(),
+            classes.clone(),
+            format!(r"{user}\Software\Microsoft"),
+            format!(r"{classes}\ms-settings"),
+            format!(r"{classes}\ms-settings\Shell\Open"),
+        ];
+        let outside = [
+            r"HKLM\SOFTWARE\Classes\CLSID\{1}".to_string(),
+            r"HKLM\SYSTEM\CurrentControlSet\Services\demo\Other".to_string(),
+            r"HKLM\SYSTEM\CurrentControlSet\Services\demo\Parameters\Deeper".to_string(),
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunX".to_string(),
+            format!(r"{user}\Software\Vendor"),
+            format!(r"{classes}\CLSID\{{1}}\Other"),
+            format!(r"{classes}\ms-settings\Shell\Open\command\deeper"),
+            format!(r"{classes}\.txt"),
+        ];
+        for path in &inside {
+            assert_eq!(rules.relation(path), Relation::Inside, "{path}");
+            assert!(category_for_key_path(path).is_some(), "{path}");
+        }
+        for path in ancestors.iter().chain(&outside) {
+            assert!(category_for_key_path(path).is_none(), "{path}");
+        }
+        for path in &ancestors {
+            assert_eq!(rules.relation(path), Relation::Ancestor, "{path}");
+        }
+        for path in &outside {
+            assert_eq!(rules.relation(path), Relation::Outside, "{path}");
+        }
+        // Every table entry is reachable: the key itself is inside and each
+        // parent is an ancestor, for all three scopes.
+        for spec in SPECS {
+            let root = match spec.scope {
+                Scope::Machine => "HKLM".to_string(),
+                Scope::User => user.clone(),
+                Scope::UserClasses => classes.clone(),
+            };
+            let full = format!(r"{root}\{}", spec.path);
+            assert_eq!(rules.relation(&full), Relation::Inside, "{full}");
+            let mut parent = full.as_str();
+            while let Some((head, _)) = parent.rsplit_once('\\') {
+                assert_ne!(rules.relation(head), Relation::Outside, "{head}");
+                parent = head;
+            }
+        }
+    }
+
+    // ── tracker ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_run_value_written_through_a_relative_open_names_the_writer() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        tracker.process_started(4242, (T0 - SECOND) as u64, &counters);
+        // reg.exe: HKCU, then the Run key relative to it, in the caller's case.
+        open(
+            &mut tracker,
+            &counters,
+            0,
+            0xa0,
+            &format!(r"\REGISTRY\USER\{SID}"),
+        );
+        open(&mut tracker, &counters, 0xa0, 0xa1, &RUN.to_lowercase());
+        let op = set_sz(&tracker, 0xa1, "x", "calc.exe", 4242, T0).unwrap();
+        assert_eq!(op.key.category, "run_key");
+        assert_eq!(op.key.key_path, format!(r"HKU\{SID}\{RUN}"));
+        assert_eq!(op.key.value_name, "x");
+        assert_eq!(op.key.user_sid.as_deref(), Some(SID));
+        assert_eq!(op.kind, OpKind::Set(Some("calc.exe".into())));
+        assert_eq!(
+            (op.pid, op.process_start_time),
+            (4242, Some((T0 - SECOND) as u64))
+        );
+        let gone = delete(&tracker, 0xa1, "x", 4242, T0 + 1).unwrap();
+        assert_eq!(gone.kind, OpKind::Delete);
+        assert_eq!(gone.key, op.key);
+    }
+
+    #[test]
+    fn the_fodhelper_key_is_followed_through_every_level() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        open(
+            &mut tracker,
+            &counters,
+            0,
+            1,
+            &format!(r"\REGISTRY\USER\{SID}"),
+        );
+        open(&mut tracker, &counters, 1, 2, r"Software\Classes");
+        open(&mut tracker, &counters, 2, 3, "ms-settings");
+        open(&mut tracker, &counters, 3, 4, r"Shell\Open\command");
+        let handler = set_sz(&tracker, 4, "", r"C:\Users\Public\p.exe", 9, T0).unwrap();
+        assert_eq!(handler.key.category, "uac_hijack");
+        assert_eq!(handler.key.value_name, "(Default)");
+        assert_eq!(
+            handler.key.key_path,
+            format!(r"HKU\{SID}_Classes\ms-settings\Shell\Open\command")
+        );
+        assert!(set_sz(&tracker, 4, "DelegateExecute", "", 9, T0).is_some());
+        // Other values of a watched key are not telemetry.
+        assert!(set_sz(&tracker, 4, "Unrelated", "x", 9, T0).is_none());
+        assert_eq!(counters.unresolved_base.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn unrelated_and_failed_operations_produce_nothing() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        open(
+            &mut tracker,
+            &counters,
+            0,
+            1,
+            r"\REGISTRY\MACHINE\SOFTWARE\Vendor\App",
+        );
+        assert!(set_sz(&tracker, 1, "x", "y", 5, T0).is_none());
+        // A failed open leaves no name behind; a failed write is no write.
+        let failed = open_payload(
+            0,
+            2,
+            0xC000_0034,
+            "",
+            r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        );
+        tracker.key_opened(&parse_key_open(&failed, 8).unwrap(), &counters);
+        assert!(set_sz(&tracker, 2, "x", "y", 5, T0).is_none());
+        open(
+            &mut tracker,
+            &counters,
+            0,
+            3,
+            r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        );
+        let data = wide("y");
+        let denied = set_payload(3, 0xC000_0022, 1, data.len() as u32, "", "x", &data);
+        assert!(tracker
+            .value_set(&parse_value_set(&denied, 8).unwrap(), 5, T0, &no_live)
+            .is_none());
+        let denied = delete_payload(3, 0xC000_0022, "", "x");
+        assert!(tracker
+            .value_deleted(&parse_value_delete(&denied, 8).unwrap(), 5, T0, &no_live)
+            .is_none());
+        // A key below an irrelevant one is irrelevant without being unknown.
+        open(&mut tracker, &counters, 1, 4, "Sub");
+        assert_eq!(counters.unresolved_base.load(Ordering::Relaxed), 0);
+        assert!(tracker.objects.len() == 1);
+    }
+
+    #[test]
+    fn a_reused_key_object_never_keeps_its_old_name() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        let run = r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        open(&mut tracker, &counters, 0, 7, run);
+        assert!(set_sz(&tracker, 7, "x", "y", 5, T0).is_some());
+        // Closed and handed out again for an unwatched key.
+        open(
+            &mut tracker,
+            &counters,
+            0,
+            7,
+            r"\REGISTRY\MACHINE\SOFTWARE\Vendor",
+        );
+        assert!(set_sz(&tracker, 7, "x", "y", 5, T0).is_none());
+        // ... or for a key whose name cannot be built.
+        open(&mut tracker, &counters, 0, 7, run);
+        open(&mut tracker, &counters, 0xdead, 7, "Whatever");
+        assert!(set_sz(&tracker, 7, "x", "y", 5, T0).is_none());
+        assert_eq!(counters.unresolved_base.load(Ordering::Relaxed), 1);
+        // Lost events drop every name.
+        open(&mut tracker, &counters, 0, 7, run);
+        tracker.events_lost();
+        assert!(set_sz(&tracker, 7, "x", "y", 5, T0).is_none());
+    }
+
+    #[test]
+    fn names_carried_by_the_event_are_used_when_present() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        // KeyName on the write itself, no open seen.
+        let data = wide("y");
+        let payload = set_payload(
+            0x99,
+            0,
+            1,
+            data.len() as u32,
+            &format!(r"\REGISTRY\USER\{SID}\{RUN}"),
+            "x",
+            &data,
+        );
+        let op = tracker
+            .value_set(&parse_value_set(&payload, 8).unwrap(), 5, T0, &no_live)
+            .unwrap();
+        assert_eq!(op.key.key_path, format!(r"HKU\{SID}\{RUN}"));
+        // BaseName on an open whose base object was never seen.
+        let payload = open_payload(0x50, 0x51, 0, &format!(r"\REGISTRY\USER\{SID}"), RUN);
+        tracker.key_opened(&parse_key_open(&payload, 8).unwrap(), &counters);
+        assert!(set_sz(&tracker, 0x51, "x", "y", 5, T0).is_some());
+        // A relative KeyName is not trusted as a path.
+        let payload = set_payload(0x98, 0, 1, data.len() as u32, RUN, "x", &data);
+        assert!(tracker
+            .value_set(&parse_value_set(&payload, 8).unwrap(), 5, T0, &no_live)
+            .is_none());
+    }
+
+    #[test]
+    fn tables_are_bounded() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        for n in 0..(MAX_KEY_OBJECTS as u64 + 10) {
+            open(
+                &mut tracker,
+                &counters,
+                0,
+                1000 + n,
+                &format!(r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\svc{n}"),
+            );
+            assert!(tracker.objects.len() <= MAX_KEY_OBJECTS);
+        }
+        assert_eq!(counters.object_table_resets.load(Ordering::Relaxed), 1);
+        for n in 0..(MAX_OUTSIDE_OBJECTS as u64 + 10) {
+            open(
+                &mut tracker,
+                &counters,
+                0,
+                1_000_000 + n,
+                r"\REGISTRY\MACHINE\SOFTWARE\Vendor",
+            );
+            assert!(tracker.outside.len() <= MAX_OUTSIDE_OBJECTS);
+        }
+        for pid in 1..=(MAX_GENERATIONS as i32 + 10) {
+            tracker.process_started(pid, 1, &counters);
+            assert!(tracker.generations.by_pid.len() <= MAX_GENERATIONS);
+        }
+        assert_eq!(counters.generation_table_resets.load(Ordering::Relaxed), 1);
+        // An oversized key name is counted, not followed.
+        let long = format!(r"\REGISTRY\MACHINE\{}", "a".repeat(MAX_KEY_UNITS + 1));
+        open(&mut tracker, &counters, 0, 5, &long);
+        assert_eq!(counters.oversized.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_writer_generation_is_only_reported_when_proven() {
+        let mut generations = Generations::default();
+        let start = (T0 - 10 * SECOND) as u64;
+        generations.started(100, start);
+        assert_eq!(generations.at(100, T0, &no_live), Some(start));
+        // A write stamped before the start belongs to an earlier process.
+        assert_eq!(generations.at(100, T0 - 20 * SECOND, &no_live), None);
+        // Stopped before the write: a later process reused the pid unseen.
+        generations.stopped(100, T0 - SECOND);
+        assert_eq!(generations.at(100, T0, &no_live), None);
+        // Stopped after the write (the usual `reg.exe`): still the writer.
+        assert_eq!(generations.at(100, T0 - 2 * SECOND, &no_live), Some(start));
+        // A stop stamped before the start is about the previous generation.
+        generations.started(101, start);
+        generations.stopped(101, T0 - 60 * SECOND);
+        assert_eq!(generations.at(101, T0, &no_live), Some(start));
+        // Never seen starting: the live process counts only when it is older
+        // than the write.
+        let older = |_: i32| Some((T0 - 5 * SECOND) as u64);
+        let younger = |_: i32| Some((T0 + 5 * SECOND) as u64);
+        assert_eq!(
+            generations.at(7, T0, &older),
+            Some((T0 - 5 * SECOND) as u64)
+        );
+        assert_eq!(generations.at(7, T0, &younger), None);
+        assert_eq!(generations.at(7, T0, &|_| Some(0)), None);
+        assert_eq!(generations.at(7, -1, &older), None);
+    }
+
+    // ── hub ─────────────────────────────────────────────────────────────────
+
+    fn op(name: &str, kind: OpKind, pid: i32, at: i64) -> WriteOp {
+        WriteOp {
+            at,
+            key: EntryKey {
+                category: "run_key",
+                user_sid: Some(SID.into()),
+                key_path: format!(r"HKU\{SID}\{RUN}"),
+                value_name: name.into(),
+            },
+            kind,
+            pid,
+            process_start_time: Some(1),
+        }
+    }
+
+    fn set(name: &str, value: &str, pid: i32, at: i64) -> WriteOp {
+        op(name, OpKind::Set(Some(value.into())), pid, at)
+    }
+
+    #[test]
+    fn the_queue_folds_repeats_limits_the_rate_and_is_bounded() {
+        let hub = WriterHub::default();
+        assert!(hub.record(set("x", "a", 1, T0)));
+        assert!(!hub.record(set("x", "a", 1, T0 + 1)), "same write again");
+        assert!(hub.record(set("x", "a", 2, T0 + 2)), "another process");
+        assert_eq!(hub.counters.repeats_folded.load(Ordering::Relaxed), 1);
+        // A burst of distinct writes in one instant: the burst passes, the
+        // rest is refused and counted.
+        let mut accepted = 0;
+        for n in 0..(OPS_BURST * 3) {
+            accepted += u32::from(hub.record(set(&format!("v{n}"), "a", 1, T0 + 3)));
+        }
+        assert!(accepted <= OPS_BURST);
+        assert_eq!(
+            hub.counters.rate_limited.load(Ordering::Relaxed),
+            u64::from(OPS_BURST * 3 - accepted)
+        );
+        // Sustained over a long time the queue itself is the bound.
+        let hub = WriterHub::default();
+        for n in 0..(MAX_PENDING_OPS as i64 + 50) {
+            hub.record(set(&format!("v{n}"), "a", 1, T0 + n * SECOND));
+        }
+        assert_eq!(hub.counters.queue_full.load(Ordering::Relaxed), 50);
+        assert_eq!(hub.drain_until(i64::MAX).len(), MAX_PENDING_OPS);
+        let labels = hub.counters.snapshot();
+        assert_eq!(labels["queue_full"], 50);
+        assert!(
+            !labels.contains_key("rate_limited"),
+            "zero counters are omitted"
+        );
+    }
+
+    #[test]
+    fn draining_stops_at_the_cutoff() {
+        let hub = WriterHub::default();
+        hub.record(set("a", "1", 1, T0));
+        hub.record(set("b", "1", 1, T0 + SECOND));
+        hub.record(set("c", "1", 1, T0 + 2 * SECOND));
+        let first = hub.drain_until(T0 + SECOND);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].key.value_name, "a");
+        assert!(hub.drain_until(T0 + SECOND).is_empty());
+        assert_eq!(hub.drain_until(T0 + 2 * SECOND).len(), 1);
+    }
+
+    // ── reconciliation ──────────────────────────────────────────────────────
+
+    struct World {
+        reg: FakeReg,
+        old: Snapshot,
+        gate: StormGate,
+        shadow: Shadow,
+        counters: Counters,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let mut reg = FakeReg::default();
+            reg.keys
+                .entry((RegRoot::Users, String::new()))
+                .or_default()
+                .push(SID.to_string());
+            reg.set(
+                RegRoot::Users,
+                &format!(r"{SID}\{RUN}"),
+                "existing",
+                "old.exe",
+            );
+            let old = snapshot(&reg, SPECS);
+            Self {
+                reg,
+                old,
+                gate: StormGate::default(),
+                shadow: Shadow::new(),
+                counters: Counters::default(),
+            }
+        }
+
+        fn write(&mut self, name: &str, data: &str) {
+            self.reg
+                .set(RegRoot::Users, &format!(r"{SID}\{RUN}"), name, data);
+        }
+
+        fn remove(&mut self, name: &str) {
+            self.reg
+                .remove(RegRoot::Users, &format!(r"{SID}\{RUN}"), name);
+        }
+
+        /// One poll: snapshot, reconcile, commit like the collector does.
+        fn poll(&mut self, ops: Vec<WriteOp>) -> Vec<Planned> {
+            let new = snapshot(&self.reg, SPECS);
+            let (planned, shadow) = plan_with_writers(
+                &self.old,
+                &new,
+                &mut self.gate,
+                Instant::now(),
+                ops,
+                &self.shadow,
+                &self.counters,
+            );
+            self.old = new;
+            self.shadow = shadow;
+            planned
+        }
+    }
+
+    fn describe(planned: &[Planned]) -> Vec<String> {
+        planned
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}:{}:{}:{}->{}:{}",
+                    if p.observed_at.is_some() {
+                        "etw"
+                    } else {
+                        "snapshot"
+                    },
+                    match p.action {
+                        EventAction::Create => "create",
+                        EventAction::Modify => "modify",
+                        EventAction::Delete => "delete",
+                        _ => "other",
+                    },
+                    p.data.value_name,
+                    p.data.old_value.as_deref().unwrap_or("-"),
+                    p.data.new_value.as_deref().unwrap_or("-"),
+                    p.writer.map_or("-".to_string(), |w| w.pid.to_string()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_writer_evidence_the_plan_is_the_snapshot_plan() {
+        let mut world = World::new();
+        world.write("new", "a.exe");
+        world.write("existing", "changed.exe");
+        let new = snapshot(&world.reg, SPECS);
+        let expected = plan_events(&world.old, &new, &mut StormGate::default(), Instant::now());
+        let planned = world.poll(Vec::new());
+        assert_eq!(planned.len(), expected.len());
+        for (planned, (action, data)) in planned.iter().zip(&expected) {
+            assert!(planned.writer.is_none() && planned.observed_at.is_none());
+            assert_eq!(
+                serde_json::to_value((&planned.action, &planned.data)).unwrap(),
+                serde_json::to_value((action, data)).unwrap()
+            );
+        }
+        assert!(world.shadow.is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_change_gains_its_writer_and_keeps_its_event_id() {
+        let mut world = World::new();
+        world.write("x", "calc.exe");
+        let new = snapshot(&world.reg, SPECS);
+        let unattributed = plan_events(&world.old, &new, &mut StormGate::default(), Instant::now());
+        let planned = world.poll(vec![set("x", "calc.exe", 4242, T0)]);
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:4242"]);
+        // The id is computed over the data without the writer, so it is the
+        // id the same change has when ETW is off.
+        let baseline = b"baseline";
+        assert_eq!(
+            stable_event_id(baseline, planned[0].action.clone(), &planned[0].data),
+            stable_event_id(baseline, unattributed[0].0.clone(), &unattributed[0].1)
+        );
+        assert!(planned[0].data.pid.is_none());
+        assert!(world.shadow.is_empty());
+
+        // Modify and delete likewise.
+        world.write("x", "other.exe");
+        let planned = world.poll(vec![set("x", "other.exe", 7, T0 + SECOND)]);
+        assert_eq!(
+            describe(&planned),
+            ["snapshot:modify:x:calc.exe->other.exe:7"]
+        );
+        world.remove("x");
+        let planned = world.poll(vec![op("x", OpKind::Delete, 8, T0 + 2 * SECOND)]);
+        assert_eq!(describe(&planned), ["snapshot:delete:x:other.exe->-:8"]);
+    }
+
+    #[test]
+    fn a_value_set_and_deleted_between_two_snapshots_is_reported() {
+        // The lab case: `reg add ...\Run /v x` then `reg delete`, under a second.
+        let mut world = World::new();
+        let planned = world.poll(vec![
+            set("x", "calc.exe", 100, T0),
+            op("x", OpKind::Delete, 101, T0 + SECOND / 2),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:x:-->calc.exe:100",
+                "etw:delete:x:calc.exe->-:101"
+            ]
+        );
+        assert_eq!(planned[0].data.category, "run_key");
+        assert_eq!(planned[0].data.user_sid.as_deref(), Some(SID));
+        assert_eq!(planned[0].observed_at, Some(T0));
+        assert!(world.shadow.is_empty());
+        // Nothing is repeated by later polls.
+        assert!(world.poll(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_value_changed_and_changed_back_is_reported() {
+        let mut world = World::new();
+        let planned = world.poll(vec![
+            set("existing", "evil.exe", 100, T0),
+            set("existing", "old.exe", 100, T0 + 1),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:modify:existing:old.exe->evil.exe:100",
+                "etw:modify:existing:evil.exe->old.exe:100"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_intermediate_value_is_reported_before_the_snapshot_change() {
+        let mut world = World::new();
+        world.write("x", "final.exe");
+        let planned = world.poll(vec![
+            set("x", "first.exe", 100, T0),
+            set("x", "final.exe", 200, T0 + 1),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:x:-->first.exe:100",
+                "snapshot:create:x:-->final.exe:200"
+            ]
+        );
+    }
+
+    #[test]
+    fn rewriting_the_same_data_is_not_an_event() {
+        let mut world = World::new();
+        let planned = world.poll(vec![
+            set("existing", "old.exe", 100, T0),
+            op("missing", OpKind::Delete, 100, T0 + 1),
+        ]);
+        assert!(planned.is_empty());
+        assert_eq!(world.counters.unchanged_writes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_write_delivered_after_its_snapshot_change_is_not_reported_again() {
+        let mut world = World::new();
+        // Poll 1 sees the value; ETW has not delivered the write yet.
+        world.write("x", "calc.exe");
+        assert_eq!(
+            describe(&world.poll(Vec::new())),
+            ["snapshot:create:x:-->calc.exe:-"]
+        );
+        // Poll 2 gets the write: the value is already known as it is.
+        assert!(world.poll(vec![set("x", "calc.exe", 100, T0)]).is_empty());
+        // Same for a late delete.
+        world.remove("x");
+        assert_eq!(
+            describe(&world.poll(Vec::new())),
+            ["snapshot:delete:x:calc.exe->-:-"]
+        );
+        assert!(world
+            .poll(vec![op("x", OpKind::Delete, 100, T0 + 1)])
+            .is_empty());
+    }
+
+    #[test]
+    fn a_write_whose_undo_arrives_one_poll_later_is_reported_once_each() {
+        // Set before the snapshot, deleted while it ran: the snapshot shows
+        // nothing, the delete is delivered for the next poll.
+        let mut world = World::new();
+        let planned = world.poll(vec![set("x", "calc.exe", 100, T0)]);
+        assert_eq!(describe(&planned), ["etw:create:x:-->calc.exe:100"]);
+        assert_eq!(world.shadow.len(), 1);
+        let planned = world.poll(vec![op("x", OpKind::Delete, 100, T0 + SECOND)]);
+        assert_eq!(describe(&planned), ["etw:delete:x:calc.exe->-:100"]);
+        assert!(world.shadow.is_empty());
+    }
+
+    #[test]
+    fn a_reported_write_that_the_next_snapshot_shows_is_not_reported_twice() {
+        // The write was reported from ETW while the snapshot did not show it
+        // (a transaction not yet committed). The next snapshot shows it.
+        let mut world = World::new();
+        let planned = world.poll(vec![set("x", "calc.exe", 100, T0)]);
+        assert_eq!(describe(&planned), ["etw:create:x:-->calc.exe:100"]);
+        world.write("x", "calc.exe");
+        assert!(world.poll(Vec::new()).is_empty());
+        assert_eq!(world.counters.already_reported.load(Ordering::Relaxed), 1);
+        assert!(world.shadow.is_empty());
+        // The same with the write repeated in the second poll.
+        let mut world = World::new();
+        world.poll(vec![set("x", "calc.exe", 100, T0)]);
+        world.write("x", "calc.exe");
+        assert!(world
+            .poll(vec![set("x", "calc.exe", 100, T0 + 1)])
+            .is_empty());
+        // A different value in the snapshot is a change of its own.
+        let mut world = World::new();
+        world.poll(vec![set("x", "calc.exe", 100, T0)]);
+        world.write("x", "other.exe");
+        assert_eq!(
+            describe(&world.poll(Vec::new())),
+            ["snapshot:create:x:-->other.exe:-"]
+        );
+        // A reported write nothing ever confirms is dropped and counted.
+        let mut world = World::new();
+        world.poll(vec![set("x", "calc.exe", 100, T0)]);
+        assert!(world.poll(Vec::new()).is_empty());
+        assert_eq!(world.counters.unreconciled.load(Ordering::Relaxed), 1);
+        assert!(world.shadow.is_empty());
+    }
+
+    #[test]
+    fn data_that_was_not_captured_explains_a_change_but_is_no_event() {
+        let mut world = World::new();
+        // Alone: could be a rewrite of the same data.
+        assert!(world
+            .poll(vec![op("existing", OpKind::Set(None), 100, T0)])
+            .is_empty());
+        // With a snapshot change: that is the writer.
+        world.write("existing", "long.exe");
+        let planned = world.poll(vec![op("existing", OpKind::Set(None), 100, T0 + 1)]);
+        assert_eq!(
+            describe(&planned),
+            ["snapshot:modify:existing:old.exe->long.exe:100"]
+        );
+        // It never explains a delete.
+        world.remove("existing");
+        let planned = world.poll(vec![op("existing", OpKind::Set(None), 100, T0 + 2)]);
+        assert_eq!(
+            describe(&planned),
+            ["snapshot:delete:existing:long.exe->-:-"]
+        );
+    }
+
+    #[test]
+    fn a_write_that_contradicts_the_snapshot_does_not_lend_its_writer() {
+        let mut world = World::new();
+        // ETW saw a set, the snapshot shows a delete: a write was missed.
+        world.remove("existing");
+        let planned = world.poll(vec![set("existing", "evil.exe", 100, T0)]);
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:modify:existing:old.exe->evil.exe:100",
+                "snapshot:delete:existing:old.exe->-:-"
+            ]
+        );
+        assert!(world.shadow.is_empty(), "the snapshot has the last word");
+    }
+
+    #[test]
+    fn the_callers_spelling_of_a_key_matches_the_stored_one() {
+        let mut world = World::new();
+        world.write("x", "calc.exe");
+        let mut write = set("X", "calc.exe", 100, T0);
+        write.key.key_path = write.key.key_path.to_uppercase();
+        let planned = world.poll(vec![write]);
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:100"]);
+    }
+
+    #[test]
+    fn writes_to_a_hive_the_snapshot_does_not_compare_are_dropped() {
+        let mut world = World::new();
+        let mut write = set("x", "calc.exe", 100, T0);
+        write.key.user_sid = Some("S-1-5-21-9-9-9-9".into());
+        write.key.key_path = format!(r"HKU\S-1-5-21-9-9-9-9\{RUN}");
+        assert!(world.poll(vec![write]).is_empty());
+        assert_eq!(world.counters.not_comparable.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn writer_evidence_never_costs_a_snapshot_change_its_budget() {
+        let mut world = World::new();
+        // More short-lived writes than the category budget, plus one real change.
+        let mut ops = Vec::new();
+        for n in 0..(STORM_MAX_PER_WINDOW as i64 + 20) {
+            ops.push(set(&format!("t{n}"), "a.exe", 100, T0 + 2 * n));
+            ops.push(op(&format!("t{n}"), OpKind::Delete, 100, T0 + 2 * n + 1));
+        }
+        world.write("real", "kept.exe");
+        let planned = world.poll(ops);
+        assert_eq!(planned.len(), STORM_MAX_PER_WINDOW as usize);
+        assert!(describe(&planned).contains(&"snapshot:create:real:-->kept.exe:-".to_string()));
+        // The rest is summarised by the existing storm event.
+        let later = Instant::now() + crate::collectors::registry_watch::STORM_WINDOW;
+        let (planned, _) = plan_with_writers(
+            &world.old,
+            &world.old,
+            &mut world.gate,
+            later,
+            Vec::new(),
+            &Shadow::new(),
+            &world.counters,
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].data.category, "storm");
+        assert_eq!(planned[0].data.suppressed, Some(2 * 20 + 41));
+    }
+
+    #[test]
+    fn the_shadow_is_bounded() {
+        let mut world = World::new();
+        let ops = (0..(MAX_SHADOW as i64 + 5))
+            .map(|n| set(&format!("v{n}"), "a.exe", 100, T0 + n))
+            .collect();
+        world.poll(ops);
+        assert_eq!(world.shadow.len(), MAX_SHADOW);
+        assert_eq!(world.counters.shadow_overflow.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn writer_event_ids_are_deterministic_and_distinct() {
+        let mut world = World::new();
+        let planned = world.poll(vec![
+            set("x", "calc.exe", 100, T0),
+            op("x", OpKind::Delete, 100, T0 + 1),
+        ]);
+        let id = |p: &Planned| {
+            writer_event_id(
+                p.observed_at.unwrap(),
+                p.writer.unwrap(),
+                &p.action,
+                &p.data,
+            )
+        };
+        assert_eq!(id(&planned[0]), id(&planned[0]));
+        assert_ne!(id(&planned[0]), id(&planned[1]));
+        let mut later = planned[0].clone();
+        later.observed_at = Some(T0 + 5);
+        assert_ne!(id(&planned[0]), id(&later));
+    }
+
+    #[test]
+    fn filetime_now_is_on_the_filetime_clock() {
+        let now = filetime_now();
+        let unix = crate::collectors::etw_map::filetime_timestamp(now).unwrap();
+        assert!((chrono::Utc::now() - unix).num_seconds().abs() < 5);
+    }
+}
