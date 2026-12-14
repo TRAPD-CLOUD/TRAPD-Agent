@@ -83,6 +83,14 @@ pub struct Coverage {
     /// Audit Registry success enabled; target-key SACLs are still required.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_registry: Option<bool>,
+    /// Advanced audit policy: User Account Management (success) enabled.
+    /// Without it Windows writes no 4720/4722/4724/4726 for the agent to read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_user_account_management: Option<bool>,
+    /// Advanced audit policy: Security Group Management (success) enabled.
+    /// Without it Windows writes no 4728/4732/4756.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_security_group_management: Option<bool>,
     /// How registry changes are noticed: `notify` (change notifications wake
     /// the snapshot poll) or `polling` (interval only).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -488,6 +496,14 @@ mod tests {
         assert_eq!(value["sysmon_eventlog_active"], false);
         assert!(value.get("audit_process_creation").is_none());
         assert!(value.get("audit_registry").is_none());
+        assert!(value.get("audit_user_account_management").is_none());
+        assert!(value.get("audit_security_group_management").is_none());
+        // Known policy is reported either way: `false` names the gap.
+        c.audit_user_account_management = Some(false);
+        c.audit_security_group_management = Some(true);
+        let value = serde_json::to_value(&c).unwrap();
+        assert_eq!(value["audit_user_account_management"], false);
+        assert_eq!(value["audit_security_group_management"], true);
         c.set_eventlog_active("Security", false);
         assert_eq!(
             serde_json::to_value(c).unwrap()["security_eventlog_active"],

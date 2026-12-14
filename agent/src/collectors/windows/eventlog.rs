@@ -622,6 +622,8 @@ impl Collector for EventLogCollector {
                     super::decoy_audit::process_audit_enabled(),
                     command_line,
                     super::decoy_audit::registry_audit_enabled(),
+                    super::decoy_audit::user_account_audit_enabled(),
+                    super::decoy_audit::security_group_audit_enabled(),
                 )
             })
             .await?;
@@ -629,6 +631,8 @@ impl Collector for EventLogCollector {
                 c.audit_process_creation = policy.0;
                 c.audit_command_line = policy.1;
                 c.audit_registry = policy.2;
+                c.audit_user_account_management = policy.3;
+                c.audit_security_group_management = policy.4;
             });
             for channel in CHANNELS {
                 let previous_cursor = cursors.get(channel).copied();

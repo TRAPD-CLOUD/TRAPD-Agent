@@ -184,6 +184,16 @@ pub fn registry_audit_enabled() -> Option<bool> {
     success_audit_enabled(0x0cce921e_69ae_11d9_bed3_505054503030)
 }
 
+/// "Audit User Account Management": events 4720, 4722, 4724, 4726.
+pub fn user_account_audit_enabled() -> Option<bool> {
+    success_audit_enabled(0x0cce9235_69ae_11d9_bed3_505054503030)
+}
+
+/// "Audit Security Group Management": events 4728, 4732, 4756.
+pub fn security_group_audit_enabled() -> Option<bool> {
+    success_audit_enabled(0x0cce9237_69ae_11d9_bed3_505054503030)
+}
+
 fn success_audit_enabled(subcategory: u128) -> Option<bool> {
     use windows_sys::Win32::Security::Authentication::Identity::{
         AuditFree, AuditQuerySystemPolicy,

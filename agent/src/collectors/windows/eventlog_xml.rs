@@ -249,4 +249,140 @@ mod tests {
         let (_, data, _) = parse(xml, "Security").unwrap();
         assert_eq!(data.message, xml);
     }
+
+    /// One Security record as Windows renders it, with the given event data.
+    fn security_record(event_id: u32, record: u64, data: &[(&str, &str)]) -> String {
+        let data: String = data
+            .iter()
+            .map(|(name, value)| format!("<Data Name='{name}'>{value}</Data>"))
+            .collect();
+        format!(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>\
+<Provider Name='Microsoft-Windows-Security-Auditing' Guid='{{54849625-5478-4994-a5ba-3e3b0328c30d}}'/>\
+<EventID>{event_id}</EventID><Version>0</Version><Level>0</Level><Task>13824</Task><Opcode>0</Opcode>\
+<Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime='2026-12-14T09:12:44.7312234Z'/>\
+<EventRecordID>{record}</EventRecordID><Correlation/><Execution ProcessID='724' ThreadID='1648'/>\
+<Channel>Security</Channel><Computer>WIN11-LAB</Computer><Security/></System>\
+<EventData>{data}</EventData></Event>"
+        )
+    }
+
+    /// Field test 2026-12-14 (G16): `net user ... /add` and `net localgroup
+    /// administrators ... /add` produced no 4720/4732 at the backend. The
+    /// collector reads every Security record and has no event-id filter:
+    /// account-management records are forwarded as raw log events with their
+    /// named fields, exactly like any other Security record.
+    #[tokio::test]
+    async fn account_management_records_are_forwarded_with_their_fields() {
+        const SUBJECT: [(&str, &str); 4] = [
+            (
+                "SubjectUserSid",
+                "S-1-5-21-1004336348-1177238915-682003330-1001",
+            ),
+            ("SubjectUserName", "lab"),
+            ("SubjectDomainName", "WIN11-LAB"),
+            ("SubjectLogonId", "0x30dc2"),
+        ];
+        const TARGET: [(&str, &str); 3] = [
+            ("TargetUserName", "trapdsvc"),
+            ("TargetDomainName", "WIN11-LAB"),
+            ("TargetSid", "S-1-5-21-1004336348-1177238915-682003330-1004"),
+        ];
+        let created: Vec<_> = TARGET
+            .into_iter()
+            .chain(SUBJECT)
+            .chain([
+                ("PrivilegeList", "-"),
+                ("SamAccountName", "trapdsvc"),
+                ("DisplayName", "%%1793"),
+                ("UserPrincipalName", "-"),
+                ("HomeDirectory", "%%1793"),
+                ("HomePath", "%%1793"),
+                ("ScriptPath", "%%1793"),
+                ("ProfilePath", "%%1793"),
+                ("UserWorkstations", "%%1793"),
+                ("PasswordLastSet", "%%1794"),
+                ("AccountExpires", "%%1794"),
+                ("PrimaryGroupId", "513"),
+                ("AllowedToDelegateTo", "-"),
+                ("OldUacValue", "0x0"),
+                ("NewUacValue", "0x15"),
+                ("UserAccountControl", "%%2080 %%2082 %%2084"),
+                ("UserParameters", "%%1793"),
+                ("SidHistory", "-"),
+                ("LogonHours", "%%1797"),
+            ])
+            .collect();
+        let simple: Vec<_> = TARGET.into_iter().chain(SUBJECT).collect();
+        let deleted: Vec<_> = simple
+            .iter()
+            .copied()
+            .chain([("PrivilegeList", "-")])
+            .collect();
+        let member_added: Vec<_> = [
+            ("MemberName", "-"),
+            ("MemberSid", "S-1-5-21-1004336348-1177238915-682003330-1004"),
+            ("TargetUserName", "Administrators"),
+            ("TargetDomainName", "Builtin"),
+            ("TargetSid", "S-1-5-32-544"),
+        ]
+        .into_iter()
+        .chain(SUBJECT)
+        .chain([("PrivilegeList", "-")])
+        .collect();
+        let records = [
+            (4720, &created, "trapdsvc"),
+            (4722, &simple, "trapdsvc"),
+            (4724, &simple, "trapdsvc"),
+            (4726, &deleted, "trapdsvc"),
+            (4728, &member_added, "Administrators"),
+            (4732, &member_added, "Administrators"),
+            (4756, &member_added, "Administrators"),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut pending = crate::collectors::windows_native::PendingRecords::default();
+        for (n, (event_id, data, target)) in records.into_iter().enumerate() {
+            let record = 175_408 + n as u64;
+            let xml = security_record(event_id, record, data);
+            let (parsed_record, log, logon) = parse(&xml, "Security").unwrap();
+            assert_eq!(parsed_record, record);
+            assert!(logon.is_none(), "{event_id} is not a logon");
+            pending
+                .emit(&tx, "Security", record, log, "agent", "host", false)
+                .await
+                .unwrap();
+            // Exactly one event per record: the raw log record. No structured
+            // event is derived and nothing is dropped.
+            let event = rx.try_recv().unwrap();
+            assert!(rx.try_recv().is_err(), "{event_id}");
+            assert_eq!(
+                event.origin.as_ref().and_then(|o| o.source.as_deref()),
+                Some("windows_eventlog:Security")
+            );
+            let crate::schema::EventData::Log(log) = &event.data else {
+                panic!("{event_id} must be forwarded as a log record");
+            };
+            assert_eq!(log.fields["EventID"], event_id);
+            assert_eq!(log.fields["EventRecordID"], record);
+            assert_eq!(log.fields["TargetUserName"], target);
+            assert_eq!(log.fields["SubjectUserName"], "lab");
+            assert_eq!(
+                log.fields["SubjectUserSid"],
+                "S-1-5-21-1004336348-1177238915-682003330-1001"
+            );
+            assert_eq!(log.source_path, "Security");
+            assert_eq!(
+                log.proc.as_deref(),
+                Some("Microsoft-Windows-Security-Auditing")
+            );
+            assert_eq!(log.message, xml);
+            if matches!(event_id, 4728 | 4732 | 4756) {
+                assert_eq!(log.fields["TargetSid"], "S-1-5-32-544");
+                assert_eq!(
+                    log.fields["MemberSid"],
+                    "S-1-5-21-1004336348-1177238915-682003330-1004"
+                );
+            }
+        }
+    }
 }

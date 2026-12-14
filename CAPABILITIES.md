@@ -18,7 +18,7 @@ else on Windows is type-checked and unit-tested on shared logic only.
 | Capability | Linux | Windows |
 |---|---|---|
 | Process / network / DNS telemetry | ✅ eBPF | ✅ ETW (+ poller fallback), CI |
-| Authentication / security events | ✅ auth.log, auditd | ✅ Security / System / Application event logs |
+| Authentication / security events | ✅ auth.log, auditd | ✅ Security / System / Application event logs. Every Security record is forwarded as a raw log record with its named fields; there is no event-id filter. Windows only writes account-management records when the audit subcategory is on: "Audit User Account Management: Success" for 4720 / 4722 / 4724 / 4726, "Audit Security Group Management: Success" for 4728 / 4732 / 4756. The agent does not change either; it reports their state in heartbeat coverage (`audit_user_account_management`, `audit_security_group_management`). The policy query is not yet verified on a host |
 | Generic log collector (file tail, rotation, parsers) | ✅ | ✅ IIS / http.sys (W3C), nginx, Apache, PostgreSQL, MySQL; real file identity for rotation. No journal / syslog-socket sources |
 | Rule matching (behavioural, IOC, Sigma, IOA, baseline) | ➡️ backend | ➡️ backend (agent sends raw telemetry; see `docs/telemetry-coverage-gaps.md`) |
 | Honeytokens (deploy / detect / respond) | ✅ | ✅ file + registry decoys, 4663 audit |
