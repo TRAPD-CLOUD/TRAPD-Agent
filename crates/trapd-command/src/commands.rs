@@ -638,18 +638,12 @@ mod cross_lang_tests {
     #[test]
     fn a_v1_command_living_longer_than_the_signer_allows_is_rejected() {
         let (v, p, n) = verifier();
-        let long = signed_with_expiry(
-            "2099-12-31T23:59:59Z",
-            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-        );
+        let long = signed_with_expiry("2099-12-31T23:59:59Z");
         match v.verify_at(&long, vector_now()) {
             Verdict::Rejected(why) => assert!(why.reason.contains("lifetime"), "{why:?}"),
             Verdict::Ok(_) => panic!("century-long command accepted"),
         }
-        let day = signed_with_expiry(
-            "2020-01-02T00:00:00Z",
-            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-        );
+        let day = signed_with_expiry("2020-01-02T00:00:00Z");
         assert!(matches!(v.verify_at(&day, vector_now()), Verdict::Ok(_)));
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(n);
