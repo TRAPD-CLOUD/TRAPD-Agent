@@ -1122,25 +1122,21 @@ pub fn plan_with_writers(
             .map(|(index, change)| (&change.key, index))
             .collect();
         // The caller of the registry API chooses the case of a key name; the
-        // snapshot holds the stored one.
-        let folded = |key: &EntryKey| {
-            (
-                key.key_path.to_ascii_lowercase(),
-                key.value_name.to_ascii_lowercase(),
-            )
-        };
-        let known: HashMap<(String, String), &EntryKey> = old
+        // snapshot holds the stored one. A value no snapshot knows takes the
+        // spelling of its first write, so `Payload` and `payload` stay one.
+        let mut known: HashMap<ValueKey, EntryKey> = old
             .entries
             .keys()
             .chain(new.entries.keys())
             .chain(shadow.keys())
-            .map(|key| (folded(key), key))
+            .map(|key| (folded(key), key.clone()))
             .collect();
         let mut by_entry: BTreeMap<EntryKey, Vec<WriteOp>> = BTreeMap::new();
         for op in ops {
             let key = known
-                .get(&folded(&op.key))
-                .map_or_else(|| op.key.clone(), |key| (*key).clone());
+                .entry(folded(&op.key))
+                .or_insert_with(|| op.key.clone())
+                .clone();
             if !comparable.check(&key) {
                 counters.not_comparable.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1909,6 +1905,19 @@ mod tests {
             drop_represented(other, &world.old, &reported, T0 + 1, &counters).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_cycle_spelled_in_two_cases_is_one_value() {
+        let mut world = World::new();
+        let mut delete = op("x", OpKind::Delete, 100, T0 + 1);
+        delete.key.value_name = delete.key.value_name.to_ascii_uppercase();
+        let cycle = vec![
+            op("x", OpKind::Set(Some("evil.exe".into())), 100, T0),
+            delete,
+        ];
+        let events = describe(&world.poll(cycle));
+        assert_eq!(events.len(), 2, "{events:?}");
     }
 
     #[test]
