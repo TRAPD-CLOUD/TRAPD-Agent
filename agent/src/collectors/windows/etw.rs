@@ -95,17 +95,28 @@ struct Sink {
 }
 
 /// Stops the native session when its async consumer is cancelled or exits.
-struct NativeControl {
+pub(super) struct NativeControl {
     handle: CONTROLTRACE_HANDLE,
     stopped: std::sync::atomic::AtomicBool,
 }
 impl NativeControl {
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         if !self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
             unsafe {
-                let _ = stop_control(self.handle);
+                let _ = control_session(self.handle, EVENT_TRACE_CONTROL_STOP);
             }
         }
+    }
+
+    /// Hand the session's partly filled buffers to the consumer now instead
+    /// of at the next flush timer. Returns the Win32 status.
+    pub(super) fn flush(&self) -> u32 {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return ERROR_SUCCESS;
+        }
+        // SAFETY: the handle stays valid until `stop`; a flush racing a stop
+        // fails with an error status and touches nothing else.
+        unsafe { control_session(self.handle, EVENT_TRACE_CONTROL_FLUSH) }
     }
 }
 impl NativeControl {
@@ -379,7 +390,7 @@ impl Collector for EtwFileActorCollector {
         let session = Session::start_named(
             sink,
             FILE_SESSION_NAME,
-            &[(etw_map::KERNEL_FILE, etw_map::KERNEL_FILE_KEYWORDS)],
+            &[(etw_map::KERNEL_FILE, etw_map::KERNEL_FILE_KEYWORDS, true)],
         )
         .context("start file-actor ETW session")?;
         let _guard = FileSessionGuard(Arc::clone(&session.control));
@@ -453,11 +464,20 @@ fn map_batch<'a>(
         .collect()
 }
 
+/// `(provider GUID, any-keyword mask, required)`. A session does not start
+/// without its required providers; the others only cost their own telemetry.
+pub(super) type Provider = (u128, u64, bool);
+
+pub(super) type EventCallback = unsafe extern "system" fn(*mut EVENT_RECORD);
+pub(super) type BufferCallback = unsafe extern "system" fn(*mut EVENT_TRACE_LOGFILEW) -> u32;
+
 /// Owns the controller + consumer handles and the enabled providers.
-struct Session {
-    control: Arc<NativeControl>,
+pub(super) struct Session {
+    pub(super) control: Arc<NativeControl>,
     trace: PROCESSTRACE_HANDLE,
-    _sink: Arc<Sink>,
+    /// What the callbacks' context pointer refers to; kept alive as long as
+    /// the consumer can still call them.
+    _context: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 // The handles are process-wide kernel objects; the struct is only moved to the
@@ -470,17 +490,58 @@ impl Session {
             sink,
             SESSION_NAME,
             &[
-                (etw_map::KERNEL_PROCESS, etw_map::KERNEL_PROCESS_KEYWORDS),
-                (etw_map::KERNEL_NETWORK, etw_map::KERNEL_NETWORK_KEYWORDS),
-                (etw_map::DNS_CLIENT, 0u64),
-                (etw_map::KERNEL_FILE, etw_map::KERNEL_FILE_PIPE_KEYWORDS),
-                (etw_map::AMSI, 0u64),
+                (
+                    etw_map::KERNEL_PROCESS,
+                    etw_map::KERNEL_PROCESS_KEYWORDS,
+                    true,
+                ),
+                (
+                    etw_map::KERNEL_NETWORK,
+                    etw_map::KERNEL_NETWORK_KEYWORDS,
+                    false,
+                ),
+                (etw_map::DNS_CLIENT, 0u64, false),
+                // Optional pipe telemetry on this session.
+                (
+                    etw_map::KERNEL_FILE,
+                    etw_map::KERNEL_FILE_PIPE_KEYWORDS,
+                    false,
+                ),
+                (etw_map::AMSI, 0u64, false),
             ],
         )
     }
 
-    fn start_named(sink: Arc<Sink>, session: &str, providers: &[(u128, u64)]) -> Result<Self> {
+    fn start_named(sink: Arc<Sink>, session: &str, providers: &[Provider]) -> Result<Self> {
+        let context = Arc::as_ptr(&sink) as *mut std::ffi::c_void;
+        // SAFETY: `context` points into `sink`, which the session keeps alive.
         unsafe {
+            Self::start_with(
+                session,
+                providers,
+                event_callback,
+                buffer_callback,
+                context,
+                sink,
+            )
+        }
+    }
+
+    /// Start a real-time session and open its consumer.
+    ///
+    /// # Safety
+    /// `context` must be what `event` and `buffer` expect behind
+    /// `UserContext` / `Context`, and must stay valid for as long as `keep`
+    /// lives.
+    pub(super) unsafe fn start_with(
+        session: &str,
+        providers: &[Provider],
+        event: EventCallback,
+        buffer: BufferCallback,
+        context: *mut std::ffi::c_void,
+        keep: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Self> {
+        {
             // Stop a leftover session of the same name first.
             let _ = stop_named(session);
 
@@ -508,7 +569,7 @@ impl Session {
                 return Err(anyhow!("StartTraceW failed: {rc}"));
             }
 
-            for &(guid, any_keyword) in providers {
+            for &(guid, any_keyword, required) in providers {
                 let g = guid_from_u128(guid);
                 let rc = EnableTraceEx2(
                     control,
@@ -520,30 +581,28 @@ impl Session {
                     0,
                     std::ptr::null(),
                 );
-                coverage::update(|c| match guid {
-                    etw_map::KERNEL_PROCESS => {
-                        c.etw_process_provider = Some(rc == ERROR_SUCCESS);
-                        // Driver loads ride on the image-load keyword of this provider.
-                        c.etw_driver_load = Some(rc == ERROR_SUCCESS);
-                    }
-                    etw_map::KERNEL_NETWORK => c.etw_network_provider = Some(rc == ERROR_SUCCESS),
-                    etw_map::DNS_CLIENT => c.etw_dns_provider = Some(rc == ERROR_SUCCESS),
-                    // Only the main session's Kernel-File subscription feeds named
-                    // pipes; the file-actor session reports through its own task.
-                    etw_map::KERNEL_FILE if session == SESSION_NAME => {
-                        c.etw_pipe_provider = Some(rc == ERROR_SUCCESS)
-                    }
-                    etw_map::AMSI => c.etw_amsi_provider = Some(rc == ERROR_SUCCESS),
-                    _ => {}
-                });
+                // The provider flags describe the main session only; the
+                // file-actor and registry sessions report through their own tasks.
+                if session == SESSION_NAME {
+                    coverage::update(|c| match guid {
+                        etw_map::KERNEL_PROCESS => {
+                            c.etw_process_provider = Some(rc == ERROR_SUCCESS);
+                            // Driver loads ride on the image-load keyword of this provider.
+                            c.etw_driver_load = Some(rc == ERROR_SUCCESS);
+                        }
+                        etw_map::KERNEL_NETWORK => {
+                            c.etw_network_provider = Some(rc == ERROR_SUCCESS)
+                        }
+                        etw_map::DNS_CLIENT => c.etw_dns_provider = Some(rc == ERROR_SUCCESS),
+                        etw_map::KERNEL_FILE => c.etw_pipe_provider = Some(rc == ERROR_SUCCESS),
+                        etw_map::AMSI => c.etw_amsi_provider = Some(rc == ERROR_SUCCESS),
+                        _ => {}
+                    });
+                }
                 if rc != ERROR_SUCCESS {
                     warn!(provider = %format!("{guid:032x}"), rc, "EnableTraceEx2 failed");
-                    // Kernel-File is required only by the file-actor session; on
-                    // the main session it carries optional pipe telemetry.
-                    let required = guid == etw_map::KERNEL_PROCESS
-                        || (guid == etw_map::KERNEL_FILE && session != SESSION_NAME);
                     if required {
-                        let _ = stop_control(control);
+                        let _ = control_session(control, EVENT_TRACE_CONTROL_STOP);
                         return Err(anyhow!("ETW provider {guid:032x} unavailable: {rc}"));
                     }
                 }
@@ -554,9 +613,9 @@ impl Session {
             logfile.LoggerName = name.as_ptr() as PWSTR;
             logfile.Anonymous1.ProcessTraceMode =
                 PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-            logfile.Anonymous2.EventRecordCallback = Some(event_callback);
-            logfile.Context = Arc::as_ptr(&sink) as *mut std::ffi::c_void;
-            logfile.BufferCallback = Some(buffer_callback);
+            logfile.Anonymous2.EventRecordCallback = Some(event);
+            logfile.Context = context;
+            logfile.BufferCallback = Some(buffer);
             let trace = OpenTraceW(&mut logfile);
             if trace.Value == u64::MAX {
                 let _ = stop_named(session);
@@ -571,13 +630,13 @@ impl Session {
                     stopped: std::sync::atomic::AtomicBool::new(false),
                 }),
                 trace,
-                _sink: sink,
+                _context: keep,
             })
         }
     }
 
     /// Blocks until the session stops (ProcessTrace returns).
-    fn process(self) {
+    pub(super) fn process(self) {
         unsafe {
             let handles = [self.trace];
             let _ = ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null());
@@ -594,12 +653,14 @@ impl Drop for Session {
     }
 }
 
-unsafe fn stop_control(control: CONTROLTRACE_HANDLE) -> u32 {
+/// `ControlTraceW` on a session handle: `EVENT_TRACE_CONTROL_STOP` or
+/// `EVENT_TRACE_CONTROL_FLUSH`.
+unsafe fn control_session(control: CONTROLTRACE_HANDLE, code: u32) -> u32 {
     let buf_len = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + 2 * (MAX_PATH as usize);
     let mut buf = vec![0u64; buf_len.div_ceil(8)];
     let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
     (*props).Wnode.BufferSize = buf_len as u32;
-    ControlTraceW(control, std::ptr::null(), props, EVENT_TRACE_CONTROL_STOP)
+    ControlTraceW(control, std::ptr::null(), props, code)
 }
 
 unsafe fn stop_named(name: &str) -> u32 {
@@ -733,7 +794,7 @@ fn capture_at_start(rec: &EtwRecord) -> ProcessEnrichment {
 }
 
 /// Decode an EVENT_RECORD into provider/id/properties using TDH.
-unsafe fn decode_record(record: &EVENT_RECORD) -> Option<EtwRecord> {
+pub(super) unsafe fn decode_record(record: &EVENT_RECORD) -> Option<EtwRecord> {
     let header = &record.EventHeader;
     let provider = guid_to_u128(&header.ProviderId);
     // Only the providers we map; skip the TDH cost for anything else.
@@ -894,7 +955,7 @@ fn interpret(in_type: u16, raw: Vec<u8>) -> EtwValue {
     }
 }
 
-fn guid_to_u128(g: &GUID) -> u128 {
+pub(super) fn guid_to_u128(g: &GUID) -> u128 {
     ((g.data1 as u128) << 96)
         | ((g.data2 as u128) << 80)
         | ((g.data3 as u128) << 64)
