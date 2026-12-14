@@ -37,11 +37,34 @@ impl RawLine {
 /// caller can prepend it to the next read. A chunk that hits `max_line`
 /// without a newline is emitted as a truncated record; subsequent bytes up to
 /// the next newline are discarded (so a hostile 100 MiB line becomes one
-/// marked event plus a skip, not a memory bomb).
-pub fn frame_bytes(data: &[u8], max_line: usize, rest: &mut Vec<u8>) -> Vec<RawLine> {
+/// marked event plus a skip, not a memory bomb). `skipping` carries that state
+/// across calls: the tail of an overlong line must never surface as a record
+/// of its own, or a writer could forge a line by padding a prefix past the cap.
+/// Bytes skipped in this call are counted in the next emitted line's
+/// `consumed_len` so the caller's offsets stay exact.
+pub fn frame_bytes(
+    data: &[u8],
+    max_line: usize,
+    rest: &mut Vec<u8>,
+    skipping: &mut bool,
+) -> Vec<RawLine> {
     rest.extend_from_slice(data);
     let mut out = Vec::new();
+    let mut skipped = 0usize;
     loop {
+        if *skipping {
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(pos) => {
+                    rest.drain(..=pos);
+                    skipped += pos + 1;
+                    *skipping = false;
+                }
+                None => {
+                    rest.clear();
+                    break;
+                }
+            }
+        }
         if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
             let mut line: Vec<u8> = rest.drain(..=pos).collect();
             // Drop the newline; keep a trailing `\r` off CRLF.
@@ -58,7 +81,7 @@ pub fn frame_bytes(data: &[u8], max_line: usize, rest: &mut Vec<u8>) -> Vec<RawL
             }
             out.push(RawLine {
                 original_len: original,
-                consumed_len: pos + 1,
+                consumed_len: pos + 1 + std::mem::take(&mut skipped),
                 truncated,
                 bytes: line,
             });
@@ -72,16 +95,11 @@ pub fn frame_bytes(data: &[u8], max_line: usize, rest: &mut Vec<u8>) -> Vec<RawL
                 bytes: cut,
                 truncated: true,
                 original_len: original,
-                consumed_len: original,
+                consumed_len: original + std::mem::take(&mut skipped),
             });
-            // Drop until the next newline so we resync; if there isn't one
-            // yet, clear the buffer (the rest of the monster line arrives
-            // in later reads and is discarded by the skip flag).
+            // Discard the rest of the monster line, in later reads too.
             rest.clear();
-            // Mark that we are mid-skip: handled by emitting truncated and
-            // waiting for a newline in subsequent calls via a sticky flag
-            // on the caller. Here we just emptied; extra bytes without `\n`
-            // on the next push will truncate again, which is correct.
+            *skipping = true;
         }
         break;
     }
@@ -319,7 +337,7 @@ mod tests {
     #[test]
     fn splits_on_newlines_and_strips_crlf() {
         let mut rest = Vec::new();
-        let lines = frame_bytes(b"a\nb\r\nc\n", 1024, &mut rest);
+        let lines = frame_bytes(b"a\nb\r\nc\n", 1024, &mut rest, &mut false);
         assert_eq!(
             lines.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
             vec!["a", "b", "c"]
@@ -330,10 +348,10 @@ mod tests {
     #[test]
     fn holds_incomplete_trailing_line() {
         let mut rest = Vec::new();
-        let lines = frame_bytes(b"hello", 1024, &mut rest);
+        let lines = frame_bytes(b"hello", 1024, &mut rest, &mut false);
         assert!(lines.is_empty());
         assert_eq!(rest, b"hello");
-        let lines = frame_bytes(b" world\nnext", 1024, &mut rest);
+        let lines = frame_bytes(b" world\nnext", 1024, &mut rest, &mut false);
         assert_eq!(lines[0].as_str(), "hello world");
         assert_eq!(rest, b"next");
     }
@@ -341,11 +359,47 @@ mod tests {
     #[test]
     fn truncates_oversized_line_without_newline() {
         let mut rest = Vec::new();
-        let lines = frame_bytes(&[b'x'; 100], 16, &mut rest);
+        let lines = frame_bytes(&[b'x'; 100], 16, &mut rest, &mut false);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].truncated);
         assert_eq!(lines[0].bytes.len(), 16);
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn the_tail_of_an_overlong_line_is_never_a_record_of_its_own() {
+        // A writer pads a prefix past the cap so a forged sshd line would
+        // otherwise start a fresh record in the next read.
+        let mut rest = Vec::new();
+        let mut skipping = false;
+        let head = frame_bytes(&[b'x'; 100], 16, &mut rest, &mut skipping);
+        assert_eq!(head.len(), 1);
+        assert!(head[0].truncated);
+        assert!(frame_bytes(&[b'y'; 50], 16, &mut rest, &mut skipping).is_empty());
+        let forged = b"<34>Oct 10 13:55:36 host sshd[1]: Accepted\nnext\n";
+        let lines = frame_bytes(forged, 1024, &mut rest, &mut skipping);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].bytes, b"next");
+        // Offsets stay exact: the skipped tail is accounted to the next line.
+        let tail = forged.len() - b"next\n".len();
+        assert_eq!(lines[0].consumed_len, tail + 5);
+        assert!(!skipping);
+    }
+
+    #[test]
+    fn an_overlong_line_ending_in_the_same_read_resyncs_at_once() {
+        let mut rest = Vec::new();
+        let mut skipping = false;
+        let mut data = vec![b'x'; 40];
+        data.extend_from_slice(b"\nok\n");
+        let lines = frame_bytes(&data, 16, &mut rest, &mut skipping);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].truncated);
+        assert_eq!(lines[1].bytes, b"ok");
+        assert_eq!(
+            lines.iter().map(|l| l.consumed_len).sum::<usize>(),
+            data.len()
+        );
     }
 
     #[test]
