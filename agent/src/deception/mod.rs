@@ -1328,8 +1328,11 @@ mod tests {
     fn refuses_locations_the_os_executes_or_trusts() {
         let dir = scratch_dir();
         let store = store_in(&dir);
+        // A drive prefix keeps the paths absolute on Windows.
+        let root = if cfg!(windows) { "C:" } else { "" };
         for path in ["/etc/cron.d/trapd-test", "/root/.ssh/authorized_keys2"] {
-            assert!(deploy(&store, req(path, VALID_AWS))
+            let path = format!("{root}{path}");
+            assert!(deploy(&store, req(&path, VALID_AWS))
                 .unwrap_err()
                 .to_string()
                 .contains("executes or trusts"));
