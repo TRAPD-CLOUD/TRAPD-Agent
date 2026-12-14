@@ -111,10 +111,7 @@ const EVT_BATCH: usize = 64;
 const READ_LIMIT: usize = 512;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const CURSOR_FILE_LIMIT: u64 = 16 * 1024;
-// Pure XML rendering-to-record step, kept platform-independent for fuzzing.
-#[path = "eventlog_xml.rs"]
-mod eventlog_xml;
-use eventlog_xml::parse;
+use crate::collectors::eventlog_xml::parse;
 
 const CHANNELS: [&str; 6] = windows_native::EVENTLOG_CHANNELS;
 

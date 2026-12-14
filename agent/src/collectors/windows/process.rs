@@ -87,7 +87,10 @@ impl ProcessCollector {
         let spid = Pid::from_u32(pid as u32);
         let proc_ = self.sys.process(spid)?;
         let mut notes = Enrichment::new();
-        let (cmdline, truncation) = truncate_str(&proc_.cmd().join(" "), MAX_CMDLINE_BYTES);
+        let (cmdline, truncation) = truncate_str(
+            &crate::schema::redact::command_line(&proc_.cmd().join(" ")),
+            MAX_CMDLINE_BYTES,
+        );
         notes.truncated("cmdline", truncation);
         let exe = proc_.exe().map(Path::to_path_buf).unwrap_or_default();
         if exe.as_os_str().is_empty() {
@@ -256,7 +259,10 @@ impl Collector for ProcessCollector {
                 // consumer can tell a complete command line from a prefix —
                 // the same contract the Linux collectors follow.
                 let mut notes = Enrichment::new();
-                let (cmdline, truncation) = truncate_str(&proc_.cmd().join(" "), MAX_CMDLINE_BYTES);
+                let (cmdline, truncation) = truncate_str(
+                    &crate::schema::redact::command_line(&proc_.cmd().join(" ")),
+                    MAX_CMDLINE_BYTES,
+                );
                 notes.truncated("cmdline", truncation);
 
                 // Everything above borrows `self.sys` through `proc_`; the two

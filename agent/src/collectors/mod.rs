@@ -170,3 +170,9 @@ pub mod etw_map;
 // Persisted Windows event normalization; tested independently of native APIs.
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_native;
+
+// Rendered Windows event (XML) to log record: pure, fuzzed
+// (`fuzz/fuzz_targets/eventlog_xml.rs`) and tested on every build host.
+#[cfg(any(target_os = "windows", test))]
+#[path = "windows/eventlog_xml.rs"]
+pub mod eventlog_xml;

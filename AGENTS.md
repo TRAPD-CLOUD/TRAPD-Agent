@@ -469,6 +469,23 @@ Ceilings: command line 16 KiB, single event 256 KiB, ingest batch 4 MiB / 100
 events. An event still over the event limit after field truncation is dropped
 as `event_too_large` rather than being allowed to wedge the batch.
 
+### Redaction
+
+A command line is evidence and ships as observed, with one exception: an
+argument that is a credential by the syntax of the program it is passed to.
+Today that is the password of `net user <name> <password> [/add ...]` (also
+`net1`, `net users`, a full image path, and the command inside a quoted
+argument such as `cmd /c "..."`). It is replaced by `***redacted***`; program,
+verb, account name and switches stay, so `net user <name> ***redacted*** /add`
+remains matchable. `net user <name>`, `net user <name> *` and
+`net user <name> /delete` are unchanged.
+
+Applied on Windows to `ProcessCreateData.cmdline` (ETW, poller, and the event
+derived from Security 4688 / Sysmon 1), to the forensic snapshot, and to the
+`CommandLine` / `ParentCommandLine` fields and the `message` of the raw 4688 /
+Sysmon 1 log record. Implemented in `trapd_schema::redact`. Other tools that
+take a password on the command line are not recognised.
+
 ### `ProcessTerminateData`
 
 ```json

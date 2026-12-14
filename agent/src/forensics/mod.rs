@@ -234,7 +234,8 @@ mod win {
         fn cmdline(&self, pid: i32) -> Option<String> {
             with_process(pid, |p| {
                 let joined = p.cmd().join(" ");
-                (!joined.is_empty()).then_some(joined)
+                (!joined.is_empty())
+                    .then(|| crate::schema::redact::command_line(&joined).into_owned())
             })
         }
         fn open_fds(&self, _: i32) -> (Vec<String>, usize) {

@@ -210,8 +210,10 @@ pub fn process_start(
     // the manifest carries it), then what the callback read at start, then a
     // late lookup. The cap matches the polling collector's contract.
     let from_payload = rec.str(&["CommandLine"]).filter(|c| !c.is_empty());
+    let observed = from_payload.or(enrich.cmdline).unwrap_or_default();
+    // A password argument never leaves the host; the rest stays matchable.
     let (cmdline, truncation) = crate::telemetry::limits::truncate_str(
-        &from_payload.or(enrich.cmdline).unwrap_or_default(),
+        &crate::schema::redact::command_line(&observed),
         crate::telemetry::limits::MAX_CMDLINE_BYTES,
     );
     notes.truncated("cmdline", truncation);
@@ -1486,6 +1488,42 @@ mod tests {
         );
         assert_eq!(device_to_dos("\\??\\C:\\x.exe", &d), "C:\\x.exe");
         assert_eq!(device_to_dos("C:\\x.exe", &d), "C:\\x.exe");
+    }
+
+    #[test]
+    fn process_start_never_ships_a_net_user_password() {
+        let base = [
+            ("ProcessID", int(4242, 4)),
+            ("CreateTime", int(133_000_000_000_000_000, 8)),
+            ("ImageName", s("C:\\Windows\\System32\\net.exe")),
+        ];
+        // From the live process (callback or late lookup).
+        let p = process_start(
+            &rec(KERNEL_PROCESS, 1, &base),
+            &devices(),
+            ProcessEnrichment {
+                cmdline: Some("net user trapdsvc P@ssw0rd!23 /add".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.cmdline, "net user trapdsvc ***redacted*** /add");
+        // From the kernel payload.
+        let mut props = base.to_vec();
+        props.push((
+            "CommandLine",
+            s("C:\\Windows\\system32\\net1 user trapdsvc P@ssw0rd!23 /add"),
+        ));
+        let p = process_start(
+            &rec(KERNEL_PROCESS, 1, &props),
+            &devices(),
+            ProcessEnrichment::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            p.cmdline,
+            "C:\\Windows\\system32\\net1 user trapdsvc ***redacted*** /add"
+        );
     }
 
     #[test]

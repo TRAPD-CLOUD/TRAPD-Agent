@@ -2,6 +2,7 @@ pub mod enrichment;
 pub mod limits;
 pub mod ocsf;
 mod origin;
+pub mod redact;
 pub mod runtime;
 pub use enrichment::{Enrichment, EnrichmentError, EnrichmentStatus};
 pub use limits::Truncation;
