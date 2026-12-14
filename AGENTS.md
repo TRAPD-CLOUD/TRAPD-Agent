@@ -31,6 +31,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/forensics/`: response forensics (issue #32, point 5) — `session.rs` (login/TTY/container/namespace/cgroup context from `/proc`), `snapshot.rs` (point-in-time process capture for the freeze response), `recorder.rs` (bounded flight recorder of recent pid-bearing telemetry + remote-IP correlation).
 - `agent/src/selfprotect/maintenance.rs`: maintenance tokens (phase 08 WP4). Ed25519 token (`base64url(payload).base64url(sig)`, domain-separated, agent-bound, purpose `stop|upgrade|uninstall`, <= 1 h, 128-bit nonce) verified offline against the dedicated `maintenance_signing.pub` (release key dir: `/etc/trapd-release` on Linux, `config\` on Windows). Single use via atomic `create_new` records in `<state>/maintenance/consumed/`; uses are reported to `POST /api/v1/agents/:id/maintenance-token/consume` and retried until acknowledged. CLI: `trapd-agent maintenance --purpose stop --token-file <path>` (token from a file only, never argv/env). `authorize_from_file` is the entry point for the MSI uninstall custom action. Windows: the service DACL denies Administrators `SERVICE_STOP`, so the `maintenance` verb only pre-checks the token (read-only), drops it into `<state>/maintenance/requests/` (add-only for Administrators) and sends the user-defined control 128; the SYSTEM service re-verifies, claims the nonce and stops itself (`StopSource::MaintenanceToken`). Windows MSI uninstall requires `msiexec /x ... MAINTENANCE_TOKEN_FILE=<path>` (deferred CA `RequireUninstallToken` -> `trapd-agent.exe uninstall-gate`, Return=check, only for REMOVE=ALL outside a major upgrade; only devices that are not enrolled are not gated: an enrolled device without `maintenance_signing.pub` is denied, fail closed; the consumption is reported to the backend synchronously, <= 5 s, before the uninstall continues). Planned stops (MSI upgrade/uninstall, signed self-update incl. its rollback, Linux maintenance stop) write a <= 5 min single-use marker `<state>/maintenance/authorized_stop.json` (`selfprotect/stop_marker.rs`); the agent consumes it on stop and sends informational `selfprotect.service_stop_authorized` instead of the high `selfprotect.service_stop_requested`. On Windows the service-side token stop reports `selfprotect.service_stop_authorized` directly from `StopSource::MaintenanceToken` (no marker). `trapd-agent stop-marker` is SYSTEM/root only.
 - `agent/src/selfprotect/acl_policy.rs` / `acl_guard.rs`: self-protection WP2/WP3. `acl_policy` (portable, unit-tested) holds the expected SDDL for the service (`SERVICE_DACL_SDDL`, legacy variant), the service and agent registry keys, the directories and the add-only request dir, an SDDL reader and the drift comparison, plus the findings `selfprotect.service_acl_changed` and `selfprotect.service_registry_changed` (high, T1562.001). `acl_guard` (Windows) checks and re-applies them at start and every 10 min, watches `Services\trapd-agent` and its `Security` subkey with `RegNotifyChangeKeyValue`, and implements the MSI verbs `acl apply` / `acl legacy`. `TRAPD_LEGACY_ACLS=1` (MSI) installs the previous ACLs and writes `HKLM\SOFTWARE\TRAPD\Agent\LegacyAcls=1`, which switches the DACL drift check off. Every descriptor carries an `OWNER RIGHTS` ACE (objects created by SYSTEM are owned by Administrators, whose implicit WRITE_DAC would otherwise defeat the DACL). Detection, not prevention: take-ownership / SeDebugPrivilege still bypass.
+- `agent/src/collectors/registry_watch.rs` + `registry_notify.rs` + `registry_writer.rs` (pure) and `windows/{regwatch,regnotify,regwriter}.rs`: Windows registry persistence sensor. `registry_watch` holds the watch table (`SPECS`: Run keys, services, IFEO, Winlogon, AppInit, Defender, per-user COM servers, UAC shell handlers, scheduled tasks), snapshot, diff, persisted baseline and the per-category storm budget (40 events / 60 s, the rest as one `storm` summary); `registry_notify` wakes the 10 s poll early through `RegNotifyChangeKeyValue`. `registry_writer` + `windows/regwriter.rs` add the writing process and short-lived values from an own ETW session `TRAPD-Agent-Registry` on Microsoft-Windows-Kernel-Registry (keywords SetValueKey, DeleteValueKey, CreateKey, OpenKey) plus Kernel-Process starts/stops for writers that exit early. The callback parses the raw payload, follows key objects to names (at most 8192, cleared when full or when the session loses events) and keeps only writes to watched values; those wait in a queue of at most 2048, limited to 20/s (burst 200), and each poll reconciles them with the diff (`plan_with_writers`). The session stops itself after 5000 lost events and is retried after 15 minutes. Switch: `registry_writer_etw_enabled` in the signed config (and `etw_enabled`). State and counters: coverage `registry_writer_sensor` (`etw|off|unavailable|shed`) and `registry_writer_counters`. Event ids, field names and keyword masks are checked against the published manifest only; behaviour and CPU cost are **not verified on a Windows host**, see the module notes in `registry_writer.rs`.
 - `agent/src/transport/mod.rs`: event ingest transport.
 - `agent/src/output/mod.rs`: local stdout/file NDJSON output.
 - `agent/src/http/mod.rs`: shared HTTP client, TLS pinning, mTLS, timeouts.
@@ -565,7 +566,7 @@ Security/Sysmon records can also report key operations and renames.
 {
   "key_path": "string (hive-prefixed destination path)",
   "value_name": "string",
-  "category": "run_key|service|ifeo|winlogon|appinit|defender|com_hijack|scheduled_task|startup_env|native_registry|storm",
+  "category": "run_key|service|ifeo|winlogon|appinit|defender|com_hijack|uac_hijack|scheduled_task|startup_env|native_registry|storm",
   "user_sid": "string, optional",
   "old_value": "string, optional",
   "new_value": "string, optional",
@@ -573,7 +574,9 @@ Security/Sysmon records can also report key operations and renames.
     "key_path": "string (hive-prefixed source path)",
     "value_name": "string, optional"
   },
-  "suppressed": "u32, optional"
+  "suppressed": "u32, optional",
+  "pid": "i32, optional (writing process)",
+  "process_start_time": "u64, optional (creation FILETIME of that process)"
 }
 ```
 
@@ -581,6 +584,23 @@ Security/Sysmon records can also report key operations and renames.
   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`. `value_name` is
   `(Default)` for an unnamed value and `(Key)` for a key operation.
 - `user_sid` identifies the owning user hive, not the writing process or actor.
+- `pid` and `process_start_time` name the process that wrote the value. They
+  are set only when the Kernel-Registry ETW sensor
+  (`registry_writer_etw_enabled`) saw the write itself, never inferred, and are
+  the same identity process events carry (`pid` + creation FILETIME).
+  `process_start_time` is omitted when the generation could not be proven (a
+  writer that started before the sensor and exited before its write was
+  delivered); `pid` alone must then not be joined to a process. Both are
+  omitted on changes only the snapshot diff found.
+- `origin.source` is `windows_registry_snapshot` for a change found by the
+  snapshot diff (with or without writer; the event id is the same either way)
+  and `windows_registry_etw` for a write only ETW saw: a value set and removed,
+  or changed and changed back, between two snapshots. One event per change:
+  a write reported from ETW is not repeated by a later snapshot.
+- `category=uac_hijack` covers the per-user shell handlers auto-elevating
+  binaries resolve (`ms-settings`, `mscfile`, `exefile`, `Folder`, each
+  `\shell\open\command`, unnamed value and `DelegateExecute`) under
+  `HKU\<sid>_Classes`.
 - `old_value` and `new_value` contain value data only when known; omitted data
   must not be interpreted as an empty string. Captured registry value data is
   truncated to 1024 characters; the raw native log remains separate evidence.
@@ -1404,6 +1424,7 @@ older than the last applied config.
   "inventory_enabled": "bool, default true",
   "honeytoken_detection_enabled": "bool, default true",
   "sensitive_file_read_enabled": "bool, default true (Linux; omitted from the signed canonical form while true — the backend canonicalConfig must emit it, as a trailing field, when false)",
+  "registry_writer_etw_enabled": "bool, default true (Windows; needs etw_enabled; omitted from the signed canonical form while true — the backend canonicalConfig must emit it as the last field, after validation, when false, and only to agents that know it)",
   "honeytoken_response": "string, default \"alert\" (none|alert|freeze|kill|isolate)",
   "honeytoken_accessor_allowlist": ["string (extra benign accessor comms)"],
   "honeytoken_deception_escalation": "bool, default false",

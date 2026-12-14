@@ -9,8 +9,9 @@
 //! cut by `registry_notify.rs`: `RegNotifyChangeKeyValue` registrations on the
 //! watched keys wake the poll loop early (the snapshot interval stays as the
 //! safety net for hives that load later, keys beyond the handle cap and any
-//! notification failure). There is still no attribution of the writing
-//! process; the design for it is in `registry_notify.rs`.
+//! notification failure). The diff itself cannot name the writing process or
+//! see a value that came and went between two snapshots; `registry_writer.rs`
+//! adds both from ETW when that sensor runs.
 //!
 //! The first installation captures a silent baseline. The Windows collector
 //! persists it so later starts report changes made while the agent was stopped.
@@ -91,6 +92,9 @@ const fn spec(category: &'static str, scope: Scope, path: &'static str, shape: S
 }
 
 const ALL: Shape = Shape::Values(&[]);
+/// The handler command line (unnamed value) and the `DelegateExecute` switch
+/// that makes the shell use it.
+const UAC_HANDLER: Shape = Shape::Values(&["", "DelegateExecute"]);
 
 /// What gets watched. Machine paths include the `WOW6432Node` twins because a
 /// 32-bit writer lands there and the native path would never show it.
@@ -282,6 +286,34 @@ pub const SPECS: &[Spec] = &[
             child: Some("LocalServer32"),
             names: &[""],
         },
+    ),
+    // UAC bypass by shell-handler hijack: an auto-elevating binary (fodhelper,
+    // eventvwr, sdclt, ...) resolves these handlers through the per-user
+    // classes view first, so a per-user `command` runs elevated without a
+    // prompt. The keys do not exist on a clean profile.
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"ms-settings\Shell\Open\command",
+        UAC_HANDLER,
+    ),
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"mscfile\shell\open\command",
+        UAC_HANDLER,
+    ),
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"exefile\shell\open\command",
+        UAC_HANDLER,
+    ),
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"Folder\shell\open\command",
+        UAC_HANDLER,
     ),
     // Scheduled tasks: new top-level task names appear in the TaskCache tree
     // without needing the 4698 audit policy.
@@ -496,7 +528,7 @@ fn valid_unavailable_prefix(path: &str) -> bool {
     })
 }
 
-fn valid_sid(sid: &str) -> bool {
+pub(super) fn valid_sid(sid: &str) -> bool {
     sid.len() <= 184
         && is_user_sid(sid)
         && sid
@@ -814,6 +846,47 @@ fn name_wanted(names: &[&str], value: &str) -> bool {
     names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(value))
 }
 
+/// Render one raw registry value for telemetry. Text types are decoded
+/// (`REG_MULTI_SZ` joined with `|`), numbers printed, anything else
+/// hex-encoded. The caller truncates. Shared by the snapshot reader and the
+/// ETW writer sensor, so both describe the same data with the same text.
+pub fn render_value(kind: u32, data: &[u8]) -> String {
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const REG_MULTI_SZ: u32 = 7;
+    const REG_QWORD: u32 = 11;
+    let wide = |bytes: &[u8]| -> Vec<u16> {
+        bytes
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    };
+    match kind {
+        REG_SZ | REG_EXPAND_SZ => {
+            let w = wide(data);
+            let end = w.iter().position(|c| *c == 0).unwrap_or(w.len());
+            String::from_utf16_lossy(&w[..end])
+        }
+        REG_MULTI_SZ => wide(data)
+            .split(|c| *c == 0)
+            .filter(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect::<Vec<_>>()
+            .join("|"),
+        REG_DWORD if data.len() == 4 => {
+            u32::from_le_bytes([data[0], data[1], data[2], data[3]]).to_string()
+        }
+        REG_QWORD if data.len() == 8 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(data);
+            u64::from_le_bytes(b).to_string()
+        }
+        _ => data.iter().take(64).map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
 /// Cut a rendered value to [`MAX_VALUE_CHARS`]. A cut value ends in a marker
 /// with a digest of the full text, so a change past the cut point still
 /// changes the snapshot and the analyst sees that data was cut (F106).
@@ -860,7 +933,7 @@ fn hex_name(units: &[u16]) -> String {
 
 /// Snapshot key for a value name: the unnamed value is `(Default)`; a value
 /// really named `(Default)` is escaped so it cannot hide the unnamed one.
-fn snapshot_value_name(name: String) -> String {
+pub(super) fn snapshot_value_name(name: String) -> String {
     if name.is_empty() {
         "(Default)".to_string()
     } else if name == "(Default)" {
@@ -1090,19 +1163,41 @@ impl Change {
     }
 }
 
+/// Which entries two snapshots can be compared on: the hive was read in
+/// both, and neither read of its scope failed.
+pub(super) struct Comparable<'a> {
+    old: &'a Snapshot,
+    new: &'a Snapshot,
+    old_unknown: BTreeSet<String>,
+    new_failed: BTreeSet<String>,
+}
+
+impl<'a> Comparable<'a> {
+    pub(super) fn new(old: &'a Snapshot, new: &'a Snapshot) -> Self {
+        Self {
+            old,
+            new,
+            old_unknown: prefix_index(&old.unavailable),
+            new_failed: prefix_index(&new.unavailable),
+        }
+    }
+
+    pub(super) fn check(&self, key: &EntryKey) -> bool {
+        !unavailable(&self.old_unknown, &key.key_path)
+            && !unavailable(&self.new_failed, &key.key_path)
+            && key
+                .user_sid
+                .as_ref()
+                .is_none_or(|sid| self.old.users.contains(sid) && self.new.users.contains(sid))
+    }
+}
+
 /// Value-level differences. Entries of a user hive that was not loaded in both
 /// snapshots are skipped: a logoff/logon would otherwise look like a mass
 /// delete followed by a mass create of that user's Run keys.
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
-    let old_unknown = prefix_index(&old.unavailable);
-    let new_failed = prefix_index(&new.unavailable);
-    let comparable = |k: &EntryKey| {
-        !unavailable(&old_unknown, &k.key_path)
-            && !unavailable(&new_failed, &k.key_path)
-            && k.user_sid
-                .as_ref()
-                .is_none_or(|sid| old.users.contains(sid) && new.users.contains(sid))
-    };
+    let comparable = Comparable::new(old, new);
+    let comparable = |k: &EntryKey| comparable.check(k);
     let mut out = Vec::new();
     for (k, v) in &new.entries {
         if !comparable(k) {
@@ -1145,6 +1240,8 @@ impl From<&Change> for RegistryEventData {
             new_value: c.new.clone(),
             rename_from: None,
             suppressed: None,
+            pid: None,
+            process_start_time: None,
         }
     }
 }
@@ -1207,6 +1304,8 @@ pub fn storm_event(category: &str, suppressed: u32) -> RegistryEventData {
         new_value: Some(category.to_string()),
         rename_from: None,
         suppressed: Some(suppressed),
+        pid: None,
+        process_start_time: None,
     }
 }
 
@@ -1238,7 +1337,11 @@ pub fn stable_event_id(
     uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
-/// One poll: diff, then rate-limit. Returns the events to emit.
+/// One poll: diff, then rate-limit. Returns the events to emit. The collector
+/// plans through `registry_writer::plan_with_writers`, which must return
+/// exactly this when it has no writer evidence; this stays as the reference
+/// its tests compare against.
+#[cfg(test)]
 pub fn plan_events(
     old: &Snapshot,
     new: &Snapshot,
@@ -1898,6 +2001,8 @@ pub mod tests {
                 user_sid: None,
                 rename_from: None,
                 suppressed: None,
+                pid: None,
+                process_start_time: None,
             }),
         )
         .with_source("windows_registry_snapshot")
@@ -2237,6 +2342,81 @@ pub mod tests {
     }
 
     #[test]
+    fn uac_hijack_handlers_are_watched_in_the_per_user_classes_view() {
+        let classes = format!("{SID}_Classes");
+        let mut reg = FakeReg::default();
+        reg.keys
+            .entry((RegRoot::Users, String::new()))
+            .or_default()
+            .extend([SID.to_string(), classes.clone()]);
+        let before = snapshot(&reg, SPECS);
+        let handlers = [
+            r"ms-settings\Shell\Open\command",
+            r"mscfile\shell\open\command",
+            r"exefile\shell\open\command",
+            r"Folder\shell\open\command",
+        ];
+        for handler in handlers {
+            let path = format!("{classes}\\{handler}");
+            reg.set(RegRoot::Users, &path, "", r"C:\Users\Public\p.exe");
+            reg.set(RegRoot::Users, &path, "DelegateExecute", "");
+            // Not part of the bypass: must not cost budget.
+            reg.set(RegRoot::Users, &path, "Unrelated", "x");
+        }
+        let changes = diff(&before, &snapshot(&reg, SPECS));
+        assert_eq!(changes.len(), handlers.len() * 2);
+        for change in &changes {
+            assert_eq!(change.key.category, "uac_hijack");
+            assert_eq!(change.key.user_sid.as_deref(), Some(SID));
+            assert!(matches!(change.action(), EventAction::Create));
+            assert!(matches!(
+                change.key.value_name.as_str(),
+                "(Default)" | "DelegateExecute"
+            ));
+        }
+        // The fodhelper pair, as the wire carries it.
+        let fodhelper = format!(r"HKU\{classes}\ms-settings\Shell\Open\command");
+        assert!(changes.iter().any(|c| c.key.key_path == fodhelper
+            && c.key.value_name == "(Default)"
+            && c.new.as_deref() == Some(r"C:\Users\Public\p.exe")));
+        assert_eq!(
+            category_for_path(&fodhelper, "DelegateExecute"),
+            Some("uac_hijack")
+        );
+        assert_eq!(category_for_path(&fodhelper, "Unrelated"), None);
+        // Native audit records spell the key in any case.
+        assert_eq!(
+            category_for_path(
+                &format!(r"hku\{classes}\MS-SETTINGS\SHELL\OPEN\COMMAND"),
+                "delegateexecute"
+            ),
+            Some("uac_hijack")
+        );
+        // The machine-wide handler is the legitimate one and is not watched.
+        assert_eq!(
+            category_for_path(r"HKLM\SOFTWARE\Classes\ms-settings\Shell\Open\command", ""),
+            None
+        );
+        // A baseline holding the new category survives a restart.
+        let saved = encode_baseline(&snapshot(&reg, SPECS)).unwrap();
+        assert_eq!(
+            decode_baseline(&saved).unwrap().entries.len(),
+            handlers.len() * 2
+        );
+    }
+
+    #[test]
+    fn uac_hijack_has_its_own_storm_budget() {
+        let mut gate = StormGate::default();
+        let now = Instant::now();
+        for _ in 0..STORM_MAX_PER_WINDOW {
+            assert!(gate.admit("com_hijack", now));
+        }
+        assert!(!gate.admit("com_hijack", now));
+        assert!(gate.admit("uac_hijack", now));
+    }
+
+    #[test]
     fn storm_gate_caps_per_category_and_summarises() {
         let mut gate = StormGate::default();
         let t0 = Instant::now();
@@ -2275,6 +2455,27 @@ pub mod tests {
         assert_eq!(ev2.len(), 1);
         assert_eq!(ev2[0].1.category, "storm");
         assert_eq!(ev2[0].1.suppressed, Some(200 - STORM_MAX_PER_WINDOW));
+    }
+
+    fn utf16_bytes(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn renders_text_numbers_and_binary() {
+        assert_eq!(render_value(1, &utf16_bytes(r"C:.exe")), r"C:.exe");
+        assert_eq!(render_value(4, &1u32.to_le_bytes()), "1");
+        assert_eq!(render_value(3, &[0xde, 0xad]), "dead");
+        // REG_MULTI_SZ: each entry ends in a UTF-16 NUL; a second NUL
+        // terminates the list. Keep the separator between "a" and "b".
+        let multi = [b'a', 0, 0, 0, b'b', 0, 0, 0, 0, 0];
+        assert_eq!(render_value(7, &multi), "a|b");
+        let single = [b'a', 0, b'b', 0, 0, 0, 0, 0];
+        assert_eq!(render_value(7, &single), "ab");
+        assert_eq!(render_value(7, &[0, 0, 0, 0]), "");
     }
 
     #[test]

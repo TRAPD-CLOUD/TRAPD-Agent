@@ -743,7 +743,9 @@ pub struct RegistryRenameSource {
 /// `class=registry` uses create/modify/delete; native renames use modify with
 /// destination key_path/value_name and explicit rename_from source identity.
 /// Rename names are not old/new value data. Native actor evidence remains in
-/// the paired raw log; this payload does not infer a writing process.
+/// the paired raw log. `pid` and `process_start_time` name the writing
+/// process only when the kernel registry provider reported the write itself;
+/// they are never inferred.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryEventData {
     /// Full key path with hive prefix, e.g.
@@ -752,7 +754,8 @@ pub struct RegistryEventData {
     /// Value name; `(Default)` for the unnamed value, `(Key)` for a key object.
     pub value_name: String,
     /// Watch category: `run_key`, `service`, `ifeo`, `winlogon`, `appinit`,
-    /// `defender`, `com_hijack`, `scheduled_task`, `startup_env`, or `storm`.
+    /// `defender`, `com_hijack`, `uac_hijack`, `scheduled_task`, `startup_env`,
+    /// `native_registry`, or `storm`.
     pub category: String,
     /// Owning user SID for per-user hives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,6 +772,17 @@ pub struct RegistryEventData {
     /// Set only on a `storm` summary: changes dropped by the rate limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<u32>,
+    /// Process that wrote the value, from Microsoft-Windows-Kernel-Registry.
+    /// Absent when the write was only found by the snapshot diff. `user_sid`
+    /// stays the owner of the hive, not the account of this process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    /// Creation time of that process (FILETIME ticks), the generation stamp
+    /// used by process events. Absent when it could not be proven, for
+    /// example a writer that started before the sensor and exited before the
+    /// write was delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 /// Legacy pre-consolidation filesystem notification payload.

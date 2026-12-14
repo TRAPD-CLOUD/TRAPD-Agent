@@ -94,6 +94,19 @@ pub struct Coverage {
     /// `key_missing`, `open_failed`, `arm_failed`, `wait_failed`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub registry_notify_fallbacks: BTreeMap<String, u64>,
+    /// Writer attribution for registry changes (Microsoft-Windows-Kernel-Registry):
+    /// `etw` (session running), `off` (switched off by config), `unavailable`
+    /// (session could not start or ended) or `shed` (stopped itself after
+    /// losing events). Anything but `etw` means registry events carry no
+    /// writer and short-lived values are not reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_writer_sensor: Option<String>,
+    /// What that sensor saw, dropped, suppressed or could not resolve, by
+    /// label (`events_seen`, `events_lost`, `rate_limited`, `queue_full`,
+    /// `unresolved_base`, ...; see `collectors::registry_writer::Counters`).
+    /// Cumulative since agent start; zero counters are omitted.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub registry_writer_counters: BTreeMap<String, u64>,
     /// Last read status of each configured native Event Log channel.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub eventlog_channels: BTreeMap<&'static str, bool>,
@@ -442,6 +455,22 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&c).unwrap(),
             serde_json::json!({"process_sensor": "etw", "etw_session": true})
+        );
+    }
+
+    #[test]
+    fn registry_writer_state_and_counters_reach_the_heartbeat() {
+        let c = Coverage {
+            registry_writer_sensor: Some("shed".into()),
+            registry_writer_counters: [("events_lost".to_string(), 5001)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({
+                "registry_writer_sensor": "shed",
+                "registry_writer_counters": {"events_lost": 5001}
+            })
         );
     }
 

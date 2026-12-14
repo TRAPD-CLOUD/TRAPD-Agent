@@ -856,6 +856,8 @@ fn test_registry_event_roundtrip() {
             new_value: Some("cmd /c echo x".into()),
             rename_from: None,
             suppressed: None,
+            pid: None,
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).unwrap();
@@ -868,6 +870,65 @@ fn test_registry_event_roundtrip() {
     // different untagged variant.
     let back: AgentEvent = serde_json::from_str(&json).unwrap();
     assert!(matches!(back.data, EventData::Registry(_)));
+}
+
+#[test]
+fn registry_writer_fields_are_optional_and_keep_the_registry_variant() {
+    let mut data = RegistryEventData {
+        key_path: r"HKU\S-1-5-21-1_Classes\ms-settings\Shell\Open\command".into(),
+        value_name: "(Default)".into(),
+        category: "uac_hijack".into(),
+        user_sid: Some("S-1-5-21-1".into()),
+        old_value: None,
+        new_value: Some("cmd.exe".into()),
+        rename_from: None,
+        suppressed: None,
+        pid: None,
+        process_start_time: None,
+    };
+    let event = |data: RegistryEventData| {
+        AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            EventClass::Registry,
+            EventAction::Create,
+            Severity::Info,
+            EventData::Registry(data),
+        )
+    };
+    // Without a writer the wire form is what it was before the fields existed.
+    let plain = serde_json::to_value(event(data.clone())).unwrap();
+    assert!(plain["data"].get("pid").is_none());
+    assert!(plain["data"].get("process_start_time").is_none());
+    // A payload from an agent that predates the fields still parses.
+    let old: RegistryEventData = serde_json::from_value(plain["data"].clone()).unwrap();
+    assert!(old.pid.is_none() && old.process_start_time.is_none());
+
+    data.pid = Some(4242);
+    data.process_start_time = Some(134_000_000_000_000_000);
+    let attributed = serde_json::to_value(event(data)).unwrap();
+    assert_eq!(attributed["data"]["pid"], 4242);
+    assert_eq!(
+        attributed["data"]["process_start_time"],
+        134_000_000_000_000_000u64
+    );
+    // `pid` is a field of many payloads: journal recovery must still pick the
+    // registry variant of the untagged enum, with the writer intact.
+    let recovered: AgentEvent = serde_json::from_value(attributed).unwrap();
+    let EventData::Registry(recovered) = recovered.data else {
+        panic!("registry variant expected")
+    };
+    assert_eq!(recovered.pid, Some(4242));
+    assert_eq!(recovered.process_start_time, Some(134_000_000_000_000_000));
+    // A writer whose generation is unknown carries the pid alone.
+    data_without_start(recovered);
+}
+
+fn data_without_start(mut data: RegistryEventData) {
+    data.process_start_time = None;
+    let value = serde_json::to_value(&data).unwrap();
+    assert_eq!(value["pid"], 4242);
+    assert!(value.get("process_start_time").is_none());
 }
 
 #[test]
@@ -886,6 +947,8 @@ fn registry_rename_destination_and_source_round_trip_without_fabricated_value_da
                 value_name: source_value.clone(),
             }),
             suppressed: None,
+            pid: None,
+            process_start_time: None,
         };
         let event = AgentEvent::new(
             "a".into(),

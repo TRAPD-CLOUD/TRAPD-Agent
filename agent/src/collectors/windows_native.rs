@@ -262,6 +262,8 @@ pub fn normalize(log: &LogEventData, agent: &str, host: &str) -> Option<AgentEve
             new_value: new_value.map(|v| crate::collectors::registry_watch::truncate_value(&v)),
             rename_from,
             suppressed: None,
+            pid: None,
+            process_start_time: None,
         }),
     )
 }

@@ -808,6 +808,25 @@ mod tests {
         json!({"event_id":"a2522ab9-4f09-4c6f-93cb-61f91c716224","agent_id":"agent_test","hostname":"host","timestamp":"2026-10-09T12:00:00.123456Z","class":class,"action":action,"severity":"medium","data":data,"origin":{"boot_id":"boot","sequence_number":42,"monotonic_timestamp_ns":123456789}})
     }
     #[test]
+    fn registry_writer_identity_stays_in_the_extension_and_validates() {
+        // A backend that pins an older revision of this crate re-maps the
+        // event for validation. The writer fields must not reach a standard
+        // OCSF attribute, or that comparison would reject the event.
+        let src = event(
+            "registry",
+            "create",
+            json!({"key_path":"HKU\\S-1-5-21-1\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   "value_name":"x","category":"run_key","user_sid":"S-1-5-21-1",
+                   "new_value":"calc.exe","pid":4242,"process_start_time":134000000000000000u64}),
+        );
+        let mapped = to_ocsf(&src).unwrap();
+        assert_eq!(mapped["class_uid"], 0);
+        assert!(mapped.get("process").is_none());
+        assert!(mapped.get("actor").is_none());
+        validate(&mapped).unwrap();
+        assert_eq!(from_ocsf(&mapped).unwrap(), src);
+    }
+    #[test]
     fn opaque_detection_evidence_stays_lossless_and_numbers_do_not_wrap() {
         let src = event(
             "detection",
