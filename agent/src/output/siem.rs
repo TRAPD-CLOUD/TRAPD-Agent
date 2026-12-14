@@ -63,7 +63,6 @@ pub struct SiemForwarder {
 
 const FORWARD_QUEUE_CAPACITY: usize = 128;
 
-#[derive(Clone)]
 struct SiemSink {
     enabled: bool,
     fmt: SiemFormat,
@@ -72,7 +71,18 @@ struct SiemSink {
     hec_url: Option<String>,
     hec_token: Option<String>,
     http: Option<reqwest::Client>,
+    /// Resolved UDP target and its socket, reused across events. Dropped on a
+    /// send error and after [`UDP_REFRESH`] so DNS changes are picked up.
+    udp: tokio::sync::Mutex<Option<UdpTarget>>,
 }
+
+struct UdpTarget {
+    addr: std::net::SocketAddr,
+    sock: tokio::net::UdpSocket,
+    resolved: std::time::Instant,
+}
+
+const UDP_REFRESH: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl SiemForwarder {
     /// Build a forwarder from config. Network sinks are resolved lazily on each
@@ -100,6 +110,7 @@ impl SiemForwarder {
                 hec_url: Some(cfg.siem_hec_url.clone()).filter(|s| !s.is_empty()),
                 hec_token: Some(cfg.siem_hec_token.clone()).filter(|s| !s.is_empty()),
                 http,
+                udp: tokio::sync::Mutex::new(None),
             }),
         }
     }
@@ -148,6 +159,25 @@ fn record_miss(misses: &AtomicU64) {
     }
 }
 
+/// Resolve a `host:port` syslog target once and bind a socket in its address
+/// family: an IPv4 socket cannot reach `[::1]:514` or a name resolving to IPv6.
+async fn resolve_udp(addr: &str) -> anyhow::Result<UdpTarget> {
+    let target = tokio::net::lookup_host(addr)
+        .await?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("syslog target {addr:?} did not resolve"))?;
+    let local = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    Ok(UdpTarget {
+        addr: target,
+        sock: tokio::net::UdpSocket::bind(local).await?,
+        resolved: std::time::Instant::now(),
+    })
+}
+
 impl SiemSink {
     async fn deliver(&self, event: &AgentEvent, misses: &AtomicU64) {
         let line = format_line(event, self.fmt, &self.version);
@@ -186,19 +216,18 @@ impl SiemSink {
                 anyhow::bail!("unix syslog socket {path:?} unsupported on this platform")
             }
             SyslogSink::Udp(addr) => {
-                // Bind in the target's address family: an IPv4 socket cannot
-                // reach `[::1]:514` or a name that resolves to IPv6 first.
-                let target = tokio::net::lookup_host(addr.as_str())
-                    .await?
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("syslog target {addr:?} did not resolve"))?;
-                let local = if target.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                };
-                let sock = tokio::net::UdpSocket::bind(local).await?;
-                sock.send_to(bytes, target).await?;
+                let mut cached = self.udp.lock().await;
+                if cached
+                    .as_ref()
+                    .is_none_or(|t| t.resolved.elapsed() >= UDP_REFRESH)
+                {
+                    *cached = Some(resolve_udp(addr).await?);
+                }
+                let target = cached.as_ref().expect("set above");
+                if let Err(e) = target.sock.send_to(bytes, target.addr).await {
+                    *cached = None;
+                    return Err(e.into());
+                }
             }
         }
         Ok(())
