@@ -622,7 +622,8 @@ mod cross_lang_tests {
         "2020-01-01T01:00:00Z".parse().unwrap()
     }
 
-    fn signed_with_expiry(expires_at: &str, nonce: &str) -> SignedCommand {
+    fn signed_with_expiry(expires_at: &str) -> SignedCommand {
+        let nonce = Uuid::new_v4();
         use ed25519_dalek::{Signer, SigningKey};
         let seed: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
         let key = SigningKey::from_bytes(&seed);
