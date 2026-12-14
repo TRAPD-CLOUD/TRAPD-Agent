@@ -527,7 +527,7 @@ fn valid_unavailable_prefix(path: &str) -> bool {
     })
 }
 
-fn valid_sid(sid: &str) -> bool {
+pub(super) fn valid_sid(sid: &str) -> bool {
     sid.len() <= 184
         && is_user_sid(sid)
         && sid
@@ -932,7 +932,7 @@ fn hex_name(units: &[u16]) -> String {
 
 /// Snapshot key for a value name: the unnamed value is `(Default)`; a value
 /// really named `(Default)` is escaped so it cannot hide the unnamed one.
-fn snapshot_value_name(name: String) -> String {
+pub(super) fn snapshot_value_name(name: String) -> String {
     if name.is_empty() {
         "(Default)".to_string()
     } else if name == "(Default)" {
@@ -1162,19 +1162,41 @@ impl Change {
     }
 }
 
+/// Which entries two snapshots can be compared on: the hive was read in
+/// both, and neither read of its scope failed.
+pub(super) struct Comparable<'a> {
+    old: &'a Snapshot,
+    new: &'a Snapshot,
+    old_unknown: BTreeSet<String>,
+    new_failed: BTreeSet<String>,
+}
+
+impl<'a> Comparable<'a> {
+    pub(super) fn new(old: &'a Snapshot, new: &'a Snapshot) -> Self {
+        Self {
+            old,
+            new,
+            old_unknown: prefix_index(&old.unavailable),
+            new_failed: prefix_index(&new.unavailable),
+        }
+    }
+
+    pub(super) fn check(&self, key: &EntryKey) -> bool {
+        !unavailable(&self.old_unknown, &key.key_path)
+            && !unavailable(&self.new_failed, &key.key_path)
+            && key
+                .user_sid
+                .as_ref()
+                .is_none_or(|sid| self.old.users.contains(sid) && self.new.users.contains(sid))
+    }
+}
+
 /// Value-level differences. Entries of a user hive that was not loaded in both
 /// snapshots are skipped: a logoff/logon would otherwise look like a mass
 /// delete followed by a mass create of that user's Run keys.
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Change> {
-    let old_unknown = prefix_index(&old.unavailable);
-    let new_failed = prefix_index(&new.unavailable);
-    let comparable = |k: &EntryKey| {
-        !unavailable(&old_unknown, &k.key_path)
-            && !unavailable(&new_failed, &k.key_path)
-            && k.user_sid
-                .as_ref()
-                .is_none_or(|sid| old.users.contains(sid) && new.users.contains(sid))
-    };
+    let comparable = Comparable::new(old, new);
+    let comparable = |k: &EntryKey| comparable.check(k);
     let mut out = Vec::new();
     for (k, v) in &new.entries {
         if !comparable(k) {
@@ -1217,6 +1239,8 @@ impl From<&Change> for RegistryEventData {
             new_value: c.new.clone(),
             rename_from: None,
             suppressed: None,
+            pid: None,
+            process_start_time: None,
         }
     }
 }
@@ -1279,6 +1303,8 @@ pub fn storm_event(category: &str, suppressed: u32) -> RegistryEventData {
         new_value: Some(category.to_string()),
         rename_from: None,
         suppressed: Some(suppressed),
+        pid: None,
+        process_start_time: None,
     }
 }
 
@@ -1970,6 +1996,8 @@ pub mod tests {
                 user_sid: None,
                 rename_from: None,
                 suppressed: None,
+                pid: None,
+                process_start_time: None,
             }),
         )
         .with_source("windows_registry_snapshot")
