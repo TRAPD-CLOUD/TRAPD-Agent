@@ -205,12 +205,13 @@ fn swap_in(target: &Path, new: &Path, prev: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         std::fs::hard_link(target, prev).context("update: keep previous file")?;
-        std::fs::rename(new, target).context("update: install new file")?;
+        // Same directory: the sync inside persists the link to `prev` too.
+        crate::paths::durable_replace(new, target).context("update: install new file")?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::rename(target, prev).context("update: keep previous file")?;
-        if let Err(e) = std::fs::rename(new, target) {
+        crate::paths::durable_replace(target, prev).context("update: keep previous file")?;
+        if let Err(e) = crate::paths::durable_replace(new, target) {
             let _ = std::fs::rename(prev, target);
             return Err(e).context("update: install new file");
         }
@@ -367,7 +368,11 @@ impl Installed {
                 if self.target.exists() {
                     std::fs::remove_file(&self.target).context("update: remove failed file")?;
                 }
-                std::fs::rename(temporary, &self.target).context("update: restore previous file")
+                // Durable before the journal that records the rollback is
+                // removed: a lost rename would leave the failed release in
+                // place with nothing left to undo it.
+                crate::paths::durable_replace(&temporary, &self.target)
+                    .context("update: restore previous file")
             }
             None => {
                 if !self.verify_newly_installed()? {
@@ -591,7 +596,7 @@ fn install_file(
     let installed = recovery.installed.last().unwrap();
     match &installed.prev {
         Some(prev) => swap_in(target, &new, prev),
-        None => std::fs::rename(&new, target).context("update: install new file"),
+        None => crate::paths::durable_replace(&new, target).context("update: install new file"),
     }
 }
 
