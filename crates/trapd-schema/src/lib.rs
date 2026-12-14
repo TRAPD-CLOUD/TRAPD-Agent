@@ -748,7 +748,8 @@ pub struct RegistryEventData {
     /// Value name; `(Default)` for the unnamed value, `(Key)` for a key object.
     pub value_name: String,
     /// Watch category: `run_key`, `service`, `ifeo`, `winlogon`, `appinit`,
-    /// `defender`, `com_hijack`, `scheduled_task`, `startup_env`, or `storm`.
+    /// `defender`, `com_hijack`, `uac_hijack`, `scheduled_task`, `startup_env`,
+    /// `native_registry`, or `storm`.
     pub category: String,
     /// Owning user SID for per-user hives.
     #[serde(default, skip_serializing_if = "Option::is_none")]

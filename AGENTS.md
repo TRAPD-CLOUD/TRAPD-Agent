@@ -565,7 +565,7 @@ Security/Sysmon records can also report key operations and renames.
 {
   "key_path": "string (hive-prefixed destination path)",
   "value_name": "string",
-  "category": "run_key|service|ifeo|winlogon|appinit|defender|com_hijack|scheduled_task|startup_env|native_registry|storm",
+  "category": "run_key|service|ifeo|winlogon|appinit|defender|com_hijack|uac_hijack|scheduled_task|startup_env|native_registry|storm",
   "user_sid": "string, optional",
   "old_value": "string, optional",
   "new_value": "string, optional",

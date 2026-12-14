@@ -91,6 +91,9 @@ const fn spec(category: &'static str, scope: Scope, path: &'static str, shape: S
 }
 
 const ALL: Shape = Shape::Values(&[]);
+/// The handler command line (unnamed value) and the `DelegateExecute` switch
+/// that makes the shell use it.
+const UAC_HANDLER: Shape = Shape::Values(&["", "DelegateExecute"]);
 
 /// What gets watched. Machine paths include the `WOW6432Node` twins because a
 /// 32-bit writer lands there and the native path would never show it.
@@ -282,6 +285,34 @@ pub const SPECS: &[Spec] = &[
             child: Some("LocalServer32"),
             names: &[""],
         },
+    ),
+    // UAC bypass by shell-handler hijack: an auto-elevating binary (fodhelper,
+    // eventvwr, sdclt, ...) resolves these handlers through the per-user
+    // classes view first, so a per-user `command` runs elevated without a
+    // prompt. The keys do not exist on a clean profile.
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"ms-settings\Shell\Open\command",
+        UAC_HANDLER,
+    ),
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"mscfile\shell\open\command",
+        UAC_HANDLER,
+    ),
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"exefile\shell\open\command",
+        UAC_HANDLER,
+    ),
+    spec(
+        "uac_hijack",
+        Scope::UserClasses,
+        r"Folder\shell\open\command",
+        UAC_HANDLER,
     ),
     // Scheduled tasks: new top-level task names appear in the TaskCache tree
     // without needing the 4698 audit policy.
@@ -2234,6 +2265,81 @@ pub mod tests {
         let com = ch.iter().find(|c| c.key.category == "com_hijack").unwrap();
         assert_eq!(com.key.value_name, "(Default)");
         assert!(com.key.key_path.ends_with("InprocServer32"));
+    }
+
+    #[test]
+    fn uac_hijack_handlers_are_watched_in_the_per_user_classes_view() {
+        let classes = format!("{SID}_Classes");
+        let mut reg = FakeReg::default();
+        reg.keys
+            .entry((RegRoot::Users, String::new()))
+            .or_default()
+            .extend([SID.to_string(), classes.clone()]);
+        let before = snapshot(&reg, SPECS);
+        let handlers = [
+            r"ms-settings\Shell\Open\command",
+            r"mscfile\shell\open\command",
+            r"exefile\shell\open\command",
+            r"Folder\shell\open\command",
+        ];
+        for handler in handlers {
+            let path = format!("{classes}\\{handler}");
+            reg.set(RegRoot::Users, &path, "", r"C:\Users\Public\p.exe");
+            reg.set(RegRoot::Users, &path, "DelegateExecute", "");
+            // Not part of the bypass: must not cost budget.
+            reg.set(RegRoot::Users, &path, "Unrelated", "x");
+        }
+        let changes = diff(&before, &snapshot(&reg, SPECS));
+        assert_eq!(changes.len(), handlers.len() * 2);
+        for change in &changes {
+            assert_eq!(change.key.category, "uac_hijack");
+            assert_eq!(change.key.user_sid.as_deref(), Some(SID));
+            assert!(matches!(change.action(), EventAction::Create));
+            assert!(matches!(
+                change.key.value_name.as_str(),
+                "(Default)" | "DelegateExecute"
+            ));
+        }
+        // The fodhelper pair, as the wire carries it.
+        let fodhelper = format!(r"HKU\{classes}\ms-settings\Shell\Open\command");
+        assert!(changes.iter().any(|c| c.key.key_path == fodhelper
+            && c.key.value_name == "(Default)"
+            && c.new.as_deref() == Some(r"C:\Users\Public\p.exe")));
+        assert_eq!(
+            category_for_path(&fodhelper, "DelegateExecute"),
+            Some("uac_hijack")
+        );
+        assert_eq!(category_for_path(&fodhelper, "Unrelated"), None);
+        // Native audit records spell the key in any case.
+        assert_eq!(
+            category_for_path(
+                &format!(r"hku\{classes}\MS-SETTINGS\SHELL\OPEN\COMMAND"),
+                "delegateexecute"
+            ),
+            Some("uac_hijack")
+        );
+        // The machine-wide handler is the legitimate one and is not watched.
+        assert_eq!(
+            category_for_path(r"HKLM\SOFTWARE\Classes\ms-settings\Shell\Open\command", ""),
+            None
+        );
+        // A baseline holding the new category survives a restart.
+        let saved = encode_baseline(&snapshot(&reg, SPECS)).unwrap();
+        assert_eq!(
+            decode_baseline(&saved).unwrap().entries.len(),
+            handlers.len() * 2
+        );
+    }
+
+    #[test]
+    fn uac_hijack_has_its_own_storm_budget() {
+        let mut gate = StormGate::default();
+        let now = Instant::now();
+        for _ in 0..STORM_MAX_PER_WINDOW {
+            assert!(gate.admit("com_hijack", now));
+        }
+        assert!(!gate.admit("com_hijack", now));
+        assert!(gate.admit("uac_hijack", now));
     }
 
     #[test]
