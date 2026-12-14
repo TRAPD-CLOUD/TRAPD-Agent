@@ -53,7 +53,8 @@ pub struct ExecSnapshot {
     /// Set when `cmdline` is a prefix of the real one.
     pub cmdline_truncation: Option<Truncation>,
     /// `cmdline` is the complete argv the kernel read from the new image at
-    /// the exec, not something read from `/proc` afterwards.
+    /// the exec, not something read from `/proc` afterwards, and no argument
+    /// was dropped or contains white space: split at its spaces it is the argv.
     pub cmdline_at_exec: bool,
     /// Kernel start time of the process in ns since boot; 0 when the tracer
     /// could not report it. A record without it is never used.

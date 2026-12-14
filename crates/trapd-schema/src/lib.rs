@@ -780,6 +780,11 @@ pub enum CmdlineEvidence {
     /// The complete argument vector the kernel captured from the new image at
     /// the exec that preceded the open, before the program ran. The process
     /// cannot have written it. Whoever started the process chose it.
+    ///
+    /// Set only when the command line stands for exactly one argv: every
+    /// argument is non-empty UTF-8 without white space or control characters,
+    /// so splitting `cmdline` at its spaces gives the arguments back. A
+    /// command line with a quoted argument therefore never has this.
     Exec,
 }
 
