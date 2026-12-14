@@ -52,6 +52,9 @@ pub struct ExecSnapshot {
     pub cmdline: String,
     /// Set when `cmdline` is a prefix of the real one.
     pub cmdline_truncation: Option<Truncation>,
+    /// `cmdline` is the complete argv the kernel read from the new image at
+    /// the exec, not something read from `/proc` afterwards.
+    pub cmdline_at_exec: bool,
     /// Kernel start time of the process in ns since boot; 0 when the tracer
     /// could not report it. A record without it is never used.
     pub start_ns: u64,
@@ -182,6 +185,10 @@ pub struct Identity {
     pub cmdline: Option<String>,
     /// Set when `cmdline` is a prefix of the real one.
     pub cmdline_truncation: Option<Truncation>,
+    /// `cmdline` is the complete argv the kernel captured at the exec that
+    /// preceded the access. Without this it was read from `/proc` afterwards,
+    /// where the process itself can have written it.
+    pub cmdline_at_exec: bool,
     pub ppid: Option<i32>,
 }
 
@@ -231,6 +238,11 @@ fn identify_with(
     // The exec record fills what /proc no longer has. A process that is
     // exiting still has its stat line but neither image link nor command line.
     let record = record.filter(|r| r.exec_ns <= at_ns && r.comm == comm);
+    // The argv the kernel captured at that exec, if it is complete.
+    let at_exec = record
+        .as_ref()
+        .filter(|r| r.cmdline_at_exec && r.cmdline_truncation.is_none() && !r.cmdline.is_empty())
+        .map(|r| r.cmdline.clone());
     let (rec_exe, rec_cmdline, rec_ppid) = match record {
         Some(r) => (
             Some(r.exe),
@@ -240,14 +252,23 @@ fn identify_with(
         None => (None, None, None),
     };
     // The marker travels with the command line it describes.
+    let live_cmdline = live_cmdline.filter(|(cmdline, _)| !cmdline.is_empty());
+    // A command line read from /proc is what the process shows now, and a
+    // process can rewrite it. It counts as the one from the exec only when it
+    // still equals what the kernel captured then.
+    let cmdline_at_exec = match (&live_cmdline, &at_exec) {
+        (Some((live, _)), Some(captured)) => live == captured,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    };
     let (cmdline, cmdline_truncation) = live_cmdline
-        .filter(|(cmdline, _)| !cmdline.is_empty())
         .or(rec_cmdline.filter(|(cmdline, _)| !cmdline.is_empty()))
         .map_or((None, None), |(cmdline, cut)| (Some(cmdline), cut));
     Identity {
         exe: live_exe.or(rec_exe).filter(|exe| !exe.is_empty()),
         cmdline,
         cmdline_truncation,
+        cmdline_at_exec,
         ppid: live_ppid.or(rec_ppid).filter(|ppid| *ppid > 0),
     }
 }
@@ -380,6 +401,7 @@ mod tests {
             exe: format!("/usr/bin/{comm}"),
             cmdline: cmdline.to_string(),
             cmdline_truncation: None,
+            cmdline_at_exec: true,
             start_ns: START_NS,
             exec_ns: EXEC_NS,
         }
@@ -685,6 +707,51 @@ mod tests {
             Some("perl -w /usr/sbin/dpkg-preconfigure")
         );
         assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn a_command_line_counts_as_the_execs_only_when_the_kernel_captured_it() {
+        let real = "/usr/bin/perl /usr/sbin/dpkg-preconfigure --apt";
+        let record = || snapshot(700, "dpkg-preconfigu", real);
+        let id = |comm: &str, proc: ProcReads, record: Option<ExecSnapshot>| {
+            identify_with(comm, START_NS, ACCESS_NS, proc, record, TICK)
+        };
+
+        // Alive and unchanged, or already gone: the captured argv.
+        let live = reads(Some(START_TICKS), "/usr/bin/perl", real, 700);
+        assert!(id("dpkg-preconfigu", live.clone(), Some(record())).cmdline_at_exec);
+        let gone = id("dpkg-preconfigu", ProcReads::default(), Some(record()));
+        assert_eq!(gone.cmdline.as_deref(), Some(real));
+        assert!(gone.cmdline_at_exec);
+
+        // No record: /proc is all there is, and that is not proof.
+        let unproven = id("dpkg-preconfigu", live.clone(), None);
+        assert_eq!(unproven.cmdline.as_deref(), Some(real));
+        assert!(!unproven.cmdline_at_exec);
+
+        // perl -e '$0 = "<real>"': the process renamed itself and shows the
+        // forged command line; the exec record says what was started.
+        let mut started = snapshot(700, "perl", "perl -e $0=q{...}; open(F,q{/etc/shadow})");
+        started.exe = "/usr/bin/perl".into();
+        let forged = id("/usr/bin/perl /", live.clone(), Some(started.clone()));
+        assert_eq!(forged.cmdline.as_deref(), Some(real));
+        assert!(!forged.cmdline_at_exec);
+        // The same with the name left alone (argv memory overwritten).
+        let forged = id("perl", live.clone(), Some(started));
+        assert!(!forged.cmdline_at_exec);
+
+        // A record that is itself a /proc read, or cut, proves nothing.
+        let mut from_proc = record();
+        from_proc.cmdline_at_exec = false;
+        assert!(!id("dpkg-preconfigu", live.clone(), Some(from_proc)).cmdline_at_exec);
+        let mut cut = record();
+        cut.cmdline_truncation = Some(Truncation::new(9_000, real.len()));
+        assert!(!id("dpkg-preconfigu", ProcReads::default(), Some(cut)).cmdline_at_exec);
+
+        // A record of an exec after the access does not describe the reader.
+        let mut later = record();
+        later.exec_ns = ACCESS_NS + 1;
+        assert!(!id("dpkg-preconfigu", live, Some(later)).cmdline_at_exec);
     }
 
     #[test]

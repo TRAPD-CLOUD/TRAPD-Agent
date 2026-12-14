@@ -453,6 +453,9 @@ fn cstr(buf: &[u8]) -> String {
 /// How long the consumer waits for the exec tracer's record of a reader that
 /// `/proc` can no longer describe.
 const RECORD_WAIT: Duration = Duration::from_millis(20);
+/// A process this young (ns since its start) was exec'd while its record is
+/// still kept, so the record is worth one wait.
+const RECORD_EXPECTED_NS: u64 = 30_000_000_000;
 /// Such waits per second, at most: half a second of every second.
 const RECORD_WAITS_PER_SECOND: u32 = 25;
 
@@ -498,6 +501,8 @@ pub struct Opener {
     pub start_time: Option<u64>,
     pub cmdline: Option<String>,
     pub cmdline_truncation: Option<crate::schema::Truncation>,
+    /// `cmdline` is the argv the kernel captured at the exec before the open.
+    pub cmdline_at_exec: bool,
     pub ppid: Option<i32>,
     pub parent_exe: Option<String>,
 }
@@ -570,6 +575,7 @@ fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Ope
         start_time: Some(recent_exec::start_ticks(start_ns)),
         cmdline: who.cmdline,
         cmdline_truncation: who.cmdline_truncation,
+        cmdline_at_exec: who.cmdline_at_exec,
         ppid: who.ppid,
         parent_exe,
     }
@@ -621,6 +627,8 @@ fn build_event(
             flags: ev.flags,
             exe: opener.exe,
             process_start_time: opener.start_time,
+            cmdline_evidence: (opener.cmdline.is_some() && opener.cmdline_at_exec)
+                .then_some(crate::schema::CmdlineEvidence::Exec),
             cmdline: opener.cmdline,
             truncated_fields: opener
                 .cmdline_truncation
@@ -818,8 +826,16 @@ pub fn spawn(
                             // milliseconds behind. Look once more, within a
                             // budget so that a burst of such readers cannot
                             // hold the sensor back.
-                            if let (None, Some(start_ns)) = (&opener.exe, start_ns) {
-                                if record_waits.take(Instant::now()) {
+                            if let Some(start_ns) = start_ns {
+                                // The same wait when the command line is not
+                                // yet the one captured at the exec and the
+                                // process is young enough to have a record.
+                                let record_due = !opener.cmdline_at_exec
+                                    && ev.observed_monotonic_ns.saturating_sub(start_ns)
+                                        < RECORD_EXPECTED_NS;
+                                if (opener.exe.is_none() || record_due)
+                                    && record_waits.take(Instant::now())
+                                {
                                     tokio::time::sleep(RECORD_WAIT).await;
                                     opener = identify_opener(
                                         ev.pid,
@@ -1184,6 +1200,7 @@ mod tests {
         for key in [
             "exe",
             "cmdline",
+            "cmdline_evidence",
             "truncated_fields",
             "ppid",
             "parent_exe",
@@ -1222,6 +1239,7 @@ mod tests {
                 start_time: Some(77),
                 cmdline: Some("cat /etc/shadow".into()),
                 cmdline_truncation: Some(crate::schema::Truncation::new(90_000, 15)),
+                cmdline_at_exec: true,
                 ppid: Some(7),
                 parent_exe: Some("/usr/bin/bash".into()),
             },
@@ -1237,6 +1255,7 @@ mod tests {
         assert_eq!(d["process_start_time"], 77);
         assert_eq!(d["exe"], "/usr/bin/cat");
         assert_eq!(d["cmdline"], "cat /etc/shadow");
+        assert_eq!(d["cmdline_evidence"], "exec");
         assert_eq!(d["truncated_fields"]["cmdline"]["original_length"], 90_000);
         assert_eq!(d["truncated_fields"]["cmdline"]["captured_length"], 15);
         assert_eq!(d["ppid"], 7);

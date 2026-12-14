@@ -667,6 +667,11 @@ impl EbpfExecCollector {
                     // the record would bind them to this one's start time. Keep
                     // them only when /proc showed this generation around the
                     // reads; otherwise keep what the kernel captured itself.
+                    // Both branches below then hold exactly this argv: the
+                    // one the kernel read from the new image, before the
+                    // program ran.
+                    let cmdline_at_exec =
+                        kernel_argv(&raw).is_some_and(|k| k.from_image && !k.truncated);
                     let (ppid, (cmdline, cmdline_truncation)) = if proc_reads_are_of(
                         start_ns,
                         process_start_time,
@@ -685,6 +690,7 @@ impl EbpfExecCollector {
                             exe: exe.clone(),
                             cmdline,
                             cmdline_truncation,
+                            cmdline_at_exec,
                             start_ns,
                             exec_ns: tail_u64(tail, 1).unwrap_or(0),
                         },

@@ -1563,6 +1563,12 @@ mod tests {
                 if let Some(pid) = find_exe("/memfd:trapd-validation").first().copied() {
                     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
                     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+                    // An exec in progress shows the new image before its
+                    // arguments: look again.
+                    if cmdline.is_empty() {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
                     let fsize = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
                     return Some((maps, cmdline, fsize));
                 }

@@ -773,6 +773,16 @@ pub struct FileEventData {
     pub path: String,
 }
 
+/// Provenance of [`FileOpenData::cmdline`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CmdlineEvidence {
+    /// The complete argument vector the kernel captured from the new image at
+    /// the exec that preceded the open, before the program ran. The process
+    /// cannot have written it. Whoever started the process chose it.
+    Exec,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOpenData {
     pub pid: i32,
@@ -796,6 +806,11 @@ pub struct FileOpenData {
     /// opened the file; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline: Option<String>,
+    /// How `cmdline` was obtained. Absent means it was read from `/proc`
+    /// after the open: a process can rewrite that, so it is a lead, not proof,
+    /// and must not be the reason to trust a reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_evidence: Option<CmdlineEvidence>,
     /// Present only when `cmdline` was cut: `truncated_fields["cmdline"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated_fields: Option<std::collections::BTreeMap<String, crate::limits::Truncation>>,
