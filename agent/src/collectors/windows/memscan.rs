@@ -62,6 +62,20 @@ fn snapshot_processes() -> System {
     sys
 }
 
+/// Image path of a swept process. sysinfo reads it from the target's loader
+/// data (`GetModuleFileNameExW`) and reports a failed read as an empty path,
+/// not as absent; seen for packaged apps under `WindowsApps`. The kernel's own
+/// record of the image (`QueryFullProcessImageNameW`) needs no read of the
+/// target's memory and is asked then. `None` when neither names it.
+fn image_path(process: &sysinfo::Process, pid: i32) -> Option<String> {
+    process
+        .exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .or_else(|| crate::telemetry::identity::windows_process_image(pid))
+        .filter(|p| !p.is_empty())
+}
+
 /// One blocking sweep over every process. Returns the new findings and the set
 /// of live generations (to forget findings of exited or reused PIDs).
 fn sweep(own_pid: i32, seen: &mut HashSet<MemFindingKey>) -> (SweepFindings, LiveGenerations) {
@@ -100,7 +114,7 @@ fn sweep(own_pid: i32, seen: &mut HashSet<MemFindingKey>) -> (SweepFindings, Liv
         if regions.is_empty() {
             continue;
         }
-        let image = process.exe().map(|p| p.to_string_lossy().into_owned());
+        let image = image_path(process, pid);
         let mut process_findings = Vec::new();
         let starts = thread_starts.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
         // Resolve the (more expensive) module list only when a rule would
@@ -175,8 +189,14 @@ fn sweep(own_pid: i32, seen: &mut HashSet<MemFindingKey>) -> (SweepFindings, Liv
             // (subject and detail carry the pid), as the Linux scanner did
             // before it got the same key.
             let sha = det.correlation.as_ref().and_then(|c| c.exe_sha256.clone());
-            det.dedup_key =
-                windows_context_dedup_key(&f, writable, image.as_deref(), sha.as_deref(), &name);
+            det.dedup_key = windows_context_dedup_key(
+                &f,
+                writable,
+                image.as_deref(),
+                sha.as_deref(),
+                &name,
+                (pid, process_start_time),
+            );
             findings.push((f.severity, det));
         }
     }
