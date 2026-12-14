@@ -450,19 +450,136 @@ fn cstr(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+/// How long the consumer waits for the exec tracer's record of a reader that
+/// `/proc` can no longer describe.
+const RECORD_WAIT: Duration = Duration::from_millis(20);
+/// Such waits per second, at most: half a second of every second.
+const RECORD_WAITS_PER_SECOND: u32 = 25;
+
+/// Fixed one-second windows of [`RECORD_WAITS_PER_SECOND`] waits.
+struct WaitBudget {
+    window: Instant,
+    used: u32,
+}
+
+impl WaitBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            window: now,
+            used: 0,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.used = 0;
+        }
+        let granted = self.used < RECORD_WAITS_PER_SECOND;
+        if granted {
+            self.used += 1;
+        }
+        granted
+    }
+}
+
+/// Start time of the opening task, appended to the kernel record. `None` for
+/// an older eBPF object and when the kernel side could not read it.
+fn start_ns_of(bytes: &[u8]) -> Option<u64> {
+    let offset = std::mem::size_of::<RawSensitiveReadEvent>();
+    let value = u64::from_ne_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
+    (value > 0).then_some(value)
+}
+
 /// Process facts that can be established after the fact.
+#[derive(Default)]
 pub struct Opener {
     pub exe: Option<String>,
     pub start_time: Option<u64>,
+    pub cmdline: Option<String>,
+    pub cmdline_truncation: Option<crate::schema::Truncation>,
+    pub ppid: Option<i32>,
+    pub parent_exe: Option<String>,
+}
+
+fn proc_exe(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Threads looked at when the process itself does not bear the reader's name.
+const MAX_THREADS_CHECKED: usize = 512;
+
+/// Whether process `pid` or one of its threads is named `comm` (the kernel
+/// reports the name of the thread that opened the file).
+fn bears_name(pid: i32, comm: &str) -> bool {
+    let named = |path: String| {
+        std::fs::read_to_string(path).is_ok_and(|name| name.trim_end_matches('\n') == comm)
+    };
+    if named(format!("/proc/{pid}/comm")) {
+        return true;
+    }
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    tasks
+        .flatten()
+        .take(MAX_THREADS_CHECKED)
+        .any(|task| named(format!("{}/comm", task.path().display())))
+}
+
+/// Identify the opener of an event that carries the task's start time.
+///
+/// Everything reported is bound to that start time: `/proc` is believed only
+/// while it shows the same generation, the exec tracer's record otherwise (see
+/// [`recent_exec::identify`]). The start time itself comes from the kernel, so
+/// a reader that has already exited keeps its process identity.
+fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Opener {
+    use super::recent_exec::{self, ProcReads};
+    use crate::telemetry::identity::process_start_time;
+
+    let pid = pid as i32;
+    let start_ticks_before = process_start_time(pid);
+    let (cmdline, cmdline_truncation) = super::ebpf_exec::proc_cmdline(pid as u32)
+        .ok()
+        .filter(|(cmdline, _)| !cmdline.is_empty())
+        .map_or((None, None), |(cmdline, cut)| (Some(cmdline), cut));
+    let proc = ProcReads {
+        start_ticks_before,
+        exe: proc_exe(pid),
+        cmdline,
+        cmdline_truncation,
+        ppid: super::ebpf_exec::proc_ppid(pid as u32)
+            .ok()
+            .and_then(|ppid| i32::try_from(ppid).ok()),
+        bears_reader_name: bears_name(pid, comm),
+        start_ticks_after: process_start_time(pid),
+    };
+    let who = recent_exec::identify(pid, comm, start_ns, observed_ns, proc);
+    // The parent's image, while a process that can be the parent holds the PID
+    // before and after the read.
+    let parent_exe = who.ppid.and_then(|ppid| {
+        let ticks = process_start_time(ppid)?;
+        let exe = proc_exe(ppid)?;
+        (recent_exec::can_be_parent(ticks, start_ns) && process_start_time(ppid) == Some(ticks))
+            .then_some(exe)
+    });
+    Opener {
+        exe: who.exe,
+        start_time: Some(recent_exec::start_ticks(start_ns)),
+        cmdline: who.cmdline,
+        cmdline_truncation: who.cmdline_truncation,
+        ppid: who.ppid,
+        parent_exe,
+    }
 }
 
 /// Look the opener up in `/proc`. `process_start_time` is only reported when its
 /// creation tick provably ended before the kernel timestamp of the open and is
 /// unchanged after the `exe` read (PID-reuse guard, AGENTS.md process identity).
 fn lookup_opener(pid: u32, observed_ns: u64) -> Opener {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
+    let exe = proc_exe(pid as i32);
     let start = crate::telemetry::identity::process_start_time(pid as i32);
     // SAFETY: sysconf takes no pointers and queries a constant property.
     let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(0);
@@ -470,7 +587,11 @@ fn lookup_opener(pid: u32, observed_ns: u64) -> Opener {
         trapd_detection::honeytoken::generation_before_access(*s, observed_ns, ticks)
             && crate::telemetry::identity::process_start_time(pid as i32) == Some(*s)
     });
-    Opener { exe, start_time }
+    Opener {
+        exe,
+        start_time,
+        ..Opener::default()
+    }
 }
 
 /// Build the event. Pure apart from the supplied `Opener`.
@@ -500,6 +621,12 @@ fn build_event(
             flags: ev.flags,
             exe: opener.exe,
             process_start_time: opener.start_time,
+            cmdline: opener.cmdline,
+            truncated_fields: opener
+                .cmdline_truncation
+                .map(|cut| [("cmdline".to_string(), cut)].into()),
+            ppid: opener.ppid,
+            parent_exe: opener.parent_exe,
             sensitive_class: Some(armed.class.name().to_string()),
             suppressed_repeats: (suppressed_before > 0).then_some(suppressed_before),
         }),
@@ -621,6 +748,7 @@ pub fn spawn(
         tokio::spawn(async move {
             let agent_pid = std::process::id();
             let mut limiter = ReadLimiter::new(Instant::now());
+            let mut record_waits = WaitBudget::new(Instant::now());
             let mut summary = tokio::time::interval(SUMMARY_INTERVAL);
             summary.tick().await;
             loop {
@@ -669,12 +797,39 @@ pub fn spawn(
                                 metrics().event_dropped(DropReason::InternalError);
                                 continue;
                             };
-                            let exe_hint = limiter_key(
-                                std::fs::read_link(format!("/proc/{}/exe", ev.pid))
-                                    .ok()
-                                    .map(|p| p.to_string_lossy().into_owned()),
-                                ev.uid,
-                            );
+                            // With the task's start time the opener is
+                            // identified against it. Without (no kernel BTF,
+                            // older eBPF object) the /proc lookup is all there
+                            // is, as before.
+                            let start_ns = start_ns_of(&item);
+                            drop(item);
+                            let mut opener = match start_ns {
+                                Some(start_ns) => identify_opener(
+                                    ev.pid,
+                                    &cstr(&ev.comm),
+                                    start_ns,
+                                    ev.observed_monotonic_ns,
+                                ),
+                                None => lookup_opener(ev.pid, ev.observed_monotonic_ns),
+                            };
+                            // A reader that is already exiting has no image in
+                            // /proc, and the exec tracer reports on its own
+                            // channel: its record of this process may be a few
+                            // milliseconds behind. Look once more, within a
+                            // budget so that a burst of such readers cannot
+                            // hold the sensor back.
+                            if let (None, Some(start_ns)) = (&opener.exe, start_ns) {
+                                if record_waits.take(Instant::now()) {
+                                    tokio::time::sleep(RECORD_WAIT).await;
+                                    opener = identify_opener(
+                                        ev.pid,
+                                        &cstr(&ev.comm),
+                                        start_ns,
+                                        ev.observed_monotonic_ns,
+                                    );
+                                }
+                            }
+                            let exe_hint = limiter_key(opener.exe.clone(), ev.uid);
                             let suppressed_before = match limiter.check(&exe_hint, &armed.path, Instant::now()) {
                                 Verdict::Emit { suppressed_before } => suppressed_before,
                                 Verdict::Suppress => {
@@ -682,7 +837,6 @@ pub fn spawn(
                                     continue;
                                 }
                             };
-                            let opener = lookup_opener(ev.pid, ev.observed_monotonic_ns);
                             let username = super::ebpf_syscalls::proc_username(ev.uid);
                             let event = build_event(&agent_id, &hostname, &ev, &armed, opener, username, suppressed_before);
                             if tx.is_closed() {
@@ -985,6 +1139,61 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_an_exec_record_are_budgeted_per_second() {
+        let t0 = Instant::now();
+        let mut budget = WaitBudget::new(t0);
+        for _ in 0..RECORD_WAITS_PER_SECOND {
+            assert!(budget.take(t0));
+        }
+        assert!(!budget.take(t0 + Duration::from_millis(999)));
+        assert!(budget.take(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn the_start_time_is_read_from_the_record_tail() {
+        let fixed = std::mem::size_of::<RawSensitiveReadEvent>();
+        let mut bytes = vec![0u8; fixed];
+        // The shorter record of an older eBPF object.
+        assert_eq!(start_ns_of(&bytes), None);
+        bytes.extend_from_slice(&0_u64.to_ne_bytes());
+        assert_eq!(start_ns_of(&bytes), None);
+        bytes.truncate(fixed);
+        bytes.extend_from_slice(&9_000_000_123_u64.to_ne_bytes());
+        assert_eq!(start_ns_of(&bytes), Some(9_000_000_123));
+    }
+
+    #[test]
+    fn an_opener_without_proven_facts_adds_no_fields() {
+        let ev = RawSensitiveReadEvent {
+            pid: 42,
+            uid: 0,
+            gid: 0,
+            class_id: 1,
+            flags: 0,
+            dev: 1,
+            ino: 2,
+            observed_monotonic_ns: 5,
+            comm: [0u8; COMM_LEN],
+        };
+        let armed = Armed {
+            path: "/etc/shadow".into(),
+            class: SensitiveClass::Shadow,
+        };
+        let e = build_event("a", "h", &ev, &armed, Opener::default(), "root".into(), 0);
+        let v = serde_json::to_value(&e).unwrap();
+        for key in [
+            "exe",
+            "cmdline",
+            "truncated_fields",
+            "ppid",
+            "parent_exe",
+            "process_start_time",
+        ] {
+            assert!(v["data"].get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
     fn event_shape() {
         let mut comm = [0u8; COMM_LEN];
         comm[..3].copy_from_slice(b"cat");
@@ -1011,6 +1220,10 @@ mod tests {
             Opener {
                 exe: Some("/usr/bin/cat".into()),
                 start_time: Some(77),
+                cmdline: Some("cat /etc/shadow".into()),
+                cmdline_truncation: Some(crate::schema::Truncation::new(90_000, 15)),
+                ppid: Some(7),
+                parent_exe: Some("/usr/bin/bash".into()),
             },
             "alice".into(),
             4,
@@ -1023,6 +1236,11 @@ mod tests {
         assert_eq!(d["pid"], 42);
         assert_eq!(d["process_start_time"], 77);
         assert_eq!(d["exe"], "/usr/bin/cat");
+        assert_eq!(d["cmdline"], "cat /etc/shadow");
+        assert_eq!(d["truncated_fields"]["cmdline"]["original_length"], 90_000);
+        assert_eq!(d["truncated_fields"]["cmdline"]["captured_length"], 15);
+        assert_eq!(d["ppid"], 7);
+        assert_eq!(d["parent_exe"], "/usr/bin/bash");
         assert_eq!(d["comm"], "cat");
         assert_eq!(d["sensitive_class"], "shadow");
         assert_eq!(d["suppressed_repeats"], 4);

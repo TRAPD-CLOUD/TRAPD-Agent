@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use trapd_detection::honeytoken::ProcInfo;
-use trapd_schema::SessionContext;
+use trapd_schema::{SessionContext, Truncation};
 
 /// How long an exec record may stand in for a process that has exited.
 const TTL: Duration = Duration::from_secs(30);
@@ -50,6 +50,8 @@ pub struct ExecSnapshot {
     pub comm: String,
     pub exe: String,
     pub cmdline: String,
+    /// Set when `cmdline` is a prefix of the real one.
+    pub cmdline_truncation: Option<Truncation>,
     /// Kernel start time of the process in ns since boot; 0 when the tracer
     /// could not report it. A record without it is never used.
     pub start_ns: u64,
@@ -102,7 +104,13 @@ impl RecentExecs {
         }
         if snapshot.cmdline.len() > MAX_CMDLINE {
             let cut = snapshot.cmdline.floor_char_boundary(MAX_CMDLINE);
+            // An earlier cut knows the real length; otherwise it is this one.
+            let original = snapshot
+                .cmdline_truncation
+                .as_ref()
+                .map_or(snapshot.cmdline.len(), |t| t.original_length);
             snapshot.cmdline.truncate(cut);
+            snapshot.cmdline_truncation = Some(Truncation::new(original, cut));
         }
         if self.entries.len() >= CAPACITY && !self.entries.contains_key(&pid) {
             self.entries
@@ -147,6 +155,112 @@ fn ns_per_tick() -> u64 {
     // SAFETY: sysconf has no preconditions.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     1_000_000_000 / u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100)
+}
+
+/// What `/proc/<pid>` said about a process, with the start time read before
+/// and after the other fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcReads {
+    pub start_ticks_before: Option<u64>,
+    pub exe: Option<String>,
+    pub cmdline: Option<String>,
+    pub cmdline_truncation: Option<Truncation>,
+    pub ppid: Option<i32>,
+    /// Whether the process, or one of its threads, bore the reader's name
+    /// during the reads. An exec renames the process and ends its other
+    /// threads, so this is what ties the image `/proc` shows to the one that
+    /// opened the file; the exec tracer's record of a later exec can still be
+    /// on its way.
+    pub bears_reader_name: bool,
+    pub start_ticks_after: Option<u64>,
+}
+
+/// Who a process was at a moment the kernel reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub exe: Option<String>,
+    pub cmdline: Option<String>,
+    /// Set when `cmdline` is a prefix of the real one.
+    pub cmdline_truncation: Option<Truncation>,
+    pub ppid: Option<i32>,
+}
+
+/// Identify the process `pid` that the kernel saw at `at_ns` with the name
+/// `comm` and the task start time `start_ns`, for sensors whose events carry
+/// both (a sensitive-file open).
+///
+/// `/proc` answers when it shows that same generation before and after the
+/// reads and the process still bears the reader's name, unless it is known
+/// to have exec'd after `at_ns`: its image and command line are then those of
+/// a later program. The exec record
+/// fills what `/proc` does not have, under the conditions of
+/// [`WithExecFallback`]. Whatever neither can prove stays `None`: an unknown reader is reported as unknown, never as the
+/// process that holds the PID now.
+pub fn identify(pid: i32, comm: &str, start_ns: u64, at_ns: u64, proc: ProcReads) -> Identity {
+    identify_with(comm, start_ns, at_ns, proc, lookup(pid), ns_per_tick())
+}
+
+fn identify_with(
+    comm: &str,
+    start_ns: u64,
+    at_ns: u64,
+    proc: ProcReads,
+    record: Option<ExecSnapshot>,
+    ns_per_tick: u64,
+) -> Identity {
+    if start_ns == 0 || at_ns == 0 {
+        return Identity::default();
+    }
+    let record = record.filter(|r| r.start_ns == start_ns);
+    let alive = same_generation(
+        start_ns,
+        proc.start_ticks_before,
+        proc.start_ticks_after,
+        ns_per_tick,
+    );
+    let execed_since = record.as_ref().is_some_and(|r| r.exec_ns > at_ns);
+    // What /proc says about the image counts while the process is of this
+    // generation and has not exec'd since. The parent does not change with an
+    // exec, so a live process of this generation names it either way.
+    let (live_exe, live_cmdline) = if alive && !execed_since && proc.bears_reader_name {
+        (proc.exe, proc.cmdline.map(|c| (c, proc.cmdline_truncation)))
+    } else {
+        (None, None)
+    };
+    let live_ppid = alive.then_some(proc.ppid).flatten();
+    // The exec record fills what /proc no longer has. A process that is
+    // exiting still has its stat line but neither image link nor command line.
+    let record = record.filter(|r| r.exec_ns <= at_ns && r.comm == comm);
+    let (rec_exe, rec_cmdline, rec_ppid) = match record {
+        Some(r) => (
+            Some(r.exe),
+            Some((r.cmdline, r.cmdline_truncation)),
+            Some(r.ppid),
+        ),
+        None => (None, None, None),
+    };
+    // The marker travels with the command line it describes.
+    let (cmdline, cmdline_truncation) = live_cmdline
+        .filter(|(cmdline, _)| !cmdline.is_empty())
+        .or(rec_cmdline.filter(|(cmdline, _)| !cmdline.is_empty()))
+        .map_or((None, None), |(cmdline, cut)| (Some(cmdline), cut));
+    Identity {
+        exe: live_exe.or(rec_exe).filter(|exe| !exe.is_empty()),
+        cmdline,
+        cmdline_truncation,
+        ppid: live_ppid.or(rec_ppid).filter(|ppid| *ppid > 0),
+    }
+}
+
+/// `/proc` field 22 for a kernel task start time.
+pub fn start_ticks(start_ns: u64) -> u64 {
+    start_ns / ns_per_tick()
+}
+
+/// Whether a process whose `/proc` start time is `parent_ticks` can be the
+/// parent of one the kernel started at `child_start_ns`.
+pub fn can_be_parent(parent_ticks: u64, child_start_ns: u64) -> bool {
+    parent_ticks.saturating_mul(ns_per_tick()) <= child_start_ns
 }
 
 /// `/proc` first; for the accessor, its exec record when the process is gone.
@@ -265,6 +379,7 @@ mod tests {
             comm: comm.to_string(),
             exe: format!("/usr/bin/{comm}"),
             cmdline: cmdline.to_string(),
+            cmdline_truncation: None,
             start_ns: START_NS,
             exec_ns: EXEC_NS,
         }
@@ -494,6 +609,208 @@ mod tests {
         assert_eq!(proc.exe(500), None);
         assert_eq!(proc.cmdline(500), None);
         assert_eq!(proc.ppid(500), None);
+    }
+
+    const TICK: u64 = 10_000_000;
+
+    fn reads(ticks: Option<u64>, exe: &str, cmdline: &str, ppid: i32) -> ProcReads {
+        ProcReads {
+            start_ticks_before: ticks,
+            exe: Some(exe.into()),
+            cmdline: Some(cmdline.into()),
+            cmdline_truncation: None,
+            ppid: Some(ppid),
+            bears_reader_name: true,
+            start_ticks_after: ticks,
+        }
+    }
+
+    #[test]
+    fn an_exec_the_tracer_has_not_reported_yet_does_not_describe_the_reader() {
+        // bash opened the file and exec'd sleep; the record of that exec is
+        // still on its way, the one of bash is there.
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/sleep", "sleep 3", 700);
+        proc.bears_reader_name = false;
+        let mut earlier = snapshot(700, "bash", "bash -c exec 3</etc/shadow; exec sleep 3");
+        earlier.exe = "/usr/bin/bash".into();
+        let id = identify_with(
+            "bash",
+            START_NS,
+            ACCESS_NS,
+            proc.clone(),
+            Some(earlier),
+            TICK,
+        );
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/bash"));
+        assert_eq!(
+            id.cmdline.as_deref(),
+            Some("bash -c exec 3</etc/shadow; exec sleep 3")
+        );
+        // Without a record the image is unknown, not sleep's.
+        let id = identify_with("bash", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!((id.exe, id.cmdline, id.ppid), (None, None, Some(700)));
+    }
+
+    #[test]
+    fn a_live_process_of_the_reported_generation_is_identified_from_proc() {
+        let proc = reads(
+            Some(START_TICKS),
+            "/usr/bin/perl",
+            "perl -w /usr/sbin/dpkg-preconfigure",
+            700,
+        );
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/perl"));
+        assert_eq!(
+            id.cmdline.as_deref(),
+            Some("perl -w /usr/sbin/dpkg-preconfigure")
+        );
+        assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn the_new_owner_of_a_reused_pid_is_not_the_reader() {
+        // perl opened the file and exited; mandb holds the PID now.
+        let proc = reads(Some(START_TICKS + 40), "/usr/bin/mandb", "mandb --quiet", 1);
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc.clone(), None, TICK);
+        assert_eq!(id, Identity::default());
+
+        // The exec record of the reader still answers.
+        let mut record = snapshot(700, "perl", "perl -w /usr/sbin/dpkg-preconfigure");
+        record.exe = "/usr/bin/perl".into();
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, Some(record), TICK);
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/perl"));
+        assert_eq!(
+            id.cmdline.as_deref(),
+            Some("perl -w /usr/sbin/dpkg-preconfigure")
+        );
+        assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn a_cut_command_line_keeps_its_marker() {
+        // From /proc.
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/perl", "perl -e", 700);
+        proc.cmdline_truncation = Some(Truncation::new(90_000, 7));
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!(id.cmdline_truncation, Some(Truncation::new(90_000, 7)));
+
+        // From a record the table cut itself.
+        let mut table = empty();
+        let long = "x".repeat(MAX_CMDLINE + 500);
+        table.record(7, snapshot(700, "perl", &long), Instant::now());
+        let record = table.lookup(7, Instant::now()).unwrap();
+        assert_eq!(
+            record.cmdline_truncation,
+            Some(Truncation::new(MAX_CMDLINE + 500, MAX_CMDLINE))
+        );
+        let id = identify_with(
+            "perl",
+            START_NS,
+            ACCESS_NS,
+            ProcReads::default(),
+            Some(record),
+            TICK,
+        );
+        assert_eq!(id.cmdline.map(|c| c.len()), Some(MAX_CMDLINE));
+        assert_eq!(
+            id.cmdline_truncation,
+            Some(Truncation::new(MAX_CMDLINE + 500, MAX_CMDLINE))
+        );
+
+        // A marker never outlives its command line.
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/perl", "", 700);
+        proc.cmdline_truncation = Some(Truncation::new(9, 0));
+        let id = identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!((id.cmdline, id.cmdline_truncation), (None, None));
+    }
+
+    #[test]
+    fn an_exiting_reader_is_completed_from_its_exec_record() {
+        // A zombie: the stat line is still there, image and command line are not.
+        let proc = ProcReads {
+            start_ticks_before: Some(START_TICKS),
+            exe: None,
+            cmdline: None,
+            cmdline_truncation: None,
+            ppid: Some(700),
+            bears_reader_name: true,
+            start_ticks_after: Some(START_TICKS),
+        };
+        let mut record = snapshot(0, "cat", "cat /etc/shadow");
+        record.exe = "/usr/bin/cat".into();
+        let id = identify_with("cat", START_NS, ACCESS_NS, proc.clone(), Some(record), TICK);
+        assert_eq!(id.exe.as_deref(), Some("/usr/bin/cat"));
+        assert_eq!(id.cmdline.as_deref(), Some("cat /etc/shadow"));
+        assert_eq!(id.ppid, Some(700));
+
+        // Without a record only the parent is known.
+        let id = identify_with("cat", START_NS, ACCESS_NS, proc, None, TICK);
+        assert_eq!((id.exe, id.cmdline, id.ppid), (None, None, Some(700)));
+    }
+
+    #[test]
+    fn a_pid_that_changed_owner_during_the_reads_is_not_the_reader() {
+        let mut proc = reads(Some(START_TICKS), "/usr/bin/mandb", "mandb", 1);
+        proc.start_ticks_after = Some(START_TICKS + 40);
+        assert_eq!(
+            identify_with("perl", START_NS, ACCESS_NS, proc.clone(), None, TICK),
+            Identity::default()
+        );
+        proc.start_ticks_after = None;
+        assert_eq!(
+            identify_with("perl", START_NS, ACCESS_NS, proc, None, TICK),
+            Identity::default()
+        );
+    }
+
+    #[test]
+    fn a_reader_that_execed_since_is_not_described_by_its_new_image() {
+        // sh opened the file, then exec'd nc: /proc shows nc.
+        let proc = reads(Some(START_TICKS), "/usr/bin/nc", "nc 203.0.113.9 443", 700);
+        let mut later = snapshot(700, "nc", "nc 203.0.113.9 443");
+        later.exec_ns = ACCESS_NS + 5;
+        let id = identify_with("sh", START_NS, ACCESS_NS, proc, Some(later), TICK);
+        assert_eq!(id.exe, None);
+        assert_eq!(id.cmdline, None);
+        // Still the same process: its parent is known.
+        assert_eq!(id.ppid, Some(700));
+    }
+
+    #[test]
+    fn a_record_of_another_generation_or_name_is_not_the_reader() {
+        let gone = ProcReads::default();
+        let mut other = snapshot(700, "perl", "perl x");
+        other.start_ns = START_NS + TICK;
+        assert_eq!(
+            identify_with("perl", START_NS, ACCESS_NS, gone.clone(), Some(other), TICK),
+            Identity::default()
+        );
+        let renamed = snapshot(700, "python3", "python3 x");
+        assert_eq!(
+            identify_with(
+                "perl",
+                START_NS,
+                ACCESS_NS,
+                gone.clone(),
+                Some(renamed),
+                TICK
+            ),
+            Identity::default()
+        );
+        // Without a start time from the kernel nothing can be proven.
+        let live = reads(Some(START_TICKS), "/usr/bin/perl", "perl x", 700);
+        assert_eq!(
+            identify_with(
+                "perl",
+                0,
+                ACCESS_NS,
+                live,
+                Some(snapshot(700, "perl", "perl x")),
+                TICK
+            ),
+            Identity::default()
+        );
     }
 
     #[test]

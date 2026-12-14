@@ -133,6 +133,9 @@ pub struct SensitiveReadEvent {
     /// `bpf_ktime_get_ns()` at the open, for process-generation attribution.
     pub observed_monotonic_ns: u64,
     pub comm:        [u8; COMM_LEN],
+    /// Start time of the opening task (ns since boot), 0 when unknown.
+    /// Appended: userspace built against the shorter record ignores it.
+    pub start_ns:    u64,
 }
 
 // Kernel-derived offsets: path.dentry, dentry.d_inode, inode.i_ino,
@@ -765,6 +768,7 @@ fn emit_sensitive_read(ctx: &ProbeContext, key: &[u64; 2]) -> Result<(), i64> {
         ev.ino       = key[1];
         ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
         ev.comm      = bpf_get_current_comm().unwrap_or([0u8; COMM_LEN]);
+        ev.start_ns  = crate::task::current_start_ns();
         entry.submit(0);
     } else {
         crate::dropcount::record_drop(crate::dropcount::SLOT_SENSITIVE_READ);

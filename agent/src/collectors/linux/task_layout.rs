@@ -23,6 +23,14 @@ const CANDIDATES: [[Field; 1]; 2] = [
     start_field("real_start_time"),
 ];
 
+/// The thread group leader: the task whose start time is the process's.
+const GROUP_LEADER: [Field; 1] = [Field {
+    structure: "task_struct",
+    member: "group_leader",
+    ty: FieldType::Pointer,
+    max_offset: 16384,
+}];
+
 fn start_offset(resolve: impl Fn(&[Field; 1]) -> Option<[u32; 1]>) -> Option<u32> {
     CANDIDATES
         .iter()
@@ -38,14 +46,19 @@ pub fn enable_start_time(bpf: &mut Ebpf) -> bool {
     let Some(offset) = start_offset(kernel_btf::running_offsets) else {
         return false;
     };
+    let Some([leader]) = kernel_btf::running_offsets(&GROUP_LEADER).filter(|[o]| *o != 0) else {
+        return false;
+    };
     let Some(mut layout) = bpf
         .map_mut("TASK_LAYOUT")
         .and_then(|m| Array::<_, u32>::try_from(m).ok())
     else {
         return false;
     };
-    // The offset first, the activation slot last.
-    layout.set(0, offset, 0).is_ok() && layout.set(1, 1, 0).is_ok()
+    // The offsets first, the activation slot last.
+    layout.set(0, offset, 0).is_ok()
+        && layout.set(2, leader, 0).is_ok()
+        && layout.set(1, 1, 0).is_ok()
 }
 
 #[cfg(test)]
@@ -69,6 +82,7 @@ mod tests {
     fn the_running_kernel_describes_the_start_time() {
         if std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
             assert!(start_offset(kernel_btf::running_offsets).is_some());
+            assert!(kernel_btf::running_offsets(&GROUP_LEADER).is_some_and(|[o]| o != 0));
         }
     }
 }
