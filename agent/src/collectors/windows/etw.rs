@@ -1498,11 +1498,8 @@ mod native_tests {
         let mut last = (0, 0);
         for _ in 0..3 {
             let mut state = DecodeState::new();
-            // Warm up lazily initialised OS state, then take the baseline before
-            // any child exists: Rust's own `Child` handles are part of the later
-            // count only while the children are alive.
+            // Warm up lazily initialised OS state.
             let _ = state.enrich_process(std::process::id() as i32);
-            let baseline = own_handle_count();
             let mut children: Vec<std::process::Child> = (0..CHILDREN)
                 .map(|_| {
                     std::process::Command::new("cmd.exe")
@@ -1511,15 +1508,19 @@ mod native_tests {
                         .unwrap()
                 })
                 .collect();
+            // Measure only around the enrichments, with every child alive: the
+            // window is short, so handles of tests running alongside rarely
+            // land in it, and Rust's own `Child` handles are in both readings.
+            let baseline = own_handle_count();
             for child in &children {
                 let _ = state.enrich_process(child.id() as i32);
             }
+            let after = own_handle_count();
             for child in &mut children {
                 let _ = child.kill();
                 let _ = child.wait();
             }
             drop(children);
-            let after = own_handle_count();
             if after < baseline + 8 {
                 return;
             }
