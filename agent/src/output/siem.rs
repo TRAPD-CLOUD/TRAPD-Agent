@@ -186,8 +186,19 @@ impl SiemSink {
                 anyhow::bail!("unix syslog socket {path:?} unsupported on this platform")
             }
             SyslogSink::Udp(addr) => {
-                let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-                sock.send_to(bytes, addr).await?;
+                // Bind in the target's address family: an IPv4 socket cannot
+                // reach `[::1]:514` or a name that resolves to IPv6 first.
+                let target = tokio::net::lookup_host(addr.as_str())
+                    .await?
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("syslog target {addr:?} did not resolve"))?;
+                let local = if target.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                };
+                let sock = tokio::net::UdpSocket::bind(local).await?;
+                sock.send_to(bytes, target).await?;
             }
         }
         Ok(())
@@ -413,6 +424,31 @@ mod tests {
             result.is_ok(),
             "a slow optional sink must not block the telemetry consumer"
         );
+    }
+
+    #[tokio::test]
+    async fn udp_syslog_reaches_an_ipv6_target() {
+        // Hosts without IPv6 loopback cannot run this check.
+        let Ok(receiver) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let cfg = AgentConfig {
+            siem_enabled: true,
+            siem_syslog_address: format!("udp://{}", receiver.local_addr().unwrap()),
+            siem_format: "json".into(),
+            ..Default::default()
+        };
+        let forwarder = SiemForwarder::from_config(&cfg, "test");
+        let event = ev();
+        forwarder.forward(&event).await;
+        let mut buf = [0u8; 8192];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&mut buf))
+            .await
+            .expect("datagram to [::1] never arrived")
+            .unwrap();
+        assert!(std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .contains(&event.event_id.to_string()));
     }
 
     #[tokio::test]
