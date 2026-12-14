@@ -111,10 +111,7 @@ const EVT_BATCH: usize = 64;
 const READ_LIMIT: usize = 512;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const CURSOR_FILE_LIMIT: u64 = 16 * 1024;
-// Pure XML rendering-to-record step, kept platform-independent for fuzzing.
-#[path = "eventlog_xml.rs"]
-mod eventlog_xml;
-use eventlog_xml::parse;
+use crate::collectors::eventlog_xml::parse;
 
 const CHANNELS: [&str; 6] = windows_native::EVENTLOG_CHANNELS;
 
@@ -625,6 +622,8 @@ impl Collector for EventLogCollector {
                     super::decoy_audit::process_audit_enabled(),
                     command_line,
                     super::decoy_audit::registry_audit_enabled(),
+                    super::decoy_audit::user_account_audit_enabled(),
+                    super::decoy_audit::security_group_audit_enabled(),
                 )
             })
             .await?;
@@ -632,6 +631,8 @@ impl Collector for EventLogCollector {
                 c.audit_process_creation = policy.0;
                 c.audit_command_line = policy.1;
                 c.audit_registry = policy.2;
+                c.audit_user_account_management = policy.3;
+                c.audit_security_group_management = policy.4;
             });
             for channel in CHANNELS {
                 let previous_cursor = cursors.get(channel).copied();

@@ -451,6 +451,11 @@ instead of being silently emitted as empty:
   `process_exited` is expected and benign; `permission_denied` is a deployment
   problem.
 - An empty `cmdline` with no error means the command line really was empty.
+- Windows: an ETW process start whose record names no image, for a process
+  that is already gone, ships with `name == ""`, `exe == ""` and
+  `enrichment_errors.exe = "io_error"`. Such a start has no command line
+  either and is held for the merge grace; a Security 4688 record of the same
+  process that arrives in that time fills name and image.
 
 ### Truncation
 
@@ -469,6 +474,23 @@ consumer can tell a complete value from a prefix:
 Ceilings: command line 16 KiB, single event 256 KiB, ingest batch 4 MiB / 100
 events. An event still over the event limit after field truncation is dropped
 as `event_too_large` rather than being allowed to wedge the batch.
+
+### Redaction
+
+A command line is evidence and ships as observed, with one exception: an
+argument that is a credential by the syntax of the program it is passed to.
+Today that is the password of `net user <name> <password> [/add ...]` (also
+`net1`, `net users`, a full image path, and the command inside a quoted
+argument such as `cmd /c "..."`). It is replaced by `***redacted***`; program,
+verb, account name and switches stay, so `net user <name> ***redacted*** /add`
+remains matchable. `net user <name>`, `net user <name> *` and
+`net user <name> /delete` are unchanged.
+
+Applied on Windows to `ProcessCreateData.cmdline` (ETW, poller, and the event
+derived from Security 4688 / Sysmon 1), to the forensic snapshot, and to the
+`CommandLine` / `ParentCommandLine` fields and the `message` of the raw 4688 /
+Sysmon 1 log record. Implemented in `trapd_schema::redact`. Other tools that
+take a password on the command line are not recognised.
 
 ### `ProcessTerminateData`
 
