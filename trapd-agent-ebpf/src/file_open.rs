@@ -72,6 +72,9 @@ pub struct HoneytokenAccessEvent {
     pub access_kind:  u32,
     /// Original access timestamp; appended so older userspace field offsets remain valid.
     pub observed_monotonic_ns: u64,
+    /// Start time of the accessing task (see `task::current_start_ns`), 0 when
+    /// unknown. Appended for the same reason.
+    pub start_ns: u64,
 }
 
 /// 512 KiB – openat is frequent; ring buffer drops gracefully under load.
@@ -130,6 +133,9 @@ pub struct SensitiveReadEvent {
     /// `bpf_ktime_get_ns()` at the open, for process-generation attribution.
     pub observed_monotonic_ns: u64,
     pub comm:        [u8; COMM_LEN],
+    /// Start time of the opening task (ns since boot), 0 when unknown.
+    /// Appended: userspace built against the shorter record ignores it.
+    pub start_ns:    u64,
 }
 
 // Kernel-derived offsets: path.dentry, dentry.d_inode, inode.i_ino,
@@ -216,6 +222,7 @@ pub(crate) fn emit_honeytoken_buf(
             ev.filename_len = path_len;
             ev.access_kind  = access_kind;
             ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
+            ev.start_ns = crate::task::current_start_ns();
             entry.submit(0);
         } else {
             crate::dropcount::record_drop(crate::dropcount::SLOT_HONEYTOKEN);
@@ -363,6 +370,7 @@ fn emit_honeytoken_token(token_id: u64, flags: u64, ino: u64, access_kind: u32) 
         ev.filename_len = 0;
         ev.access_kind  = access_kind;
         ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
+        ev.start_ns = crate::task::current_start_ns();
         entry.submit(0);
     } else {
         crate::dropcount::record_drop(crate::dropcount::SLOT_HONEYTOKEN);
@@ -760,6 +768,7 @@ fn emit_sensitive_read(ctx: &ProbeContext, key: &[u64; 2]) -> Result<(), i64> {
         ev.ino       = key[1];
         ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
         ev.comm      = bpf_get_current_comm().unwrap_or([0u8; COMM_LEN]);
+        ev.start_ns  = crate::task::current_start_ns();
         entry.submit(0);
     } else {
         crate::dropcount::record_drop(crate::dropcount::SLOT_SENSITIVE_READ);

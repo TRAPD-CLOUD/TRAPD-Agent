@@ -18,10 +18,12 @@ pub mod perf_sysctl;
 pub mod privilege_change;
 pub mod proc_enrich;
 pub mod process;
+pub mod recent_exec;
 pub mod rootkit;
 pub mod sensitive_files;
 
 mod honeytoken_layout;
 mod kernel_btf;
+mod task_layout;
 mod tls_flow;
 pub mod tracepoint_layout;

@@ -306,6 +306,10 @@ fn emit_contract() {
                 flags: 0,
                 exe: None,
                 process_start_time: None,
+                cmdline: None,
+                truncated_fields: None,
+                ppid: None,
+                parent_exe: None,
                 sensitive_class: None,
                 suppressed_repeats: None,
             })

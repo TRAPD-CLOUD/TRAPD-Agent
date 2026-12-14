@@ -296,7 +296,7 @@ fn exec_path_names_image(pid: u32, path: &str) -> bool {
     }
 }
 
-fn proc_ppid(pid: u32) -> Result<u32, EnrichmentError> {
+pub(super) fn proc_ppid(pid: u32) -> Result<u32, EnrichmentError> {
     let status = crate::collectors::read_text_capped(format!("/proc/{pid}/status"), 256 * 1024)
         .map_err(|e| EnrichmentError::from_io(&e))?;
     status
@@ -475,6 +475,9 @@ impl EbpfExecCollector {
         } else {
             warn!("kernel BTF layout for exec argv unavailable; command lines are captured at execve entry");
         }
+        if !super::task_layout::enable_start_time(&mut bpf) {
+            warn!("kernel BTF layout for the task start time unavailable; exited decoy readers stay unattributed");
+        }
         // Owned by this collector: cleared when run() returns, attach failures included.
         let _argv_coverage = ExecArgvCoverage::publish(argv_from_image);
 
@@ -630,8 +633,10 @@ impl EbpfExecCollector {
                     .then(|| crate::telemetry::identity::process_start_time(ppid as i32))
                     .flatten();
 
+                let mut cmdline_truncation = None;
                 let cmdline = match choose_cmdline(|| proc_cmdline(pid), kernel_argv(&raw)) {
                     Ok((value, truncation)) => {
+                        cmdline_truncation = truncation.clone();
                         notes.truncated("cmdline", truncation);
                         value
                     }
@@ -644,6 +649,46 @@ impl EbpfExecCollector {
                     crate::telemetry::coverage::update(|c| {
                         c.exec_cmdline_missing = c.exec_cmdline_missing.saturating_add(1)
                     });
+                }
+
+                // Kept before the slower enrichment below: a decoy read by this
+                // process can be reported within the same millisecond, and by
+                // then /proc may have nothing left to say about it. An LD_PRELOAD
+                // record is sent at execve entry: it names the image the caller
+                // asked for, which the exec may never become, so it must not
+                // replace what is known about the caller.
+                if raw.ld_preload_len == 0 {
+                    use super::recent_exec::{proc_reads_are_of, tail_u64, ExecSnapshot};
+                    let tail = bytes.get(std::mem::size_of::<RawExecEvent>()..);
+                    let start_ns = tail_u64(tail, 0).unwrap_or(0);
+                    // The parent PID, and at times the command line, were read
+                    // from /proc/<pid> above. If that PID changed owner before
+                    // or during those reads they describe another process, and
+                    // the record would bind them to this one's start time. Keep
+                    // them only when /proc showed this generation around the
+                    // reads; otherwise keep what the kernel captured itself.
+                    let (ppid, (cmdline, cmdline_truncation)) = if proc_reads_are_of(
+                        start_ns,
+                        process_start_time,
+                        crate::telemetry::identity::process_start_time(pid as i32),
+                    ) {
+                        (ppid as i32, (cmdline.clone(), cmdline_truncation))
+                    } else {
+                        let kernel = kernel_argv(&raw).map(|k| k.cmdline).unwrap_or_default();
+                        (0, kernel)
+                    };
+                    super::recent_exec::record(
+                        pid as i32,
+                        ExecSnapshot {
+                            ppid,
+                            comm: comm.clone(),
+                            exe: exe.clone(),
+                            cmdline,
+                            cmdline_truncation,
+                            start_ns,
+                            exec_ns: tail_u64(tail, 1).unwrap_or(0),
+                        },
+                    );
                 }
 
                 let cwd = match proc_cwd(pid) {
