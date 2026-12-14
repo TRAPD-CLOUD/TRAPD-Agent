@@ -119,6 +119,11 @@ impl Collector for RegistryWatchCollector {
         let writers = registry_writer::hub();
         let mut shadow = Shadow::new();
         let mut pending_shadow = Shadow::new();
+        // When the committed snapshot finished reading: writes stamped up to
+        // here may already be in it. A loaded baseline is older than any
+        // queued write.
+        let mut represented_until = i64::MIN;
+        let mut pending_represented_until = i64::MIN;
         // Change notifications wake the loop early; the interval stays as the
         // safety net (hives loaded later, keys over the handle cap, failures).
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -166,6 +171,7 @@ impl Collector for RegistryWatchCollector {
                         continue;
                     }
                 };
+                let snapshot_done = registry_writer::filetime_now();
                 let partial = current.incomplete
                     || current.omitted_users > 0
                     || !current.unavailable.is_empty();
@@ -214,7 +220,15 @@ impl Collector for RegistryWatchCollector {
                 };
                 scan_status.set_failed(partial);
                 let mut next_gate = gate.clone();
-                let seen = writers.drain_until(cutoff);
+                let seen = match previous.as_ref() {
+                    Some(prev) => registry_writer::drop_represented(
+                        writers.drain_until(cutoff),
+                        prev,
+                        represented_until,
+                        &writers.counters,
+                    ),
+                    None => writers.drain_until(cutoff),
+                };
                 let (planned, next_shadow) = match previous.as_ref() {
                     Some(prev) => plan_with_writers(
                         prev,
@@ -274,6 +288,7 @@ impl Collector for RegistryWatchCollector {
                     .collect();
                 pending = Some(PendingRegistryPoll::new(next, saved, next_gate, events));
                 pending_shadow = next_shadow;
+                pending_represented_until = snapshot_done;
             }
             let Some(poll) = pending.as_mut() else {
                 continue;
@@ -293,6 +308,7 @@ impl Collector for RegistryWatchCollector {
             // Offline retains the existing NDJSON output semantics.
             gate = next_gate;
             shadow = std::mem::take(&mut pending_shadow);
+            represented_until = pending_represented_until;
             if next.evicted_users > 0 {
                 warn!(evicted_users = next.evicted_users, "registry baseline capacity discarded inactive user hives; reloaded evicted hives establish a new silent baseline");
             }

@@ -723,10 +723,13 @@ impl Tracker {
     }
 
     /// The session lost events: a missed open could leave a reused address
-    /// under its old name, so every name is dropped.
+    /// under its old name, so every name is dropped. A missed process stop
+    /// and start could leave a reused pid under its old generation, so those
+    /// go too; a writer then needs a verified live creation time.
     pub fn events_lost(&mut self) {
         self.objects.clear();
         self.outside.clear();
+        self.generations.by_pid.clear();
     }
 
     /// Event 5. `live` reads the creation time of a running process.
@@ -991,6 +994,59 @@ struct Candidate {
     new: Option<String>,
     at: i64,
     writer: Writer,
+}
+
+/// Drops writes that the previous snapshot already shows. A write stamped
+/// before that snapshot finished reading may be in it (it was read after
+/// the cutoff) or arrive only now (ETW delivered it late). Per value, the
+/// writes up to `represented_until` that end where the previous snapshot
+/// stands are taken as already reported: replayed from that state they would
+/// invent a transition away from it. Writes that end elsewhere, or whose last
+/// data was not captured, stay and are reconciled as usual.
+pub fn drop_represented(
+    ops: Vec<WriteOp>,
+    old: &Snapshot,
+    represented_until: i64,
+    counters: &Counters,
+) -> Vec<WriteOp> {
+    let folded = |key: &EntryKey| {
+        (
+            key.key_path.to_ascii_lowercase(),
+            key.value_name.to_ascii_lowercase(),
+        )
+    };
+    let stored: HashMap<(String, String), &String> = old
+        .entries
+        .iter()
+        .map(|(key, value)| (folded(key), value))
+        .collect();
+    // End state of each value's early writes; `None` when not known.
+    let mut early_end: HashMap<(String, String), Option<Option<String>>> = HashMap::new();
+    for op in ops.iter().filter(|op| op.at <= represented_until) {
+        let end = match &op.kind {
+            OpKind::Set(Some(value)) => Some(Some(value.clone())),
+            OpKind::Set(None) => None,
+            OpKind::Delete => Some(None),
+        };
+        early_end.insert(folded(&op.key), end);
+    }
+    let represented: HashSet<(String, String)> = early_end
+        .into_iter()
+        .filter(|(key, end)| {
+            let now = stored.get(key).map(|value| (*value).clone());
+            end.as_ref() == Some(&now)
+        })
+        .map(|(key, _)| key)
+        .collect();
+    let before = ops.len();
+    let kept: Vec<WriteOp> = ops
+        .into_iter()
+        .filter(|op| !(op.at <= represented_until && represented.contains(&folded(&op.key))))
+        .collect();
+    counters
+        .already_reported
+        .fetch_add((before - kept.len()) as u64, Ordering::Relaxed);
+    kept
 }
 
 /// One poll with writer evidence: the snapshot diff, the writes ETW saw up
@@ -1797,6 +1853,46 @@ mod tests {
         assert_eq!(generations.at(7, T0, &younger), None);
         assert_eq!(generations.at(7, T0, &|_| Some(0)), None);
         assert_eq!(generations.at(7, -1, &older), None);
+    }
+
+    #[test]
+    fn late_writes_the_previous_snapshot_shows_are_not_replayed() {
+        let counters = Counters::default();
+        let mut world = World::new();
+        world.write("x", "final.exe");
+        // The snapshot saw the change before ETW delivered its writes.
+        let first = describe(&world.poll(Vec::new()));
+        assert_eq!(first.len(), 1);
+        let late = vec![
+            op("x", OpKind::Set(Some("intermediate.exe".into())), 100, T0),
+            op("x", OpKind::Set(Some("final.exe".into())), 100, T0 + 1),
+        ];
+        let kept = drop_represented(late.clone(), &world.old, T0 + 1, &counters);
+        assert!(kept.is_empty());
+        assert!(world.poll(kept).is_empty());
+        // Writes after the previous snapshot are new and stay.
+        assert_eq!(
+            drop_represented(late.clone(), &world.old, T0 - 1, &counters).len(),
+            2
+        );
+        // Early writes that end elsewhere are not what the snapshot shows.
+        let other = vec![op("x", OpKind::Set(Some("other.exe".into())), 100, T0)];
+        assert_eq!(
+            drop_represented(other, &world.old, T0 + 1, &counters).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn lost_events_drop_cached_generations() {
+        let counters = Counters::default();
+        let mut tracker = Tracker::new(rules());
+        let start = (T0 - 10 * SECOND) as u64;
+        tracker.process_started(100, start, &counters);
+        assert_eq!(tracker.generations.at(100, T0, &no_live), Some(start));
+        // Stop and restart of pid 100 may have been among the lost events.
+        tracker.events_lost();
+        assert_eq!(tracker.generations.at(100, T0, &no_live), None);
     }
 
     // ── hub ─────────────────────────────────────────────────────────────────
