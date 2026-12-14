@@ -22,17 +22,20 @@ fn a_peer_that_keeps_answering_is_never_lost() {
 }
 
 #[test]
-fn silence_counts_as_hung_only_after_ten_seconds() {
+fn silence_counts_as_hung_only_after_the_hung_window() {
     let start = t0();
     let mut m = PeerMonitor::new(start);
     m.observe(start, Some(10), None);
-    assert_eq!(m.poll(start + Duration::from_millis(9_999)), None);
+    // A host stalled for 20 s (scan, update) is not a hang.
+    assert_eq!(m.poll(start + secs(20)), None);
     assert_eq!(
-        m.poll(start + secs(10)),
+        m.poll(start + HUNG_AFTER),
         None,
-        "exactly ten seconds is still tolerated"
+        "exactly the window is still tolerated"
     );
-    let loss = m.poll(start + Duration::from_millis(10_001)).expect("hung");
+    let loss = m
+        .poll(start + HUNG_AFTER + Duration::from_millis(1))
+        .expect("hung");
     assert_eq!(loss.reason, LossReason::Hung);
     assert!(loss.first);
     assert_eq!(loss.class, None);
@@ -62,10 +65,11 @@ fn a_returning_peer_ends_the_episode_and_a_new_loss_reports_again() {
     let start = t0();
     let mut m = PeerMonitor::new(start);
     m.observe(start, Some(10), None);
-    assert!(m.poll(start + secs(11)).unwrap().first);
-    m.observe(start + secs(12), Some(11), None);
-    assert_eq!(m.poll(start + secs(13)), None);
-    let again = m.poll(start + secs(30)).expect("lost again");
+    let lost = start + HUNG_AFTER + secs(1);
+    assert!(m.poll(lost).unwrap().first);
+    m.observe(lost + secs(1), Some(11), None);
+    assert_eq!(m.poll(lost + secs(2)), None);
+    let again = m.poll(lost + secs(2) + HUNG_AFTER).expect("lost again");
     assert!(again.first, "a new episode reports again");
 }
 
@@ -74,9 +78,10 @@ fn a_lost_peer_is_rehandled_periodically_without_reporting_again() {
     let start = t0();
     let mut m = PeerMonitor::new(start);
     m.observe(start, Some(10), None);
-    assert!(m.poll(start + secs(11)).unwrap().first);
-    assert_eq!(m.poll(start + secs(12)), None, "not before the interval");
-    let again = m.poll(start + secs(11) + RELOSS_INTERVAL).expect("retry");
+    let lost = start + HUNG_AFTER + secs(1);
+    assert!(m.poll(lost).unwrap().first);
+    assert_eq!(m.poll(lost + secs(1)), None, "not before the interval");
+    let again = m.poll(lost + RELOSS_INTERVAL).expect("retry");
     assert!(!again.first);
 }
 
@@ -88,7 +93,38 @@ fn a_resumed_peer_is_not_lost_just_because_time_passed_while_suspended() {
     m.observe(start, Some(10), None);
     assert_eq!(m.poll(start + secs(8)), None);
     m.observe(start + secs(9), Some(10), None);
-    assert_eq!(m.poll(start + secs(18)), None);
+    assert_eq!(m.poll(start + secs(9) + HUNG_AFTER), None);
+}
+
+#[test]
+fn a_peer_just_restarted_gets_the_startup_grace_instead_of_counting_as_hung() {
+    // The PC44 loop: the restarted service needs longer than the hung window
+    // to answer, was called hung again and killed again.
+    let start = t0();
+    let mut m = PeerMonitor::new(start);
+    m.observe(start, Some(10), None);
+    let lost = start + HUNG_AFTER + secs(1);
+    assert!(m.poll(lost).unwrap().first);
+    let restarted = lost + secs(5);
+    m.restart_issued(restarted);
+    assert_eq!(m.poll(restarted + STARTUP_GRACE), None, "still starting");
+    m.observe(restarted + STARTUP_GRACE - secs(1), Some(11), None);
+    assert_eq!(m.poll(restarted + STARTUP_GRACE + secs(5)), None, "back");
+}
+
+#[test]
+fn a_restarted_peer_that_never_answers_is_retried_without_a_second_report() {
+    let start = t0();
+    let mut m = PeerMonitor::new(start);
+    m.observe(start, Some(10), None);
+    let lost = start + HUNG_AFTER + secs(1);
+    assert!(m.poll(lost).unwrap().first);
+    m.restart_issued(lost);
+    let again = m
+        .poll(lost + STARTUP_GRACE + secs(1))
+        .expect("still absent after the grace");
+    assert_eq!(again.reason, LossReason::Died);
+    assert!(!again.first, "same episode, no new alert");
 }
 
 // ── Announced stops ───────────────────────────────────────────────────────────
@@ -198,7 +234,7 @@ fn an_announced_stop_is_not_reported_as_hung_while_the_process_shuts_down() {
     m.observe(start, Some(10), None);
     m.observe(start + secs(2), Some(10), Some(StopClass::Authorized));
     assert_eq!(
-        m.poll(start + secs(30)),
+        m.poll(start + secs(2) + HUNG_AFTER + secs(1)),
         None,
         "shutdown takes longer than a hang window"
     );

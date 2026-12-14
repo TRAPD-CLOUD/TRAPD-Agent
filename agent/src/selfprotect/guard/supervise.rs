@@ -67,6 +67,8 @@ impl Actions for SystemActions {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Handled {
     Continue,
+    /// The peer was started again; the caller gives it the startup grace.
+    Restarted,
     /// An authorized stop of the pair: the guard ends too.
     WatcherExits,
 }
@@ -183,7 +185,11 @@ impl<A: Actions> Supervisor<A> {
                 ));
             }
         }
-        Handled::Continue
+        if outcome == RestartOutcome::Started {
+            Handled::Restarted
+        } else {
+            Handled::Continue
+        }
     }
 
     fn record(&self, record: &Record) {
@@ -420,6 +426,24 @@ mod tests {
         s.handle(loss(LossReason::Died, None, true), None).await;
         assert!(fake.restarts.lock().unwrap().is_empty());
         assert!(read_records(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn a_started_restart_tells_the_caller_to_grant_the_startup_grace() {
+        let (fake, d) = (Fake::ok(), dir());
+        let mut s = Supervisor::new(
+            Peer::Agent,
+            d.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Shared(Arc::clone(&fake)),
+        )
+        .without_settle();
+        let handled = s
+            .handle(loss(LossReason::Hung, None, true), Some(id(42)))
+            .await;
+        assert_eq!(handled, Handled::Restarted);
+        assert_eq!(fake.restarts.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

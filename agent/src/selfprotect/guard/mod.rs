@@ -6,7 +6,7 @@
 //! *suspended* (`NtSuspendProcess`, `kill -STOP`) leaves the host looking alive
 //! while the sensor is mute. Two cooperating processes turn that into an
 //! event: the survivor reports it and restarts the other. Defeating the pair
-//! needs both processes stopped within the same ~10 s window, which is the bar
+//! needs both processes stopped within the same ~30 s window, which is the bar
 //! of purpose-built tooling rather than of one command.
 //!
 //! Design, deliberately small:
@@ -61,7 +61,12 @@ pub const PEER_BINARY_TAMPERED_RULE_ID: &str = "selfprotect.peer_binary_tampered
 /// How often the agent pings the guard.
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
 /// Silence after which a peer that is still running counts as hung.
-pub const HUNG_AFTER: Duration = Duration::from_secs(10);
+///
+/// Generous on purpose: on a loaded host (Defender scan, update, slow disk)
+/// both processes can stall for more than ten seconds, and a too-tight value
+/// made each side kill the other in a loop (PC44, 2026-12-14, 36 kills in two
+/// hours). A process that is really suspended stays silent far longer.
+pub const HUNG_AFTER: Duration = Duration::from_secs(30);
 /// A peer that announced a stop and then goes quiet is shutting down, not
 /// hung; it gets this long to actually die before it counts as hung.
 pub const SHUTDOWN_HANG_AFTER: Duration = Duration::from_secs(60);
@@ -343,6 +348,18 @@ impl PeerMonitor {
     /// The OS reported the peer's process gone.
     pub fn mark_exited(&mut self) {
         self.exited = true;
+    }
+
+    /// This side just started the peer again. The new process is given the
+    /// same [`STARTUP_GRACE`] as at our own start before anything counts as
+    /// lost: a service that is still starting does not answer yet, and
+    /// calling that "hung" would kill it again. The episode stays open, so a
+    /// peer that never comes back is re-handled without a second report.
+    pub fn restart_issued(&mut self, now: Instant) {
+        self.born = now;
+        self.last_seen = None;
+        self.exited = false;
+        self.notice = None;
     }
 
     fn hung_after(&self) -> Duration {

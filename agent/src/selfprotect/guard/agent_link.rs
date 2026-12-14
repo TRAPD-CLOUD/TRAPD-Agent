@@ -122,12 +122,20 @@ pub async fn announce_stop(kind: NoticeKind, marker: Option<&StopMarker>) {
 #[cfg(any(windows, target_os = "linux"))]
 async fn link_loop() {
     let state_dir = crate::paths::state_dir().to_path_buf();
-    let mut supervisor = supervise::Supervisor::new(
+    // A loss is handled in its own task so the pings go on meanwhile: an
+    // agent busy restarting the guard must not look hung to it.
+    let mut supervisor = Some(supervise::Supervisor::new(
         Peer::Guard,
         state_dir.clone(),
         shutting_down_flag(),
         supervise::SystemActions,
-    );
+    ));
+    let mut handling: Option<
+        tokio::task::JoinHandle<(
+            supervise::Supervisor<supervise::SystemActions>,
+            supervise::Handled,
+        )>,
+    > = None;
     let mut monitor = PeerMonitor::new(Instant::now());
     let mut peer_proc: Option<control::ProcessIdentity> = None;
     let mut watch: Option<(
@@ -185,11 +193,34 @@ async fn link_loop() {
                 }
             }
         }
-        if let Some(loss) = monitor.poll(Instant::now()) {
-            // An authorized stop of the guard never ends the agent.
-            let _ = supervisor
-                .handle(loss, peer_proc.filter(|p| Some(p.pid) == monitor.pid()))
-                .await;
+        if handling.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = handling.take() {
+                match handle.await {
+                    Ok((sup, handled)) => {
+                        supervisor = Some(sup);
+                        // An authorized stop of the guard never ends the agent.
+                        if handled == supervise::Handled::Restarted {
+                            monitor.restart_issued(Instant::now());
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "guard supervision task failed; guard watch stops");
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(mut sup) = supervisor.take() {
+            match monitor.poll(Instant::now()) {
+                Some(loss) => {
+                    let proc_ = peer_proc.filter(|p| Some(p.pid) == monitor.pid());
+                    handling = Some(tokio::spawn(async move {
+                        let handled = sup.handle(loss, proc_).await;
+                        (sup, handled)
+                    }));
+                }
+                None => supervisor = Some(sup),
+            }
         }
         if let Some(sink) = SINK.get() {
             drain(sink, &state_dir).await;
