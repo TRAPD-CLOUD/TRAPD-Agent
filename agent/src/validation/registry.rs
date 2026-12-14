@@ -718,6 +718,7 @@ mod tests {
                     family: "ipv4".into(),
                     addr: "127.77.77.77".into(),
                     port: 9,
+                    process_start_time: None,
                 }),
             )
         };

@@ -1233,6 +1233,18 @@ trait RawEbpfEvent {
 }
 
 #[inline]
+/// The process start time a kernel record carries right after its fixed part
+/// (`fixed` bytes), as `/proc` start ticks. `None` for the shorter record of
+/// an older eBPF object and when the kernel side could not read it.
+fn start_time_after(bytes: &[u8], fixed: usize) -> Option<u64> {
+    let ns = u64::from_ne_bytes(bytes.get(fixed..fixed + 8)?.try_into().ok()?);
+    (ns > 0).then(|| super::recent_exec::start_ticks(ns))
+}
+
+/// Where the fixed part of a file-open record ends: after `filename_len`, not
+/// at the padded size of the struct.
+const FILE_OPEN_FIXED: usize = std::mem::offset_of!(RawFileOpenEvent, filename_len) + 4;
+
 fn plausible_pid(pid: u32) -> bool {
     (1..=PID_MAX).contains(&pid)
 }
@@ -1713,7 +1725,7 @@ impl Collector for EbpfSyscallCollector {
                                                path: cstr(&ev.filename).to_string(),
                                                flags: ev.flags,
             exe: None,
-            process_start_time: None,
+            process_start_time: start_time_after(&item, FILE_OPEN_FIXED),
             cmdline: None,
             cmdline_evidence: None,
             truncated_fields: None,
@@ -1763,6 +1775,7 @@ impl Collector for EbpfSyscallCollector {
                                                family: family_str(ev.family).to_string(),
                                                addr:   format_addr(ev.family, &ev.addr),
                                                port:   ev.port,
+                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawNetEvent>()),
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1819,6 +1832,7 @@ impl Collector for EbpfSyscallCollector {
                                                username,
                                                comm: cstr(&ev.comm).to_string(),
                                                path: cstr(&ev.path).to_string(),
+                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()),
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1852,6 +1866,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm:     cstr(&ev.comm).to_string(),
                                                old_path: cstr(&ev.old_path).to_string(),
                                                new_path: cstr(&ev.new_path).to_string(),
+                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileRenameEvent>()),
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1880,6 +1895,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm: cstr(&ev.comm).to_string(),
                                                path: cstr(&ev.path).to_string(),
                                                mode: ev.mode,
+                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChmodEvent>()),
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1909,6 +1925,7 @@ impl Collector for EbpfSyscallCollector {
                                                path:    cstr(&ev.path).to_string(),
                                                new_uid: ev.new_uid,
                                                new_gid: ev.new_gid,
+                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChownEvent>()),
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -2360,5 +2377,35 @@ mod f26_tests {
         // With it, a hard link cannot disarm the decoy.
         assert!(armable_with(t, true).is_some());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod start_time_tests {
+    use super::*;
+
+    #[test]
+    fn the_start_time_follows_the_fixed_part_of_a_record() {
+        let fixed = std::mem::size_of::<RawFileUnlinkEvent>();
+        let mut bytes = vec![0u8; fixed];
+        // The shorter record of an older eBPF object, then one the kernel
+        // side could not fill.
+        assert_eq!(start_time_after(&bytes, fixed), None);
+        bytes.extend_from_slice(&0_u64.to_ne_bytes());
+        assert_eq!(start_time_after(&bytes, fixed), None);
+        bytes.truncate(fixed);
+        bytes.extend_from_slice(&90_000_000_000_u64.to_ne_bytes());
+        assert_eq!(
+            start_time_after(&bytes, fixed),
+            Some(crate::collectors::linux::recent_exec::start_ticks(
+                90_000_000_000
+            ))
+        );
+        // The kernel appends bytes, so nothing is padded in between: the
+        // fixed part of a file open ends before the struct's padded size.
+        assert_eq!(FILE_OPEN_FIXED, 300);
+        assert_eq!(std::mem::size_of::<RawFileOpenEvent>(), 304);
+        assert_eq!(std::mem::size_of::<RawNetEvent>(), 56);
+        assert_eq!(std::mem::size_of::<RawFileUnlinkEvent>() % 4, 0);
     }
 }

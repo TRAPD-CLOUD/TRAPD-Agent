@@ -679,6 +679,70 @@ fn start_ns_of(bytes: &[u8]) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
+/// The opener's program file and parent as the kernel saw them at the open,
+/// appended to the record after the start time. `None` for an older eBPF
+/// object and when the kernel side could not read the file's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KernelImage {
+    /// Kernel `dev_t`: major << 20 | minor.
+    dev: u64,
+    ino: u64,
+    ppid: Option<i32>,
+}
+
+fn image_of(bytes: &[u8]) -> Option<KernelImage> {
+    let base = std::mem::size_of::<RawSensitiveReadEvent>() + 8;
+    let word = |index: usize| {
+        let at = base + index * 8;
+        Some(u64::from_ne_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    };
+    let (dev, ino, ppid) = (word(0)?, word(1)?, word(2)?);
+    (ino != 0).then_some(KernelImage {
+        dev,
+        ino,
+        ppid: i32::try_from(ppid).ok().filter(|ppid| *ppid > 0),
+    })
+}
+
+/// Whether a file `stat` describes is the one the kernel named. `st_dev` and
+/// the kernel's `dev_t` encode major and minor differently.
+fn is_image(image: KernelImage, st_dev: u64, st_ino: u64) -> bool {
+    let (major, minor) = (
+        u64::from(libc::major(st_dev)),
+        u64::from(libc::minor(st_dev)),
+    );
+    image.ino == st_ino && image.dev == (major << 20 | minor)
+}
+
+/// The program of an opener that is gone and never exec'd, named through its
+/// parent: `(parent pid, program path)`.
+///
+/// A process runs its parent's program until it execs. Nothing a process says
+/// about itself is believed for this: the kernel reported which file the
+/// opener ran, and the parent's path is taken only when that path names the
+/// same file (device and inode) and is of a generation that can be the
+/// parent, before and after the reads. A file system whose `stat` reports
+/// another device than its superblock (btrfs subvolumes, overlayfs) fails the
+/// comparison and leaves the program unknown.
+fn inherited_image(image: KernelImage, ppid: i32, start_ns: u64) -> Option<(i32, String)> {
+    use super::recent_exec::can_be_parent;
+    use crate::telemetry::identity::process_start_time;
+    use std::os::unix::fs::MetadataExt;
+
+    let ticks = process_start_time(ppid)?;
+    if !can_be_parent(ticks, start_ns) {
+        return None;
+    }
+    let exe = proc_exe(ppid)?;
+    // The path is checked itself, not `/proc/<ppid>/exe`: a parent that execs
+    // between the two reads would otherwise pair the old image's inode with
+    // the new image's path. A path that names the kernel-reported file is the
+    // opener's program whatever the parent runs now.
+    let file = std::fs::metadata(&exe).ok()?;
+    (is_image(image, file.dev(), file.ino()) && process_start_time(ppid) == Some(ticks))
+        .then_some((ppid, exe))
+}
+
 /// Process facts that can be established after the fact.
 #[derive(Default)]
 pub struct Opener {
@@ -725,7 +789,13 @@ fn bears_name(pid: i32, comm: &str) -> bool {
 /// while it shows the same generation, the exec tracer's record otherwise (see
 /// [`recent_exec::identify`]). The start time itself comes from the kernel, so
 /// a reader that has already exited keeps its process identity.
-fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Opener {
+fn identify_opener(
+    pid: u32,
+    comm: &str,
+    start_ns: u64,
+    observed_ns: u64,
+    image: Option<KernelImage>,
+) -> Opener {
     use super::recent_exec::{self, ProcReads};
     use crate::telemetry::identity::process_start_time;
 
@@ -746,7 +816,17 @@ fn identify_opener(pid: u32, comm: &str, start_ns: u64, observed_ns: u64) -> Ope
         bears_reader_name: bears_name(pid, comm),
         start_ticks_after: process_start_time(pid),
     };
-    let who = recent_exec::identify(pid, comm, start_ns, observed_ns, proc);
+    let mut who = recent_exec::identify(pid, comm, start_ns, observed_ns, proc);
+    // Gone without an exec record: a process that never exec'd runs its
+    // parent's program, if the kernel saw the same file behind both.
+    if who.exe.is_none() {
+        let inherited =
+            image.and_then(|image| inherited_image(image, who.ppid.or(image.ppid)?, start_ns));
+        if let Some((ppid, exe)) = inherited {
+            who.exe = Some(exe);
+            who.ppid = Some(ppid);
+        }
+    }
     // The parent's image, while a process that can be the parent holds the PID
     // before and after the read.
     let parent_exe = who.ppid.and_then(|ppid| {
@@ -1022,6 +1102,7 @@ pub fn spawn(
                             // older eBPF object) the /proc lookup is all there
                             // is, as before.
                             let start_ns = start_ns_of(&item);
+                            let image = image_of(&item);
                             drop(item);
                             let mut opener = match start_ns {
                                 Some(start_ns) => identify_opener(
@@ -1029,6 +1110,7 @@ pub fn spawn(
                                     &cstr(&ev.comm),
                                     start_ns,
                                     ev.observed_monotonic_ns,
+                                    image,
                                 ),
                                 None => lookup_opener(ev.pid, ev.observed_monotonic_ns),
                             };
@@ -1054,6 +1136,7 @@ pub fn spawn(
                                         &cstr(&ev.comm),
                                         start_ns,
                                         ev.observed_monotonic_ns,
+                                        image,
                                     );
                                 }
                             }
@@ -1479,6 +1562,60 @@ mod tests {
         }
         assert!(!budget.take(t0 + Duration::from_millis(999)));
         assert!(budget.take(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn the_program_file_is_read_from_the_record_tail() {
+        let fixed = std::mem::size_of::<RawSensitiveReadEvent>();
+        let mut bytes = vec![0u8; fixed + 8];
+        // The record of an eBPF object that ends at the start time.
+        assert_eq!(image_of(&bytes), None);
+        for word in [(8_u64 << 20) | 2, 4242, 629] {
+            bytes.extend_from_slice(&word.to_ne_bytes());
+        }
+        let image = image_of(&bytes).expect("device, inode and parent");
+        assert_eq!((image.ino, image.ppid), (4242, Some(629)));
+        // Device 8:2 as stat reports it.
+        assert!(is_image(image, libc::makedev(8, 2), 4242));
+        assert!(!is_image(image, libc::makedev(8, 3), 4242));
+        assert!(!is_image(image, libc::makedev(8, 2), 4243));
+        // No inode: the kernel side could not read the file.
+        bytes[fixed + 16..fixed + 24].copy_from_slice(&0_u64.to_ne_bytes());
+        assert_eq!(image_of(&bytes), None);
+    }
+
+    #[test]
+    fn a_gone_opener_is_named_through_a_parent_that_runs_the_same_file() {
+        use std::os::unix::fs::MetadataExt;
+        // This test process stands in for the parent.
+        let me = std::process::id() as i32;
+        let file = std::fs::metadata("/proc/self/exe").unwrap();
+        let (major, minor) = (libc::major(file.dev()), libc::minor(file.dev()));
+        let image = KernelImage {
+            dev: u64::from(major) << 20 | u64::from(minor),
+            ino: file.ino(),
+            ppid: Some(me),
+        };
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        // btrfs and overlayfs report another device in stat: nothing to check there.
+        if std::fs::metadata(&exe).map(|m| m.dev()).ok() != Some(file.dev()) {
+            return;
+        }
+        let later = u64::MAX;
+        assert_eq!(
+            inherited_image(image, me, later),
+            Some((me, exe.to_string_lossy().into_owned()))
+        );
+        // Another file behind the parent: not its program.
+        let other = KernelImage {
+            ino: image.ino + 1,
+            ..image
+        };
+        assert_eq!(inherited_image(other, me, later), None);
+        // A "parent" that started after the opener cannot be its parent.
+        assert_eq!(inherited_image(image, me, 1), None);
+        // Nobody holds the PID.
+        assert_eq!(inherited_image(image, i32::MAX, later), None);
     }
 
     #[test]

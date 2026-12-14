@@ -350,6 +350,7 @@ fn test_network_socket_event_roundtrip() {
             family: "ipv4".to_string(),
             addr: "93.184.216.34".to_string(),
             port: 443,
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");

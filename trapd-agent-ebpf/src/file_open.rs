@@ -22,6 +22,10 @@ pub struct FileOpenEvent {
     pub comm:         [u8; COMM_LEN],
     pub filename:     [u8; PATH_LEN],
     pub filename_len: u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Bytes, so the record gains no padding. Appended:
+    /// userspace built against the shorter record ignores it.
+    pub start_ns: [u8; 8],
 }
 
 // ── Honeytoken access kinds ─────────────────────────────────────────────────
@@ -136,6 +140,12 @@ pub struct SensitiveReadEvent {
     /// Start time of the opening task (ns since boot), 0 when unknown.
     /// Appended: userspace built against the shorter record ignores it.
     pub start_ns:    u64,
+    /// Program file of the opening process (`task::current_image`), kernel
+    /// `dev_t` and inode number; both 0 when unknown. Appended.
+    pub exe_dev:     u64,
+    pub exe_ino:     u64,
+    /// Parent process id at the open, 0 when unknown. Appended.
+    pub ppid:        u64,
 }
 
 // Kernel-derived offsets: path.dentry, dentry.d_inode, inode.i_ino,
@@ -485,6 +495,7 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     ev.comm = comm;
     ev.filename = path;
     ev.filename_len = written as u32;
+    ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
 
     entry.submit(0);
     Ok(())
@@ -769,6 +780,10 @@ fn emit_sensitive_read(ctx: &ProbeContext, key: &[u64; 2]) -> Result<(), i64> {
         ev.observed_monotonic_ns = unsafe { bpf_ktime_get_ns() };
         ev.comm      = bpf_get_current_comm().unwrap_or([0u8; COMM_LEN]);
         ev.start_ns  = crate::task::current_start_ns();
+        let image = crate::task::current_image();
+        ev.exe_dev   = image.dev;
+        ev.exe_ino   = image.ino;
+        ev.ppid      = image.ppid as u64;
         entry.submit(0);
     } else {
         crate::dropcount::record_drop(crate::dropcount::SLOT_SENSITIVE_READ);
