@@ -9,8 +9,9 @@
 //! cut by `registry_notify.rs`: `RegNotifyChangeKeyValue` registrations on the
 //! watched keys wake the poll loop early (the snapshot interval stays as the
 //! safety net for hives that load later, keys beyond the handle cap and any
-//! notification failure). There is still no attribution of the writing
-//! process; the design for it is in `registry_notify.rs`.
+//! notification failure). The diff itself cannot name the writing process or
+//! see a value that came and went between two snapshots; `registry_writer.rs`
+//! adds both from ETW when that sensor runs.
 //!
 //! The first installation captures a silent baseline. The Windows collector
 //! persists it so later starts report changes made while the agent was stopped.
@@ -1336,7 +1337,11 @@ pub fn stable_event_id(
     uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
-/// One poll: diff, then rate-limit. Returns the events to emit.
+/// One poll: diff, then rate-limit. Returns the events to emit. The collector
+/// plans through `registry_writer::plan_with_writers`, which must return
+/// exactly this when it has no writer evidence; this stays as the reference
+/// its tests compare against.
+#[cfg(test)]
 pub fn plan_events(
     old: &Snapshot,
     new: &Snapshot,

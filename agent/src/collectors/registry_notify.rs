@@ -24,15 +24,13 @@
 //!   snapshot poll stays on regardless, so every fallback degrades to the old
 //!   polling latency and never to silence.
 //!
-//! Writer attribution (design, not implemented): an ETW session on
-//! `Microsoft-Windows-Kernel-Registry` (keyword for SetValueKey/CreateKey/
-//! DeleteValueKey) carries the writer pid and the key name. It would run
-//! beside this module, filter in-agent by [`WatchTarget`] prefixes (the
-//! provider is high volume; a bounded prefix filter and a bounded
-//! `(key, value) -> pid, process_start_time` ring with a short TTL are
-//! required), and the snapshot diff would look up the ring by
-//! `key_path`/`value_name` to fill `process`-style context on the event. Until
-//! that exists, events from this path carry no writer, exactly like polling.
+//! Writer attribution: `registry_writer.rs` (pure core) and
+//! `windows/regwriter.rs` (ETW session on `Microsoft-Windows-Kernel-Registry`)
+//! run beside this module. The session filters in its callback by the watch
+//! table, queues the writes to watched values with the writer's pid and start
+//! time in a bounded, rate-limited queue, and each snapshot poll reconciles
+//! that queue with its diff. When the session is off or unavailable, events
+//! from this path carry no writer, exactly like polling.
 
 // Consumed only by the Windows collector; tests cover it on every platform.
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]

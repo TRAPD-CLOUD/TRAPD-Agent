@@ -111,7 +111,12 @@ impl CheckpointTracker {
                     _ => return false,
                 }
             }
-            (EventData::Registry(_), Some("windows_registry_snapshot")) => 4,
+            // Writes only ETW saw are handed off in the same sequential poll
+            // as the snapshot changes and are retried with it.
+            (
+                EventData::Registry(_),
+                Some("windows_registry_snapshot" | "windows_registry_etw"),
+            ) => 4,
             _ => return false,
         };
         if self.last[slot] == Some(event.event_id) {

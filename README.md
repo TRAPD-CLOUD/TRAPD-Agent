@@ -79,7 +79,7 @@ Modes:
 | Sensitive file reads | opens of shadow, sudoers, SSH host/root keys (kernel-side inode filter) | — |
 | Logins | auth.log / secure, journald | Security event log |
 | Privilege changes | setuid / capability changes (eBPF) | — |
-| Registry | — | real-time notifications on persistence keys (Run, services, IFEO, …) |
+| Registry | — | real-time notifications on persistence keys (Run, services, IFEO, COM and UAC-handler hijack, …); writing process and short-lived values from Kernel-Registry ETW (not yet verified on a Windows host) |
 | PowerShell / AMSI | — | AMSI and script-block events; script **text** only with `script_block_capture_enabled` (off by default) |
 | Named pipes | — | pipe create/connect (Kernel-File ETW) |
 | Drivers / kernel modules | module load (eBPF), module tree | driver load events, loaded-driver inventory |
@@ -384,6 +384,7 @@ agent logs which collectors did not start and keeps running.
 | `memory_scan_enabled`, `fim_enabled`, `inventory_enabled`, `logs_enabled` | `true` |
 | `sensitive_file_read_enabled` (Linux) | `true` |
 | `etw_enabled` (Windows) | `true` |
+| `registry_writer_etw_enabled` (Windows, needs `etw_enabled`) | `true` |
 | `script_block_capture_enabled` (Windows) | `false` |
 | `user_response_notifications_enabled` (Windows) | `false` |
 | `device_serial_capture_enabled` | `false` |

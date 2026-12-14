@@ -29,6 +29,7 @@ pub mod process;
 pub mod registry;
 pub mod regnotify;
 pub mod regwatch;
+pub mod regwriter;
 pub mod users;
 
 pub mod sensor_supervisor;

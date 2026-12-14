@@ -46,6 +46,11 @@ impl Collector for SensorSupervisor {
                 }
             }))
         });
+        // Registry writer attribution: own session, own switch in the signed
+        // config, own restart loop. The registry watcher works without it.
+        let _registry_writer = AbortOnDrop(tokio::spawn(super::regwriter::supervise(Arc::clone(
+            &self.config,
+        ))));
         loop {
             let enabled = self.config.read().map(|c| c.etw_enabled).unwrap_or(false);
             if enabled {

@@ -446,6 +446,14 @@ pub struct AgentConfig {
     /// console only sends it to agents that know it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationConfig>,
+    /// Windows: name the process that wrote a watched registry value and
+    /// report values that exist for less than a snapshot interval, from a
+    /// filtered Microsoft-Windows-Kernel-Registry session. Needs
+    /// `etw_enabled`. On by default and omitted from the signed bytes while
+    /// on; `false` falls back to snapshot and diff without a writer. Declared
+    /// after `validation`; the console only sends it to agents that know it.
+    #[serde(default = "default_true", skip_serializing_if = "skip_if_true")]
+    pub registry_writer_etw_enabled: bool,
 }
 
 /// Settings of the built-in detection validation. Field order is the signed
@@ -616,6 +624,7 @@ impl Default for AgentConfig {
             honeytoken_living_enabled: false,
             require_pq_kex: false,
             validation: None,
+            registry_writer_etw_enabled: true,
         }
     }
 }
@@ -1322,6 +1331,39 @@ mod signed_config_tests {
     fn cleanup(p: PathBuf, w: PathBuf) {
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(w);
+    }
+
+    #[test]
+    fn registry_writer_sensor_defaults_on_and_keeps_canonical_form() {
+        let cfg = AgentConfig::default();
+        assert!(cfg.registry_writer_etw_enabled);
+        // Omitted at its default so existing signatures stay valid.
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("registry_writer_etw_enabled"));
+        let off: AgentConfig =
+            serde_json::from_str(r#"{"registry_writer_etw_enabled":false}"#).unwrap();
+        assert!(!off.registry_writer_etw_enabled);
+        // The switch-off is the last field of the signed bytes.
+        let signed = serde_json::to_string(&AgentConfig {
+            validation: Some(ValidationConfig {
+                interval_secs: 0,
+                window_start_min: 0,
+                window_len_min: 60,
+                max_risk: 0,
+                disabled_scenarios: Vec::new(),
+                siem_forward: false,
+            }),
+            ..off
+        })
+        .unwrap();
+        assert!(
+            signed.ends_with("\"registry_writer_etw_enabled\":false}"),
+            "{signed}"
+        );
+        assert!(
+            signed.find("\"validation\"").unwrap()
+                < signed.find("\"registry_writer_etw_enabled\"").unwrap()
+        );
     }
 
     #[test]

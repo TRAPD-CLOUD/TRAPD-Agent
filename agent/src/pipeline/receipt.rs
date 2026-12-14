@@ -238,6 +238,39 @@ mod tests {
         assert_eq!(spool.len(), 1);
     }
 
+    /// A registry write only ETW saw is handed off by the same sequential
+    /// poll as the snapshot changes; its retry must be recognised like theirs.
+    #[test]
+    fn a_retried_registry_writer_event_is_recognised() {
+        let registry = |source: &str| {
+            AgentEvent::new(
+                "test".into(),
+                "host".into(),
+                EventClass::Registry,
+                EventAction::Create,
+                Severity::Info,
+                EventData::Registry(
+                    serde_json::from_value(serde_json::json!({
+                        "key_path":"HKLM\\SOFTWARE\\Test", "value_name":"Value",
+                        "category":"run_key", "new_value":"set", "pid": 7
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .with_source(source)
+        };
+        let mut checkpoints = crate::detection::CheckpointTracker::default();
+        let seen_by_etw = registry("windows_registry_etw");
+        assert!(!checkpoints.is_retry(&seen_by_etw));
+        assert!(checkpoints.is_retry(&seen_by_etw));
+        // The next event of the poll is new, whichever path found it.
+        let from_snapshot = registry("windows_registry_snapshot");
+        assert!(!checkpoints.is_retry(&from_snapshot));
+        assert!(checkpoints.is_retry(&from_snapshot));
+        assert!(!checkpoints.is_retry(&registry("somewhere_else")));
+        assert!(!checkpoints.is_retry(&registry("somewhere_else")));
+    }
+
     #[tokio::test]
     async fn backend_ack_does_not_replace_a_local_checkpoint_receipt() {
         let pending = AgentEvent::new(
