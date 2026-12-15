@@ -941,6 +941,8 @@ pub struct FileTouch {
     /// cleaned up: the writer is done. `pid` is then the process that made
     /// the last reported touch, not the one closing the handle.
     pub closed: bool,
+    /// Kernel FileObject the touch belongs to.
+    pub object: u64,
 }
 
 const FILE_OBJECTS_MAX: usize = 8192;
@@ -999,6 +1001,7 @@ impl FileObjects {
                     pid,
                     path,
                     closed: false,
+                    object,
                 })
             }
             13 => {
@@ -1007,6 +1010,7 @@ impl FileObjects {
                     pid: writer?,
                     path,
                     closed: true,
+                    object,
                 })
             }
             14 => {
@@ -1026,6 +1030,7 @@ impl FileObjects {
                     pid,
                     path: path.clone(),
                     closed: false,
+                    object,
                 })
             }
             _ => None,

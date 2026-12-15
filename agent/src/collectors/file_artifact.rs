@@ -201,6 +201,43 @@ impl ArtifactProbes {
     }
 }
 
+/// Most FileObjects with a remembered writer.
+pub const MAX_WRITERS: usize = 8192;
+
+/// FileObject -> lineage of its last writer, verified (PID generation older
+/// than the record) when the touch was handled. A cleanup is attributed only
+/// through this map, never by looking the PID up again: by then the PID may
+/// belong to another process.
+#[derive(Debug, Default)]
+pub struct Writers {
+    map: HashMap<u64, Arc<ProcessLineage>>,
+}
+
+impl Writers {
+    /// A create/write touch; `None` (writer not established) forgets any
+    /// earlier writer, so a later cleanup stays unattributed.
+    pub fn touched(&mut self, object: u64, actor: Option<Arc<ProcessLineage>>) {
+        match actor {
+            Some(actor) => {
+                if self.map.len() >= MAX_WRITERS && !self.map.contains_key(&object) {
+                    crate::telemetry::metrics::metrics()
+                        .state_capacity_dropped(self.map.len() as u64);
+                    self.map.clear();
+                }
+                self.map.insert(object, actor);
+            }
+            None => {
+                self.map.remove(&object);
+            }
+        }
+    }
+
+    /// The handle was cleaned up: its verified writer, if any.
+    pub fn closed(&mut self, object: u64) -> Option<Arc<ProcessLineage>> {
+        self.map.remove(&object)
+    }
+}
+
 /// The filesystem event for a recognised file.
 pub fn artifact_event(
     path: String,
@@ -337,6 +374,25 @@ mod tests {
             q.first_report(&format!("C:\\{i}"), k, REPORT_TTL_MS);
         }
         assert!(q.reported.len() <= MAX_REPORTED);
+    }
+
+    #[test]
+    fn cleanup_uses_the_writer_verified_at_touch_time() {
+        let mut w = Writers::default();
+        w.touched(1, Some(lineage(10)));
+        assert_eq!(w.closed(1).unwrap().pid, 10);
+        assert!(w.closed(1).is_none());
+        // A later touch whose writer could not be established (e.g. its PID
+        // generation was not provable) leaves the cleanup unattributed.
+        w.touched(2, Some(lineage(10)));
+        w.touched(2, None);
+        assert!(w.closed(2).is_none());
+        // Unknown object: no writer.
+        assert!(w.closed(3).is_none());
+        for i in 0..MAX_WRITERS as u64 + 1 {
+            w.touched(i, Some(lineage(1)));
+        }
+        assert!(w.map.len() <= MAX_WRITERS);
     }
 
     #[test]

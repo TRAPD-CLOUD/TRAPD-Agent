@@ -314,6 +314,7 @@ struct FileActorState {
     /// pid's live creation time still equals the cached one.
     lineages: HashMap<i32, (u64, Arc<crate::schema::ProcessLineage>)>,
     artifacts: crate::collectors::file_artifact::ArtifactProbes,
+    writers: crate::collectors::file_artifact::Writers,
     started: std::time::Instant,
 }
 
@@ -328,23 +329,20 @@ impl FileActorState {
             return;
         };
         if touch.closed {
-            // The writer's handle was cleaned up: read now. The writer may
-            // already be gone, so reuse the lineage cached for its touch, and
-            // only if that generation existed before this record.
+            // The writer's handle was cleaned up: read now. Only the lineage
+            // verified when that writer's touch was handled is used; the PID
+            // is never looked up again (it may have been reused since).
             if writer_eligible(touch.pid) {
-                let actor = self
-                    .lineages
-                    .get(&touch.pid)
-                    .filter(|(s, _)| {
-                        etw_map::same_process_generation(Some(*s), Some(*s), rec.timestamp)
-                    })
-                    .map(|(_, l)| Arc::clone(l));
+                let actor = self.writers.closed(touch.object);
                 let now = self.now_ms();
                 self.artifacts.note(&touch.path, actor, true, now);
+            } else {
+                self.writers.closed(touch.object);
             }
             return;
         }
         let actor = self.actor(touch.pid, rec.timestamp);
+        self.writers.touched(touch.object, actor.clone());
         if writer_eligible(touch.pid) {
             let now = self.now_ms();
             self.artifacts.note(&touch.path, actor.clone(), false, now);
@@ -436,6 +434,28 @@ fn read_header(path: &str) -> Option<Vec<u8>> {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Pin every parent directory, root first, each opened without following
+    // a reparse point and without DELETE sharing, so no component can be (or
+    // become) a junction/symlink/mount point redirecting the read elsewhere,
+    // e.g. to a network share. Held until the read is done.
+    let mut parents = Vec::new();
+    let ancestors: Vec<_> = std::path::Path::new(path).parent()?.ancestors().collect();
+    for parent in ancestors.into_iter().rev() {
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)
+            .ok()?;
+        let meta = dir.metadata().ok()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        parents.push(dir);
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_ALL)
@@ -457,6 +477,7 @@ fn read_header(path: &str) -> Option<Vec<u8>> {
     file.take(crate::collectors::file_artifact::HEADER_LEN as u64)
         .read_to_end(&mut buf)
         .ok()?;
+    drop(parents);
     Some(buf)
 }
 
@@ -503,6 +524,7 @@ impl Collector for EtwFileActorCollector {
             objects: etw_map::FileObjects::default(),
             lineages: HashMap::new(),
             artifacts: Default::default(),
+            writers: Default::default(),
             started: std::time::Instant::now(),
         };
         let mut batch: Vec<QueuedRecord> = Vec::with_capacity(DECODE_BATCH);
