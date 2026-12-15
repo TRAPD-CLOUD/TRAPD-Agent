@@ -61,6 +61,25 @@ struct Baseline {
     files: BTreeMap<String, Fingerprint>,
 }
 
+/// The configuration fields one collector tick reads.
+struct FimSettings {
+    fs_watch_paths: Vec<String>,
+    fim_enabled: bool,
+    fim_interval_secs: u64,
+    fim_paths: Vec<String>,
+}
+
+impl FimSettings {
+    fn of(c: &AgentConfig) -> Self {
+        Self {
+            fs_watch_paths: c.fs_watch_paths.clone(),
+            fim_enabled: c.fim_enabled,
+            fim_interval_secs: c.fim_interval_secs,
+            fim_paths: c.fim_paths.clone(),
+        }
+    }
+}
+
 /// Fingerprint recorded for an entry the scan could not read. One unreadable
 /// file (a user can lock their own file in a world-writable root) must not
 /// abort the scan of every root (F98); the marker makes the state visible as
@@ -699,22 +718,28 @@ impl Collector for FilesystemCollector {
             }
         }
         let baseline_path = crate::paths::state_dir().join("windows_fim_baseline.json");
-        let saved: Baseline = crate::paths::bounded_regular_bytes(&baseline_path, 8 * 1024 * 1024)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        // The persisted FIM state is updated in place and serialized by
+        // reference, so a sweep never clones the whole baseline to save it.
+        let mut state: Baseline =
+            crate::paths::bounded_regular_bytes(&baseline_path, 8 * 1024 * 1024)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
         let mut fim_status = crate::telemetry::coverage::SourceCoverage::new(
             "WindowsFilesystemCollector/FIM".into(),
         );
-        let mut baseline = saved.files;
         let mut last_scan = std::time::Instant::now();
         let mut first = true;
-        let mut previous_scan_paths = saved.paths;
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+                    // Copy only the four fields this tick reads, not the whole config.
+                    let cfg = self
+                        .config
+                        .read()
+                        .map(|c| FimSettings::of(&c))
+                        .unwrap_or_else(|_| FimSettings::of(&defaults));
                     let roots = windows_paths(&cfg.fs_watch_paths, &defaults.fs_watch_paths);
                     if roots != watches.generic {
                         watches.set_generic(roots);
@@ -737,22 +762,21 @@ impl Collector for FilesystemCollector {
                         match outcome {
                             Ok(ScanResult { files: mut current, incomplete }) => {
                                 // Changing the configured scope must not invent deletions.
-                                if !previous_scan_paths.is_empty() && previous_scan_paths != scanned_roots { baseline.clear(); }
-                                carry_forward_incomplete(&baseline, &mut current, &incomplete);
+                                if !state.paths.is_empty() && state.paths != scanned_roots { state.files.clear(); }
+                                carry_forward_incomplete(&state.files, &mut current, &incomplete);
                                 for (path, after) in &current {
-                                    let before = baseline.get(path);
+                                    let before = state.files.get(path);
                                     if before == Some(after) { continue; }
                                     let operation = if before.is_some() { FilesystemOperation::Modified } else { FilesystemOperation::Created };
                                     if tx.send(event(&agent_id, &hostname, path.clone(), operation, FilesystemSource::PeriodicScan, before, Some(after))).await.is_err() { return Ok(()); }
                                 }
-                                for (path, before) in &baseline {
+                                for (path, before) in &state.files {
                                     if current.contains_key(path) { continue; }
                                     if tx.send(event(&agent_id, &hostname, path.clone(), FilesystemOperation::Deleted, FilesystemSource::PeriodicScan, Some(before), None)).await.is_err() { return Ok(()); }
                                 }
-                                baseline = current;
-                                previous_scan_paths = scanned_roots;
-                                let saved = Baseline { paths: previous_scan_paths.clone(), files: baseline.clone() };
-                                if let Err(e) = crate::paths::write_atomic(&baseline_path, &serde_json::to_vec(&saved)?, 0o600) {
+                                state.files = current;
+                                state.paths = scanned_roots;
+                                if let Err(e) = crate::paths::write_atomic(&baseline_path, &serde_json::to_vec(&state)?, 0o600) {
                                     fim_status.set_failed(true);
                                     tracing::warn!(error = %e, "Windows FIM baseline persistence failed");
                                 } else {

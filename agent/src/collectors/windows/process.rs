@@ -54,6 +54,12 @@ fn reuse_start(
     }
 }
 
+/// Both polls read a precise start time and they differ: the PID now holds a
+/// different process. A missing start time does not prove a reuse.
+fn replaced(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(a), Some(b)) if a != b)
+}
+
 fn refresh_kind() -> ProcessRefreshKind {
     // sysinfo's default refresh omits command lines and account identities.
     // Fetch them explicitly so detection receives the same process context
@@ -231,7 +237,7 @@ impl Collector for ProcessCollector {
             for (pid, (name, before)) in &self.known {
                 let gone = match current.get(pid) {
                     None => true,
-                    Some((_, after)) => matches!((before, after), (Some(a), Some(b)) if a != b),
+                    Some((_, after)) => replaced(*before, *after),
                 };
                 if gone {
                     let event = AgentEvent::new(
@@ -256,9 +262,7 @@ impl Collector for ProcessCollector {
                 .keys()
                 .filter(|pid| match self.known.get(pid) {
                     None => true,
-                    Some((_, before)) => {
-                        matches!((before, current[*pid].1), (Some(a), Some(b)) if *a != b)
-                    }
+                    Some((_, before)) => replaced(*before, current[*pid].1),
                 })
                 .copied()
                 .collect();
