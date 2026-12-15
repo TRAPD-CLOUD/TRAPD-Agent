@@ -263,8 +263,14 @@ impl Collector for RegistryWatchCollector {
                     // The first snapshot is the silent baseline.
                     None => (Vec::new(), Shadow::new()),
                 };
-                if attribution.decide(&mut planned, cutoff, writers.is_active(), &scratch)
-                    == Attempt::Retry
+                if attribution.decide(
+                    &mut planned,
+                    cutoff,
+                    &mut next_gate,
+                    std::time::Instant::now(),
+                    writers.is_active(),
+                    &scratch,
+                ) == Attempt::Retry
                 {
                     // Nothing of this plan is emitted or committed; its
                     // writes wait for the next attempt with the late ones.

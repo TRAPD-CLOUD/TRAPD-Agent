@@ -1109,6 +1109,17 @@ pub fn value_key(data: &RegistryEventData) -> ValueKey {
     fold(&data.key_path, &data.value_name)
 }
 
+/// The watch category as the storm gate keys it. Every regwatch event
+/// carries one of [`SPECS`](super::registry_watch::SPECS); anything else
+/// shares one bucket so it is still rate limited.
+fn watched_category(name: &str) -> &'static str {
+    super::registry_watch::SPECS
+        .iter()
+        .map(|spec| spec.category)
+        .find(|category| *category == name)
+        .unwrap_or("other")
+}
+
 /// Whether an event says what a value holds afterwards: a delete, or a
 /// write whose data is known. A write ETW saw without data does not.
 fn known_state(p: &Planned) -> bool {
@@ -1586,6 +1597,8 @@ impl AttributionRetry {
         &mut self,
         planned: &mut Vec<Planned>,
         cutoff: i64,
+        gate: &mut StormGate,
+        now: Instant,
         sensor_active: bool,
         counters: &Counters,
     ) -> Attempt {
@@ -1674,6 +1687,11 @@ impl AttributionRetry {
                 }
             }
             for mut gone in gone_states {
+                // The scratch gate that admitted it on the held-back plan
+                // was discarded: the committed one is charged now.
+                if !gate.admit(watched_category(&gone.data.category), now) {
+                    continue;
+                }
                 tracing::debug!(
                     target: LOG,
                     key = %gone.data.key_path,
@@ -2993,10 +3011,14 @@ mod tests {
                 &self.world.shadow,
                 &scratch,
             );
-            if self
-                .retry
-                .decide(&mut planned, cutoff, self.active, &scratch)
-                == Attempt::Retry
+            if self.retry.decide(
+                &mut planned,
+                cutoff,
+                &mut gate,
+                Instant::now(),
+                self.active,
+                &scratch,
+            ) == Attempt::Retry
             {
                 self.hub.requeue(drained);
                 return None;
@@ -3320,5 +3342,29 @@ mod tests {
             ["etw:create:y:-->b.exe:100", "etw:delete:y:-->-:100"],
             "the data the first snapshot saw is kept"
         );
+    }
+
+    #[test]
+    fn reverted_changes_are_charged_to_the_storm_budget() {
+        // One event of budget left: without charging the committed gate,
+        // every round of create-and-remove would be reported.
+        let mut collector = Collector::new();
+        let now = Instant::now();
+        for _ in 0..STORM_MAX_PER_WINDOW - 1 {
+            assert!(collector.world.gate.admit("run_key", now));
+        }
+        let mut reported = 0;
+        for round in 0..3 {
+            let at = T0 + round * 10 * SECOND;
+            let name = format!("x{round}");
+            collector.world.write(&name, "calc.exe");
+            if collector.poll(at, at + 20).is_some() {
+                continue;
+            }
+            collector.world.remove(&name);
+            reported += collector.poll(at + SECOND, at + SECOND + 20).unwrap().len();
+        }
+        assert_eq!(reported, 1);
+        assert_eq!(collector.count("retry_reverted"), 1);
     }
 }
