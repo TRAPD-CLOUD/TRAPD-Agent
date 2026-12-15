@@ -432,7 +432,19 @@ fn root_disk_bytes() -> (u64, u64) {
     #[cfg(not(windows))]
     let root = "/".to_string();
 
-    let disks = Disks::new_with_refreshed_list();
+    // Re-enumerating mounts every beat is wasteful: keep the disk list and
+    // re-enumerate it every `DISK_LIST_TTL`, refreshing only the space
+    // figures in between so reported usage stays current each beat.
+    const DISK_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    static CACHE: Mutex<Option<(std::time::Instant, Disks)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.as_mut() {
+        Some((listed, disks)) if listed.elapsed() < DISK_LIST_TTL => disks.refresh(),
+        _ => *cache = Some((std::time::Instant::now(), Disks::new_with_refreshed_list())),
+    }
+    let Some((_, disks)) = cache.as_ref() else {
+        return (0, 0);
+    };
     disks
         .iter()
         .find(|d| d.mount_point().to_string_lossy() == root)
