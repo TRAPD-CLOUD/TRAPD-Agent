@@ -937,6 +937,10 @@ impl DnsServerHints {
 pub struct FileTouch {
     pub pid: i32,
     pub path: String,
+    /// The last handle of a file this table saw created or written was
+    /// cleaned up: the writer is done. `pid` is then the process that made
+    /// the last reported touch, not the one closing the handle.
+    pub closed: bool,
 }
 
 const FILE_OBJECTS_MAX: usize = 8192;
@@ -949,8 +953,9 @@ const FILE_DIRECTORY_FILE: u64 = 0x1;
 /// writes to files opened before the clear are not attributed.
 #[derive(Default)]
 pub struct FileObjects {
-    /// FileObject → (path, FILETIME of the last touch reported).
-    paths: HashMap<u64, (String, Option<i64>)>,
+    /// FileObject → (path, FILETIME of the last touch reported, pid of the
+    /// last reported toucher).
+    paths: HashMap<u64, (String, Option<i64>, Option<i32>)>,
     /// Times the table was cleared at its bound (attribution lost, no event).
     pub overflows: u64,
 }
@@ -960,7 +965,9 @@ impl FileObjects {
     /// touch it proves. A create counts only when its disposition creates or
     /// truncates (`FILE_SUPERSEDE`, `FILE_CREATE`, `FILE_OVERWRITE`,
     /// `FILE_OVERWRITE_IF`); opening an existing file proves nothing.
-    /// `header_pid` is the issuing process of the operation.
+    /// `header_pid` is the issuing process of the operation. Cleanup (13) of
+    /// an object with a reported touch yields a `closed` touch naming the
+    /// last toucher; Close (14) only forgets the object.
     pub fn observe(&mut self, rec: &EtwRecord, devices: &DeviceMap) -> Option<FileTouch> {
         if rec.provider != KERNEL_FILE {
             return None;
@@ -980,25 +987,45 @@ impl FileObjects {
                     self.overflows += 1;
                 }
                 let creates = matches!((options >> 24) & 0xff, 0 | 2 | 4 | 5);
-                self.paths
-                    .insert(object, (path.clone(), creates.then_some(rec.timestamp)));
-                creates.then_some(FileTouch { pid, path })
+                self.paths.insert(
+                    object,
+                    (
+                        path.clone(),
+                        creates.then_some(rec.timestamp),
+                        creates.then_some(pid),
+                    ),
+                );
+                creates.then_some(FileTouch {
+                    pid,
+                    path,
+                    closed: false,
+                })
             }
-            13 | 14 => {
+            13 => {
+                let (path, _, writer) = self.paths.remove(&object)?;
+                Some(FileTouch {
+                    pid: writer?,
+                    path,
+                    closed: true,
+                })
+            }
+            14 => {
                 self.paths.remove(&object);
                 None
             }
             // One report per open file per second: a bulk write is one
             // attribution, not thousands of identity look-ups.
             16 => {
-                let (path, last) = self.paths.get_mut(&object)?;
+                let (path, last, writer) = self.paths.get_mut(&object)?;
                 if last.is_some_and(|t| rec.timestamp.saturating_sub(t) < TOUCH_INTERVAL_TICKS) {
                     return None;
                 }
                 *last = Some(rec.timestamp);
+                *writer = Some(pid);
                 Some(FileTouch {
                     pid,
                     path: path.clone(),
+                    closed: false,
                 })
             }
             _ => None,
@@ -1947,6 +1974,59 @@ mod tests {
                 &file_rec(16, 900, 99_000_000, &[("FileObject", int(7, 8))]),
                 &d
             )
+            .is_none());
+    }
+
+    #[test]
+    fn cleanup_after_a_touch_names_the_last_writer() {
+        let mut t = FileObjects::default();
+        let d = devices();
+        let name = s("\\Device\\HarddiskVolume3\\Windows\\Temp\\x.txt");
+        let create = file_rec(
+            12,
+            700,
+            0,
+            &[
+                ("FileObject", int(9, 8)),
+                ("FileName", name.clone()),
+                ("CreateOptions", int(2 << 24, 4)),
+            ],
+        );
+        assert!(!t.observe(&create, &d).unwrap().closed);
+        let w = file_rec(16, 701, 50_000_000, &[("FileObject", int(9, 8))]);
+        assert_eq!(t.observe(&w, &d).unwrap().pid, 701);
+        // Cleanup issued by another process still names the writer.
+        let c = t
+            .observe(
+                &file_rec(13, 4, 60_000_000, &[("FileObject", int(9, 8))]),
+                &d,
+            )
+            .unwrap();
+        assert_eq!(
+            (c.pid, c.path.as_str(), c.closed),
+            (701, "C:\\Windows\\Temp\\x.txt", true)
+        );
+        // Once only; Close after Cleanup is silent.
+        assert!(t
+            .observe(&file_rec(13, 4, 0, &[("FileObject", int(9, 8))]), &d)
+            .is_none());
+        assert!(t
+            .observe(&file_rec(14, 4, 0, &[("FileObject", int(9, 8))]), &d)
+            .is_none());
+        // A file only opened (never touched) yields nothing on cleanup.
+        let open = file_rec(
+            12,
+            700,
+            0,
+            &[
+                ("FileObject", int(10, 8)),
+                ("FileName", name),
+                ("CreateOptions", int(1 << 24, 4)),
+            ],
+        );
+        assert!(t.observe(&open, &d).is_none());
+        assert!(t
+            .observe(&file_rec(13, 700, 0, &[("FileObject", int(10, 8))]), &d)
             .is_none());
     }
 

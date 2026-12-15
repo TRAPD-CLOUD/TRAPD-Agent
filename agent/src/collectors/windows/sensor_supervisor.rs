@@ -34,12 +34,15 @@ impl Collector for SensorSupervisor {
     ) -> Result<()> {
         // Separate session and restart loop: losing it must not take the
         // process/network sensors down. Aborted when this collector ends.
+        // It also emits the dump/hive file events (G17), so it gets the real
+        // event channel.
         let _file_actor = super::etw::file_actor_enabled().then(|| {
+            let (tx, agent_id, hostname) = (tx.clone(), agent_id.clone(), hostname.clone());
             AbortOnDrop(tokio::spawn(async move {
                 loop {
                     let mut c = super::etw::EtwFileActorCollector;
-                    let (dead_tx, _rx) = tokio::sync::mpsc::channel::<AgentEvent>(1);
-                    if let Err(error) = c.run(dead_tx, String::new(), String::new()).await {
+                    if let Err(error) = c.run(tx.clone(), agent_id.clone(), hostname.clone()).await
+                    {
                         tracing::warn!(%error, "file-actor ETW sensor unavailable; retrying");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;

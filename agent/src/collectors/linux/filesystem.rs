@@ -392,6 +392,7 @@ fn run_sync(
                         actor: None,
                         actor_evidence: None,
                         change_summary: None,
+                        content_kind: None,
                     }),
                 );
                 if pending.push(event, Instant::now(), |ev| send(&tx, ev)) {
@@ -954,6 +955,7 @@ mod tests {
                 actor: None,
                 actor_evidence: None,
                 change_summary: None,
+                content_kind: None,
             }),
         )
     }
