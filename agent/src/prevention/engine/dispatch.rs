@@ -81,7 +81,7 @@ impl Engine {
                 self.cmd_deisolate(&cmd_id);
             }
             CommandPayload::QuarantineFile { path } => {
-                self.cmd_quarantine(path, &cmd_id);
+                blocking(|| self.cmd_quarantine(path, &cmd_id));
             }
             CommandPayload::RestoreFile { quarantine_id } => {
                 self.cmd_restore(quarantine_id, &cmd_id);
@@ -170,17 +170,19 @@ impl Engine {
                     .await;
             }
             CommandPayload::CollectFile { path, max_bytes } => {
-                self.cmd_collect_file(path, *max_bytes, &cmd_id);
+                blocking(|| self.cmd_collect_file(path, *max_bytes, &cmd_id));
             }
             CommandPayload::ListDirectory { path } => {
-                self.cmd_list_directory(path, &cmd_id);
+                blocking(|| self.cmd_list_directory(path, &cmd_id));
             }
             CommandPayload::CollectProcessMemory {
                 pid,
                 max_bytes,
                 process_start_time,
             } => {
-                self.cmd_collect_process_memory(*pid, *max_bytes, *process_start_time, &cmd_id);
+                blocking(|| {
+                    self.cmd_collect_process_memory(*pid, *max_bytes, *process_start_time, &cmd_id)
+                });
             }
         }
     }
@@ -245,5 +247,37 @@ impl Engine {
         };
         self.audit
             .record(record.command_id(cmd_id).details(details));
+    }
+}
+
+/// Run file or memory I/O of a command (multi-GB files, hung NFS/FUSE paths,
+/// large dumps) without stalling a runtime worker. `block_in_place` rather than
+/// `spawn_blocking`: the command's result slot is a task-local and must stay
+/// visible. A current-thread runtime (tests) cannot hand its worker over.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    tokio::task_local! {
+        static SLOT: u32;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_io_keeps_the_command_task_locals() {
+        // The command result slot is a task-local: the I/O must still see it.
+        let seen = tokio::spawn(SLOT.scope(7, async { super::blocking(|| SLOT.get()) }))
+            .await
+            .unwrap();
+        assert_eq!(seen, 7);
+    }
+
+    #[tokio::test]
+    async fn blocking_runs_inline_on_a_current_thread_runtime() {
+        assert_eq!(super::blocking(|| 5), 5);
     }
 }
