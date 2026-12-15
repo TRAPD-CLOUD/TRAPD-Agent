@@ -868,7 +868,8 @@ pub struct FileOpenData {
     pub path: String,
     pub flags: u64,
     /// Opener's executable (`/proc/<pid>/exe`). Set by the sensitive-file
-    /// sensor only; `None` when unreadable (process already gone).
+    /// sensor and, for write opens, from the program file the kernel reported
+    /// with the event (see `FileUnlinkData::exe`); `None` when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
     /// Opener's start time (`/proc/<pid>/stat` field 22). Present only when the
@@ -956,6 +957,11 @@ pub struct FileUnlinkData {
     /// without kernel BTF or with an older eBPF object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// Program file of the process (`/proc/<pid>/exe` or a path remembered
+    /// for the same file), set only while the path names the file the kernel
+    /// reported with the event (device and inode). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -972,6 +978,11 @@ pub struct FileRenameData {
     /// without kernel BTF or with an older eBPF object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// Program file of the process (`/proc/<pid>/exe` or a path remembered
+    /// for the same file), set only while the path names the file the kernel
+    /// reported with the event (device and inode). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -988,6 +999,11 @@ pub struct FileChmodData {
     /// without kernel BTF or with an older eBPF object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// Program file of the process (`/proc/<pid>/exe` or a path remembered
+    /// for the same file), set only while the path names the file the kernel
+    /// reported with the event (device and inode). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1005,6 +1021,11 @@ pub struct FileChownData {
     /// without kernel BTF or with an older eBPF object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// Program file of the process (`/proc/<pid>/exe` or a path remembered
+    /// for the same file), set only while the path names the file the kernel
+    /// reported with the event (device and inode). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

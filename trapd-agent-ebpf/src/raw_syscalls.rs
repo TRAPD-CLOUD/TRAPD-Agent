@@ -29,6 +29,9 @@ use crate::file_open::{
     check_honeytoken_user, open_enter, ACCESS_LINK, ACCESS_READLINK, ACCESS_STAT, ACCESS_STATX,
 };
 
+/// This program's path buffer (see `scratch.rs`).
+const S: &crate::scratch::Scratch = &crate::scratch::SCRATCH_RAW_SYS_ENTER;
+
 // `struct pt_regs` offsets of the syscall arguments (di, si, dx, r10).
 const ARG0: usize = 112;
 const ARG1: usize = 104;
@@ -62,13 +65,13 @@ pub fn raw_sys_enter(ctx: RawTracePointContext) -> i32 {
         return 0;
     }
     let _ = match nr {
-        2 => open_enter(arg(ARG0), arg(ARG1)),     // open
-        257 => open_enter(arg(ARG1), arg(ARG2)),   // openat
-        85 => open_enter(arg(ARG0), CREAT_FLAGS),  // creat
+        2 => open_enter(arg(ARG0), arg(ARG1), S),     // open
+        257 => open_enter(arg(ARG1), arg(ARG2), S),   // openat
+        85 => open_enter(arg(ARG0), CREAT_FLAGS, S),  // creat
         437 => {
             // openat2: flags are the first field of the user `struct open_how`.
             match unsafe { bpf_probe_read_user(arg(ARG2) as *const u64) } {
-                Ok(flags) => open_enter(arg(ARG1), flags),
+                Ok(flags) => open_enter(arg(ARG1), flags, S),
                 Err(_) => Ok(()),
             }
         }
@@ -79,10 +82,10 @@ pub fn raw_sys_enter(ctx: RawTracePointContext) -> i32 {
         267 => gate(arg(ARG1), ACCESS_READLINK),  // readlinkat
         86 => gate(arg(ARG0), ACCESS_LINK),       // link (oldpath)
         265 => gate(arg(ARG1), ACCESS_LINK),      // linkat (oldpath)
-        87 => unlink_enter(arg(ARG0)),            // unlink
-        263 => unlink_enter(arg(ARG1)),           // unlinkat
-        82 => rename_enter(arg(ARG0), arg(ARG1)), // rename
-        264 | 316 => rename_enter(arg(ARG1), arg(ARG3)), // renameat, renameat2
+        87 => unlink_enter(arg(ARG0), S),            // unlink
+        263 => unlink_enter(arg(ARG1), S),           // unlinkat
+        82 => rename_enter(arg(ARG0), arg(ARG1), S), // rename
+        264 | 316 => rename_enter(arg(ARG1), arg(ARG3), S), // renameat, renameat2
         90 => chmod_enter(arg(ARG0), arg(ARG1)),  // chmod
         268 | 452 => chmod_enter(arg(ARG1), arg(ARG2)), // fchmodat, fchmodat2
         92 | 94 => chown_enter(arg(ARG0), arg(ARG1), arg(ARG2)), // chown, lchown
@@ -103,6 +106,6 @@ fn handled(nr: u64) -> bool {
 
 #[inline(always)]
 fn gate(path_uptr: u64, access_kind: u32) -> Result<(), i64> {
-    check_honeytoken_user(path_uptr, 0, access_kind);
+    check_honeytoken_user(path_uptr, 0, access_kind, S);
     Ok(())
 }
