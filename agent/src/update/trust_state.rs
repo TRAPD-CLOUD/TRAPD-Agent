@@ -234,11 +234,8 @@ impl TrustState {
         let record: PendingFinalization =
             serde_json::from_slice(&bytes).context("trust state: parse pending finalization")?;
         self.finalize_delegation(record.delegation_epoch, record.release_policy_epoch)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e).context("trust state: clear pending finalization"),
-        }
+        remove_if_present(&path).context("trust state: clear pending finalization")?;
+        Ok(true)
     }
 
     /// Whether a committed delegation still waits for [`Self::finalize_pending`].
@@ -248,11 +245,8 @@ impl TrustState {
 
     /// Drop a recorded finalization (the update it belongs to was rolled back).
     pub fn discard_finalization(&self) -> Result<()> {
-        match std::fs::remove_file(self.dir.join(PENDING_FINALIZATION_FILE)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).context("trust state: discard pending finalization"),
-        }
+        remove_if_present(self.dir.join(PENDING_FINALIZATION_FILE))
+            .context("trust state: discard pending finalization")
     }
 
     /// Raise the floors (never lowers a value) and retire the previous delegation.
@@ -272,11 +266,8 @@ impl TrustState {
                     .with_context(|| format!("trust state: cannot persist {name}"))?;
             }
         }
-        match std::fs::remove_file(self.dir.join(PREVIOUS_DELEGATION_FILE)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).context("trust state: cannot retire previous delegation"),
-        }
+        remove_if_present(self.dir.join(PREVIOUS_DELEGATION_FILE))
+            .context("trust state: cannot retire previous delegation")
     }
 
     /// The delegation kept by [`Self::commit_delegation`], if any (unverified).
@@ -314,11 +305,8 @@ impl TrustState {
 
     /// Drop a staged delegation (update rolled back or committed).
     pub fn discard_pending_delegation(&self) -> Result<()> {
-        match std::fs::remove_file(self.dir.join(PENDING_DELEGATION_FILE)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).context("trust state: cannot discard staged delegation"),
-        }
+        remove_if_present(self.dir.join(PENDING_DELEGATION_FILE))
+            .context("trust state: cannot discard staged delegation")
     }
 
     /// Apply the trust directory's descriptor if the directory exists
@@ -462,6 +450,14 @@ pub fn ed25519_release_keys(d: &trapd_sig::VerifiedDelegation) -> Vec<ed25519_da
             ed25519_dalek::VerifyingKey::from_bytes(&raw.try_into().ok()?).ok()
         })
         .collect()
+}
+
+/// Remove a file, treating an already-absent file as success.
+fn remove_if_present(path: impl AsRef<Path>) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(test)]
