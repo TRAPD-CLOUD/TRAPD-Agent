@@ -250,7 +250,7 @@ impl Collector for RegistryWatchCollector {
                     ),
                     None => drained,
                 };
-                let (planned, next_shadow) = match previous.as_ref() {
+                let (mut planned, next_shadow) = match previous.as_ref() {
                     Some(prev) => plan_with_writers(
                         prev,
                         &next,
@@ -263,7 +263,8 @@ impl Collector for RegistryWatchCollector {
                     // The first snapshot is the silent baseline.
                     None => (Vec::new(), Shadow::new()),
                 };
-                if attribution.decide(&planned, writers.is_active(), &scratch) == Attempt::Retry {
+                if attribution.decide(&mut planned, writers.is_active(), &scratch) == Attempt::Retry
+                {
                     // Nothing of this plan is emitted or committed; its
                     // writes wait for the next attempt with the late ones.
                     writers.requeue(requeue);

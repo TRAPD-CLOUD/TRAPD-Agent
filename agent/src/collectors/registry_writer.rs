@@ -864,10 +864,13 @@ pub struct Counters {
     pub unattributed_changes: AtomicU64,
     /// Events built from ETW alone, for states no snapshot saw.
     pub short_lived_events: AtomicU64,
+    /// Snapshot changes reverted while their poll waited for a writer;
+    /// reported from the first snapshot.
+    pub retry_reverted: AtomicU64,
 }
 
 impl Counters {
-    fn labelled(&self) -> [(&'static str, &AtomicU64); 20] {
+    fn labelled(&self) -> [(&'static str, &AtomicU64); 21] {
         [
             ("events_seen", &self.events_seen),
             ("events_lost", &self.events_lost),
@@ -889,6 +892,7 @@ impl Counters {
             ("late_attributed", &self.late_attributed),
             ("unattributed_changes", &self.unattributed_changes),
             ("short_lived_events", &self.short_lived_events),
+            ("retry_reverted", &self.retry_reverted),
         ]
     }
 
@@ -1041,7 +1045,26 @@ pub struct Planned {
 
 /// What the event stream has said about values whose snapshot state differs:
 /// a write was reported, the snapshot did not show it (yet).
-pub type Shadow = BTreeMap<EntryKey, Option<String>>;
+pub type Shadow = BTreeMap<EntryKey, Reported>;
+
+/// The state an event reported for a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reported {
+    /// This data, or absent.
+    Value(Option<String>),
+    /// Created, but its data was not captured.
+    Created,
+}
+
+impl Reported {
+    /// The snapshot state is the one reported: nothing new to say about it.
+    fn explains(&self, snapshot: Option<&String>) -> bool {
+        match self {
+            Reported::Value(value) => value.as_ref() == snapshot,
+            Reported::Created => snapshot.is_some(),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum State {
@@ -1251,7 +1274,9 @@ pub fn plan_with_writers(
             if ops.is_empty() {
                 // A reported state with no follow-up write.
                 match (change, shadowed) {
-                    (Some(index), Some(reported)) if *reported == changes[index].new => {
+                    (Some(index), Some(reported))
+                        if reported.explains(changes[index].new.as_ref()) =>
+                    {
                         reported_already[index] = true;
                         counters.already_reported.fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(
@@ -1261,7 +1286,7 @@ pub fn plan_with_writers(
                             "snapshot change dropped: an earlier write event reported it"
                         );
                     }
-                    (None, Some(reported)) if *reported != snapshot_now => {
+                    (None, Some(reported)) if !reported.explains(snapshot_now.as_ref()) => {
                         counters.unreconciled.fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(
                             target: LOG,
@@ -1274,10 +1299,11 @@ pub fn plan_with_writers(
                 }
                 continue;
             }
-            let mut state = State::Known(match shadowed {
-                Some(reported) => reported.clone(),
-                None => old.entries.get(&key).cloned(),
-            });
+            let mut state = match shadowed {
+                Some(Reported::Value(value)) => State::Known(value.clone()),
+                Some(Reported::Created) => State::Unknown,
+                None => State::Known(old.entries.get(&key).cloned()),
+            };
             let mut candidates: Vec<Candidate> = Vec::new();
             // The candidate a create with uncaptured data opened, while no
             // later write has followed it.
@@ -1418,13 +1444,18 @@ pub fn plan_with_writers(
             } else {
                 state
             };
-            if let State::Known(reported) = reported {
-                if reported != snapshot_now {
-                    if next_shadow.len() < MAX_SHADOW {
-                        next_shadow.insert(key.clone(), reported);
-                    } else {
-                        counters.shadow_overflow.fetch_add(1, Ordering::Relaxed);
-                    }
+            // `Unknown` only follows a write without captured data, so the
+            // value exists: a create reported without data still dedups a
+            // later snapshot create of the same value.
+            let reported = match reported {
+                State::Known(value) => Reported::Value(value),
+                State::Unknown => Reported::Created,
+            };
+            if !reported.explains(snapshot_now.as_ref()) {
+                if next_shadow.len() < MAX_SHADOW {
+                    next_shadow.insert(key.clone(), reported);
+                } else {
+                    counters.shadow_overflow.fetch_add(1, Ordering::Relaxed);
                 }
             }
             for candidate in &candidates {
@@ -1516,20 +1547,31 @@ pub struct AttributionRetry {
     attempts: u32,
     /// The values without a writer on the first plan.
     first: HashSet<ValueKey>,
+    /// Those changes as the first plan had them: the snapshot saw them, so
+    /// they are reported even when the value is back before the last
+    /// attempt.
+    held: Vec<Planned>,
 }
 
 impl AttributionRetry {
     /// Decide after a poll was planned. `counters` are the poll's scratch
     /// counters; on commit they also receive the retry outcome.
+    ///
+    /// On commit a change of the first plan that the final plan no longer
+    /// has (the value went back while the poll waited) is added to
+    /// `planned`, marked short-lived.
     pub fn decide(
         &mut self,
-        planned: &[Planned],
+        planned: &mut Vec<Planned>,
         sensor_active: bool,
         counters: &Counters,
     ) -> Attempt {
+        let unattributed = |p: &Planned| {
+            p.observed_at.is_none() && p.writer.is_none() && p.data.category != "storm"
+        };
         let missing: HashSet<ValueKey> = planned
             .iter()
-            .filter(|p| p.observed_at.is_none() && p.writer.is_none() && p.data.category != "storm")
+            .filter(|p| unattributed(p))
             .map(|p| value_key(&p.data))
             .collect();
         if sensor_active
@@ -1539,6 +1581,11 @@ impl AttributionRetry {
         {
             if self.attempts == 0 {
                 self.first = missing.clone();
+                self.held = planned
+                    .iter()
+                    .filter(|p| unattributed(p))
+                    .cloned()
+                    .collect();
             }
             self.attempts += 1;
             for (key_path, value_name) in &missing {
@@ -1553,6 +1600,22 @@ impl AttributionRetry {
             return Attempt::Retry;
         }
         if self.attempts > 0 {
+            let present: HashSet<ValueKey> = planned.iter().map(|p| value_key(&p.data)).collect();
+            for mut gone in std::mem::take(&mut self.held)
+                .into_iter()
+                .filter(|p| !present.contains(&value_key(&p.data)))
+            {
+                tracing::debug!(
+                    target: LOG,
+                    key = %gone.data.key_path,
+                    value = %gone.data.value_name,
+                    "snapshot change gone again while waiting for its writer; reported as seen"
+                );
+                gone.data.short_lived = Some(true);
+                counters.short_lived_events.fetch_add(1, Ordering::Relaxed);
+                counters.retry_reverted.fetch_add(1, Ordering::Relaxed);
+                planned.push(gone);
+            }
             counters
                 .attribution_retries
                 .fetch_add(u64::from(self.attempts), Ordering::Relaxed);
@@ -2848,7 +2911,7 @@ mod tests {
                 &scratch,
             );
             let mut gate = self.world.gate.clone();
-            let (planned, shadow) = plan_with_writers(
+            let (mut planned, shadow) = plan_with_writers(
                 &self.world.old,
                 &new,
                 &mut gate,
@@ -2857,7 +2920,7 @@ mod tests {
                 &self.world.shadow,
                 &scratch,
             );
-            if self.retry.decide(&planned, self.active, &scratch) == Attempt::Retry {
+            if self.retry.decide(&mut planned, self.active, &scratch) == Attempt::Retry {
                 self.hub.requeue(drained);
                 return None;
             }
@@ -2973,5 +3036,69 @@ mod tests {
         assert_eq!(labels["late_attributed"], 4);
         assert_eq!(labels["short_lived_events"], 2);
         assert_eq!(labels.len(), 2);
+    }
+
+    #[test]
+    fn a_change_reverted_while_waiting_for_its_writer_is_still_reported() {
+        // The snapshot sees a value without a writer; before the retry the
+        // value is gone again and no write event ever arrives.
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(planned[0].data.short_lived, Some(true));
+        assert_eq!(collector.count("retry_reverted"), 1);
+        assert_eq!(collector.count("short_lived_events"), 1);
+        assert_eq!(collector.count("attribution_retries"), 1);
+        // The value stays gone: nothing more to say about it.
+        let planned = collector.poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20);
+        assert_eq!(planned.map(|p| p.len()), Some(0));
+    }
+
+    #[test]
+    fn a_change_still_there_after_the_retry_is_reported_once() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(planned[0].data.short_lived, None);
+        assert_eq!(collector.count("retry_reverted"), 0);
+        assert_eq!(collector.count("unattributed_changes"), 1);
+    }
+
+    #[test]
+    fn an_uncaptured_create_a_later_snapshot_shows_is_not_reported_twice() {
+        // The create's event is planned before the snapshot sees the value.
+        let mut world = World::new();
+        let planned = world.poll(vec![op("x", OpKind::Set(None), 100, T0)]);
+        assert_eq!(describe(&planned), ["etw:create:x:-->-:100"]);
+        assert_eq!(world.shadow.len(), 1);
+        world.write("x", "late.exe");
+        let planned = world.poll(Vec::new());
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        assert_eq!(world.counters.already_reported.load(Ordering::Relaxed), 1);
+        assert!(world.shadow.is_empty());
+        // A real change after that is reported again.
+        world.write("x", "other.exe");
+        let planned = world.poll(Vec::new());
+        assert_eq!(
+            describe(&planned),
+            ["snapshot:modify:x:late.exe->other.exe:-"]
+        );
+    }
+
+    #[test]
+    fn an_uncaptured_create_followed_by_its_delete_in_a_later_poll_is_a_delete() {
+        let mut world = World::new();
+        world.poll(vec![op("x", OpKind::Set(None), 100, T0)]);
+        let planned = world.poll(vec![op("x", OpKind::Delete, 100, T0 + SECOND)]);
+        assert_eq!(describe(&planned), ["etw:delete:x:-->-:100"]);
+        assert!(world.shadow.is_empty());
     }
 }
