@@ -490,11 +490,20 @@ impl Sensor {
             }
             (Source::KernelProcess, EVENT_THREAD_START) => {
                 counters.seen(Kind::RemoteThread);
+                let parsed = parse_thread_start(header_pid, at, payload);
+                // The first thread of a new process is consumed whoever
+                // created it: a filtered creator (services.exe starting a
+                // service) must not leave the entry behind for the next,
+                // real remote thread.
+                if parsed.is_some_and(|a| self.take_fresh(a.target, at)) {
+                    counters.dropped(Dropped::InitialThread);
+                    return None;
+                }
                 if let Some(reason) = self.callers.drop_reason(header_pid) {
                     counters.dropped(reason);
                     return None;
                 }
-                parse_thread_start(header_pid, at, payload)
+                parsed
             }
             (Source::AuditApiCalls, EVENT_OPEN_PROCESS) => {
                 counters.seen(Kind::OpenProcess);
@@ -555,13 +564,7 @@ impl Sensor {
             return Err(Dropped::SameProcess);
         }
         match access.kind {
-            Kind::RemoteThread => {
-                if self.fresh.remove(&access.target).is_some() {
-                    return Err(Dropped::InitialThread);
-                }
-                Ok(Classes::default())
-            }
-            Kind::TerminateProcess => Ok(Classes::default()),
+            Kind::RemoteThread | Kind::TerminateProcess => Ok(Classes::default()),
             Kind::OpenProcess | Kind::OpenThread => {
                 let classes = Classes::of(access.mask.unwrap_or(0));
                 if classes.is_empty() {
@@ -571,6 +574,15 @@ impl Sensor {
                 }
             }
         }
+    }
+
+    /// Whether `pid` is a new process still waiting for its first thread;
+    /// the entry is consumed. An entry past [`FRESH_TTL_TICKS`] no longer
+    /// counts.
+    fn take_fresh(&mut self, pid: u32, at: i64) -> bool {
+        self.fresh
+            .remove(&pid)
+            .is_some_and(|started| at.saturating_sub(started) < FRESH_TTL_TICKS)
     }
 
     fn process_started(&mut self, pid: u32, at: i64, counters: &Counters) {
@@ -899,6 +911,72 @@ mod tests {
         assert_eq!(get(&c, "matched_remote_thread"), 1);
         assert_eq!(get(&c, "dropped_same_process"), 1);
         assert_eq!(get(&c, "thread_start"), 3);
+    }
+
+    #[test]
+    fn a_filtered_creator_still_consumes_the_initial_thread() {
+        let (mut s, c) = (sensor(), Counters::default());
+        // services.exe starts a service process and its first thread.
+        event(
+            &mut s,
+            &c,
+            Source::KernelProcess,
+            1,
+            SERVICES,
+            T0,
+            &pid_only(5000),
+        );
+        let first = thread_start(5000, 1);
+        assert!(event(
+            &mut s,
+            &c,
+            Source::KernelProcess,
+            3,
+            SERVICES,
+            T0 + 1,
+            &first
+        )
+        .is_none());
+        assert_eq!(get(&c, "initial_thread"), 1);
+        assert!(s.fresh.is_empty());
+        // The next thread from an unfiltered caller is remote.
+        let injected = thread_start(5000, 2);
+        let m = event(
+            &mut s,
+            &c,
+            Source::KernelProcess,
+            3,
+            1234,
+            T0 + 2,
+            &injected,
+        );
+        assert!(m.is_some());
+    }
+
+    #[test]
+    fn a_stale_fresh_entry_does_not_hide_a_remote_thread() {
+        let (mut s, c) = (sensor(), Counters::default());
+        event(
+            &mut s,
+            &c,
+            Source::KernelProcess,
+            1,
+            1234,
+            T0,
+            &pid_only(5000),
+        );
+        let late = thread_start(5000, 9);
+        let m = event(
+            &mut s,
+            &c,
+            Source::KernelProcess,
+            3,
+            1234,
+            T0 + FRESH_TTL_TICKS,
+            &late,
+        );
+        assert!(m.is_some());
+        assert_eq!(get(&c, "initial_thread"), 0);
     }
 
     #[test]
