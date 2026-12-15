@@ -719,9 +719,11 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     write_result
 }
 
-// On Unix, syncing file contents does not persist the renamed directory entry.
+/// Rename `tmp` over `path` and make the new directory entry durable: on Unix
+/// the parent directory is synced (syncing file contents does not persist a
+/// rename), on Windows the move is write-through.
 #[cfg(not(windows))]
-fn durable_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+pub fn durable_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, path)?;
     sync_dir(path.parent().unwrap())
 }
@@ -735,7 +737,7 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
 // Windows has no portable directory fsync. Request a write-through replacement
 // explicitly; std::fs::rename only supplies MOVEFILE_REPLACE_EXISTING.
 #[cfg(windows)]
-fn durable_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+pub fn durable_replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
