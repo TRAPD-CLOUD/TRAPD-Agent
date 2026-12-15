@@ -13,7 +13,7 @@
 //!     fileless payloads (T1620);
 //!   * **deleted-binary execution** (`… (deleted)` exec mapping) — a process
 //!     running an image unlinked from disk (T1036 / T1620);
-//!   * **`LD_PRELOAD` injection** observed at runtime via `/proc/<pid>/environ`
+//!   * **`LD_PRELOAD` / `LD_AUDIT` injection** observed at runtime via `/proc/<pid>/environ`
 //!     pointing outside the standard library paths (T1574.006).
 //!
 //! The sweep reads `maps` and `environ`, so it is cheap and safe to run on the
@@ -203,10 +203,21 @@ const TRUSTED_LIB_PREFIXES: &[&str] = &[
 
 /// Extract `LD_PRELOAD` from raw `/proc/<pid>/environ` (NUL-separated).
 pub fn ld_preload_from_environ(environ: &[u8]) -> Option<String> {
+    loader_var_from_environ(environ, "LD_PRELOAD=")
+}
+
+/// Extract `LD_AUDIT` from raw `/proc/<pid>/environ` (NUL-separated). The
+/// dynamic loader loads every listed audit library into the process before
+/// `main`, exactly like `LD_PRELOAD` (T1574.006).
+pub fn ld_audit_from_environ(environ: &[u8]) -> Option<String> {
+    loader_var_from_environ(environ, "LD_AUDIT=")
+}
+
+fn loader_var_from_environ(environ: &[u8], prefix: &str) -> Option<String> {
     environ
         .split(|b| *b == 0)
         .filter_map(|kv| std::str::from_utf8(kv).ok())
-        .find_map(|kv| kv.strip_prefix("LD_PRELOAD="))
+        .find_map(|kv| kv.strip_prefix(prefix))
         .map(str::to_string)
         .filter(|v| !v.is_empty())
 }
@@ -782,6 +793,26 @@ impl MemScanCollector {
                         }, Fold::None));
                 }
             }
+            // LD_AUDIT parity with LD_PRELOAD: same loader injection, same
+            // trusted-path test, same bounded evidence and digest key.
+            if let Some(val) = ld_audit_from_environ(&environ) {
+                if is_suspicious_preload(&val) {
+                    let key = format!("{pid}:{start}:ld_audit:{}", preload_digest(&val));
+                    let val = crate::telemetry::limits::truncate_str(&val, MAX_PRELOAD_EVIDENCE).0;
+                    out.push((key, Severity::High, DetectionData {
+                            rule_id: "injection.ld_audit_runtime".into(),
+                            title: "LD_AUDIT injection from a non-standard path".into(),
+                            category: "memory".into(),
+                            mitre_tactic: Some("TA0005 Defense Evasion".into()),
+                            mitre_technique: Some("T1574.006".into()),
+                            confidence: 80,
+                            subject: format!("pid {pid} ({comm})"),
+                            detail: format!("PID {pid} ({comm}) runs with LD_AUDIT={val}"),
+                            evidence: serde_json::json!({ "pid": pid, "comm": comm, "ld_audit": val }),
+                            ..Default::default()
+                        }, Fold::None));
+                }
+            }
         }
 
         // Reuse during maps/environ reads invalidates the complete scan. Do
@@ -1137,6 +1168,40 @@ mod tests {
     }
 
     #[test]
+    fn native_scan_flags_ld_audit_like_ld_preload() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .env("LD_AUDIT", "/tmp/trapd-test-missing-audit.so")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let cfg = Arc::new(RwLock::new(AgentConfig::default()));
+        let mut collector = MemScanCollector::new(cfg);
+        let mut found = None;
+        for _ in 0..100 {
+            found = collector
+                .scan_pid(pid)
+                .into_iter()
+                .find(|(_, _, d)| d.rule_id == "injection.ld_audit_runtime");
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let (_, severity, finding) = found.unwrap();
+        assert_eq!(severity, Severity::High);
+        assert_eq!(finding.evidence["pid"], pid);
+        assert_eq!(
+            finding.evidence["ld_audit"],
+            "/tmp/trapd-test-missing-audit.so"
+        );
+        assert_eq!(finding.mitre_technique.as_deref(), Some("T1574.006"));
+    }
+
+    #[test]
     fn flags_rwx_anonymous_memory() {
         let r = parse_maps_line("7f0000000000-7f0000001000 rwxp 00000000 00:00 0 ").unwrap();
         assert!(r.is_anon());
@@ -1410,6 +1475,20 @@ mod tests {
         ));
         // Missing var → None.
         assert!(ld_preload_from_environ(b"PATH=/usr/bin\0").is_none());
+    }
+
+    #[test]
+    fn extracts_and_scores_ld_audit() {
+        let environ = b"PATH=/usr/bin\0LD_AUDIT=/tmp/a.so\0LD_PRELOAD=/usr/lib/libx.so\0";
+        let v = ld_audit_from_environ(environ).unwrap();
+        assert_eq!(v, "/tmp/a.so");
+        assert!(is_suspicious_preload(&v));
+        assert_eq!(
+            ld_preload_from_environ(environ).as_deref(),
+            Some("/usr/lib/libx.so")
+        );
+        assert!(ld_audit_from_environ(b"PATH=/usr/bin\0LD_AUDIT=\0").is_none());
+        assert!(ld_audit_from_environ(b"XLD_AUDIT=/tmp/a.so\0").is_none());
     }
 
     #[test]

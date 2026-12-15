@@ -423,6 +423,16 @@ mod tests {
     }
 
     #[test]
+    fn ld_audit_runtime_alerts_like_ld_preload_runtime() {
+        for id in ["injection.ld_preload_runtime", "injection.ld_audit_runtime"] {
+            let mut e = finding(id, 80, Severity::High);
+            classify(&mut e);
+            assert_eq!(mode(&e), Some(DetectionMode::Alert), "{id}");
+            assert_eq!(e.severity, Severity::High, "{id}");
+        }
+    }
+
+    #[test]
     fn rootkit_prefix_alerts_and_unknown_rules_never_do() {
         let mut r = finding("rootkit.hidden_process", 90, Severity::High);
         classify(&mut r);
