@@ -56,6 +56,8 @@ pub struct FileTail {
     offset: u64,
     fingerprint: String,
     rest: Vec<u8>,
+    /// Inside an overlong line whose truncated head was already emitted.
+    skipping: bool,
     max_line: usize,
     starts_at_end: bool,
     known: bool,
@@ -80,6 +82,7 @@ impl FileTail {
             offset: 0,
             fingerprint: String::new(),
             rest: Vec::new(),
+            skipping: false,
             max_line: source.max_line_bytes.max(256),
             starts_at_end: source.starts_at_end(),
             known: checkpoint.is_some(),
@@ -119,6 +122,10 @@ impl FileTail {
     }
 
     fn take_incomplete(&mut self) -> Option<TailedLine> {
+        if std::mem::take(&mut self.skipping) {
+            // The tail of an overlong line: already reported as truncated.
+            self.rest.clear();
+        }
         if self.rest.is_empty() {
             return None;
         }
@@ -155,7 +162,7 @@ impl FileTail {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let framed = frame_bytes(&buf[..n], self.max_line, &mut self.rest);
+        let framed = frame_bytes(&buf[..n], self.max_line, &mut self.rest, &mut self.skipping);
         let pos = file
             .stream_position()
             .unwrap_or(self.offset.saturating_add(n as u64));
@@ -348,6 +355,7 @@ impl FileTail {
         self.offset = pos;
         self.fingerprint = fp;
         self.rest.clear();
+        self.skipping = false;
         self.known = true;
         Ok(())
     }

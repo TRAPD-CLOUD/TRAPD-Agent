@@ -27,9 +27,10 @@ fuzz_target!(|fields: [u8; 8]| {
     );
     let framed = format!("{access}\r\n");
     let mut rest = Vec::new();
+    let mut skipping = false;
     let mut lines = Vec::new();
     for chunk in framed.as_bytes().chunks(usize::from(fields[6]) + 1) {
-        lines.extend(framing::frame_bytes(chunk, 2048, &mut rest));
+        lines.extend(framing::frame_bytes(chunk, 2048, &mut rest, &mut skipping));
     }
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].as_str(), access);
