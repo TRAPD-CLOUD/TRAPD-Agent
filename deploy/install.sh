@@ -379,6 +379,56 @@ echo "Release: ${LATEST_TAG}"
 # A compromised mirror may replace hashes too; only the independent release
 # key can authorize the exact version, names, sizes and bytes installed here.
 stage_verified_release
+
+AGENT_STOPPED_FOR_INSTALL=0
+# Replaces the verifier's staging-cleanup trap; keeps that cleanup.
+install_exit() {
+    local rc=$?
+    [[ -n "${RELEASE_STAGE:-}" ]] && rm -rf "$RELEASE_STAGE"
+    if [[ "$rc" -ne 0 && "$AGENT_STOPPED_FOR_INSTALL" == 1 ]]; then
+        echo "Install failed; restarting the previously running agent." >&2
+        systemctl start trapd-agent.service || true
+        systemctl cat trapd-guard.service &>/dev/null && { systemctl start trapd-guard.service || true; }
+    fi
+}
+trap install_exit EXIT
+
+# Re-run / upgrade: stop the running pair before touching anything the agent's
+# tamper watcher protects (binary, units, drop-ins, keys). Writing them under a
+# running agent raises Critical agent-tamper signals for a legitimate install
+# (#339). `systemctl enable --now` below starts the pair again; on a failed
+# install the EXIT trap restarts what was running.
+# The stop is planned: write the single-use, <= 5 min planned-stop marker the
+# agent consumes on SIGTERM (agent/src/selfprotect/stop_marker.rs), so it sends
+# informational selfprotect.service_stop_authorized instead of the high
+# service_stop_requested. Root-only path, same trust as every other installer
+# write; the agent re-validates lifetime and shape and consumes it once.
+write_planned_stop_marker() {
+    local dir="${STATE_DIR}/maintenance" now tmp
+    now="$(date +%s)"
+    install -d -m 0700 -o root -g root "$dir"
+    tmp="$(mktemp "${dir}/.authorized_stop.XXXXXX")"
+    printf '{"v":1,"reason":"upgrade","issued_at":%s,"expires_at":%s}\n' "$now" "$((now + 300))" > "$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "${dir}/authorized_stop.json"
+}
+if systemctl is-active --quiet trapd-agent.service; then
+    echo "Stopping running TRAPD agent for the install..."
+    write_planned_stop_marker
+    # Set before the stop: a stop that fails half-way (process killed, job
+    # failed) must still be undone by the EXIT trap.
+    AGENT_STOPPED_FOR_INSTALL=1
+    stop_units=(trapd-agent.service)
+    # Older layouts have no guard unit; stopping a missing unit fails.
+    if systemctl cat trapd-guard.service &>/dev/null; then
+        stop_units+=(trapd-guard.service)
+    fi
+    if ! systemctl stop "${stop_units[@]}"; then
+        rm -f "${STATE_DIR}/maintenance/authorized_stop.json"
+        exit 1
+    fi
+fi
+
 install -d -m 0755 -o root -g root "$RELEASE_KEY_DIR"
 install -m 0644 -o root -g root "$RELEASE_STAGE/release-key.raw" "$RELEASE_KEY_FILE"
 install -m 0755 "$RELEASE_STAGE/$BINARY_NAME" "${INSTALL_BIN}.new"
