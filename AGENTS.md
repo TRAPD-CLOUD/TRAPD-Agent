@@ -111,10 +111,16 @@ prefix cannot drive an unbounded allocation during recovery.
 
 The durable spool retains at most 16,384 events and 16 MiB of serialized
 payload. Operators can lower either ceiling with `TRAPD_SPOOL_MAX` or
-`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest** event is evicted and
-counted as `persistent_queue_full`: during an outage an operator investigating a
-live incident needs the last few minutes, and refusing new events would blind
-the agent for the rest of the outage.
+`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest bulk** event (see
+`pipeline::is_bulk`: plain file opens, DNS/TLS metadata, fork/exit and file
+create/modify/delete/rename outside `pipeline::is_security_sensitive_path`) is
+evicted first, looking at most 1024 entries from the front; otherwise the
+oldest event goes. Either way it is counted as `persistent_queue_full`: during
+an outage an operator investigating a live incident needs the last few minutes,
+and refusing new events would blind the agent for the rest of the outage. The
+same `is_bulk` classification keeps `RESERVED_CRITICAL_SLOTS` of the collector
+channel free for non-bulk events, so local load noise (issue #335) is shed
+before exec, persistence and credential events.
 
 A full disk or read-only mount does not stop the agent: the journal is marked
 degraded, collection continues in memory, and the lost durability is logged and

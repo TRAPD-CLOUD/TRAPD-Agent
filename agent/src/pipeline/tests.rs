@@ -1088,3 +1088,72 @@ fn sensitive_reads_and_non_telemetry_are_not_bulk() {
     assert!(!super::is_bulk(&exec_event_with_cmdline(8)));
     assert!(!super::is_bulk(&dummy_event()));
 }
+
+fn fork_event() -> AgentEvent {
+    AgentEvent::new(
+        "agent-test".to_string(),
+        "test-host".to_string(),
+        EventClass::Process,
+        EventAction::Fork,
+        Severity::Info,
+        EventData::Fork(crate::schema::ForkData {
+            parent_pid: 1,
+            child_pid: 2,
+            parent_comm: "stress-ng".to_string(),
+            child_comm: "stress-ng".to_string(),
+        }),
+    )
+}
+
+#[test]
+fn load_noise_is_bulk_but_persistence_and_credential_paths_are_not() {
+    assert!(super::is_bulk(&fork_event()));
+    for p in [
+        "/etc/cron.d/rtlab-x",
+        "/var/spool/cron/crontabs/root",
+        "/etc/systemd/system/evil.service",
+        "/home/u/.ssh/authorized_keys",
+        "/root/.ssh/authorized_keys",
+        "/etc/shadow",
+        "/etc/ld.so.preload",
+        "/etc/sudoers.d/x",
+        "/tmp/.rt_history_x",
+        "/home/u/.bash_history",
+        "/home/u/.bashrc",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    for p in [
+        "/tmp/stress-ng-123/hdd-0",
+        "/home/u/build/target/foo.o",
+        "/root/stress-ng-1/file",
+        "/etc/hostname",
+    ] {
+        assert!(!super::is_security_sensitive_path(p), "{p}");
+    }
+}
+
+#[test]
+fn spool_at_capacity_evicts_bulk_before_security_events() {
+    let mut s = Spool::in_memory(4);
+    let exec = s.push(dummy_event()).unwrap();
+    s.push(fork_event()).unwrap();
+    s.push(fork_event()).unwrap();
+    s.push(fork_event()).unwrap();
+    // Two more events must evict the two oldest *bulk* entries, not the exec.
+    s.push(fork_event()).unwrap();
+    let exec2 = s.push(dummy_event()).unwrap();
+    assert_eq!(s.len(), 4);
+    assert!(s.contains_seq(exec));
+    assert!(s.contains_seq(exec2));
+}
+
+#[test]
+fn spool_without_bulk_entries_still_evicts_oldest_first() {
+    let mut s = Spool::in_memory(2);
+    let a = s.push(dummy_event()).unwrap();
+    let b = s.push(dummy_event()).unwrap();
+    let c = s.push(dummy_event()).unwrap();
+    assert!(!s.contains_seq(a));
+    assert!(s.contains_seq(b) && s.contains_seq(c));
+}

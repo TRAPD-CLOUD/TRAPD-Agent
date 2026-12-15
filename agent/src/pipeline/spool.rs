@@ -114,6 +114,10 @@ const RESERVE_REARM_INTERVAL: Duration = Duration::from_secs(300);
 /// size, so re-arming itself cannot push the disk back to full.
 const RESERVE_REARM_HEADROOM: u64 = 2;
 
+/// How far from the front [`Spool::enforce_caps`] looks for a bulk entry to
+/// evict before falling back to the oldest entry.
+const BULK_EVICTION_SCAN: usize = 1024;
+
 /// A queued event and its delivery state.
 #[derive(Debug, Clone)]
 pub struct SpoolEntry {
@@ -608,7 +612,18 @@ impl Spool {
         let mut evicted = 0u64;
         let mut priority_evicted = 0u64;
         while self.mem.len() > self.max_events || self.bytes > self.max_bytes {
-            let Some(old) = self.mem.pop_front() else {
+            // Shed the oldest bulk entry first (see `pipeline::is_bulk`), so a
+            // local noise flood evicts its own file/fork telemetry rather
+            // than the exec and persistence events hidden inside it. The scan
+            // is bounded so a queue without bulk entries costs O(window) per
+            // eviction, not O(len); beyond the window the oldest entry goes.
+            let victim = self
+                .mem
+                .iter()
+                .take(BULK_EVICTION_SCAN)
+                .position(|e| super::is_bulk(&e.event))
+                .unwrap_or(0);
+            let Some(old) = self.mem.remove(victim) else {
                 break;
             };
             if old.event.validation.is_some() {
@@ -637,7 +652,7 @@ impl Spool {
                     priority_evicted,
                     max_events = self.max_events,
                     max_bytes = self.max_bytes,
-                    "spool at capacity — evicting oldest events (backend unreachable?)"
+                    "spool at capacity — evicting oldest bulk events first (backend unreachable or sender not keeping up with the event rate)"
                 );
             }
         }
