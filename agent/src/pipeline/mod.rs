@@ -148,13 +148,28 @@ pub fn is_bulk(event: &AgentEvent) -> bool {
         EventData::FileOpen(open) => open.sensitive_class.is_none(),
         EventData::DnsResolution(_) | EventData::TlsHandshake(_) => true,
         EventData::Fork(_) | EventData::ProcessTerminate(_) => true,
-        EventData::Filesystem(fs) => !is_security_sensitive_path(&fs.path),
+        EventData::Filesystem(fs) => {
+            !matches!(fs.integrity, crate::schema::IntegrityStatus::Violation)
+                && !is_security_sensitive_path(&fs.path)
+        }
         EventData::FileUnlink(f) => !is_security_sensitive_path(&f.path),
         EventData::FileRename(f) => {
             !is_security_sensitive_path(&f.old_path) && !is_security_sensitive_path(&f.new_path)
         }
         _ => false,
     }
+}
+
+/// Absolute POSIX path, Windows drive path (`C:\` or `C:/`) or UNC/verbatim
+/// (`\\server`, `\\?\`).
+fn is_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
 }
 
 /// Paths whose modification is a persistence, credential or anti-forensics
@@ -165,6 +180,19 @@ pub fn is_bulk(event: &AgentEvent) -> bool {
 /// Deliberately a cheap prefix/suffix check on the already-resolved path: it
 /// runs on the hot ring-buffer path and must not touch the filesystem.
 pub fn is_security_sensitive_path(path: &str) -> bool {
+    // eBPF rename/unlink carry the syscall's path argument, which may be
+    // relative to an unknown cwd (`mv x evil.service` inside
+    // /etc/systemd/system). Unresolvable means "could be anything": keep it.
+    if !is_absolute_path(path) {
+        return true;
+    }
+    // Windows persistence locations (Startup folder, scheduled tasks, hosts,
+    // agent data) share the collector's own definition.
+    if crate::collectors::fs_plan::is_security_critical(&crate::collectors::fs_plan::normalise(
+        path,
+    )) {
+        return true;
+    }
     const PREFIXES: &[&str] = &[
         "/etc/cron",
         "/etc/anacrontab",
