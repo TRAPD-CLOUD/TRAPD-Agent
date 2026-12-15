@@ -45,12 +45,6 @@ fn default_enabled_collectors() -> Vec<String> {
     ]
 }
 
-fn default_logs_enabled() -> bool {
-    true
-}
-fn default_logs_include_builtins() -> bool {
-    false
-}
 fn skip_if_true(v: &bool) -> bool {
     *v
 }
@@ -59,12 +53,6 @@ fn skip_if_false(v: &bool) -> bool {
 }
 fn skip_if_zero(v: &u64) -> bool {
     *v == 0
-}
-fn default_prevention_enabled() -> bool {
-    true
-}
-fn default_fim_enabled() -> bool {
-    true
 }
 fn default_fim_interval() -> u64 {
     900
@@ -82,17 +70,8 @@ fn default_fim_paths() -> Vec<String> {
 fn default_command_poll_interval() -> u64 {
     5
 }
-fn default_inventory_enabled() -> bool {
-    true
-}
-fn default_honeytoken_detection_enabled() -> bool {
-    true
-}
 fn default_honeytoken_response() -> String {
     "alert".into()
-}
-fn default_honeytoken_deception_escalation() -> bool {
-    false
 }
 /// Decoy files the *Windows* agent plants and watches. Empty by default: the
 /// operator decides which paths become honeytokens (the dashboard adds and
@@ -103,9 +82,6 @@ fn default_honeytoken_deception_escalation() -> bool {
 fn default_honeytoken_paths() -> Vec<String> {
     Vec::new()
 }
-fn default_auto_response_enabled() -> bool {
-    false
-}
 fn default_auto_response_action() -> String {
     "alert".into()
 }
@@ -115,29 +91,11 @@ fn default_auto_response_min_severity() -> String {
 fn default_auto_response_min_confidence() -> u8 {
     90
 }
-fn default_memory_scan_enabled() -> bool {
-    true
-}
 fn default_memory_scan_interval_secs() -> u64 {
     120
 }
-fn default_rtr_enabled() -> bool {
-    false
-}
 fn default_rtr_max_artifact_bytes() -> u64 {
     32_768
-}
-fn default_sigma_enabled() -> bool {
-    true
-}
-fn default_anomaly_enabled() -> bool {
-    true
-}
-fn default_vuln_scan_enabled() -> bool {
-    true
-}
-fn default_cis_enabled() -> bool {
-    true
 }
 fn default_siem_format() -> String {
     "cef".into()
@@ -161,7 +119,7 @@ pub struct AgentConfig {
     // ── Prevention (active response) ────────────────────────────────────────────────────────────────────
     /// Master switch for the prevention subsystem.  When `false` the engine
     /// never spawns and the agent behaves as pure telemetry.
-    #[serde(default = "default_prevention_enabled")]
+    #[serde(default = "default_true")]
     pub prevention_enabled: bool,
     /// Interval between calls to `GET /api/v1/agents/{id}/commands`.
     #[serde(default = "default_command_poll_interval")]
@@ -173,7 +131,7 @@ pub struct AgentConfig {
 
     // ── File Integrity Monitoring (SHA256 FIM) ──────────────────────────────
     /// Master switch for SHA256-based file-integrity monitoring.
-    #[serde(default = "default_fim_enabled")]
+    #[serde(default = "default_true")]
     pub fim_enabled: bool,
     /// Roots (files or directories) whose contents are baselined and watched
     /// for cryptographic changes.
@@ -186,13 +144,13 @@ pub struct AgentConfig {
     // ── Asset inventory ─────────────────────────────────────────────────────
     /// Master switch for periodic asset-inventory reporting (hardware, OS,
     /// installed software, users).  When `false` no inventory is collected.
-    #[serde(default = "default_inventory_enabled")]
+    #[serde(default = "default_true")]
     pub inventory_enabled: bool,
 
     // ── Deception / honeytoken detection (step 2) ───────────────────────────
     /// Master switch for honeytoken-access detection. When `false` the eBPF
     /// match table is not armed and accesses are not raised as detections.
-    #[serde(default = "default_honeytoken_detection_enabled")]
+    #[serde(default = "default_true")]
     pub honeytoken_detection_enabled: bool,
     /// Automatic response to a honeytoken access, escalating:
     /// `none` < `alert` < `freeze` < `kill` < `isolate`. Default `alert` (emit a
@@ -209,7 +167,7 @@ pub struct AgentConfig {
     /// event — the agent's signal for the backend to deploy more bait, redirect
     /// the session into a honeypot, or tarpit it (issue #32, point 5). Default
     /// `false`; escalation is an opt-in, backend-coordinated action.
-    #[serde(default = "default_honeytoken_deception_escalation")]
+    #[serde(default)]
     pub honeytoken_deception_escalation: bool,
     /// Decoy file paths the Windows agent plants and monitors (filesystem
     /// honeytokens). Empty entries are ignored; Linux agents ignore the field
@@ -223,7 +181,7 @@ pub struct AgentConfig {
     /// `setuid(0)` privilege escalation and credential-store access. Off by
     /// default: operators opt in so a false positive cannot kill a legitimate
     /// process unattended. Honeytoken hits keep their own `honeytoken_response`.
-    #[serde(default = "default_auto_response_enabled")]
+    #[serde(default)]
     pub auto_response_enabled: bool,
     /// Action when a detection clears the thresholds, escalating:
     /// `none` < `alert` < `kill` < `quarantine` < `isolate`. `kill` SIGKILLs the
@@ -248,7 +206,7 @@ pub struct AgentConfig {
     /// Master switch for the periodic `/proc/<pid>/maps` + `environ` scan that
     /// flags anonymous-executable / memfd / deleted-image execution and runtime
     /// `LD_PRELOAD` injection. Reads only `maps`/`environ` (cheap), default on.
-    #[serde(default = "default_memory_scan_enabled")]
+    #[serde(default = "default_true")]
     pub memory_scan_enabled: bool,
     /// Seconds between memory sweeps (floored at 30).
     #[serde(default = "default_memory_scan_interval_secs")]
@@ -259,7 +217,7 @@ pub struct AgentConfig {
     /// artifact collection: file read, directory listing, process-memory dump).
     /// Off by default; every RTR command is still Ed25519-signed by the backend
     /// like any other response command. Operators opt in to live response.
-    #[serde(default = "default_rtr_enabled")]
+    #[serde(default)]
     pub rtr_enabled: bool,
     /// Maximum bytes returned per RTR artifact (file/memory dump). Larger
     /// payloads are truncated; the result records the original length. Keeps a
@@ -271,7 +229,7 @@ pub struct AgentConfig {
     /// Master switch for the local Sigma detection engine. Default on; the
     /// engine is a no-op until rules are provided (disk `<config>/sigma/` or
     /// the inline `sigma_rules` below).
-    #[serde(default = "default_sigma_enabled")]
+    #[serde(default = "default_true")]
     pub sigma_enabled: bool,
     /// Inline Sigma rule documents (YAML), delivered over the signed config
     /// channel. Merged with the on-disk `<config>/sigma/` baseline and
@@ -284,18 +242,18 @@ pub struct AgentConfig {
     /// Master switch for the statistical anomaly baseline (per-process/user
     /// rolling profiles + z-score scoring). Default on; learns silently and
     /// only scores once a baseline has formed.
-    #[serde(default = "default_anomaly_enabled")]
+    #[serde(default = "default_true")]
     pub anomaly_detection_enabled: bool,
 
     // ── Vulnerability & compliance ──────────────────────────────────────────
     /// Correlate the installed-package inventory against the local CVE feed
     /// (`<config>/cve_feed.json`) and emit an SBOM (CycloneDX) in the inventory
     /// snapshot. Default on.
-    #[serde(default = "default_vuln_scan_enabled")]
+    #[serde(default = "default_true")]
     pub vuln_scan_enabled: bool,
     /// Run the built-in CIS-style host-hardening checks in the inventory
     /// snapshot. Default on.
-    #[serde(default = "default_cis_enabled")]
+    #[serde(default = "default_true")]
     pub cis_benchmark_enabled: bool,
 
     // ── SIEM forwarding ─────────────────────────────────────────────────────
@@ -331,15 +289,12 @@ pub struct AgentConfig {
     /// an empty `logs` list the collector auto-discovers the built-in Linux
     /// security catalogue (sshd, sudo, auditd, nginx, apache, postgres,
     /// mysql, docker) and only arms sources whose paths actually exist.
-    #[serde(default = "default_logs_enabled", skip_serializing_if = "skip_if_true")]
+    #[serde(default = "default_true", skip_serializing_if = "skip_if_true")]
     pub logs_enabled: bool,
     /// When `logs` is non-empty, also arm the built-in catalogue. Default
     /// `false`: an explicit list is exclusive. Empty `logs` always discovers
     /// builtins (subject to `logs_enabled`).
-    #[serde(
-        default = "default_logs_include_builtins",
-        skip_serializing_if = "skip_if_false"
-    )]
+    #[serde(default, skip_serializing_if = "skip_if_false")]
     pub logs_include_builtins: bool,
     /// Explicit log sources. Empty means "use the built-in catalogue".
     /// See [`LogSourceConfig`].
@@ -571,41 +526,41 @@ impl Default for AgentConfig {
             config_poll_interval_secs: default_config_poll_interval(),
             enabled_collectors: default_enabled_collectors(),
             fs_watch_paths: default_fs_watch_paths(),
-            prevention_enabled: default_prevention_enabled(),
+            prevention_enabled: default_true(),
             command_poll_interval_secs: default_command_poll_interval(),
             isolation_allowlist_ips: Vec::new(),
-            fim_enabled: default_fim_enabled(),
+            fim_enabled: default_true(),
             fim_paths: default_fim_paths(),
             fim_interval_secs: default_fim_interval(),
-            inventory_enabled: default_inventory_enabled(),
-            honeytoken_detection_enabled: default_honeytoken_detection_enabled(),
+            inventory_enabled: default_true(),
+            honeytoken_detection_enabled: default_true(),
             honeytoken_response: default_honeytoken_response(),
             honeytoken_accessor_allowlist: Vec::new(),
-            honeytoken_deception_escalation: default_honeytoken_deception_escalation(),
+            honeytoken_deception_escalation: false,
             honeytoken_paths: default_honeytoken_paths(),
-            auto_response_enabled: default_auto_response_enabled(),
+            auto_response_enabled: false,
             auto_response_action: default_auto_response_action(),
             auto_response_min_severity: default_auto_response_min_severity(),
             auto_response_min_confidence: default_auto_response_min_confidence(),
             auto_response_allowlist: Vec::new(),
             detection_suppressions: Vec::new(),
-            memory_scan_enabled: default_memory_scan_enabled(),
+            memory_scan_enabled: default_true(),
             memory_scan_interval_secs: default_memory_scan_interval_secs(),
-            rtr_enabled: default_rtr_enabled(),
+            rtr_enabled: false,
             rtr_max_artifact_bytes: default_rtr_max_artifact_bytes(),
-            sigma_enabled: default_sigma_enabled(),
+            sigma_enabled: default_true(),
             sigma_rules: Vec::new(),
-            anomaly_detection_enabled: default_anomaly_enabled(),
-            vuln_scan_enabled: default_vuln_scan_enabled(),
-            cis_benchmark_enabled: default_cis_enabled(),
+            anomaly_detection_enabled: default_true(),
+            vuln_scan_enabled: default_true(),
+            cis_benchmark_enabled: default_true(),
             siem_enabled: false,
             siem_format: default_siem_format(),
             siem_syslog_address: String::new(),
             siem_hec_url: String::new(),
             siem_hec_token: String::new(),
             cve_feed: Vec::new(),
-            logs_enabled: default_logs_enabled(),
-            logs_include_builtins: default_logs_include_builtins(),
+            logs_enabled: default_true(),
+            logs_include_builtins: false,
             logs: Vec::new(),
             rule_modes: Vec::new(),
             etw_enabled: true,
@@ -920,20 +875,32 @@ pub fn load_persisted() -> Result<AgentConfig> {
 }
 
 fn load_persisted_from(watermark_path: &Path, cache_path: &Path) -> Result<AgentConfig> {
-    let has_watermark =
-        match crate::paths::bounded_regular_bytes(watermark_path, MAX_CONFIG_BYTES as u64) {
-            Ok(bytes) => {
-                let record: IssuedAtRecord = serde_json::from_slice(&bytes)
-                    .context("invalid config replay state at startup")?;
-                if let Some(cfg) = record.config {
-                    info!("Loaded last-known-good config from atomic replay state");
-                    return Ok(cfg);
-                }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e).context("cannot read config replay state at startup"),
-        };
+    config_from_state(read_replay_state(watermark_path)?, cache_path)
+}
+
+/// The replay-state record at `path`; `None` on a fresh installation.
+fn read_replay_state(path: &Path) -> Result<Option<IssuedAtRecord>> {
+    match crate::paths::bounded_regular_bytes(path, MAX_CONFIG_BYTES as u64) {
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice(&bytes).context("invalid config replay state at startup")?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("cannot read config replay state at startup"),
+    }
+}
+
+/// [`load_persisted_from`] once the replay state has been read.
+fn config_from_state(state: Option<IssuedAtRecord>, cache_path: &Path) -> Result<AgentConfig> {
+    let has_watermark = match state {
+        Some(IssuedAtRecord {
+            config: Some(cfg), ..
+        }) => {
+            info!("Loaded last-known-good config from atomic replay state");
+            return Ok(cfg);
+        }
+        Some(_) => true,
+        None => false,
+    };
     match crate::paths::bounded_regular_bytes(cache_path, MAX_CONFIG_BYTES as u64) {
         Ok(bytes) => {
             anyhow::ensure!(
@@ -987,18 +954,11 @@ fn load_and_repair_cache_from(
     watermark_path: &Path,
     cache_path: &Path,
 ) -> Result<(AgentConfig, Option<(CacheDivergence, bool)>)> {
-    let snapshot =
-        match crate::paths::bounded_regular_bytes(watermark_path, MAX_CONFIG_BYTES as u64) {
-            Ok(bytes) => {
-                serde_json::from_slice::<IssuedAtRecord>(&bytes)
-                    .context("invalid config replay state at startup")?
-                    .config
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).context("cannot read config replay state at startup"),
-        };
-    let Some(cfg) = snapshot else {
-        return Ok((load_persisted_from(watermark_path, cache_path)?, None));
+    let cfg = match read_replay_state(watermark_path)? {
+        Some(IssuedAtRecord {
+            config: Some(cfg), ..
+        }) => cfg,
+        state => return Ok((config_from_state(state, cache_path)?, None)),
     };
     info!("Loaded last-known-good config from atomic replay state");
 
@@ -1084,16 +1044,14 @@ fn persist_config(cfg: &AgentConfig) {
                 warn!(error = %e, "cannot persist last-known-good config");
             }
             // The adopted (signed) policy changed: journal its digest.
-            {
-                use sha2::{Digest as _, Sha256};
-                crate::selfprotect::journal::record(
-                    "config_changed",
-                    serde_json::json!({
-                        "config_sha256": hex::encode(Sha256::digest(&bytes)),
-                        "bytes": bytes.len(),
-                    }),
-                );
-            }
+            use sha2::{Digest as _, Sha256};
+            crate::selfprotect::journal::record(
+                "config_changed",
+                serde_json::json!({
+                    "config_sha256": hex::encode(Sha256::digest(&bytes)),
+                    "bytes": bytes.len(),
+                }),
+            );
         }
         Err(e) => warn!(error = %e, "cannot serialise config for persistence"),
     }
@@ -1231,15 +1189,12 @@ impl ConfigPuller {
     /// config was actually adopted, so the caller knows whether to cache the
     /// ETag.
     fn apply_body(&mut self, body: &[u8]) -> bool {
-        let verifier = match self.verifier.as_mut() {
-            Some(v) => v,
-            None => {
-                warn!(
-                    "received config update but no signing key is provisioned — ignoring \
-                     (keeping last-known-good)"
-                );
-                return false;
-            }
+        let Some(verifier) = self.verifier.as_mut() else {
+            warn!(
+                "received config update but no signing key is provisioned — ignoring \
+                 (keeping last-known-good)"
+            );
+            return false;
         };
         let signed: WireConfig = match serde_json::from_slice(body) {
             Ok(s) => s,
@@ -1269,8 +1224,7 @@ impl ConfigPuller {
                 let unchanged = self
                     .config
                     .read()
-                    .map(|cur| verifier.is_applied_replay_wire(&signed, &cur))
-                    .unwrap_or(false);
+                    .is_ok_and(|cur| verifier.is_applied_replay_wire(&signed, &cur));
                 if unchanged {
                     debug!("backend re-served the config that is already applied");
                     return true;

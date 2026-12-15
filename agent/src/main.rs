@@ -93,7 +93,9 @@ async fn main() -> Result<()> {
         selfprotect::watchdog::run_watchdog(monitored_pid);
     }
 
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    let subcommand = std::env::args().nth(1);
+    let subcommand = subcommand.as_deref();
+    if subcommand == Some("--version") {
         println!("trapd-agent v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
@@ -115,7 +117,7 @@ async fn main() -> Result<()> {
 
     // `trapd-agent guard` — the second service of the guard pair (`trapd-guard`):
     // watches the agent and restarts it; holds no backend credentials.
-    if std::env::args().nth(1).as_deref() == Some("guard") {
+    if subcommand == Some("guard") {
         paths::init_state_dir()?;
         return selfprotect::guard::run::run_until_signal().await;
     }
@@ -123,7 +125,7 @@ async fn main() -> Result<()> {
     // `trapd-agent --apply-update` — helper started by the root-owned
     // `trapd-agent-update.service`; applies (or rolls back) a staged update.
     // The service itself cannot write its own binary (`ProtectSystem=strict`).
-    if std::env::args().nth(1).as_deref() == Some("--apply-update") {
+    if subcommand == Some("--apply-update") {
         paths::init_state_dir()?;
         return update::run_apply_helper();
     }
@@ -131,7 +133,7 @@ async fn main() -> Result<()> {
     // `trapd-agent --repair-units` — transient root unit started by the apply
     // helper when the installed systemd units are older than this binary.
     #[cfg(target_os = "linux")]
-    if std::env::args().nth(1).as_deref() == Some("--repair-units") {
+    if subcommand == Some("--repair-units") {
         return update::units::run_repair_cli();
     }
 
@@ -139,7 +141,7 @@ async fn main() -> Result<()> {
     // On Windows that is the honeytoken decoy files + the registry decoys;
     // Linux honeytokens are deployed/revoked over the signed command channel,
     // so there is nothing to clean up locally.
-    if std::env::args().nth(1).as_deref() == Some("uninstall") {
+    if subcommand == Some("uninstall") {
         #[cfg(target_os = "windows")]
         {
             paths::init_state_dir()?;
@@ -154,20 +156,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // `trapd-agent validation list|run --offline`: the validation catalog and
+    // an offline run of its scenarios (no backend, no marking).
+    if subcommand == Some("validation") {
+        return validation::cli::run(&subcommand_args());
+    }
     // `trapd-agent perf-sysctl <apply|revert>`, run by the package scripts:
     // lowers Ubuntu's perf_event_paranoid=4 to 3 so the unit's CAP_PERFMON
     // can attach eBPF tracepoints, and restores it on removal (issue #216).
-    // `trapd-agent validation list|run --offline`: the validation catalog and
-    // an offline run of its scenarios (no backend, no marking).
-    if std::env::args().nth(1).as_deref() == Some("validation") {
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        return validation::cli::run(&args);
-    }
-    if std::env::args().nth(1).as_deref() == Some("perf-sysctl") {
+    if subcommand == Some("perf-sysctl") {
         #[cfg(target_os = "linux")]
         {
-            let args: Vec<String> = std::env::args().skip(2).collect();
-            return collectors::linux::perf_sysctl::run(&args);
+            return collectors::linux::perf_sysctl::run(&subcommand_args());
         }
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("perf-sysctl is Linux only");
@@ -176,24 +176,22 @@ async fn main() -> Result<()> {
     // `trapd-agent uninstall-gate [--token-file <path>]`, run by the deb's
     // prerm before the service is stopped for a removal: a failure (non-zero
     // exit) aborts the removal. Same gate as the Windows MSI action.
-    if std::env::args().nth(1).as_deref() == Some("uninstall-gate") {
+    if subcommand == Some("uninstall-gate") {
         paths::load_agent_env_file();
         paths::init_state_dir()?;
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        return selfprotect::maintenance::run_uninstall_gate(&args)
+        return selfprotect::maintenance::run_uninstall_gate(&subcommand_args())
             .inspect_err(|e| error!("uninstall refused: {e:#}"));
     }
 
     // `trapd-agent maintenance --purpose stop --token-file <path>` — sanctioned
     // stop authorised by a signed, single-use maintenance token (file input only).
-    if std::env::args().nth(1).as_deref() == Some("maintenance") {
+    if subcommand == Some("maintenance") {
         // Same identity and state dir as the service: systemd loads agent.env
         // via EnvironmentFile, a shell does not. Load it before the (cached)
         // state dir is resolved.
         paths::load_agent_env_file();
         paths::init_state_dir()?;
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        return selfprotect::maintenance::run_cli(&args, || {
+        return selfprotect::maintenance::run_cli(&subcommand_args(), || {
             let status = std::process::Command::new("systemctl")
                 .args(["stop", "trapd-agent"])
                 .status()
@@ -207,33 +205,31 @@ async fn main() -> Result<()> {
     // pipeline. Read-only and side-effect free, so it must run before any of
     // the start-up work below (which would fight the live agent for the state
     // directory).
-    {
-        let args: Vec<String> = std::env::args().collect();
-        if args.get(1).map(String::as_str) == Some("diagnostics") {
-            paths::init_state_dir()?;
-            return match args.get(2).map(String::as_str) {
-                Some("telemetry") => {
-                    print!("{}", telemetry::diagnostics::run());
-                    Ok(())
-                }
-                // Runs one cross-view sweep in this process and reports the
-                // views as well as the findings, so an operator can see whether
-                // each interface actually answered before trusting a clean
-                // result. Read-only: it leaves the agent's baselines alone.
-                #[cfg(target_os = "linux")]
-                Some("rootkit") => {
-                    print!("{}", rootkit::diagnostics());
-                    Ok(())
-                }
-                other => {
-                    eprintln!(
-                        "unknown diagnostics topic {:?}\n\nusage: trapd-agent diagnostics <telemetry|rootkit>",
-                        other.unwrap_or("(none)")
-                    );
-                    std::process::exit(2);
-                }
-            };
-        }
+    if subcommand == Some("diagnostics") {
+        paths::init_state_dir()?;
+        let topic = std::env::args().nth(2);
+        return match topic.as_deref() {
+            Some("telemetry") => {
+                print!("{}", telemetry::diagnostics::run());
+                Ok(())
+            }
+            // Runs one cross-view sweep in this process and reports the
+            // views as well as the findings, so an operator can see whether
+            // each interface actually answered before trusting a clean
+            // result. Read-only: it leaves the agent's baselines alone.
+            #[cfg(target_os = "linux")]
+            Some("rootkit") => {
+                print!("{}", rootkit::diagnostics());
+                Ok(())
+            }
+            other => {
+                eprintln!(
+                    "unknown diagnostics topic {:?}\n\nusage: trapd-agent diagnostics <telemetry|rootkit>",
+                    other.unwrap_or("(none)")
+                );
+                std::process::exit(2);
+            }
+        };
     }
 
     paths::init_state_dir()?;
@@ -273,9 +269,8 @@ async fn main() -> Result<()> {
     // (enrollment, ingest, heartbeat, config-pull, command-pull) are skipped.
     // Enabled explicitly with TRAPD_OFFLINE=1, or implicitly when no backend
     // URL is configured (so a bare `trapd-agent` run just works for testing).
-    let backend_configured = std::env::var("TRAPD_BACKEND_URL")
-        .map(|u| !u.trim().is_empty())
-        .unwrap_or(false);
+    let backend_configured =
+        std::env::var("TRAPD_BACKEND_URL").is_ok_and(|u| !u.trim().is_empty());
     let offline = env_truthy("TRAPD_OFFLINE") || !backend_configured;
 
     let mut backend_change = None;
@@ -981,11 +976,11 @@ pub(crate) async fn consume_batch_with(
     if let Err(err) = write_events(&fresh, mode).await {
         error!("Failed to write events: {err}");
     }
+    let forward_validation = validation::siem_forward();
     for event in &fresh {
-        if event.validation.is_some() && !validation::siem_forward() {
-            continue;
+        if event.validation.is_none() || forward_validation {
+            siem.forward(event).await;
         }
-        siem.forward(event).await;
     }
     to_spool.extend(fresh);
     spool_events(to_spool, buf).await;
@@ -1019,6 +1014,12 @@ async fn spool_events(events: Vec<schema::AgentEvent>, buf: &Arc<Mutex<Spool>>) 
     }
 }
 
+/// Arguments after the subcommand (argv[2..]).
+#[cfg(target_os = "linux")]
+fn subcommand_args() -> Vec<String> {
+    std::env::args().skip(2).collect()
+}
+
 /// All CLI dispatchers use Unicode strings. Check the immutable process argv
 /// before dispatch, including the watchdog and the Windows helper entry point.
 fn validate_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
@@ -1029,8 +1030,6 @@ fn validate_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Res
     Ok(())
 }
 
-/// Interpret an environment variable as a boolean flag.
-/// True for `1`, `true`, `yes`, `on` (case-insensitive); false otherwise.
 /// A finding from a rule the local catalog does not know: `classify` marks it
 /// with the `signal:uncatalogued` severity reason.
 fn is_uncatalogued(event: &schema::AgentEvent) -> bool {
@@ -1038,15 +1037,15 @@ fn is_uncatalogued(event: &schema::AgentEvent) -> bool {
         if d.severity_reasons.iter().any(|r| r == "signal:uncatalogued"))
 }
 
+/// Interpret an environment variable as a boolean flag.
+/// True for `1`, `true`, `yes`, `on` (case-insensitive); false otherwise.
 fn env_truthy(key: &str) -> bool {
-    std::env::var(key)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    std::env::var(key).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Load the persistent device identity, generating one on first run.
