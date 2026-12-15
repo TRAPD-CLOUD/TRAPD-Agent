@@ -1177,6 +1177,7 @@ fn fs_event(path: &str, integrity: crate::schema::IntegrityStatus) -> AgentEvent
             actor: None,
             actor_evidence: None,
             change_summary: None,
+            content_kind: None,
         }),
     )
 }
