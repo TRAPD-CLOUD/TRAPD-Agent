@@ -342,7 +342,6 @@ class ReleaseVerification(Harness):
                     self.assertNotEqual(self.run_script(name).returncode, 0)
                     self.assert_untouched()
 
-    @unittest.skipUnless(os.environ.get("TRAPD_TEST_XTASK"), "set TRAPD_TEST_XTASK to the built Rust release signer")
     def signed_digest(self):
         return self.ed25519(hashlib.sha256((self.assets / "trapd-agent-linux-x86_64").read_bytes()).digest())
 
@@ -383,6 +382,7 @@ class ReleaseVerification(Harness):
                 self.assertFalse((self.host / "etc/trapd/binary.sig").exists())
                 self.agent.write_bytes(self.old)
 
+    @unittest.skipUnless(os.environ.get("TRAPD_TEST_XTASK"), "set TRAPD_TEST_XTASK")
     def test_rust_release_signer_output_is_accepted_by_bootstrap(self):
         private_der = subprocess.check_output(["openssl", "pkey", "-in", str(self.key), "-outform", "DER"])
         self.assertEqual(private_der[:16].hex(), "302e020100300506032b657004220420")
