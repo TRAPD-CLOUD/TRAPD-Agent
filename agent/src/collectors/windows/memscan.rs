@@ -257,7 +257,9 @@ impl Collector for MemScanCollector {
             }
             last_sweep = Some(tokio::time::Instant::now());
 
-            let mut seen = std::mem::take(&mut self.seen);
+            // A copy, so a panicking sweep cannot drop the dedup state and
+            // re-report every known region on the next interval.
+            let mut seen = self.seen.clone();
             let swept = tokio::task::spawn_blocking(move || {
                 let (findings, live) = sweep(own_pid, &mut seen);
                 (findings, live, seen)
