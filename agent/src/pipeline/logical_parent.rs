@@ -47,6 +47,8 @@ const TASK_TTL: Duration = Duration::days(7);
 const SKEW: Duration = Duration::seconds(2);
 /// How far apart 4697 and 7045 of one installation may be.
 const MERGE_WINDOW: Duration = Duration::seconds(60);
+/// Longest task argument string kept; longer ones make the task unlinkable.
+const MAX_ARGS: usize = 8 * 1024;
 /// Longest name, account or logon id copied from a record.
 const MAX_TEXT: usize = 512;
 
@@ -154,7 +156,11 @@ fn task_actions(xml: &str) -> Vec<(Image, Option<String>)> {
         .filter(|n| n.tag_name().name() == "Exec")
         .filter_map(|exec| {
             let image = Image::parse(&text(exec, "Command")?)?;
-            let args = text(exec, "Arguments").and_then(|a| bounded(&a));
+            // Compared exactly, so never shortened: an oversized argument
+            // string counts as unknown and the task is not linked.
+            let args = text(exec, "Arguments")
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty() && a.len() <= MAX_ARGS);
             Some((image, args))
         })
         .take(32)
@@ -867,5 +873,37 @@ mod tests {
         stage.annotate(&mut [service(0, "S", r"C:\x\s.exe")]);
         stage.annotate(&mut [create(SERVICE_TTL.num_seconds() + 1, SCM, r"C:\y.exe", "")]);
         assert!(stage.registrations.is_empty());
+    }
+
+    #[test]
+    fn long_arguments_are_kept_whole_or_not_at_all() {
+        let long = "a".repeat(600);
+        let huge = "b".repeat(MAX_ARGS + 1);
+        let mut stage = LogicalParents::new();
+        stage.annotate(&mut [
+            task(4698, 0, r"\L", r"C:\x\l.exe", &long),
+            task(4698, 0, r"\H", r"C:\x\h.exe", &huge),
+        ]);
+        let mut batch = [
+            create(1, SCHED, r"C:\x\l.exe", &format!(r"C:\x\l.exe {long}")),
+            create(
+                1,
+                SCHED,
+                r"C:\x\l.exe",
+                &format!(r"C:\x\l.exe {}", &long[..512]),
+            ),
+            create(1, SCHED, r"C:\x\h.exe", &format!(r"C:\x\h.exe {huge}")),
+            create(
+                1,
+                SCHED,
+                r"C:\x\h.exe",
+                &format!(r"C:\x\h.exe {}", &huge[..512]),
+            ),
+        ];
+        stage.annotate(&mut batch);
+        assert_eq!(parent_of(&batch[0]).unwrap().name, r"\L");
+        assert!(parent_of(&batch[1]).is_none());
+        assert!(parent_of(&batch[2]).is_none());
+        assert!(parent_of(&batch[3]).is_none());
     }
 }
