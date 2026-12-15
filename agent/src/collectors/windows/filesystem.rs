@@ -729,7 +729,11 @@ impl Collector for FilesystemCollector {
                     if cfg.fim_enabled && (first || last_scan.elapsed().as_secs() >= cfg.fim_interval_secs.max(10)) {
                         let roots = windows_paths(&cfg.fim_paths, &defaults.fim_paths);
                         let scanned_roots = roots.clone();
-                        match tokio::task::spawn_blocking(move || scan(roots)).await? {
+                        // A panicking scan is one failed sweep, not the end of FIM.
+                        let outcome = tokio::task::spawn_blocking(move || scan(roots))
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("FIM scan task failed: {e}")));
+                        match outcome {
                             Ok(ScanResult { files: mut current, incomplete }) => {
                                 // Changing the configured scope must not invent deletions.
                                 if !previous_scan_paths.is_empty() && previous_scan_paths != scanned_roots { baseline.clear(); }

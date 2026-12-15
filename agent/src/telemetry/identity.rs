@@ -343,13 +343,14 @@ pub fn windows_process_image(pid: i32) -> Option<String> {
         if process.is_null() {
             return None;
         }
-        let mut image = vec![0u16; 32_768];
-        let mut size = image.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut size);
+        // Grow from 1 KiB instead of zeroing 64 KiB for every lookup.
+        let image = trapd_response::winguard::read_growing(|buf| {
+            let mut size = u32::try_from(buf.len()).ok()?;
+            let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size);
+            (ok != 0).then_some(size as usize)
+        });
         CloseHandle(process);
-        (ok != 0)
-            .then(|| String::from_utf16(&image[..size as usize]).ok())
-            .flatten()
+        image
     }
 }
 

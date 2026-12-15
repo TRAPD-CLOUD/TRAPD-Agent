@@ -217,12 +217,10 @@ impl Engine {
                 if f.seek(SeekFrom::Start(*start)).is_err() {
                     continue;
                 }
-                let mut chunk = vec![0u8; (end - start) as usize];
                 // Reads can short-read or fail per region (guard pages, races);
-                // keep whatever we got and move on.
-                if let Ok(n) = f.read(&mut chunk) {
-                    buf.extend_from_slice(&chunk[..n]);
-                }
+                // keep whatever the region yields until EOF or an error, not
+                // just the first (possibly partial) read.
+                let _ = (&mut *f).take(end - start).read_to_end(&mut buf);
             }
         }
         let note = if mem.is_err() {

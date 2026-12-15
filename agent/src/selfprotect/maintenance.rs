@@ -63,6 +63,8 @@ const KEY_FILE: &str = "maintenance_signing.pub";
 /// Consumed-nonce records are kept this long after the token expired; a
 /// replay after that point fails the expiry check on its own.
 const RECORD_RETENTION_SECS: i64 = 24 * 3600;
+/// Consumed-token records kept regardless of expiry (see `ConsumedStore::prune`).
+const MIN_RETAINED_RECORDS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -398,18 +400,30 @@ impl ConsumedStore {
     }
 
     /// Drop records of long-expired tokens that the backend already knows about.
+    ///
+    /// The newest [`MIN_RETAINED_RECORDS`] records are kept whatever the clock
+    /// says: a local administrator who steps the clock forward to have records
+    /// pruned and then back again must not get a used token accepted twice.
     pub fn prune(&self, now: i64) {
+        self.prune_keeping(now, MIN_RETAINED_RECORDS);
+    }
+
+    fn prune_keeping(&self, now: i64, floor: usize) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if let Some(r) = self.read(&name) {
-                if r.reported && r.exp.saturating_add(RECORD_RETENTION_SECS) < now {
-                    let _ = std::fs::remove_file(entry.path());
-                }
+        let mut records: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_owned();
+                Some((self.read(&name)?, entry.path()))
+            })
+            .collect();
+        // Newest consumption first; everything past the floor is a candidate.
+        records.sort_by_key(|(r, _)| std::cmp::Reverse(r.consumed_at));
+        for (r, path) in records.into_iter().skip(floor) {
+            if r.reported && r.exp.saturating_add(RECORD_RETENTION_SECS) < now {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -1450,9 +1464,15 @@ mod tests {
         );
         store.mark_reported(nonce()).unwrap();
         assert!(store.pending().next().is_none());
-        store.prune(NOW + 1000);
+        store.prune_keeping(NOW + 1000, 0);
         assert!(store.read(nonce()).is_some(), "recent reported record kept");
+        // A clock stepped far ahead never drops the newest records.
         store.prune(far);
+        assert!(
+            store.read(nonce()).is_some(),
+            "record within the floor kept"
+        );
+        store.prune_keeping(far, 0);
         assert!(store.read(nonce()).is_none(), "old reported record pruned");
     }
 

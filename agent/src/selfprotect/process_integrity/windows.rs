@@ -371,11 +371,13 @@ fn process_image(pid: u32) -> Option<String> {
         if h.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        let image = trapd_response::winguard::read_growing(|buf| {
+            let mut len = u32::try_from(buf.len()).ok()?;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            (ok != 0).then_some(len as usize)
+        });
         CloseHandle(h);
-        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        image
     }
 }
 

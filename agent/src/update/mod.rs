@@ -29,6 +29,9 @@ use apply::{apply_staged, ApplyContext, Outcome};
 use apply::{StagingPaths, UpdateState};
 use manifest::{verify_offer, UpdateOffer, VerifyContext};
 
+/// An offer is a manifest plus signatures; anything larger is refused before it
+/// is buffered.
+const MAX_OFFER_BYTES: usize = 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 /// A staged update younger than this is considered in flight.
 const STAGED_RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
@@ -245,7 +248,11 @@ impl Updater {
             }
             s => anyhow::bail!("update: offer endpoint returned HTTP {s}"),
         }
-        let offer: UpdateOffer = resp.json().await.context("update: malformed offer")?;
+        let body = crate::http::bounded_body(resp, MAX_OFFER_BYTES)
+            .await
+            .context("update: offer body")?;
+        let offer: UpdateOffer =
+            serde_json::from_slice(&body).context("update: malformed offer")?;
 
         let v2 = crate::sigv2::get();
         let chain = trust_state::load_release_chain().context("update: release trust state")?;

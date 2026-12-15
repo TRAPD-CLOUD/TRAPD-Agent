@@ -148,19 +148,51 @@ impl snapshot::SnapshotProc for RealProc {
     }
 }
 
-/// Resolve a username from `/etc/passwd` (shared by the readers).
+/// Resolve a username from `/etc/passwd` (shared by the readers and the
+/// honeytoken attribution in `detection_host`).
+///
+/// Parsed once and kept until the file changes (one `stat` per lookup instead
+/// of reading and scanning up to 1 MiB for every alert or forensic capture).
 #[cfg(not(windows))]
-fn username_for_uid(uid: u32) -> Option<String> {
-    let bytes =
-        crate::paths::bounded_regular_bytes(std::path::Path::new("/etc/passwd"), 1024 * 1024)
-            .ok()?;
-    std::str::from_utf8(&bytes).ok()?.lines().find_map(|line| {
+pub(crate) fn username_for_uid(uid: u32) -> Option<String> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = (u64, u64, i64, i64, u64);
+    type Parsed = Option<(Stamp, HashMap<u32, String>)>;
+    static CACHE: OnceLock<Mutex<Parsed>> = OnceLock::new();
+    const PASSWD: &str = "/etc/passwd";
+
+    let meta = std::fs::metadata(PASSWD).ok()?;
+    let stamp = (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+    );
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    if cache.as_ref().is_none_or(|(s, _)| *s != stamp) {
+        let bytes =
+            crate::paths::bounded_regular_bytes(std::path::Path::new(PASSWD), 1024 * 1024).ok()?;
+        *cache = Some((stamp, parse_passwd(std::str::from_utf8(&bytes).ok()?)));
+    }
+    cache.as_ref()?.1.get(&uid).cloned()
+}
+
+/// `uid -> name`, first entry wins (as a linear scan would).
+#[cfg(not(windows))]
+fn parse_passwd(text: &str) -> std::collections::HashMap<u32, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
         let mut f = line.splitn(7, ':');
-        let name = f.next()?;
-        let _ = f.next();
-        let u = f.next()?.parse::<u32>().ok()?;
-        (u == uid).then(|| name.to_string())
-    })
+        let (Some(name), _, Some(Ok(uid))) = (f.next(), f.next(), f.next().map(str::parse::<u32>))
+        else {
+            continue;
+        };
+        map.entry(uid).or_insert_with(|| name.to_string());
+    }
+    map
 }
 
 /// Windows readers. There is no `/proc`: process facts come from the process
@@ -239,5 +271,23 @@ mod win {
         fn open_fds(&self, _: i32) -> (Vec<String>, usize) {
             (Vec::new(), 0)
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod passwd_tests {
+    #[test]
+    fn passwd_parsing_keeps_the_first_entry_and_skips_garbage() {
+        let map = super::parse_passwd(
+            "root:x:0:0:root:/root:/bin/bash\n# comment\nbroken\nalice:x:1000:1000::/home/alice:/bin/sh\nalias:x:1000:1000::/:/bin/sh\nbad:x:notanumber:0::/:\n",
+        );
+        assert_eq!(map.get(&0).map(String::as_str), Some("root"));
+        assert_eq!(map.get(&1000).map(String::as_str), Some("alice"));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn cached_lookup_matches_the_system_file() {
+        assert_eq!(super::username_for_uid(0).as_deref(), Some("root"));
     }
 }

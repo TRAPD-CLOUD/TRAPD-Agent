@@ -227,7 +227,8 @@ fn suppression_matches(r: &SuppressionRule, d: &DetectionData, at: DateTime<Utc>
     if r.expires_at.is_some_and(|t| t <= at) || !glob_match(&r.rule, &d.rule_id) {
         return false;
     }
-    let corr = d.correlation.clone().unwrap_or_default();
+    let default_corr = Default::default();
+    let corr = d.correlation.as_ref().unwrap_or(&default_corr);
     let evidence = |k: &str| d.evidence.get(k).and_then(|v| v.as_str()).map(String::from);
     let plain = |pattern: &Option<String>, value: Option<String>| match pattern {
         None => true,
@@ -279,13 +280,38 @@ fn digest_hex(d: &str) -> &str {
 }
 
 fn glob_match(pattern: &str, value: &str) -> bool {
-    match globset::GlobBuilder::new(pattern)
+    match compiled_glob(pattern) {
+        Some(g) => g.is_match(value),
+        None => pattern == value,
+    }
+}
+
+/// Compiled suppression globs by pattern. Compiling is a regex build (tens of
+/// microseconds) and ran up to four times per rule for every detection; the
+/// patterns come from the signed config, so the set is small. Bounded anyway:
+/// cleared when full.
+fn compiled_glob(pattern: &str) -> Option<std::sync::Arc<globset::GlobMatcher>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const MAX_CACHED: usize = 4096;
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<std::sync::Arc<globset::GlobMatcher>>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(pattern).cloned()) {
+        return hit;
+    }
+    let built = globset::GlobBuilder::new(pattern)
         .literal_separator(false)
         .build()
-    {
-        Ok(g) => g.compile_matcher().is_match(value),
-        Err(_) => pattern == value,
+        .ok()
+        .map(|g| std::sync::Arc::new(g.compile_matcher()));
+    if let Ok(mut c) = cache.lock() {
+        if c.len() >= MAX_CACHED {
+            c.clear();
+        }
+        c.insert(pattern.to_owned(), built.clone());
     }
+    built
 }
 
 fn remote_match(pattern: &str, ip: Option<&str>, domain: Option<&str>) -> bool {

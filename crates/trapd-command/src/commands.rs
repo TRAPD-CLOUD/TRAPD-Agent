@@ -544,6 +544,34 @@ struct NonceRecord {
 /// Longest lifetime a v1 command may carry: the backend signer's cap (24 h).
 const MAX_V1_COMMAND_TTL_SECS: i64 = 24 * 3600;
 
+/// Nonce records kept regardless of their expiry. Pruning by expiry alone
+/// trusts the wall clock: whoever can step it forward once (NTP spoofing, a
+/// local time change) drops the records, steps it back and replays a captured
+/// command that is still inside its window. Commands are rare, so keeping the
+/// most recent ones costs little and makes that need this many newer commands.
+const MIN_RETAINED_NONCES: usize = 1024;
+
+/// The records to keep before adding a new one: every unexpired record, plus
+/// the most recent expired ones up to [`MIN_RETAINED_NONCES`] in total.
+fn retained(records: &[NonceRecord], now: DateTime<Utc>) -> Vec<NonceRecord> {
+    let expired = records.iter().filter(|r| r.expires_at <= now).count();
+    let live = records.len() - expired;
+    let mut drop = expired.saturating_sub(MIN_RETAINED_NONCES.saturating_sub(live));
+    // Records are appended in arrival order: drop the oldest expired ones.
+    records
+        .iter()
+        .filter(|r| {
+            if drop > 0 && r.expires_at <= now {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 struct NonceStore {
     path: std::path::PathBuf,
     seen: HashSet<Uuid>,
@@ -584,12 +612,7 @@ impl NonceStore {
         {
             return Ok(false);
         }
-        let mut records: Vec<_> = self
-            .records
-            .iter()
-            .filter(|r| r.expires_at > now)
-            .cloned()
-            .collect();
+        let mut records = retained(&self.records, now);
         records.push(NonceRecord {
             command_id: Some(command_id),
             nonce,
@@ -1406,5 +1429,42 @@ mod v2_tests {
                 .code(),
             "bad_signature"
         );
+    }
+}
+
+#[cfg(test)]
+mod nonce_retention_tests {
+    use super::*;
+
+    fn rec(expires_at: DateTime<Utc>) -> NonceRecord {
+        NonceRecord {
+            command_id: Some(Uuid::new_v4()),
+            nonce: Uuid::new_v4(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn a_clock_jump_forward_does_not_forget_recent_nonces() {
+        let now = Utc::now();
+        let records: Vec<_> = (0..10)
+            .map(|_| rec(now + chrono::Duration::hours(1)))
+            .collect();
+        // The attacker steps the clock a year ahead before the next command.
+        let later = now + chrono::Duration::days(365);
+        assert_eq!(retained(&records, later).len(), 10);
+    }
+
+    #[test]
+    fn only_the_oldest_expired_records_beyond_the_floor_are_dropped() {
+        let now = Utc::now();
+        let past = now - chrono::Duration::hours(1);
+        let mut records: Vec<_> = (0..MIN_RETAINED_NONCES + 5).map(|_| rec(past)).collect();
+        records.push(rec(now + chrono::Duration::hours(1)));
+        let kept = retained(&records, now);
+        assert_eq!(kept.len(), MIN_RETAINED_NONCES);
+        // The live record and the newest expired ones survive.
+        assert_eq!(kept.last().unwrap().nonce, records.last().unwrap().nonce);
+        assert_eq!(kept[0].nonce, records[6].nonce);
     }
 }

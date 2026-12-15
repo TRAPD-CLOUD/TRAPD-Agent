@@ -97,10 +97,13 @@ pub(crate) fn take(journal: &Path) -> Option<Seal> {
             None
         }
     };
-    if let Err(e) = std::fs::remove_file(&path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(error = %e, "spool: cannot remove journal seal");
-        }
+    match std::fs::remove_file(&path) {
+        // Make the unlink durable before the journal grows: otherwise a power
+        // loss can bring the stale seal back and the next start reports a
+        // tampered spool that was only appended to.
+        Ok(()) => sync_dir(journal),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "spool: cannot remove journal seal"),
     }
     let seal = serde_json::from_str::<Seal>(raw?.trim()).ok();
     match seal {
@@ -114,7 +117,9 @@ pub(crate) fn take(journal: &Path) -> Option<Seal> {
 
 /// Drop a seal that no longer describes the journal. Idempotent.
 pub(crate) fn discard(journal: &Path) {
-    let _ = std::fs::remove_file(seal_path(journal));
+    if std::fs::remove_file(seal_path(journal)).is_ok() {
+        sync_dir(journal);
+    }
 }
 
 /// Record the journal as it now is. Called only after the journal was

@@ -71,6 +71,8 @@ pub trait ProcProbe {
     /// Thread-group id from `/proc/<pid>/status`; `None` when unreadable.
     fn tgid(&self, pid: i32) -> Option<i32>;
     fn comm(&self, pid: i32) -> Option<String>;
+    /// Whether `/proc/<pid>` still exists.
+    fn exists(&self, pid: i32) -> bool;
 }
 
 /// Compare the views and return the processes that only one of them can see.
@@ -85,8 +87,10 @@ pub fn analyze<P: ProcProbe>(views: &ProcessViews, probe: &P) -> Vec<HiddenProce
         // listing. Only its thread-group leader is ever listed.
         match probe.tgid(pid) {
             Some(tgid) if tgid != pid => continue,
-            // Unreadable status: the entry vanished between the two reads.
-            None => continue,
+            // Unreadable status: skip only when the entry really vanished;
+            // a live entry whose status cannot be read is still unlisted.
+            None if !probe.exists(pid) => continue,
+            None => {}
             Some(_) => {}
         }
         out.push(HiddenProcess {
@@ -201,12 +205,8 @@ pub fn gather(cfg: &RootkitConfig, kernel: &[(i32, ProcessSighting)]) -> Process
     let mut alive = BTreeSet::new();
     let mut direct = BTreeSet::new();
 
-    let candidates = (1..=cfg.pid_scan_max).chain(
-        kernel_pids
-            .keys()
-            .copied()
-            .filter(|pid| *pid > cfg.pid_scan_max),
-    );
+    let ceiling = scan_ceiling(cfg.pid_scan_max, &listed_before, read_pid_max());
+    let candidates = (1..=ceiling).chain(kernel_pids.keys().copied().filter(|pid| *pid > ceiling));
     for pid in candidates {
         if pid <= 0 || listed_before.contains(&pid) {
             continue;
@@ -231,6 +231,28 @@ pub fn gather(cfg: &RootkitConfig, kernel: &[(i32, ProcessSighting)]) -> Process
     }
 }
 
+/// PIDs are handed out upward from the last one allocated, so a process
+/// hidden recently sits near the highest listed PID. On hosts with a large
+/// `pid_max` that is often far beyond the configured floor: scan up to the
+/// highest listed PID plus a margin, never past `pid_max`.
+fn scan_ceiling(floor: i32, listed: &BTreeSet<i32>, pid_max: Option<i32>) -> i32 {
+    const MARGIN: i32 = 65_536;
+    let highest = listed.last().copied().unwrap_or(0);
+    let want = floor.max(highest.saturating_add(MARGIN));
+    match pid_max {
+        Some(max) if max > 0 => want.min(max),
+        _ => floor,
+    }
+}
+
+fn read_pid_max() -> Option<i32> {
+    std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn list_proc() -> BTreeSet<i32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return BTreeSet::new();
@@ -253,6 +275,10 @@ impl ProcProbe for HostProbe {
             .and_then(|v| v.trim().parse().ok())
     }
 
+    fn exists(&self, pid: i32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
     fn comm(&self, pid: i32) -> Option<String> {
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .ok()
@@ -269,6 +295,7 @@ mod tests {
     struct FakeProbe {
         tgids: HashMap<i32, i32>,
         comms: HashMap<i32, String>,
+        present: Vec<i32>,
     }
 
     impl ProcProbe for FakeProbe {
@@ -278,6 +305,22 @@ mod tests {
         fn comm(&self, pid: i32) -> Option<String> {
             self.comms.get(&pid).cloned()
         }
+        fn exists(&self, pid: i32) -> bool {
+            self.present.contains(&pid)
+        }
+    }
+
+    #[test]
+    fn a_live_process_with_unreadable_status_is_still_reported() {
+        let probe = FakeProbe {
+            present: vec![4242],
+            ..Default::default()
+        };
+        let found = analyze(&views(&[], &[4242], &[4242], &[]), &probe);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pid, 4242);
+        let gone = FakeProbe::default();
+        assert!(analyze(&views(&[], &[4242], &[4242], &[]), &gone).is_empty());
     }
 
     fn views(listed: &[i32], alive: &[i32], direct: &[i32], kernel: &[i32]) -> ProcessViews {
@@ -290,6 +333,16 @@ mod tests {
                 .map(|pid| (*pid, format!("observed-{pid}")))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_scan_ceiling_follows_the_pid_counter_up_to_pid_max() {
+        let listed: BTreeSet<i32> = [1, 2_000_000].into_iter().collect();
+        assert_eq!(scan_ceiling(65_536, &listed, Some(4_194_304)), 2_065_536);
+        assert_eq!(scan_ceiling(65_536, &listed, Some(2_010_000)), 2_010_000);
+        let low: BTreeSet<i32> = [1, 300].into_iter().collect();
+        assert_eq!(scan_ceiling(65_536, &low, Some(4_194_304)), 65_836);
+        assert_eq!(scan_ceiling(65_536, &listed, None), 65_536);
     }
 
     #[test]
