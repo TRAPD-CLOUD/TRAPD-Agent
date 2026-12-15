@@ -1682,8 +1682,16 @@ impl AttributionRetry {
                 .map(|p| observed_state(&p.data))
                 .collect();
             let mut gone_states = Vec::new();
-            let mut pending = std::mem::take(&mut self.held);
-            pending.append(&mut self.unread);
+            // One state, one report: a state still waiting for its scope
+            // may be held again by a poll that read the scope in between.
+            // The older entry keeps its identity.
+            let mut pending = std::mem::take(&mut self.unread);
+            for held in std::mem::take(&mut self.held) {
+                let state = observed_state(&held.data);
+                if !pending.iter().any(|p| observed_state(&p.data) == state) {
+                    pending.push(held);
+                }
+            }
             for held in pending
                 .into_iter()
                 .filter(|p| !present.contains(&observed_state(&p.data)))
@@ -3503,6 +3511,37 @@ mod tests {
             "reported once: {:?}",
             describe(&planned)
         );
+    }
+
+    #[test]
+    fn a_change_held_again_while_waiting_for_its_scope_is_reported_once() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        // Readable for one scan, the value unchanged: held again.
+        collector.unread = Unread::default();
+        collector.world.write("x", "calc.exe");
+        assert!(collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .is_none());
+        // Unreadable on the retry again.
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector
+            .poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20)
+            .unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        assert_eq!(collector.retry.unread.len(), 1);
+        // Readable, the value gone: one report.
+        collector.unread = Unread::default();
+        let planned = collector
+            .poll(T0 + 4 * SECOND, T0 + 4 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
     }
 
     #[test]
