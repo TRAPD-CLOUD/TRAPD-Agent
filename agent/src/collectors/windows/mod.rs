@@ -25,6 +25,7 @@ pub mod filesystem;
 pub mod honeytokens;
 pub mod memscan;
 pub mod network;
+pub mod procaccess;
 pub mod process;
 pub mod registry;
 pub mod regnotify;

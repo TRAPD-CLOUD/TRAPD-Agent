@@ -54,6 +54,11 @@ impl Collector for SensorSupervisor {
         let _registry_writer = AbortOnDrop(tokio::spawn(super::regwriter::supervise(Arc::clone(
             &self.config,
         ))));
+        // Process access spike (#302): own session, off unless switched on
+        // in agent.env; emits nothing but debug lines and counters.
+        let _process_access = AbortOnDrop(tokio::spawn(super::procaccess::supervise(Arc::clone(
+            &self.config,
+        ))));
         loop {
             let enabled = self.config.read().map(|c| c.etw_enabled).unwrap_or(false);
             if enabled {

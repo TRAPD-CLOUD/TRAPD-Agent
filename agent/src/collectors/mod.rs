@@ -150,6 +150,11 @@ pub mod registry_notify;
 #[cfg(any(target_os = "windows", test))]
 pub mod registry_writer;
 
+// Process access and remote threads from Kernel-Audit-API-Calls and
+// Kernel-Process (spike #302; pure: parsing, filters, counters).
+#[cfg(any(target_os = "windows", test))]
+pub mod process_access;
+
 // Windows memory classification rules (pure; the scanner does the I/O).
 pub mod win_mem_rules;
 
