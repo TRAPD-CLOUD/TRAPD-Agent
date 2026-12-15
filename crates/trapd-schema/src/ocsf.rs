@@ -49,7 +49,18 @@ fn severity_name(n: u64) -> &'static str {
         _ => "info",
     }
 }
-fn classification(class: &str, action: &str, data: &Value) -> (u64, u64) {
+/// Read access to a source payload: the payload `Value` itself, or the
+/// projection [`encode_event`] captures from the typed payload.
+trait Lookup {
+    fn field(&self, key: &str) -> Option<&Value>;
+}
+impl Lookup for Value {
+    fn field(&self, key: &str) -> Option<&Value> {
+        self.get(key)
+    }
+}
+
+fn classification(class: &str, action: &str, data: &impl Lookup) -> (u64, u64) {
     match (class, action) {
         ("process", "create" | "exec" | "fork") => (1007, 1),
         ("process", "terminate") => (1007, 2),
@@ -63,13 +74,13 @@ fn classification(class: &str, action: &str, data: &Value) -> (u64, u64) {
         ("filesystem", "chown") => (1001, 6),
         ("filesystem", "open") => (1001, 14),
         ("network", "dns_query" | "dns_response")
-            if data.get("qname").and_then(Value::as_str).is_some() =>
+            if data.field("qname").and_then(Value::as_str).is_some() =>
         {
             (4003, if action == "dns_response" { 2 } else { 1 })
         }
         ("network", "connection") => (
             4001,
-            if data.get("state").and_then(Value::as_str) == Some("closed") {
+            if data.field("state").and_then(Value::as_str) == Some("closed") {
                 2
             } else {
                 1
@@ -83,7 +94,7 @@ fn classification(class: &str, action: &str, data: &Value) -> (u64, u64) {
         ("detection", "detected" | "honeytoken_access") => (2004, 1),
         ("prevention", _)
             if data
-                .get("command_id")
+                .field("command_id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty()) =>
         {
@@ -252,15 +263,33 @@ fn prepare<'a>(v: &'a Value, data: &Value) -> Result<Pre<'a>, ContractError> {
     let agent = string(v, "agent_id")?;
     let hostname = string(v, "hostname")?;
     let timestamp = string(v, "timestamp")?;
-    let time = DateTime::parse_from_rfc3339(timestamp)
-        .map_err(|_| ContractError("invalid timestamp"))?
-        .timestamp_millis();
+    let time = parse_time(timestamp)?;
     let class = string(v, "class")?;
     let action = string(v, "action")?;
     let sev = string(v, "severity")?;
     if !data.is_object() {
         return Err(ContractError("invalid event data"));
     }
+    prepare_parts(
+        [uid, agent, hostname, timestamp, class, action, sev],
+        time,
+        data,
+    )
+}
+
+fn parse_time(timestamp: &str) -> Result<i64, ContractError> {
+    Ok(DateTime::parse_from_rfc3339(timestamp)
+        .map_err(|_| ContractError("invalid timestamp"))?
+        .timestamp_millis())
+}
+
+/// [`prepare`] after the header strings are extracted and `data` is known to
+/// be an object: the payload checks and the classification.
+fn prepare_parts<'a>(
+    [uid, agent, hostname, timestamp, class, action, sev]: [&'a str; 7],
+    time: i64,
+    data: &impl Lookup,
+) -> Result<Pre<'a>, ContractError> {
     for key in [
         "pid",
         "ppid",
@@ -271,14 +300,14 @@ fn prepare<'a>(v: &'a Value, data: &Value) -> Result<Pre<'a>, ContractError> {
         "uid",
         "gid",
     ] {
-        if let Some(pid) = data.get(key).filter(|v| !v.is_null()) {
+        if let Some(pid) = data.field(key).filter(|v| !v.is_null()) {
             if !pid.as_u64().is_some_and(|n| n <= u32::MAX as u64) {
                 return Err(ContractError("invalid source process pid"));
             }
         }
     }
     for key in ["src_port", "dst_port", "port"] {
-        if let Some(port) = data.get(key).filter(|v| !v.is_null()) {
+        if let Some(port) = data.field(key).filter(|v| !v.is_null()) {
             if !port.as_u64().is_some_and(|n| n <= u16::MAX as u64) {
                 return Err(ContractError("invalid source endpoint port"));
             }
@@ -289,7 +318,12 @@ fn prepare<'a>(v: &'a Value, data: &Value) -> Result<Pre<'a>, ContractError> {
         ("/evidence/pid", u32::MAX as u64),
         ("/correlation/remote_port", u16::MAX as u64),
     ] {
-        if let Some(n) = data.pointer(path).filter(|v| v.is_number()) {
+        let (head, tail) = path[1..].split_once('/').unwrap();
+        if let Some(n) = data
+            .field(head)
+            .and_then(|o| o.get(tail))
+            .filter(|v| v.is_number())
+        {
             if !n.as_u64().is_some_and(|n| n <= max) {
                 return Err(ContractError("invalid detection correlation identifier"));
             }
@@ -298,8 +332,8 @@ fn prepare<'a>(v: &'a Value, data: &Value) -> Result<Pre<'a>, ContractError> {
     let (mut cid, mut aid) = classification(class, action, data);
     if cid == 1001
         && !data
-            .get("path")
-            .or_else(|| data.get("old_path"))
+            .field("path")
+            .or_else(|| data.field("old_path"))
             .and_then(Value::as_str)
             .is_some_and(|p| !p.is_empty())
     {
@@ -627,52 +661,87 @@ pub fn encode_event(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractError>
 
 fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractError> {
     let ser = |_| ContractError("unserializable event");
-    let Ok(data) = event.data.serialize(capture::Capture { nested: true }) else {
+    let fallback = || {
+        #[cfg(test)]
+        FELL_BACK.set(true);
         // Not an object, or a shape the projection does not handle: the
         // general path decides (and rejects a non-object payload).
         let legacy = serde_json::to_value(event).map_err(ser)?;
-        return serde_json::to_vec(&to_ocsf_owned(legacy)?).map_err(ser);
+        serde_json::to_vec(&to_ocsf_owned(legacy)?).map_err(ser)
     };
+    let Ok(data) = event.data.serialize(capture::Capture { nested: true }) else {
+        return fallback();
+    };
+    // The header strings exactly as `serde_json::to_value(event)` spells them,
+    // borrowed or formatted on the stack.
+    let mut uid = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    let uid = &*event.event_id.hyphenated().encode_lower(&mut uid);
+    let (mut ts, mut cl, mut act, mut sv) = ([0u8; 64], [0u8; 32], [0u8; 64], [0u8; 16]);
+    let (Some(timestamp), Some(class), Some(action), Some(sev)) = (
+        json_str(&mut ts, &event.timestamp),
+        json_str(&mut cl, &event.class),
+        json_str(&mut act, &event.action),
+        json_str(&mut sv, &event.severity),
+    ) else {
+        return fallback();
+    };
+    // `prepare`'s header checks, in its order (`uid` is a formatted UUID).
+    for s in [&event.agent_id, &event.hostname, timestamp] {
+        if s.is_empty() {
+            return Err(ContractError("missing or invalid string"));
+        }
+    }
+    let time = parse_time(timestamp)?;
+    for s in [class, action, sev] {
+        if s.is_empty() {
+            return Err(ContractError("missing or invalid string"));
+        }
+    }
+    let pre = prepare_parts(
+        [
+            uid,
+            &event.agent_id,
+            &event.hostname,
+            timestamp,
+            class,
+            action,
+            sev,
+        ],
+        time,
+        &data,
+    )?;
+    let origin = event.origin.as_ref();
+    let validation = event.validation.as_ref();
+    if let Some(doc) = typed::build(&data, &pre, &event.data, origin, validation) {
+        let mut out = Vec::with_capacity(1024);
+        serde_json::to_writer(&mut out, &doc).map_err(ser)?;
+        return Ok(out);
+    }
+    // Not mirrored by the typed builder: run `convert` on the same inputs.
+    #[cfg(test)]
+    FELL_BACK.set(true);
     let mut header = serde_json::Map::new();
-    header.insert(
-        "event_id".into(),
-        serde_json::to_value(event.event_id).map_err(ser)?,
-    );
-    header.insert("agent_id".into(), Value::String(event.agent_id.clone()));
-    header.insert("hostname".into(), Value::String(event.hostname.clone()));
-    header.insert(
-        "timestamp".into(),
-        serde_json::to_value(event.timestamp).map_err(ser)?,
-    );
-    header.insert(
-        "class".into(),
-        serde_json::to_value(&event.class).map_err(ser)?,
-    );
-    header.insert(
-        "action".into(),
-        serde_json::to_value(&event.action).map_err(ser)?,
-    );
-    header.insert(
-        "severity".into(),
-        serde_json::to_value(event.severity).map_err(ser)?,
-    );
-    if let Some(origin) = &event.origin {
+    for (k, v) in [
+        ("event_id", uid),
+        ("agent_id", &event.agent_id),
+        ("hostname", &event.hostname),
+        ("timestamp", timestamp),
+        ("class", class),
+        ("action", action),
+        ("severity", sev),
+    ] {
+        header.insert(k.into(), Value::String(v.into()));
+    }
+    if let Some(origin) = origin {
         header.insert("origin".into(), serde_json::to_value(origin).map_err(ser)?);
     }
-    if let Some(mark) = &event.validation {
+    if let Some(mark) = validation {
         header.insert(
             "validation".into(),
             serde_json::to_value(mark).map_err(ser)?,
         );
     }
-    let (header, data) = (Value::Object(header), Value::Object(data));
-    let pre = prepare(&header, &data)?;
-    if let Some(doc) = typed::build(&header, &data, &pre, &event.data) {
-        let mut out = Vec::with_capacity(1024);
-        serde_json::to_writer(&mut out, &doc).map_err(ser)?;
-        return Ok(out);
-    }
-    let out = convert(&header, &data)?;
+    let out = convert(&Value::Object(header), &data.into_value())?;
     serde_json::to_vec(&capture::Splice {
         value: &out,
         path: &["unmapped", "trapd", "data"],
@@ -681,41 +750,68 @@ fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractErro
     .map_err(ser)
 }
 
-/// Borrowed OCSF documents for the hot classes, serialized without building a
-/// `Value` tree. [`build`](typed::build) mirrors [`convert`] field for field
-/// and returns `None` (the caller then runs `convert`) for every case it does
-/// not mirror, so its output is `convert`'s or nothing.
+#[cfg(test)]
+thread_local! {
+    /// Set when [`encode_event_inner`] leaves the typed path.
+    static FELL_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The JSON string `value` serializes to, unquoted, written into `buf`;
+/// `None` if it is not a plain string that fits.
+fn json_str<'b>(buf: &'b mut [u8], value: &impl Serialize) -> Option<&'b str> {
+    let len = buf.len();
+    let mut w = &mut buf[..];
+    serde_json::to_writer(&mut w, value).ok()?;
+    let n = len - w.len();
+    let s = std::str::from_utf8(buf.get(..n)?).ok()?;
+    let s = s.strip_prefix('"')?.strip_suffix('"')?;
+    (!s.contains(['"', '\\'])).then_some(s)
+}
+
+/// Borrowed OCSF documents, serialized without building a `Value` tree.
+/// [`build`](typed::build) mirrors [`convert`] field for field and returns
+/// `None` (the caller then runs `convert`) for every case it does not mirror,
+/// so its output is `convert`'s or nothing.
 ///
 /// Validation: `convert` runs [`validate_standard`] on its result. A typed
 /// document satisfies every check of `validate_standard` by construction
 /// (classification from the same table; class objects always present;
 /// identities required before an object is emitted; IPs parsed before being
-/// copied; source pids and ports range-checked in [`prepare`]); the two
-/// checks construction does not settle -- time range and pids taken from an
+/// copied; header strings non-empty and source pids and ports range-checked
+/// in [`prepare_parts`] and its caller); the checks construction does not
+/// settle -- time range, an empty DNS query name and pids taken from an
 /// unchecked nested `actor` -- are performed in `build`, which declines on
 /// failure so `convert` reports the error. The contract tests and the debug
 /// assertion in [`encode_event`] hold it to the `Value` path.
 mod typed {
-    use super::{Pre, OCSF_VERSION};
+    use super::{Lookup, Pre, OCSF_VERSION};
+    use serde::ser::{SerializeSeq, Serializer};
     use serde::Serialize;
     use serde_json::Value;
 
     /// `copy`: the first of `keys` that is neither null nor `""`.
-    fn pick<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    fn pick<'a, L: Lookup + ?Sized>(data: &'a L, keys: &[&str]) -> Option<&'a Value> {
         keys.iter().find_map(|k| {
-            data.get(*k)
+            data.field(k)
                 .filter(|v| !v.is_null() && v.as_str() != Some(""))
         })
     }
+    fn is_ip(v: &&Value) -> bool {
+        v.as_str()
+            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+    }
     /// `copy` into `ip`: the picked value, only if it parses as an IP.
-    fn pick_ip<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-        pick(data, keys).filter(|v| {
-            v.as_str()
-                .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
-        })
+    fn pick_ip<'a, L: Lookup + ?Sized>(data: &'a L, keys: &[&str]) -> Option<&'a Value> {
+        pick(data, keys).filter(is_ip)
     }
     fn nonempty_str(v: Option<&Value>) -> Option<&str> {
         v.and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+    /// `success` as an OCSF `status_id`.
+    fn status<L: Lookup + ?Sized>(data: &L) -> Option<u8> {
+        data.field("success")
+            .and_then(Value::as_bool)
+            .map(|ok| if ok { 1 } else { 2 })
     }
 
     #[derive(Serialize)]
@@ -741,13 +837,23 @@ mod typed {
         #[serde(skip_serializing_if = "Option::is_none")]
         file: Option<File<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        user: Option<AuthUser<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_id: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         src_endpoint: Option<Endpoint<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         dst_endpoint: Option<Endpoint<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         connection_info: Option<ConnectionInfo<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        query: Option<Query<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        answers: Option<Answers<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         finding_info: Option<FindingInfo<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command_uid: Option<&'a Value>,
         unmapped: Unmapped<'a, D>,
     }
     #[derive(Serialize)]
@@ -778,6 +884,11 @@ mod typed {
     #[derive(Serialize)]
     struct User<'a> {
         name: &'a str,
+    }
+    /// The authenticated `user`: `copy` takes any non-empty value.
+    #[derive(Serialize)]
+    struct AuthUser<'a> {
+        name: &'a Value,
     }
     #[derive(Serialize, Default)]
     struct Process<'a> {
@@ -814,10 +925,51 @@ mod typed {
         #[serde(skip_serializing_if = "Option::is_none")]
         uid: Option<&'a str>,
     }
+    impl<'a> Endpoint<'a> {
+        /// `{ip, port}`; `None` without an IP, which `convert` drops.
+        fn ip(ip: Option<&'a Value>, port: Option<&'a Value>) -> Option<Self> {
+            ip.map(|ip| Endpoint {
+                ip: Some(ip),
+                port,
+                hostname: None,
+                uid: None,
+            })
+        }
+        /// `{hostname, uid}` of the agent's own device.
+        fn device(pre: &Pre<'a>) -> Self {
+            Endpoint {
+                ip: None,
+                port: None,
+                hostname: Some(pre.hostname),
+                uid: Some(pre.agent),
+            }
+        }
+    }
     #[derive(Serialize)]
     struct ConnectionInfo<'a> {
         protocol_name: &'a str,
         direction_id: u8,
+    }
+    #[derive(Serialize)]
+    struct Query<'a> {
+        hostname: &'a str,
+        #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+        qtype: Option<&'a Value>,
+    }
+    /// `[{"rdata": ip}, ...]` over the borrowed `resolved_ips`.
+    struct Answers<'a>(&'a [Value]);
+    impl Serialize for Answers<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            #[derive(Serialize)]
+            struct Answer<'a> {
+                rdata: &'a Value,
+            }
+            let mut seq = s.serialize_seq(Some(self.0.len()))?;
+            for rdata in self.0 {
+                seq.serialize_element(&Answer { rdata })?;
+            }
+            seq.end()
+        }
     }
     #[derive(Serialize)]
     struct FindingInfo<'a> {
@@ -840,9 +992,9 @@ mod typed {
         data: &'a D,
         timestamp: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        origin: Option<&'a Value>,
+        origin: Option<&'a crate::EventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        validation: Option<&'a Value>,
+        validation: Option<&'a crate::ValidationMark>,
     }
 
     /// `file`.
@@ -859,7 +1011,7 @@ mod typed {
         }
     }
     /// `process`.
-    fn process(data: &Value, target: bool) -> Process<'_> {
+    fn process<L: Lookup + ?Sized>(data: &L, target: bool) -> Process<'_> {
         if !target {
             return Process {
                 pid: pick(data, &["parent_pid", "ppid"]),
@@ -873,10 +1025,10 @@ mod typed {
             cmd_line: pick(data, &["cmdline", "cmd"]),
             file: None,
         };
-        if let Some(path) = nonempty_str(data.get("exe").or_else(|| data.get("image"))) {
+        if let Some(path) = nonempty_str(data.field("exe").or_else(|| data.field("image"))) {
             let mut f = file(path);
             f.hashes = data
-                .get("exe_sha256")
+                .field("exe_sha256")
                 .and_then(Value::as_str)
                 .and_then(super::normalize_sha256)
                 .map(|value| {
@@ -890,11 +1042,11 @@ mod typed {
         p
     }
     /// `actor`; `None` where `convert` would emit `{}`.
-    fn actor(data: &Value, parent: bool) -> Option<Actor<'_>> {
+    fn actor<L: Lookup + ?Sized>(data: &L, parent: bool) -> Option<Actor<'_>> {
         let p = process(data, !parent);
         let a = Actor {
             process: p.pid.is_some().then_some(p),
-            user: nonempty_str(data.get(if parent {
+            user: nonempty_str(data.field(if parent {
                 "parent_username"
             } else {
                 "username"
@@ -909,11 +1061,12 @@ mod typed {
             .is_none_or(|pid| pid.as_u64().is_some_and(|n| n <= u32::MAX as u64))
     }
 
-    pub(super) fn build<'a, D>(
-        v: &'a Value,
-        data: &'a Value,
+    pub(super) fn build<'a, L: Lookup, D>(
+        data: &'a L,
         pre: &Pre<'a>,
         payload: &'a D,
+        origin: Option<&'a crate::EventOrigin>,
+        validation: Option<&'a crate::ValidationMark>,
     ) -> Option<Doc<'a, D>> {
         let (cid, aid, action) = (pre.cid, pre.aid, pre.action);
         // `validate_standard`'s time range check.
@@ -945,10 +1098,15 @@ mod typed {
             process: None,
             exit_code: None,
             file: None,
+            user: None,
+            status_id: None,
             src_endpoint: None,
             dst_endpoint: None,
             connection_info: None,
+            query: None,
+            answers: None,
             finding_info: None,
+            command_uid: None,
             unmapped: Unmapped {
                 trapd: Ext {
                     schema_version: 1,
@@ -957,42 +1115,67 @@ mod typed {
                     severity: pre.sev,
                     data: payload,
                     timestamp: pre.timestamp,
-                    origin: v.get("origin"),
-                    validation: v.get("validation").filter(|m| !m.is_null()),
+                    origin,
+                    validation,
                 },
             },
         };
         if aid == 99 {
             let caption = match cid {
+                0 => "Base Event",
+                1001 => "File System Activity",
+                1007 => "Process Activity",
+                2004 => "Detection Finding",
+                3002 => "Authentication",
                 4001 => "Network Activity",
+                4003 => "DNS Activity",
+                5001 => "Device Inventory Info",
+                7001 => "Remediation Activity",
                 _ => return None,
             };
             doc.activity_name = Some(action);
             doc.type_name = Some(format!("{caption}: {action}"));
         }
+        // Whether `convert` demotes the event to a base event for lack of identity.
+        let mut demote = false;
         match cid {
-            1007 if action != "ptrace" => {
-                let actor = actor(data, matches!(action, "create" | "exec" | "fork"));
+            1007 if action == "ptrace" => {
+                let tracer = Process {
+                    pid: pick(data, &["pid"]),
+                    name: pick(data, &["comm"]),
+                    ..Process::default()
+                };
+                let tracee = Process {
+                    pid: pick(data, &["target_pid"]),
+                    name: pick(data, &["target_comm", "target_name"]),
+                    ..Process::default()
+                };
+                demote = tracer.pid.is_none() || tracee.pid.is_none();
+                doc.actor = Some(Actor {
+                    process: Some(tracer),
+                    user: None,
+                });
+                doc.process = Some(tracee);
+                doc.exit_code = pick(data, &["exit_code"]);
+            }
+            1007 => {
                 let process = process(data, true);
-                // Unidentified process or actor: `convert` demotes to a base event.
-                process.pid?;
-                doc.actor = Some(actor?);
+                demote = process.pid.is_none();
+                doc.actor = actor(data, matches!(action, "create" | "exec" | "fork"));
+                demote |= doc.actor.is_none();
                 doc.process = Some(process);
                 doc.exit_code = pick(data, &["exit_code"]);
             }
             1001 => {
-                let actor = actor(data, false).or_else(|| {
-                    if data.get("actor_evidence").and_then(Value::as_str) != Some("kernel") {
+                doc.actor = actor(data, false).or_else(|| {
+                    if data.field("actor_evidence").and_then(Value::as_str) != Some("kernel") {
                         return None;
                     }
-                    actor(data.get("actor").filter(|a| a.is_object())?, false)
-                })?;
-                if !pid_ok(actor.process.as_ref()) {
-                    return None;
-                }
-                doc.actor = Some(actor);
+                    actor(data.field("actor").filter(|a| a.is_object())?, false)
+                });
+                demote = doc.actor.is_none();
                 doc.file = Some(file(nonempty_str(
-                    data.get("path").or_else(|| data.get("old_path")),
+                    data.field("path").or_else(|| data.field("old_path")),
                 )?));
             }
             4001 => {
@@ -1005,25 +1188,16 @@ mod typed {
                     src = dst;
                     dst = (None, None);
                 }
-                // An endpoint without an IP is dropped by `convert`.
-                let endpoint = |(ip, port): (Option<&'a Value>, Option<&'a Value>)| {
-                    ip.map(|ip| Endpoint {
-                        ip: Some(ip),
-                        port,
-                        hostname: None,
-                        uid: None,
-                    })
-                };
-                doc.src_endpoint = endpoint(src);
-                doc.dst_endpoint = endpoint(dst);
+                doc.src_endpoint = Endpoint::ip(src.0, src.1);
+                doc.dst_endpoint = Endpoint::ip(dst.0, dst.1);
                 doc.connection_info =
-                    data.get("protocol")
+                    data.field("protocol")
                         .and_then(Value::as_str)
                         .map(|p| ConnectionInfo {
                             protocol_name: p,
                             direction_id: 0,
                         });
-                if let Some(pid) = data.get("pid").filter(|p| !p.is_null()) {
+                if let Some(pid) = data.field("pid").filter(|p| !p.is_null()) {
                     doc.actor = Some(Actor {
                         process: Some(Process {
                             pid: Some(pid),
@@ -1032,14 +1206,33 @@ mod typed {
                         user: None,
                     });
                 }
-                if doc.src_endpoint.is_none() && doc.dst_endpoint.is_none() {
-                    doc.src_endpoint = Some(Endpoint {
-                        ip: None,
-                        port: None,
-                        hostname: Some(pre.hostname),
-                        uid: Some(pre.agent),
-                    });
-                }
+            }
+            4003 => {
+                // `classification` guarantees a string; `validate_standard`
+                // rejects an empty one.
+                let hostname = nonempty_str(data.field("qname"))?;
+                doc.query = Some(Query {
+                    hostname,
+                    qtype: data.field("qtype"),
+                });
+                doc.answers = data
+                    .field("resolved_ips")
+                    .and_then(Value::as_array)
+                    .map(|ips| Answers(ips));
+                doc.dst_endpoint = Endpoint::ip(data.field("server_addr").filter(is_ip), None);
+                doc.src_endpoint = Endpoint::ip(data.field("client_addr").filter(is_ip), None);
+            }
+            3002 => {
+                doc.user = pick(data, &["username"]).map(|name| AuthUser { name });
+                demote = doc.user.is_none();
+                doc.dst_endpoint = Some(Endpoint::device(pre));
+                doc.src_endpoint =
+                    Endpoint::ip(pick_ip(data, &["src_addr"]), pick(data, &["src_port"]));
+                doc.status_id = if action == "logon_failed" {
+                    Some(2)
+                } else {
+                    status(data)
+                };
             }
             2004 => {
                 doc.finding_info = Some(FindingInfo {
@@ -1048,7 +1241,33 @@ mod typed {
                     desc: pick(data, &["detail", "description", "details"]),
                 });
             }
+            7001 => {
+                // `classification` guarantees a non-empty string.
+                doc.command_uid = data.field("command_id");
+                doc.status_id = status(data);
+            }
+            0 | 5001 => {}
             _ => return None,
+        }
+        if demote {
+            // Keep sparse collector evidence deliverable without fabricating identity.
+            doc.class_uid = 0;
+            doc.category_uid = 0;
+            doc.activity_id = 99;
+            doc.type_uid = 99;
+            doc.activity_name = Some(action);
+            doc.type_name = Some(format!("Base Event: {action}"));
+            doc.process = None;
+            doc.actor = None;
+            doc.file = None;
+            doc.user = None;
+            doc.exit_code = None;
+            doc.status_id = None;
+            doc.dst_endpoint = None;
+            doc.src_endpoint = None;
+        }
+        if matches!(cid, 4001 | 4003) && doc.src_endpoint.is_none() && doc.dst_endpoint.is_none() {
+            doc.src_endpoint = Some(Endpoint::device(pre));
         }
         if !pid_ok(doc.process.as_ref())
             || !pid_ok(doc.actor.as_ref().and_then(|a| a.process.as_ref()))
@@ -1063,7 +1282,7 @@ mod capture {
     //! A serializer that projects a struct or map onto [`super::READ_KEYS`].
     use super::{NESTED_KEYS, READ_KEYS};
     use serde::ser::{self, Error as _, Impossible, Serialize, SerializeMap, SerializeStruct};
-    use serde_json::{Error, Map, Value};
+    use serde_json::{Error, Value};
 
     fn not_object<T>() -> Result<T, Error> {
         Err(Error::custom("not an object"))
@@ -1074,29 +1293,54 @@ mod capture {
         /// Whether [`NESTED_KEYS`] are themselves projected (top level only).
         pub nested: bool,
     }
+    /// The captured fields: what `serde_json::to_value` would yield for the
+    /// [`READ_KEYS`] of the object, without allocating the keys or a map.
+    #[derive(Default)]
+    pub(super) struct Captured(Vec<(&'static str, Value)>);
+    impl Captured {
+        pub(super) fn into_value(self) -> Value {
+            Value::Object(self.0.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        }
+    }
+    impl super::Lookup for Captured {
+        fn field(&self, key: &str) -> Option<&Value> {
+            self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+        }
+    }
     pub(super) struct Fields {
         nested: bool,
-        map: Map<String, Value>,
+        map: Captured,
         key: Option<String>,
     }
     impl Fields {
+        fn new(nested: bool) -> Self {
+            Fields {
+                nested,
+                map: Captured(Vec::with_capacity(if nested { 16 } else { 4 })),
+                key: None,
+            }
+        }
         fn field<T: ?Sized + Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
-            if READ_KEYS.contains(&key) {
+            if let Some(&key) = READ_KEYS.iter().find(|k| **k == key) {
                 let v = if self.nested && NESTED_KEYS.contains(&key) {
                     match value.serialize(Capture { nested: false }) {
-                        Ok(m) => Value::Object(m),
+                        Ok(m) => m.into_value(),
                         Err(_) => serde_json::to_value(value)?,
                     }
                 } else {
                     serde_json::to_value(value)?
                 };
-                self.map.insert(key.to_owned(), v);
+                // A repeated key replaces the earlier value, as in a `Map`.
+                match self.map.0.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, old)) => *old = v,
+                    None => self.map.0.push((key, v)),
+                }
             }
             Ok(())
         }
     }
     impl SerializeStruct for Fields {
-        type Ok = Map<String, Value>;
+        type Ok = Captured;
         type Error = Error;
         fn serialize_field<T: ?Sized + Serialize>(
             &mut self,
@@ -1110,7 +1354,7 @@ mod capture {
         }
     }
     impl SerializeMap for Fields {
-        type Ok = Map<String, Value>;
+        type Ok = Captured;
         type Error = Error;
         fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Error> {
             // Same key conversion as `serde_json::to_value`.
@@ -1142,9 +1386,9 @@ mod capture {
         }
     }
 
-    type No = Impossible<Map<String, Value>, Error>;
+    type No = Impossible<Captured, Error>;
     impl ser::Serializer for Capture {
-        type Ok = Map<String, Value>;
+        type Ok = Captured;
         type Error = Error;
         type SerializeSeq = No;
         type SerializeTuple = No;
@@ -1154,18 +1398,10 @@ mod capture {
         type SerializeStruct = Fields;
         type SerializeStructVariant = No;
         fn serialize_struct(self, _: &'static str, _: usize) -> Result<Fields, Error> {
-            Ok(Fields {
-                nested: self.nested,
-                map: Map::new(),
-                key: None,
-            })
+            Ok(Fields::new(self.nested))
         }
         fn serialize_map(self, _: Option<usize>) -> Result<Fields, Error> {
-            Ok(Fields {
-                nested: self.nested,
-                map: Map::new(),
-                key: None,
-            })
+            Ok(Fields::new(self.nested))
         }
         fn serialize_newtype_struct<T: ?Sized + Serialize>(
             self,
@@ -1648,6 +1884,100 @@ mod tests {
     fn event(class: &str, action: &str, data: Value) -> Value {
         json!({"event_id":"a2522ab9-4f09-4c6f-93cb-61f91c716224","agent_id":"agent_test","hostname":"host","timestamp":"2026-10-09T12:00:00.123456Z","class":class,"action":action,"severity":"medium","data":data,"origin":{"boot_id":"boot","sequence_number":42,"monotonic_timestamp_ns":123456789}})
     }
+    #[test]
+    fn typed_path_covers_every_class() {
+        use crate::AgentEvent;
+        let id = json!({"pid":10,"uid":0,"gid":0,"username":"root","comm":"gdb"});
+        let with = |extra: Value| {
+            let mut v = id.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let dns = json!({"qname":"example.test","qtype":"A","resolved_ips":["192.0.2.9"],
+            "server_addr":"192.0.2.53","client_addr":"x","transaction_id":7,"rcode":"NOERROR"});
+        let prevention = |id: &str, ok: bool| json!({"kind":"ip","target":"192.0.2.9","success":ok,"reason":"r","command_id":id});
+        let cases = [
+            (
+                "process",
+                "ptrace",
+                with(json!({"request":16,"target_pid":11})),
+            ),
+            (
+                "user",
+                "logon",
+                json!({"username":"alice","src_addr":"192.0.2.4","src_port":22,
+                "auth_method":"publickey","success":true}),
+            ),
+            (
+                "user",
+                "logon_failed",
+                json!({"username":"alice","src_addr":"not-an-ip","src_port":null,
+                "auth_method":null,"success":false}),
+            ),
+            ("user", "session_close", json!({"username":""})),
+            (
+                "network",
+                "dns_query",
+                with(json!({"dst_addr":"192.0.2.53","dst_port":53})),
+            ),
+            ("network", "dns_response", dns.clone()),
+            ("network", "dns_response", {
+                let mut d = dns;
+                d["qname"] = json!("");
+                d["resolved_ips"] = json!([]);
+                d
+            }),
+            (
+                "system",
+                "snapshot",
+                json!({"os":"linux","kernel":"6","distro":"d","cpu_count":1,
+                "cpu_usage_pct":1.0,"memory_total_mb":2,"memory_used_mb":1,"memory_free_mb":1,
+                "uptime_secs":4,"load_avg":[0.0,0.0,0.0]}),
+            ),
+            ("prevention", "ip_blocked", prevention("c-1", true)),
+            ("prevention", "policy_updated", prevention("c-2", false)),
+            (
+                "kernel",
+                "module_load",
+                with(json!({"name":"evil","taints":0})),
+            ),
+        ];
+        for (class, action, data) in cases {
+            let src = event(class, action, data);
+            let event: AgentEvent =
+                serde_json::from_value(src.clone()).unwrap_or_else(|e| panic!("{src}: {e}"));
+            FELL_BACK.set(false);
+            let encoded = encode_event(&event);
+            let expected = to_ocsf_owned(serde_json::to_value(&event).unwrap());
+            match expected {
+                Ok(expected) => {
+                    assert!(!FELL_BACK.get(), "{class}/{action} left the typed path");
+                    let doc = serde_json::from_slice::<Value>(&encoded.unwrap()).unwrap();
+                    assert_eq!(doc, expected, "{src}");
+                }
+                // Only an empty DNS query name: `build` declines, `convert` reports.
+                Err(e) => assert_eq!(encoded, Err(e), "{src}"),
+            }
+        }
+        // Header strings are checked as `prepare` checks them.
+        for key in ["agent_id", "hostname"] {
+            let mut src = event("user", "logon", json!({"username":"a","success":true}));
+            src[key] = json!("");
+            let event: AgentEvent = serde_json::from_value(src.clone()).unwrap();
+            assert_eq!(
+                encode_event(&event),
+                Err(ContractError("missing or invalid string")),
+                "{key}"
+            );
+            assert_eq!(
+                to_ocsf(&src),
+                Err(ContractError("missing or invalid string"))
+            );
+        }
+    }
+
     #[test]
     fn registry_writer_identity_stays_in_the_extension_and_validates() {
         // A backend that pins an older revision of this crate re-maps the
