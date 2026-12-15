@@ -40,6 +40,20 @@ use crate::telemetry::{Enrichment, EnrichmentError};
 /// Poll cadence — matches the Linux polling collector.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+/// The precise start time read for `pid` on an earlier poll, if that was the
+/// same process: a reused PID has a different start second. A failed read
+/// (`None`) is retried rather than cached.
+fn reuse_start(
+    starts: &HashMap<i32, (u64, Option<u64>)>,
+    pid: i32,
+    coarse: u64,
+) -> Option<Option<u64>> {
+    match starts.get(&pid) {
+        Some((c, Some(t))) if *c == coarse => Some(Some(*t)),
+        _ => None,
+    }
+}
+
 fn refresh_kind() -> ProcessRefreshKind {
     // sysinfo's default refresh omits command lines and account identities.
     // Fetch them explicitly so detection receives the same process context
@@ -64,6 +78,9 @@ pub struct ProcessCollector {
     baseline_emitted: bool,
     /// pid → name of every process seen in the previous poll.
     known: HashMap<i32, (String, Option<u64>)>,
+    /// pid → (sysinfo start second, precise start time), so the precise time
+    /// is read once per process instead of with an `OpenProcess` per poll.
+    starts: HashMap<i32, (u64, Option<u64>)>,
 }
 
 impl ProcessCollector {
@@ -73,6 +90,7 @@ impl ProcessCollector {
             initialized: false,
             baseline_emitted: false,
             known: HashMap::new(),
+            starts: HashMap::new(),
         }
     }
 
@@ -150,21 +168,21 @@ impl Collector for ProcessCollector {
             ticker.tick().await;
             self.sys.refresh_processes_specifics(refresh_kind());
 
+            let mut starts = HashMap::with_capacity(self.starts.len());
             let current: HashMap<i32, (String, Option<u64>)> = self
                 .sys
                 .processes()
                 .iter()
                 .map(|(pid, p)| {
                     let pid = pid.as_u32() as i32;
-                    (
-                        pid,
-                        (
-                            p.name().to_string(),
-                            crate::telemetry::identity::process_start_time(pid),
-                        ),
-                    )
+                    let coarse = p.start_time();
+                    let precise = reuse_start(&self.starts, pid, coarse)
+                        .unwrap_or_else(|| crate::telemetry::identity::process_start_time(pid));
+                    starts.insert(pid, (coarse, precise));
+                    (pid, (p.name().to_string(), precise))
                 })
                 .collect();
+            self.starts = starts;
 
             // Processes that predate the agent never produced a create event
             // (ETW included); emit them once as a bounded baseline so the
@@ -332,6 +350,17 @@ impl Collector for ProcessCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_time_is_reused_only_for_the_same_process() {
+        let starts: HashMap<i32, (u64, Option<u64>)> = [(10, (100, Some(7))), (11, (100, None))]
+            .into_iter()
+            .collect();
+        assert_eq!(reuse_start(&starts, 10, 100), Some(Some(7)));
+        assert_eq!(reuse_start(&starts, 10, 101), None, "reused PID");
+        assert_eq!(reuse_start(&starts, 11, 100), None, "failed read retried");
+        assert_eq!(reuse_start(&starts, 12, 100), None);
+    }
 
     #[test]
     fn native_process_refresh_collects_detection_context() {
