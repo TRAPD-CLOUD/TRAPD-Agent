@@ -125,9 +125,10 @@ impl ArtifactProbes {
         if let Some(p) = self.pending.get_mut(&key) {
             p.last_ms = now_ms;
             p.closed |= closed;
-            if actor.is_some() {
-                p.actor = actor;
-            }
+            // The latest touch decides: an unidentified writer clears an
+            // earlier actor rather than leaving it on content it may not
+            // have written.
+            p.actor = actor;
             return;
         }
         if self.pending.len() >= MAX_PENDING {
@@ -335,12 +336,19 @@ mod tests {
         q.note("C:\\b", Some(lineage(1)), false, 100);
         assert_eq!(q.due(100 + SETTLE_MS, 10).len(), 1);
 
-        // A cleaned-up handle makes it due at once and keeps the writer.
+        // A cleaned-up handle makes it due at once.
         q.note("C:\\c", Some(lineage(7)), false, 0);
-        q.note("C:\\c", None, true, 1);
+        q.note("C:\\c", Some(lineage(7)), true, 1);
         let due = q.due(1, 10);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].actor.as_ref().unwrap().pid, 7);
+
+        // An unidentified later touch clears the earlier actor.
+        q.note("C:\\d", Some(lineage(8)), false, 0);
+        q.note("C:\\d", None, false, 1);
+        let due = q.due(SETTLE_MS + 1, 10);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].actor.is_none());
     }
 
     #[test]
