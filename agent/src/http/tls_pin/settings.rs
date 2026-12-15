@@ -9,7 +9,7 @@
 //! | `enabled` / `TRAPD_NETWORK_GUARD=0`                 | switch the whole guard off |
 //! | `spki_pins` / `TRAPD_BACKEND_SPKI_PINS`             | base64 SHA-256 SPKI pins of the backend chain |
 //! | `inspection_ca_pins` / `TRAPD_TLS_INSPECTION_CA_PINS` | pins of a tenant-approved TLS-inspection CA |
-//! | `pin_mode` / `TRAPD_TLS_PIN_MODE`                   | `report_only` (default for now): a pin mismatch is logged and reported, the connection proceeds; `enforce`: the handshake is refused. Any other value makes the settings unreadable, which enforces |
+//! | `pin_mode` / `TRAPD_TLS_PIN_MODE`                   | `report_only`: a pin mismatch is logged and reported, the connection proceeds; `enforce`: the handshake is refused. Unset: see [`super::effective_mode`] (enforce for signed pins and for pins that were active before this version). Any other value makes the settings unreadable, which enforces |
 //! | `allow` / `TRAPD_NETWORK_GUARD_ALLOW`               | filter/rule names, providers, proxy servers, hosts-file IPs to ignore |
 //! | `probe_url` / `TRAPD_NETWORK_PROBE_URL`             | neutral URL for the selective-unreachability check (default: none) |
 //!
@@ -23,7 +23,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
 
-use super::{PinEnforcement, DEFAULT_ENFORCEMENT};
+use super::PinEnforcement;
 
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
@@ -35,13 +35,16 @@ pub struct Settings {
     pub inspection_ca_pins: Vec<String>,
     pub allow: Vec<String>,
     pub probe_url: Option<String>,
+    /// Explicit mismatch mode; `None` when the operator did not set one.
     #[serde(deserialize_with = "de_pin_mode")]
-    pub pin_mode: PinEnforcement,
+    pub pin_mode: Option<PinEnforcement>,
 }
 
-fn de_pin_mode<'de, D: Deserializer<'de>>(d: D) -> Result<PinEnforcement, D::Error> {
+fn de_pin_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PinEnforcement>, D::Error> {
     let raw = String::deserialize(d)?;
-    PinEnforcement::parse(&raw).map_err(serde::de::Error::custom)
+    PinEnforcement::parse(&raw)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 impl Default for Settings {
@@ -52,7 +55,7 @@ impl Default for Settings {
             inspection_ca_pins: vec![],
             allow: vec![],
             probe_url: None,
-            pin_mode: DEFAULT_ENFORCEMENT,
+            pin_mode: None,
         }
     }
 }
@@ -99,7 +102,7 @@ impl Settings {
                 .collect();
         }
         if let Some(v) = get("TRAPD_TLS_PIN_MODE") {
-            s.pin_mode = PinEnforcement::parse(&v)?;
+            s.pin_mode = Some(PinEnforcement::parse(&v)?);
         }
         if let Some(v) = get("TRAPD_NETWORK_PROBE_URL") {
             s.probe_url = Some(v.trim().to_string());
@@ -162,14 +165,18 @@ mod tests {
     }
 
     #[test]
-    fn pin_mode_defaults_to_report_only_and_can_be_set_to_enforce() {
+    fn pin_mode_is_unset_by_default_and_can_be_set() {
         let s = Settings::from_sources(None, no_env).unwrap();
-        assert_eq!(s.pin_mode, PinEnforcement::ReportOnly);
+        assert_eq!(s.pin_mode, None);
         let s = Settings::from_sources(Some(r#"{"pin_mode":"enforce"}"#), no_env).unwrap();
-        assert_eq!(s.pin_mode, PinEnforcement::Enforce);
+        assert_eq!(s.pin_mode, Some(PinEnforcement::Enforce));
         let env = |k: &str| (k == "TRAPD_TLS_PIN_MODE").then(|| "report_only".to_string());
         let s = Settings::from_sources(Some(r#"{"pin_mode":"enforce"}"#), env).unwrap();
-        assert_eq!(s.pin_mode, PinEnforcement::ReportOnly, "env overrides file");
+        assert_eq!(
+            s.pin_mode,
+            Some(PinEnforcement::ReportOnly),
+            "env overrides file"
+        );
     }
 
     #[test]

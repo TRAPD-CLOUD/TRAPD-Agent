@@ -1823,18 +1823,26 @@ wipe the state dir) in `agent/src/selfprotect/network_guard/signed_pins.rs`.
 
 **Pin enforcement mode (decision dec1).** What a pin mismatch *does* is a
 separate switch: `pin_mode` in `network_guard.json` or `TRAPD_TLS_PIN_MODE`,
-`report_only` or `enforce`. **The default is `report_only` for one release
-cycle**: a mismatch is logged (`warn`, once per host/chain) and reported as
-`selfprotect.tls_pin_mismatch` with `evidence.enforced: false` and
-`pin_mode: "report_only"`, and the connection proceeds. Normal WebPKI
-validation (trust anchors, hostname, validity) is never relaxed, in either
-mode. `enforce` refuses the handshake. "Keeps enforcing the last set" above
-means the set stays the one checked against; whether a mismatch blocks follows
-this mode. An unreadable settings file or an unknown `pin_mode` value fails
-closed (enforce). Changing the mode drops pooled connections. **Plan:** after
-one release cycle of fleet mismatch telemetry, flip `DEFAULT_ENFORCEMENT` in
-`agent/src/http/tls_pin/mod.rs` to `Enforce`; `report_only` then stays only as
-an explicit opt-out.
+`report_only` or `enforce`. Report-only means: a mismatch is logged (`warn`,
+once per host/chain) and reported as `selfprotect.tls_pin_mismatch` with
+`evidence.enforced: false`, and the connection proceeds. Normal WebPKI
+validation is never relaxed. The effective mode (`effective_mode` in
+`agent/src/http/tls_pin/mod.rs`) never quietly downgrades a host that blocks
+today:
+- **Signed pins** (`backend_spki_pins`): `enforce`, unless `report_only` is
+  set explicitly.
+- **Signed anti-tamper paths** (`pins_removed`, i.e. the last signed set kept
+  after the signed config dropped it, and an unreadable high-water file):
+  **always `enforce`**, whatever `pin_mode` says.
+- **Local pins** (env / `network_guard.json`): the explicit mode; otherwise
+  `enforce` if pins were already configured the first time this version ran
+  (recorded once in `<state>/tls_pin_mode_baseline.json`; unreadable fails
+  closed to `enforce`); otherwise `DEFAULT_ENFORCEMENT` (`report_only`). So only
+  pins first configured with this version start report-only.
+- An unreadable settings file or an unknown `pin_mode` value enforces.
+Changing the mode drops pooled connections. **Plan:** after one release cycle
+of fleet mismatch telemetry, flip `DEFAULT_ENFORCEMENT` to `Enforce`;
+`report_only` then stays only as an explicit opt-out.
 
 **Post-quantum key exchange.** The backend channel (rustls on aws-lc-rs,
 `agent/src/http/mod.rs`) offers the hybrid X25519MLKEM768 first, then X25519,

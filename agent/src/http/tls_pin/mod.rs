@@ -18,12 +18,25 @@
 //!   - [`PinEnforcement::Enforce`]: refuse the handshake.
 //!
 //!   Set with `pin_mode` in `network_guard.json` or `TRAPD_TLS_PIN_MODE`
-//!   (`report_only` | `enforce`). A settings file that cannot be read always
-//!   enforces (fail closed), since its mode is unknown.
+//!   (`report_only` | `enforce`). The effective mode is [`effective_mode`]:
+//!   - pins from the signed config: `enforce` unless `report_only` is set
+//!     explicitly;
+//!   - signed anti-tamper paths (`pins_removed`: the last signed set is kept
+//!     after the signed config dropped it; unreadable high-water file):
+//!     **always** `enforce`, whatever is configured;
+//!   - local pins (env / `network_guard.json`): the explicit mode, else
+//!     `enforce` when the pins were already configured the first time this
+//!     version ran (they blocked before the upgrade, see [`mode_baseline`]),
+//!     else [`DEFAULT_ENFORCEMENT`] (`report_only`): only pins first
+//!     configured with this version start report-only.
 //!
-//!   Rollout plan (owner decision dec1): ship report-only for one release
-//!   cycle and watch `selfprotect.tls_pin_mismatch` with `enforced: false`
-//!   across the fleet. In the following release flip [`DEFAULT_ENFORCEMENT`]
+//!   A settings file that cannot be read always enforces (fail closed).
+//!   Upgrading never turns a blocking host into a report-only one unless the
+//!   operator asks for it.
+//!
+//!   Rollout plan (owner decision dec1): newly configured pins run report-only
+//!   for one release cycle; watch `selfprotect.tls_pin_mismatch` with
+//!   `enforced: false`. In the following release flip [`DEFAULT_ENFORCEMENT`]
 //!   to `Enforce`; `report_only` then stays only as an explicit opt-out.
 //! * a tenant inspection CA pin is accepted like a backend pin, so a corporate
 //!   TLS-inspection proxy keeps working once the tenant approved its CA.
@@ -65,9 +78,117 @@ pub enum PinEnforcement {
     Enforce,
 }
 
-/// Mode used when nothing is configured. Report-only for one release cycle,
-/// then `Enforce` (see the module docs).
+/// Mode for local pins first configured with this version when no mode is
+/// set. Report-only for one release cycle, then `Enforce` (module docs).
 pub const DEFAULT_ENFORCEMENT: PinEnforcement = PinEnforcement::ReportOnly;
+
+/// Where the effective pin set comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinSource {
+    /// Env / `network_guard.json` (or nothing).
+    #[default]
+    Local,
+    /// A non-empty signed `backend_spki_pins`.
+    Signed,
+    /// Kept against tampering: signed pins removed without an explicit
+    /// disable, or an unreadable high-water file.
+    AntiTamper,
+}
+
+/// Mode inputs that do not change while the process runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModeConfig {
+    /// Explicit `pin_mode` / `TRAPD_TLS_PIN_MODE`.
+    pub explicit: Option<PinEnforcement>,
+    /// Default for local pins (see [`mode_baseline`]).
+    pub local_default: PinEnforcement,
+}
+
+/// The mismatch mode that applies.
+pub fn effective_mode(cfg: ModeConfig, source: PinSource) -> PinEnforcement {
+    match source {
+        PinSource::AntiTamper => PinEnforcement::Enforce,
+        PinSource::Signed => cfg.explicit.unwrap_or(PinEnforcement::Enforce),
+        PinSource::Local => cfg.explicit.unwrap_or(cfg.local_default),
+    }
+}
+
+/// Upgrade baseline: `<state>/tls_pin_mode_baseline.json`, written the first
+/// time this version runs, records whether local pins were configured then.
+/// Those pins enforced under the previous version, so they keep enforcing.
+pub mod mode_baseline {
+    use super::{PinEnforcement, DEFAULT_ENFORCEMENT};
+    use serde::{Deserialize, Serialize};
+    use std::path::{Path, PathBuf};
+
+    const FILE: &str = "tls_pin_mode_baseline.json";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Baseline {
+        /// Local pins were configured the first time this version ran.
+        pub local_pins_before: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum State {
+        Absent,
+        Known(Baseline),
+        Unreadable,
+    }
+
+    pub fn path() -> PathBuf {
+        crate::paths::state_dir().join(FILE)
+    }
+
+    pub fn load(path: &Path) -> State {
+        match crate::paths::bounded_regular_bytes(path, 4096) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map(State::Known)
+                .unwrap_or(State::Unreadable),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Absent,
+            Err(_) => State::Unreadable,
+        }
+    }
+
+    /// Default mode for local pins, plus the baseline to write when none
+    /// exists yet. Unreadable fails closed.
+    pub fn decide(state: State, local_pins_now: bool) -> (PinEnforcement, Option<Baseline>) {
+        let legacy = |b: bool| {
+            if b {
+                PinEnforcement::Enforce
+            } else {
+                DEFAULT_ENFORCEMENT
+            }
+        };
+        match state {
+            State::Absent => (
+                legacy(local_pins_now),
+                Some(Baseline {
+                    local_pins_before: local_pins_now,
+                }),
+            ),
+            State::Known(b) => (legacy(b.local_pins_before), None),
+            State::Unreadable => (PinEnforcement::Enforce, None),
+        }
+    }
+
+    /// Load, decide and persist. A failed write keeps the decision for this
+    /// run; the next start decides again from the pins present then.
+    pub fn resolve(local_pins_now: bool) -> PinEnforcement {
+        let p = path();
+        let (mode, write) = decide(load(&p), local_pins_now);
+        if let Some(b) = write {
+            let res = serde_json::to_vec(&b)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| crate::paths::write_atomic(&p, &bytes, 0o600));
+            if let Err(e) = res {
+                tracing::warn!(error = %e, "cannot persist the TLS pin mode baseline");
+            }
+        }
+        mode
+    }
+}
 
 impl PinEnforcement {
     /// `report_only` / `report-only` / `enforce`, case-insensitive.
@@ -281,6 +402,8 @@ pub struct PinState {
     /// `true`: a pin mismatch refuses the handshake ([`PinEnforcement::Enforce`]).
     /// `false` (the `Default`): report-only.
     enforce_mismatch: AtomicBool,
+    mode_config: RwLock<ModeConfig>,
+    source: RwLock<PinSource>,
     /// Signed `require_pq_kex`: offer and accept only the hybrid post-quantum
     /// key exchange (TLS 1.3 only). Applied like the signed pins.
     require_pq_kex: AtomicBool,
@@ -300,7 +423,8 @@ impl PinState {
         })
     }
 
-    /// Same as [`Self::with_policy`], with an explicit mismatch mode.
+    /// Same as [`Self::with_policy`], with a fixed mismatch mode (tests).
+    #[cfg(test)]
     pub fn with_policy_and_mode(policy: PinPolicy, mode: PinEnforcement) -> Arc<Self> {
         let s = Self::with_policy(policy);
         s.set_enforcement(mode);
@@ -313,6 +437,33 @@ impl PinState {
         } else {
             PinEnforcement::ReportOnly
         }
+    }
+
+    /// Set the mode inputs and apply the resulting mode.
+    pub fn set_mode_config(&self, cfg: ModeConfig) {
+        if let Ok(mut c) = self.mode_config.write() {
+            *c = cfg;
+        }
+        self.refresh_enforcement();
+    }
+
+    /// Record where the effective pins come from and apply the mode.
+    pub fn set_source(&self, source: PinSource) {
+        if let Ok(mut s) = self.source.write() {
+            *s = source;
+        }
+        self.refresh_enforcement();
+    }
+
+    fn refresh_enforcement(&self) {
+        let cfg = self.mode_config.read().map(|c| *c).unwrap_or_default();
+        // A poisoned lock must not weaken anything.
+        let source = self
+            .source
+            .read()
+            .map(|s| *s)
+            .unwrap_or(PinSource::AntiTamper);
+        self.set_enforcement(effective_mode(cfg, source));
     }
 
     /// Change the mismatch mode; a change moves the generation so pooled
@@ -433,7 +584,9 @@ impl PinState {
 ///
 /// The mismatch mode comes from the same settings; an unreadable document
 /// enforces, because the mode it asked for is unknown.
-fn policy_from_settings(loaded: Result<settings::Settings, String>) -> (PinPolicy, PinEnforcement) {
+fn policy_from_settings(
+    loaded: Result<settings::Settings, String>,
+) -> (PinPolicy, Option<PinEnforcement>) {
     match loaded {
         Ok(settings) => {
             let (policy, err) =
@@ -453,7 +606,7 @@ fn policy_from_settings(loaded: Result<settings::Settings, String>) -> (PinPolic
                     enforce: true,
                     ..PinPolicy::default()
                 },
-                PinEnforcement::Enforce,
+                Some(PinEnforcement::Enforce),
             )
         }
     }
@@ -464,26 +617,27 @@ fn policy_from_settings(loaded: Result<settings::Settings, String>) -> (PinPolic
 pub fn global() -> &'static Arc<PinState> {
     static STATE: OnceLock<Arc<PinState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        let (policy, mode) = policy_from_settings(settings::Settings::load());
-        if policy.enforce {
-            tracing::info!(
-                pins = policy.pins.len(),
-                inspection = policy.inspection.len(),
-                mode = mode.as_str(),
-                "TLS: backend SPKI pins configured"
-            );
-        } else {
-            tracing::info!(
-                mode = mode.as_str(),
-                "TLS: no SPKI pins configured, recording observed pins only"
-            );
-        }
-        let state = PinState::with_policy_and_mode(policy, mode);
+        let (policy, explicit) = policy_from_settings(settings::Settings::load());
+        let local_default = mode_baseline::resolve(policy.enforce);
+        let state = PinState::with_policy(policy.clone());
+        state.set_mode_config(ModeConfig {
+            explicit,
+            local_default,
+        });
         // Pins delivered through the signed config apply from the first connection of the process,
         // whichever code path makes it: binary-integrity failure reports and standalone CLI
         // commands open backend connections long before (or without) the normal start-up path
         // that applies the config.
         signed_pins::apply_persisted(&state);
+        if policy.enforce || state.policy().enforce {
+            tracing::info!(
+                pins = state.policy().pins.len(),
+                mode = state.enforcement().as_str(),
+                "TLS: backend SPKI pins configured"
+            );
+        } else {
+            tracing::info!("TLS: no SPKI pins configured, recording observed pins only");
+        }
         state
     })
 }
@@ -751,7 +905,11 @@ mod tests {
     #[test]
     fn unreadable_settings_reject_instead_of_falling_back_to_report_only() {
         let (p, mode) = policy_from_settings(Err("unknown field `spki_pinz`".into()));
-        assert_eq!(mode, PinEnforcement::Enforce, "unknown mode fails closed");
+        assert_eq!(
+            mode,
+            Some(PinEnforcement::Enforce),
+            "unknown mode fails closed"
+        );
         assert!(p.enforce && p.pins.is_empty() && p.inspection.is_empty());
         assert_eq!(decide(&p, &[[1; 32]]), PinDecision::Mismatch);
     }
@@ -829,9 +987,106 @@ mod tests {
     fn default_mode_is_report_only() {
         assert_eq!(DEFAULT_ENFORCEMENT, PinEnforcement::ReportOnly);
         assert_eq!(PinEnforcement::default(), DEFAULT_ENFORCEMENT);
-        assert_eq!(PinState::default().enforcement(), DEFAULT_ENFORCEMENT);
         let (_, mode) = policy_from_settings(Ok(settings::Settings::default()));
-        assert_eq!(mode, DEFAULT_ENFORCEMENT);
+        assert_eq!(mode, None, "no explicit mode");
+    }
+
+    #[test]
+    fn effective_mode_never_downgrades_existing_or_signed_enforcement() {
+        use PinEnforcement::{Enforce, ReportOnly};
+        let cfg = |explicit, local_default| ModeConfig {
+            explicit,
+            local_default,
+        };
+        // Signed pins: enforce unless report_only is explicit.
+        assert_eq!(
+            effective_mode(cfg(None, ReportOnly), PinSource::Signed),
+            Enforce
+        );
+        assert_eq!(
+            effective_mode(cfg(Some(ReportOnly), Enforce), PinSource::Signed),
+            ReportOnly
+        );
+        // Anti-tamper paths: always enforce.
+        for explicit in [None, Some(ReportOnly), Some(Enforce)] {
+            for d in [ReportOnly, Enforce] {
+                assert_eq!(
+                    effective_mode(cfg(explicit, d), PinSource::AntiTamper),
+                    Enforce
+                );
+            }
+        }
+        // Local pins: explicit, else the upgrade baseline.
+        assert_eq!(
+            effective_mode(cfg(None, Enforce), PinSource::Local),
+            Enforce
+        );
+        assert_eq!(
+            effective_mode(cfg(None, ReportOnly), PinSource::Local),
+            ReportOnly
+        );
+        assert_eq!(
+            effective_mode(cfg(Some(ReportOnly), Enforce), PinSource::Local),
+            ReportOnly
+        );
+    }
+
+    #[test]
+    fn upgrade_baseline_keeps_pre_existing_local_pins_enforcing() {
+        use mode_baseline::{decide, Baseline, State};
+        use PinEnforcement::{Enforce, ReportOnly};
+        // First run of this version with pins already configured: they
+        // blocked before, keep blocking, and remember that.
+        assert_eq!(
+            decide(State::Absent, true),
+            (
+                Enforce,
+                Some(Baseline {
+                    local_pins_before: true
+                })
+            )
+        );
+        // First run without pins: pins added later start report-only.
+        assert_eq!(
+            decide(State::Absent, false),
+            (
+                ReportOnly,
+                Some(Baseline {
+                    local_pins_before: false
+                })
+            )
+        );
+        let known = |b| {
+            State::Known(Baseline {
+                local_pins_before: b,
+            })
+        };
+        assert_eq!(decide(known(true), false), (Enforce, None));
+        assert_eq!(decide(known(false), true), (ReportOnly, None));
+        assert_eq!(decide(State::Unreadable, true), (Enforce, None));
+        assert_eq!(decide(State::Unreadable, false), (Enforce, None));
+    }
+
+    #[test]
+    fn baseline_file_round_trip_and_garbage_is_unreadable() {
+        use mode_baseline::{load, Baseline, State};
+        let dir = std::env::temp_dir().join(format!("trapd-pin-baseline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("b.json");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(load(&p), State::Absent);
+        std::fs::write(&p, br#"{"local_pins_before":true}"#).unwrap();
+        assert_eq!(
+            load(&p),
+            State::Known(Baseline {
+                local_pins_before: true
+            })
+        );
+        std::fs::write(&p, b"{nope").unwrap();
+        assert_eq!(load(&p), State::Unreadable);
+        std::fs::write(&p, br#"{"local_pins_before":true,"x":1}"#).unwrap();
+        assert_eq!(load(&p), State::Unreadable);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
