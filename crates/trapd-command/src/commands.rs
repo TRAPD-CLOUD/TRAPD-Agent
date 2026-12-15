@@ -455,13 +455,31 @@ impl Verifier {
     /// Verify a `SignedCommand` end-to-end.  Failure reasons are returned so
     /// the caller can emit a `CommandRejected` audit event with context.
     pub fn verify(&self, cmd: &SignedCommand) -> Verdict {
+        self.verify_at(cmd, Utc::now())
+    }
+
+    fn verify_at(&self, cmd: &SignedCommand, now: DateTime<Utc>) -> Verdict {
         let reject = |reason, command_id| Verdict::Rejected(Rejection { reason, command_id });
         // Signature check (canonical-JSON, re-serialised) is shared with the
         // remote-config channel via `verify_canonical`.
         if let Err(reason) = verify_canonical(&self.key, &cmd.envelope, &cmd.signature) {
             return reject(reason, None);
         }
-        self.check_envelope(&cmd.envelope, Utc::now())
+        // v2 enforces the lifetime through the signed policy; v1 has only the
+        // envelope. Without a cap a long-lived v1 command stays replayable for
+        // as long as the nonce store forgets it. The signer never issues more.
+        let lifetime = cmd.envelope.expires_at - cmd.envelope.issued_at;
+        if lifetime > chrono::Duration::seconds(MAX_V1_COMMAND_TTL_SECS) {
+            return reject(
+                format!(
+                    "command lifetime {}s exceeds {MAX_V1_COMMAND_TTL_SECS}s",
+                    lifetime.num_seconds()
+                ),
+                // Correlate only commands addressed to this agent.
+                (cmd.envelope.agent_id == self.agent_id).then_some(cmd.envelope.command_id),
+            );
+        }
+        self.check_envelope(&cmd.envelope, now)
     }
 
     /// Checks shared by v1 and v2 once the signature is authentic: recipient,
@@ -494,7 +512,12 @@ impl Verifier {
             .nonces
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match store.try_insert(envelope.command_id, envelope.nonce, envelope.expires_at) {
+        match store.try_insert(
+            envelope.command_id,
+            envelope.nonce,
+            envelope.expires_at,
+            now,
+        ) {
             Ok(true) => {}
             Ok(false) => return reject("command or nonce already seen".into(), None),
             Err(e) => return reject(format!("cannot persist replay protection: {e:#}"), None),
@@ -518,6 +541,9 @@ struct NonceRecord {
     nonce: Uuid,
     expires_at: DateTime<Utc>,
 }
+
+/// Longest lifetime a v1 command may carry: the backend signer's cap (24 h).
+const MAX_V1_COMMAND_TTL_SECS: i64 = 24 * 3600;
 
 /// Nonce records kept regardless of their expiry. Pruning by expiry alone
 /// trusts the wall clock: whoever can step it forward once (NTP spoofing, a
@@ -573,6 +599,7 @@ impl NonceStore {
         command_id: Uuid,
         nonce: Uuid,
         expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<bool> {
         anyhow::ensure!(
             self.path.parent().is_some_and(Path::is_dir),
@@ -586,7 +613,7 @@ impl NonceStore {
         {
             return Ok(false);
         }
-        let mut records = retained(&self.records, Utc::now());
+        let mut records = retained(&self.records, now);
         records.push(NonceRecord {
             command_id: Some(command_id),
             nonce,
@@ -614,24 +641,56 @@ mod cross_lang_tests {
     //! canonical byte sequence — the exact bug this test exists to catch.
     use super::*;
 
+    /// Inside the vectors' validity window (2020-01-01 00:00 to 12:00 UTC).
+    fn vector_now() -> DateTime<Utc> {
+        "2020-01-01T01:00:00Z".parse().unwrap()
+    }
+
+    fn signed_with_expiry(expires_at: &str) -> SignedCommand {
+        let nonce = Uuid::new_v4();
+        use ed25519_dalek::{Signer, SigningKey};
+        let seed: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
+        let key = SigningKey::from_bytes(&seed);
+        let env = format!(
+            r#"{{"command_id":"{nonce}","issued_at":"2020-01-01T00:00:00Z","expires_at":"{expires_at}","agent_id":"agent-test","nonce":"{nonce}","payload":{{"kind":"freeze_pid","pid":4242}}}}"#
+        );
+        let sig =
+            base64::engine::general_purpose::STANDARD.encode(key.sign(env.as_bytes()).to_bytes());
+        serde_json::from_str(&format!(r#"{{"envelope":{env},"signature":"{sig}"}}"#)).unwrap()
+    }
+
+    #[test]
+    fn a_v1_command_living_longer_than_the_signer_allows_is_rejected() {
+        let (v, p, n) = verifier();
+        let long = signed_with_expiry("2099-12-31T23:59:59Z");
+        match v.verify_at(&long, vector_now()) {
+            Verdict::Rejected(why) => assert!(why.reason.contains("lifetime"), "{why:?}"),
+            Verdict::Ok(_) => panic!("century-long command accepted"),
+        }
+        let day = signed_with_expiry("2020-01-02T00:00:00Z");
+        assert!(matches!(v.verify_at(&day, vector_now()), Verdict::Ok(_)));
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(n);
+    }
+
     // Public key derived from the fixed test seed.
     const PUB_HEX: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
 
     // install_package "nginx"
-    const ENV1: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"install_package","name":"nginx"}}"#;
+    const ENV1: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"install_package","name":"nginx"}}"#;
     const SIG1: &str =
-        "ttR686hugcf021c/y7KgsQMK59CSwkGUK3NVlsVLEtFXxt373BeMcMhTC1gKSfljYb+SVVV4uCG4H61kkrJwBw==";
+        "DNYvXrV39Idyhvn36RdkJnKI/X0fMSufcFXrDsXQ633AAafmeUxP1+va/VWuUaooYr55GC2LxVIklwfwxq/RDA==";
 
     // upgrade_package, name=null (upgrade-all)
-    const ENV2: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"33333333-3333-3333-3333-333333333333","payload":{"kind":"upgrade_package","name":null}}"#;
+    const ENV2: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"33333333-3333-3333-3333-333333333333","payload":{"kind":"upgrade_package","name":null}}"#;
     const SIG2: &str =
-        "uT+YB5dgXErGwNAgxYmxM0D8tR/YxTVg+jximA8SABzjLu1BD8PQ37Am4M2gfFl1ywV+h3uAmdatRozsRUqVAg==";
+        "igK/vF6FR35rP5Ihxsi9Rd/30A6jIfBor7sSKt3U2qhKez+oBAfzcw/Zy7rEn6aSdjROmltPDI0HQKCzl+wxAw==";
 
     #[test]
     fn memory_command_generation_is_signed_and_legacy_omission_is_preserved() {
         use ed25519_dalek::{Signer, SigningKey};
         let key = SigningKey::from_bytes(&[42; 32]);
-        const LEGACY: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"collect_process_memory","pid":1234,"max_bytes":4096}}"#;
+        const LEGACY: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"collect_process_memory","pid":1234,"max_bytes":4096}}"#;
         let observed = LEGACY.replace(
             "\"max_bytes\":4096",
             "\"max_bytes\":4096,\"process_start_time\":123456789",
@@ -656,7 +715,7 @@ mod cross_lang_tests {
         let key = SigningKey::from_bytes(&[43; 32]);
         for kind in ["kill_pid", "freeze_pid", "thaw_pid"] {
             let legacy = format!(
-                r#"{{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{{"kind":"{kind}","pid":1234}}}}"#
+                r#"{{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{{"kind":"{kind}","pid":1234}}}}"#
             );
             let observed = legacy.replace(
                 "\"pid\":1234",
@@ -683,7 +742,7 @@ mod cross_lang_tests {
     fn run_validation_round_trips_byte_exact_and_omits_defaults() {
         use ed25519_dalek::{Signer, SigningKey};
         let key = SigningKey::from_bytes(&[44; 32]);
-        let bare = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"run_validation","run_id":"44444444-4444-4444-4444-444444444444"}}"#;
+        let bare = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"run_validation","run_id":"44444444-4444-4444-4444-444444444444"}}"#;
         let full = bare.replace(
             r#""run_id":"44444444-4444-4444-4444-444444444444""#,
             r#""run_id":"44444444-4444-4444-4444-444444444444","scenarios":["lnx.exec.revshell_dev_tcp"],"reason":"change_rule""#,
@@ -728,7 +787,7 @@ mod cross_lang_tests {
     fn a_numeric_generation_field_cannot_verify() {
         use ed25519_dalek::{Signer, SigningKey};
         let key = SigningKey::from_bytes(&[44; 32]);
-        let wire = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"kill_pid","pid":1234,"process_start_time":123456789}}"#;
+        let wire = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"22222222-2222-2222-2222-222222222222","payload":{"kind":"kill_pid","pid":1234,"process_start_time":123456789}}"#;
         let envelope: CommandEnvelope = serde_json::from_str(wire).unwrap();
         let signature =
             base64::engine::general_purpose::STANDARD.encode(key.sign(wire.as_bytes()).to_bytes());
@@ -779,17 +838,20 @@ mod cross_lang_tests {
                 .unwrap();
         std::fs::create_dir(&n).unwrap();
         assert!(
-            matches!(v.verify(&cmd), Verdict::Rejected(_)),
+            matches!(v.verify_at(&cmd, vector_now()), Verdict::Rejected(_)),
             "unsaved nonce accepted"
         );
         std::fs::remove_dir(&n).unwrap();
         assert!(
-            matches!(v.verify(&cmd), Verdict::Ok(_)),
+            matches!(v.verify_at(&cmd, vector_now()), Verdict::Ok(_)),
             "failed save consumed nonce"
         );
         let restarted = Verifier::new(&p, "agent-test".into(), &n).unwrap();
         assert!(
-            matches!(restarted.verify(&cmd), Verdict::Rejected(_)),
+            matches!(
+                restarted.verify_at(&cmd, vector_now()),
+                Verdict::Rejected(_)
+            ),
             "replay accepted after restart"
         );
         std::fs::remove_file(n).unwrap();
@@ -804,7 +866,8 @@ mod cross_lang_tests {
             .try_insert(
                 Uuid::new_v4(),
                 Uuid::new_v4(),
-                Utc::now() + chrono::Duration::hours(1)
+                Utc::now() + chrono::Duration::hours(1),
+                Utc::now()
             )
             .is_err());
         assert!(!parent.exists());
@@ -825,11 +888,17 @@ mod cross_lang_tests {
         .unwrap();
         let mut store = NonceStore::load(&path).unwrap();
         let id = Uuid::new_v4();
-        assert!(!store.try_insert(id, legacy, expiry).unwrap());
-        assert!(store.try_insert(id, Uuid::new_v4(), expiry).unwrap());
+        assert!(!store.try_insert(id, legacy, expiry, Utc::now()).unwrap());
+        assert!(store
+            .try_insert(id, Uuid::new_v4(), expiry, Utc::now())
+            .unwrap());
         let mut reopened = NonceStore::load(&path).unwrap();
-        assert!(!reopened.try_insert(id, Uuid::new_v4(), expiry).unwrap());
-        assert!(!reopened.try_insert(Uuid::new_v4(), legacy, expiry).unwrap());
+        assert!(!reopened
+            .try_insert(id, Uuid::new_v4(), expiry, Utc::now())
+            .unwrap());
+        assert!(!reopened
+            .try_insert(Uuid::new_v4(), legacy, expiry, Utc::now())
+            .unwrap());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -839,7 +908,7 @@ mod cross_lang_tests {
         let cmd: SignedCommand =
             serde_json::from_str(&format!(r#"{{"envelope":{ENV1},"signature":"{SIG1}"}}"#))
                 .unwrap();
-        match v.verify(&cmd) {
+        match v.verify_at(&cmd, vector_now()) {
             Verdict::Ok(env) => assert_eq!(env.agent_id, "agent-test"),
             Verdict::Rejected(why) => panic!("install vector rejected: {why:?}"),
         }
@@ -863,11 +932,16 @@ mod cross_lang_tests {
                 })
             )
         };
-        assert!(uncorrelated(other.verify(&cmd)));
-        assert!(matches!(local.verify(&cmd), Verdict::Ok(_)));
-        assert!(uncorrelated(local.verify(&cmd)));
+        assert!(uncorrelated(other.verify_at(&cmd, vector_now())));
+        let long = signed_with_expiry("2099-12-31T23:59:59Z");
+        assert!(uncorrelated(other.verify_at(&long, vector_now())));
+        assert!(matches!(
+            local.verify_at(&cmd, vector_now()),
+            Verdict::Ok(_)
+        ));
+        assert!(uncorrelated(local.verify_at(&cmd, vector_now())));
         cmd.signature = "invalid".into();
-        assert!(uncorrelated(local.verify(&cmd)));
+        assert!(uncorrelated(local.verify_at(&cmd, vector_now())));
         std::fs::remove_file(key).unwrap();
         std::fs::remove_file(state).unwrap();
     }
@@ -879,7 +953,7 @@ mod cross_lang_tests {
             serde_json::from_str(&format!(r#"{{"envelope":{ENV2},"signature":"{SIG2}"}}"#))
                 .unwrap();
         assert!(
-            matches!(v.verify(&cmd), Verdict::Ok(_)),
+            matches!(v.verify_at(&cmd, vector_now()), Verdict::Ok(_)),
             "upgrade-all vector rejected"
         );
         let _ = std::fs::remove_file(p);
@@ -896,7 +970,7 @@ mod cross_lang_tests {
         ))
         .unwrap();
         assert!(
-            matches!(v.verify(&cmd), Verdict::Rejected(_)),
+            matches!(v.verify_at(&cmd, vector_now()), Verdict::Rejected(_)),
             "tampered payload accepted"
         );
         let _ = std::fs::remove_file(p);
@@ -912,48 +986,48 @@ mod cross_lang_tests {
     // wire (absent Options as `null`, empty Vecs as `[]`).
 
     // deploy_honeytoken (full: out_of_band + breadcrumb + all options set)
-    const ENV3: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"44444444-4444-4444-4444-444444444444","payload":{"kind":"deploy_honeytoken","path":"/home/alice/.aws/credentials","content_b64":"QUtJQUVYQU1QTEU=","mode":384,"mimic_neighbor":true,"canary_marker":"AKIAEXAMPLE","out_of_band":{"channel":"aws_cloudtrail","tracking_id":"trk-abc-123","markers":["AKIAEXAMPLE"]},"token_kind":"aws_credentials","breadcrumbs":[{"path":"/home/alice/.bash_history","content_b64":"ZXhwb3J0IEFXUw==","mode":0,"append":true}]}}"#;
+    const ENV3: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"44444444-4444-4444-4444-444444444444","payload":{"kind":"deploy_honeytoken","path":"/home/alice/.aws/credentials","content_b64":"QUtJQUVYQU1QTEU=","mode":384,"mimic_neighbor":true,"canary_marker":"AKIAEXAMPLE","out_of_band":{"channel":"aws_cloudtrail","tracking_id":"trk-abc-123","markers":["AKIAEXAMPLE"]},"token_kind":"aws_credentials","breadcrumbs":[{"path":"/home/alice/.bash_history","content_b64":"ZXhwb3J0IEFXUw==","mode":0,"append":true}]}}"#;
     const SIG3: &str =
-        "Vl1FjZi7v4RNvJX78TJUdtden3QqNal63oM9/964AWqDBJxLUgYl/BrrHYyuhh1Ny2gey6fe5BbUQoC+MTP+CQ==";
+        "4cdZHSd3xCRyFpQYlysny5/vjR2J64pANYreGq5XytUfyNY0+7Xjrcx9Ht9maMI1ba0yrRBk6fWLwkDhudnVAg==";
 
     // deploy_honeytoken (minimal: null options, empty breadcrumbs)
-    const ENV4: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"55555555-5555-5555-5555-555555555555","payload":{"kind":"deploy_honeytoken","path":"/srv/app/.env","content_b64":"U0VDUkVUPTE=","mode":0,"mimic_neighbor":false,"canary_marker":null,"out_of_band":null,"token_kind":null,"breadcrumbs":[]}}"#;
+    const ENV4: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"55555555-5555-5555-5555-555555555555","payload":{"kind":"deploy_honeytoken","path":"/srv/app/.env","content_b64":"U0VDUkVUPTE=","mode":0,"mimic_neighbor":false,"canary_marker":null,"out_of_band":null,"token_kind":null,"breadcrumbs":[]}}"#;
     const SIG4: &str =
-        "Xdyyif3hh34vzvm6Hjo6IVoqR2o2AqeiNEIMKyEiD5248N61Jy17mbmWEnWQEoffPgZC2Paql/nEcL9xEFdKCA==";
+        "ha1RViaJ4JKAmq5U77zNI9cmZyqIe6vkQogDujzokROFUfAMd7ygN/UcYdrKHZ5QI+l47MXqke1xInJ+b1nGBQ==";
 
     // revoke_honeytoken
-    const ENV5: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"66666666-6666-6666-6666-666666666666","payload":{"kind":"revoke_honeytoken","path":"/srv/app/.env"}}"#;
+    const ENV5: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"66666666-6666-6666-6666-666666666666","payload":{"kind":"revoke_honeytoken","path":"/srv/app/.env"}}"#;
     const SIG5: &str =
-        "fmkRmTUnMf72VJ6RBfNH3RtBxbJMY2O3OY8KTGcaOPFq/lUbggBm8SGs0LIeziURHhHySMMuP9hGlFlRSSWCCg==";
+        "tSPDUMN8e0oQYwUJSUzsofKDYfzyk0BOuWXIhcOsoA5JfzVD9vsmv/zm3YUK8mcwNn1V2iIruztT2RiFL78DAg==";
 
     // freeze_pid
-    const ENV6: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"77777777-7777-7777-7777-777777777777","payload":{"kind":"freeze_pid","pid":4242}}"#;
+    const ENV6: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"77777777-7777-7777-7777-777777777777","payload":{"kind":"freeze_pid","pid":4242}}"#;
     const SIG6: &str =
-        "n48rafHUR6F7qhwsyuih6QHZcDFx3DkpxQ63M5mBbBivMcdtJrVcBHpJ/eYb2MrXux3hd/qICkuhCQuATx4kBA==";
+        "e1OC+AgotU5lEa6SGXbzqmSrXpllLGnSLH7gwUGKJaQux8cn8f4/WNaP1mlGu+JCawjc95XLWTTC8Oj13qXiCw==";
 
     // thaw_pid
-    const ENV7: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"88888888-8888-8888-8888-888888888888","payload":{"kind":"thaw_pid","pid":4242}}"#;
+    const ENV7: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"88888888-8888-8888-8888-888888888888","payload":{"kind":"thaw_pid","pid":4242}}"#;
     const SIG7: &str =
-        "O7Vabjri9hBQ/hkq46bjUUdz0ugzJ3Vk93DcV4zUH6ugK2fNAsdApkOcrYnBopfzt/zIyIkQ/m7PzQeQMY/0Aw==";
+        "XgZz/TIMsw4KMTZTrY4pv1SUtjZVkne7j0UGCNFVb5Ol4VyFmLMhnY019SA7LceF3CoMoa3hRIGMIhDzzaj0Bw==";
 
     // kill_pid
-    const ENV8: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"99999999-9999-9999-9999-999999999999","payload":{"kind":"kill_pid","pid":4242}}"#;
+    const ENV8: &str = r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"99999999-9999-9999-9999-999999999999","payload":{"kind":"kill_pid","pid":4242}}"#;
     const SIG8: &str =
-        "6ysMGbqRLHq5NmtBrKiWLOJjIyyFxM/2pFsk3HfhopTLRdd4Gh395DkZydPWzbuQ3FkPG22QJjCO8ee0JpxaAg==";
+        "aXEmmkM4jb8Gf1uC8mqB/VPdEXPn+o3PeWhCTOZdb6M60YQwoGMHUdpXQwfBMxXcBIrxcIv1IcsJf2AOYy3BAA==";
 
     // Generated by the TS signer (seed 0x01..=0x20): exact bytes for the string
     // process generation and for quarantine / restore with a Windows path.
     #[test]
     fn accepts_ts_signed_generation_and_quarantine_vectors() {
         for (env, sig) in [
-            (r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"44444440-4444-4444-4444-444444444444","payload":{"kind":"kill_pid","pid":4242,"process_generation":"134383339161621469"}}"#, "Tt3uap4RdA19MrKGp0jebsQHPSQ9F6cXrtIGDpJ7jGGRUjZI3HhGm/PDWOQs43Qocjk5BzlLt0P5a8dLDCplDw=="),
-            (r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"44444441-4444-4444-4444-444444444444","payload":{"kind":"quarantine_file","path":"C:\\Users\\a\\evil file.exe"}}"#, "rY1JzXduGFtfphWCpXbp80Ewix0E9R6l5R63UzLft0PFwWk6Bie2AMheF3yYNLb3h0raieJ2U8wRX5FMIgXiBA=="),
-            (r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2099-12-31T23:59:59Z","agent_id":"agent-test","nonce":"44444442-4444-4444-4444-444444444444","payload":{"kind":"restore_file","quarantine_id":"22222222-2222-4222-8222-222222222222"}}"#, "j1sRd2qnY2RyLaHeN/QdVTtoe5MCTPTRaIUHie96y8dZzypZNPzz+3dhrsbsyfrUIX0QfQVwlp/pa0a39GpsBA=="),
+            (r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"44444440-4444-4444-4444-444444444444","payload":{"kind":"kill_pid","pid":4242,"process_generation":"134383339161621469"}}"#, "umnKt3Tta0Q1pDPAvmoxQqKdr62yvlVHM2ywupeIOvmtZ08/KviembGzHi4/KiIknb9p3mqinXW7xx1Xqll2Aw=="),
+            (r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"44444441-4444-4444-4444-444444444444","payload":{"kind":"quarantine_file","path":"C:\\Users\\a\\evil file.exe"}}"#, "hwvcr/yG+8ymmeZXh44hDTdX5WPVYoLLRdtcLDkGUtYfkFNM59BFPE45GavdCok0ZUk5nkQVWo0+lVaeK+7MAQ=="),
+            (r#"{"command_id":"11111111-1111-1111-1111-111111111111","issued_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T12:00:00Z","agent_id":"agent-test","nonce":"44444442-4444-4444-4444-444444444444","payload":{"kind":"restore_file","quarantine_id":"22222222-2222-4222-8222-222222222222"}}"#, "OkPvzvxe7NoJK6y9M4SPKbFg6aiwTchZmCkOXBZdXhBxnyJqA8Dyq+3+uOwQM7pYvnR+yez+zfqHnPVzYkiqAA=="),
         ] {
             let (v, p, n) = verifier();
             let wire = format!(r#"{{"envelope":{env},"signature":"{sig}"}}"#);
             let cmd: SignedCommand = serde_json::from_str(&wire).unwrap();
-            match v.verify(&cmd) {
+            match v.verify_at(&cmd, vector_now()) {
                 Verdict::Ok(_) => {}
                 Verdict::Rejected(why) => panic!("vector rejected: {why:?}: {env}"),
             }
@@ -981,7 +1055,7 @@ mod cross_lang_tests {
         let cmd: SignedCommand =
             serde_json::from_str(&format!(r#"{{"envelope":{ENV1},"signature":"{SIG1}"}}"#))
                 .unwrap();
-        match v.verify(&cmd) {
+        match v.verify_at(&cmd, vector_now()) {
             Verdict::Ok(env) => assert_eq!(env.agent_id, "agent-test"),
             Verdict::Rejected(why) => panic!("verification failed after poisoning: {why:?}"),
         }
@@ -1002,9 +1076,12 @@ mod cross_lang_tests {
         // A missing store is a first start, not a loss.
         let _ = std::fs::remove_file(&nonce_path);
         let v = Verifier::new(&pub_path, "agent-test".into(), &nonce_path).unwrap();
-        assert!(matches!(v.verify(&cmd), Verdict::Ok(_)));
+        assert!(matches!(v.verify_at(&cmd, vector_now()), Verdict::Ok(_)));
         // …and the nonce is now recorded, so a second delivery is a replay.
-        assert!(matches!(v.verify(&cmd), Verdict::Rejected(_)));
+        assert!(matches!(
+            v.verify_at(&cmd, vector_now()),
+            Verdict::Rejected(_)
+        ));
         let _ = std::fs::remove_file(pub_path);
         let _ = std::fs::remove_file(nonce_path);
     }
@@ -1024,7 +1101,7 @@ mod cross_lang_tests {
             let cmd: SignedCommand =
                 serde_json::from_str(&format!(r#"{{"envelope":{env},"signature":"{sig}"}}"#))
                     .unwrap_or_else(|e| panic!("{label}: envelope parse failed: {e}"));
-            match v.verify(&cmd) {
+            match v.verify_at(&cmd, vector_now()) {
                 Verdict::Ok(_) => {}
                 Verdict::Rejected(why) => panic!("{label} vector rejected: {why:?}"),
             }
