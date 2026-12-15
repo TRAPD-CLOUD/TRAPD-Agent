@@ -448,9 +448,45 @@ pub struct ProcessCreateData {
     /// (Office -> shell, web server -> shell) without its own process table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_exe: Option<String>,
+    /// Who caused this process when its technical parent is a Windows broker
+    /// (`services.exe` for a service, the Task Scheduler `svchost.exe` for a
+    /// task): the registration that the agent saw earlier. Stored next to the
+    /// technical parent, never in place of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_parent: Option<LogicalParent>,
     /// Which `/proc` reads failed or were truncated while building this event.
     #[serde(default, flatten)]
     pub enrichment: crate::Enrichment,
+}
+
+/// How a broker-started process was caused (see `ProcessCreateData::logical_parent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogicalParentKind {
+    /// Service installed (Security 4697 / System 7045), started by `services.exe`.
+    Service,
+    /// Task registered (Security 4698), run by the Task Scheduler.
+    ScheduledTask,
+}
+
+/// The registration a broker-started process belongs to. Only filled when
+/// exactly one recent registration names the child's image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalParent {
+    pub kind: LogicalParentKind,
+    /// Service name or task path.
+    pub name: String,
+    /// Account that registered it (`DOMAIN\user`), when the record names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Logon session of that account (`SubjectLogonId`, e.g. `0x3e7`), so the
+    /// backend can join it to the session's processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logon_id: Option<String>,
+    /// Time of the registration record.
+    pub registered_at: DateTime<Utc>,
+    /// Source record, e.g. `Security:4698`.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

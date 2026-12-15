@@ -334,6 +334,7 @@ fn collect_processes(
             process_start_time: Some(stat.starttime),
             parent_start_time: None,
             parent_exe: None,
+            logical_parent: None,
             enrichment: notes.finish(if kthread { 0 } else { 2 }),
         };
         if previous.is_none() {
