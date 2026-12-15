@@ -20,6 +20,8 @@ pub mod backoff;
 pub mod exec_repeat;
 pub mod journal;
 #[cfg(any(windows, test))]
+pub mod logical_parent;
+#[cfg(any(windows, test))]
 pub mod process_merge;
 #[cfg(any(windows, test))]
 pub mod receipt;

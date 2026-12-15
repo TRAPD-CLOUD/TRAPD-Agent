@@ -615,6 +615,8 @@ pub(super) async fn run_agent(
         // ETW/poller and the event log both report a process start; merge
         // them into one `process.create` before anything else sees them.
         let mut merger = crate::pipeline::process_merge::ProcessCreateMerger::new();
+        // Service and task starts get the registration that caused them.
+        let mut logical = crate::pipeline::logical_parent::LogicalParents::new();
         loop {
             // Idle wake-ups come from `flush_tick` (30 s), so a missing beat
             // means the consumer is stuck inside event handling.
@@ -626,7 +628,8 @@ pub(super) async fn run_agent(
                     shutting_down = true;
                 }
                 _ = async { tokio::time::sleep_until(held_until.unwrap()).await }, if held_until.is_some() => {
-                    let due = merger.flush_due(std::time::Instant::now());
+                    let mut due = merger.flush_due(std::time::Instant::now());
+                    logical.annotate(&mut due);
                     if !due.is_empty() {
                         crate::consume_batch_with(
                             due,
@@ -642,7 +645,8 @@ pub(super) async fn run_agent(
                 }
                 more = crate::pipeline::next_batch(&mut rx, &mut batch) => {
                     if !more {
-                        let rest = merger.flush_all(std::time::Instant::now());
+                        let mut rest = merger.flush_all(std::time::Instant::now());
+                        logical.annotate(&mut rest);
                         if !rest.is_empty() {
                             crate::consume_batch_with(
                                 rest,
@@ -665,10 +669,11 @@ pub(super) async fn run_agent(
                     merger.set_audit_hold(
                         !crate::telemetry::coverage::snapshot().etw_process_active(),
                     );
-                    let ready = merger.process(
+                    let mut ready = merger.process(
                         std::mem::take(&mut batch),
                         std::time::Instant::now(),
                     );
+                    logical.annotate(&mut ready);
                     crate::consume_batch_with(
                         ready,
                         &mut checkpoints,

@@ -371,11 +371,32 @@ log
   "username": "string",
   "exe_sha256": "string, optional",
   "process_start_time": "u64, optional",
+  "parent_start_time": "u64, optional",
+  "parent_exe": "string, optional",
+  "logical_parent": {
+    "kind": "service|scheduled_task",
+    "name": "string",
+    "account": "string, optional",
+    "logon_id": "string, optional",
+    "registered_at": "RFC 3339",
+    "source": "string (e.g. Security:4698)"
+  },
   "enrichment_status": "complete|partial|failed, optional",
   "enrichment_errors": "object, optional",
   "truncated_fields": "object, optional"
 }
 ```
+
+`logical_parent` (Windows, optional) names the registration that caused a
+process whose technical parent is a broker: `services.exe` (Security 4697 /
+System 7045) or the Task Scheduler `svchost.exe` / `taskeng.exe` (Security
+4698 / 4702; 4699 forgets the task). It is set by `pipeline::logical_parent`
+only when the parent image is known, the registration predates the child
+(services 24 h, tasks 7 days), the image (and task arguments) match, and
+exactly one remembered registration fits. `ppid` stays the technical parent.
+The creator is identified by account and logon session, not by process: the
+records carry no creator pid. WMI starts under `WmiPrvSE.exe` are not linked
+yet.
 
 ### Process identity: never key on PID alone
 

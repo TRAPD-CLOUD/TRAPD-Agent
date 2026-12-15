@@ -253,6 +253,7 @@ pub fn process_start(
         process_start_time: rec.int(&["CreateTime"]).filter(|t| *t > 0),
         parent_start_time: None,
         parent_exe: None,
+        logical_parent: None,
         enrichment: notes.finish(0),
     })
 }
