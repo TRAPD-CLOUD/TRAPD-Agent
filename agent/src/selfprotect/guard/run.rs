@@ -114,12 +114,16 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
     let mut accept_after = tokio::time::Instant::now();
     let (obs_tx, mut obs_rx) = mpsc::channel::<Observation>(16);
     let shutting_down = Arc::new(AtomicBool::new(false));
-    let mut supervisor = Supervisor::new(
+    // The supervisor runs a loss in its own task (settle, integrity check,
+    // kill, service start can take seconds), so the channel keeps answering
+    // pings meanwhile: a guard busy restarting must not look hung itself.
+    let mut supervisor = Some(Supervisor::new(
         Peer::Agent,
         state_dir.clone(),
         Arc::clone(&shutting_down),
         SystemActions,
-    );
+    ));
+    let mut handling: Option<tokio::task::JoinHandle<(Supervisor<SystemActions>, Handled)>> = None;
     let mut monitor = PeerMonitor::new(Instant::now());
     let mut watch: Option<(u32, Arc<AtomicBool>, tokio::task::JoinHandle<bool>)> = None;
     let mut peer_proc: Option<control::ProcessIdentity> = None;
@@ -136,8 +140,24 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
                 None => std::future::pending().await,
             }
         };
+        let handled = async {
+            match handling.as_mut() {
+                Some(handle) => handle.await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             kind = &mut shutdown => break Exit::Shutdown(kind),
+            joined = handled => {
+                handling = None;
+                let (sup, handled) = joined.context("guard supervisor task failed")?;
+                supervisor = Some(sup);
+                match handled {
+                    Handled::WatcherExits => break Exit::AuthorizedStopOfThePair,
+                    Handled::Restarted => monitor.restart_issued(Instant::now()),
+                    Handled::Continue => {}
+                }
+            }
             _ = &mut publisher => anyhow::bail!("guard report publisher exited"),
             accepted = async {
                 tokio::time::sleep_until(accept_after).await;
@@ -206,13 +226,17 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
                 }
             }
             _ = tick.tick() => {
-                if let Some(loss) = monitor.poll(Instant::now()) {
-                    let handled = tokio::select! {
-                        h = supervisor.handle(loss, peer_proc.filter(|p| Some(p.pid) == monitor.pid())) => h,
-                        kind = &mut shutdown => break Exit::Shutdown(kind),
-                    };
-                    if handled == Handled::WatcherExits {
-                        break Exit::AuthorizedStopOfThePair;
+                // One loss at a time; the monitor is polled again once it is handled.
+                if let Some(mut sup) = supervisor.take() {
+                    match monitor.poll(Instant::now()) {
+                        Some(loss) => {
+                            let proc_ = peer_proc.filter(|p| Some(p.pid) == monitor.pid());
+                            handling = Some(tokio::spawn(async move {
+                                let handled = sup.handle(loss, proc_).await;
+                                (sup, handled)
+                            }));
+                        }
+                        None => supervisor = Some(sup),
                     }
                 }
             }
@@ -220,6 +244,9 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
     };
 
     shutting_down.store(true, Ordering::SeqCst);
+    if let Some(handle) = handling.take() {
+        handle.abort();
+    }
     if let Some((_, cancel, _)) = watch.take() {
         cancel.store(true, Ordering::Relaxed);
     }
