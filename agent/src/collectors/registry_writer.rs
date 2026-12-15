@@ -1667,21 +1667,25 @@ impl AttributionRetry {
                 .into_iter()
                 .filter(|p| !present.contains(&observed_state(&p.data)))
             {
-                // A write without data that happened before the snapshot
-                // which saw the value is that state: it gets the data
-                // instead of a second event for the same occurrence.
+                // The last write before the snapshot that saw the value is
+                // that state when ETW missed its data: it gets the data
+                // instead of a second event for the same occurrence. A
+                // delete or a write with other data in between means the
+                // value was written again after it, by a write ETW missed.
                 let seen_at = held.reverted_at.unwrap_or(i64::MAX);
                 let key = value_key(&held.data);
-                let unknown = planned
+                let last = planned
                     .iter_mut()
                     .filter(|p| {
-                        matches!(p.action, EventAction::Create | EventAction::Modify)
-                            && p.data.new_value.is_none()
-                            && p.observed_at.is_some_and(|at| at <= seen_at)
-                            && value_key(&p.data) == key
+                        p.observed_at.is_some_and(|at| at <= seen_at) && value_key(&p.data) == key
                     })
-                    .max_by_key(|p| p.observed_at);
-                match unknown {
+                    .max_by_key(|p| p.observed_at)
+                    .filter(|p| {
+                        held.data.new_value.is_some()
+                            && matches!(p.action, EventAction::Create | EventAction::Modify)
+                            && p.data.new_value.is_none()
+                    });
+                match last {
                     Some(write) => write.data.new_value = held.data.new_value.clone(),
                     None => gone_states.push(held),
                 }
@@ -3366,5 +3370,29 @@ mod tests {
         }
         assert_eq!(reported, 1);
         assert_eq!(collector.count("retry_reverted"), 1);
+    }
+
+    #[test]
+    fn a_write_deleted_before_the_snapshot_does_not_take_its_data() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "malicious.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        // Late: a create and delete both before the snapshot, so the value
+        // it saw was written again by a write ETW never delivered.
+        collector
+            .hub
+            .record(op("x", OpKind::Set(None), 100, T0 - 20));
+        collector.hub.record(op("x", OpKind::Delete, 100, T0 - 10));
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:x:-->-:100",
+                "etw:delete:x:-->-:100",
+                "snapshot:create:x:-->malicious.exe:-"
+            ]
+        );
+        assert_eq!(planned[2].data.short_lived, Some(true));
     }
 }
