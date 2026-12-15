@@ -91,11 +91,18 @@ sys.exit(subprocess.call(["/usr/bin/install", *clean]))
         data = (self.assets / name).read_bytes()
         return dict(url=prefix + name, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
 
-    def sign(self, version="9.8.7", os_name="linux", prefix=PREFIX):
+    def ed25519(self, data):
+        raw = self.root / "to-sign"
+        raw.write_bytes(data)
+        return subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(self.key), "-in", str(raw)])
+
+    def sign(self, version="9.8.7", os_name="linux", prefix=PREFIX, binary_signature=None):
         for filename, asset in [("release-linux.json", "trapd-agent-linux-x86_64"), ("release-updater.json", "trapd-update.sh")]:
             statement = dict(self.spec(asset, prefix), version=version, os=os_name, arch="x86_64")
             if asset != "trapd-update.sh":
                 statement["ebpf"] = self.spec("trapd-agent-exec", prefix)
+                if binary_signature is not None:
+                    statement["binary_signature"] = binary_signature
             payload = json.dumps(statement, separators=(",", ":"))
             raw = self.root / "payload"
             raw.write_text(payload)
@@ -335,7 +342,47 @@ class ReleaseVerification(Harness):
                     self.assertNotEqual(self.run_script(name).returncode, 0)
                     self.assert_untouched()
 
-    @unittest.skipUnless(os.environ.get("TRAPD_TEST_XTASK"), "set TRAPD_TEST_XTASK to the built Rust release signer")
+    def signed_digest(self):
+        return self.ed25519(hashlib.sha256((self.assets / "trapd-agent-linux-x86_64").read_bytes()).digest())
+
+    def test_binary_signature_is_installed_by_both_paths(self):
+        sig = self.signed_digest()
+        self.sign(binary_signature=base64.b64encode(sig).decode())
+        self.env["TRAPD_UPDATE_NO_SELF_REFRESH"] = "1"
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                (self.host / "etc/trapd/binary.sig").unlink(missing_ok=True)
+                result = self.run_script(name)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                installed = self.host / "etc/trapd/binary.sig"
+                self.assertEqual(installed.read_bytes(), sig)
+                self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
+                self.agent.write_bytes(self.old)
+
+    def test_forged_binary_signature_prevents_all_changes(self):
+        other = self.ed25519(hashlib.sha256(b"some other binary").digest())
+        for value in [base64.b64encode(other).decode(), base64.b64encode(b"x" * 63).decode(), 7]:
+            with self.subTest(value=value):
+                self.sign(binary_signature=value)
+                old_sig = self.host / "etc/trapd/binary.sig"
+                old_sig.write_bytes(b"old")
+                for name in ["install.sh", "trapd-update.sh"]:
+                    result = self.run_script(name)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assert_untouched()
+                    self.assertEqual(old_sig.read_bytes(), b"old")
+
+    def test_release_without_binary_signature_removes_stale_one(self):
+        self.env["TRAPD_UPDATE_NO_SELF_REFRESH"] = "1"
+        for name in ["install.sh", "trapd-update.sh"]:
+            with self.subTest(name=name):
+                (self.host / "etc/trapd/binary.sig").write_bytes(b"stale")
+                result = self.run_script(name)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertFalse((self.host / "etc/trapd/binary.sig").exists())
+                self.agent.write_bytes(self.old)
+
+    @unittest.skipUnless(os.environ.get("TRAPD_TEST_XTASK"), "set TRAPD_TEST_XTASK")
     def test_rust_release_signer_output_is_accepted_by_bootstrap(self):
         private_der = subprocess.check_output(["openssl", "pkey", "-in", str(self.key), "-outform", "DER"])
         self.assertEqual(private_der[:16].hex(), "302e020100300506032b657004220420")
@@ -348,6 +395,8 @@ class ReleaseVerification(Harness):
         result = self.run_script("install.sh")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.agent.read_bytes(), (self.assets / "trapd-agent-linux-x86_64").read_bytes())
+        # The Rust signer embeds binary_signature; the installer persists it.
+        self.assertEqual((self.host / "etc/trapd/binary.sig").read_bytes(), self.signed_digest())
 
 
 # Real v2 chain with dev keys generated per run by xtask, checked by the real
