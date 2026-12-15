@@ -71,6 +71,8 @@ pub trait ProcProbe {
     /// Thread-group id from `/proc/<pid>/status`; `None` when unreadable.
     fn tgid(&self, pid: i32) -> Option<i32>;
     fn comm(&self, pid: i32) -> Option<String>;
+    /// Whether `/proc/<pid>` still exists.
+    fn exists(&self, pid: i32) -> bool;
 }
 
 /// Compare the views and return the processes that only one of them can see.
@@ -85,8 +87,10 @@ pub fn analyze<P: ProcProbe>(views: &ProcessViews, probe: &P) -> Vec<HiddenProce
         // listing. Only its thread-group leader is ever listed.
         match probe.tgid(pid) {
             Some(tgid) if tgid != pid => continue,
-            // Unreadable status: the entry vanished between the two reads.
-            None => continue,
+            // Unreadable status: skip only when the entry really vanished;
+            // a live entry whose status cannot be read is still unlisted.
+            None if !probe.exists(pid) => continue,
+            None => {}
             Some(_) => {}
         }
         out.push(HiddenProcess {
@@ -253,6 +257,10 @@ impl ProcProbe for HostProbe {
             .and_then(|v| v.trim().parse().ok())
     }
 
+    fn exists(&self, pid: i32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
     fn comm(&self, pid: i32) -> Option<String> {
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .ok()
@@ -269,6 +277,7 @@ mod tests {
     struct FakeProbe {
         tgids: HashMap<i32, i32>,
         comms: HashMap<i32, String>,
+        present: Vec<i32>,
     }
 
     impl ProcProbe for FakeProbe {
@@ -278,6 +287,22 @@ mod tests {
         fn comm(&self, pid: i32) -> Option<String> {
             self.comms.get(&pid).cloned()
         }
+        fn exists(&self, pid: i32) -> bool {
+            self.present.contains(&pid)
+        }
+    }
+
+    #[test]
+    fn a_live_process_with_unreadable_status_is_still_reported() {
+        let probe = FakeProbe {
+            present: vec![4242],
+            ..Default::default()
+        };
+        let found = analyze(&views(&[], &[4242], &[4242], &[]), &probe);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pid, 4242);
+        let gone = FakeProbe::default();
+        assert!(analyze(&views(&[], &[4242], &[4242], &[]), &gone).is_empty());
     }
 
     fn views(listed: &[i32], alive: &[i32], direct: &[i32], kernel: &[i32]) -> ProcessViews {
