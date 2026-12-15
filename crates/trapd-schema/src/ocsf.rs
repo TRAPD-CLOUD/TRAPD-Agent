@@ -667,7 +667,8 @@ fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractErro
     }
     let (header, data) = (Value::Object(header), Value::Object(data));
     let pre = prepare(&header, &data)?;
-    if let Some(doc) = typed::build(&header, &data, &pre, &event.data) {
+    let payload = wide::Wide(&event.data);
+    if let Some(doc) = typed::build(&header, &data, &pre, &payload) {
         let mut out = Vec::with_capacity(1024);
         serde_json::to_writer(&mut out, &doc).map_err(ser)?;
         return Ok(out);
@@ -676,7 +677,7 @@ fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractErro
     serde_json::to_vec(&capture::Splice {
         value: &out,
         path: &["unmapped", "trapd", "data"],
-        data: &event.data,
+        data: &payload,
     })
     .map_err(ser)
 }
@@ -1302,6 +1303,176 @@ mod capture {
                 }
             }
             m.end()
+        }
+    }
+}
+
+mod wide {
+    //! [`Wide`] serializes a value as `serde_json::to_value` would see it:
+    //! `f32` is widened to `f64` (`12.3f32` becomes `12.300000190734863`),
+    //! so bytes written straight from a struct parse equal to the `Value`
+    //! path. Everything else is forwarded unchanged.
+    use serde::ser::{self, Serialize, Serializer};
+
+    pub(super) struct Wide<'a, T: ?Sized>(pub &'a T);
+
+    impl<T: ?Sized + Serialize> Serialize for Wide<'_, T> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.0.serialize(W(s))
+        }
+    }
+
+    struct W<S>(S);
+
+    macro_rules! fwd {
+        ($($m:ident($t:ty)),*) => {$(
+            fn $m(self, v: $t) -> Result<S::Ok, S::Error> { self.0.$m(v) }
+        )*};
+    }
+
+    impl<S: Serializer> Serializer for W<S> {
+        type Ok = S::Ok;
+        type Error = S::Error;
+        type SerializeSeq = W<S::SerializeSeq>;
+        type SerializeTuple = W<S::SerializeTuple>;
+        type SerializeTupleStruct = W<S::SerializeTupleStruct>;
+        type SerializeTupleVariant = W<S::SerializeTupleVariant>;
+        type SerializeMap = W<S::SerializeMap>;
+        type SerializeStruct = W<S::SerializeStruct>;
+        type SerializeStructVariant = W<S::SerializeStructVariant>;
+
+        fwd!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_i128(i128),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_u128(u128),
+            serialize_f64(f64),
+            serialize_char(char),
+            serialize_str(&str),
+            serialize_bytes(&[u8]),
+            serialize_unit_struct(&'static str)
+        );
+        fn serialize_f32(self, v: f32) -> Result<S::Ok, S::Error> {
+            self.0.serialize_f64(f64::from(v))
+        }
+        fn serialize_none(self) -> Result<S::Ok, S::Error> {
+            self.0.serialize_none()
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<S::Ok, S::Error> {
+            self.0.serialize_some(&Wide(v))
+        }
+        fn serialize_unit(self) -> Result<S::Ok, S::Error> {
+            self.0.serialize_unit()
+        }
+        fn serialize_unit_variant(
+            self,
+            n: &'static str,
+            i: u32,
+            v: &'static str,
+        ) -> Result<S::Ok, S::Error> {
+            self.0.serialize_unit_variant(n, i, v)
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            n: &'static str,
+            v: &T,
+        ) -> Result<S::Ok, S::Error> {
+            self.0.serialize_newtype_struct(n, &Wide(v))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            n: &'static str,
+            i: u32,
+            var: &'static str,
+            v: &T,
+        ) -> Result<S::Ok, S::Error> {
+            self.0.serialize_newtype_variant(n, i, var, &Wide(v))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, S::Error> {
+            self.0.serialize_seq(len).map(W)
+        }
+        fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, S::Error> {
+            self.0.serialize_tuple(len).map(W)
+        }
+        fn serialize_tuple_struct(
+            self,
+            n: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeTupleStruct, S::Error> {
+            self.0.serialize_tuple_struct(n, len).map(W)
+        }
+        fn serialize_tuple_variant(
+            self,
+            n: &'static str,
+            i: u32,
+            v: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeTupleVariant, S::Error> {
+            self.0.serialize_tuple_variant(n, i, v, len).map(W)
+        }
+        fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, S::Error> {
+            self.0.serialize_map(len).map(W)
+        }
+        fn serialize_struct(
+            self,
+            n: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, S::Error> {
+            self.0.serialize_struct(n, len).map(W)
+        }
+        fn serialize_struct_variant(
+            self,
+            n: &'static str,
+            i: u32,
+            v: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStructVariant, S::Error> {
+            self.0.serialize_struct_variant(n, i, v, len).map(W)
+        }
+        fn is_human_readable(&self) -> bool {
+            self.0.is_human_readable()
+        }
+    }
+
+    macro_rules! compound {
+        ($tr:ident, $m:ident $(, $k:ty)?) => {
+            impl<S: ser::$tr> ser::$tr for W<S> {
+                type Ok = S::Ok;
+                type Error = S::Error;
+                fn $m<T: ?Sized + Serialize>(&mut self, $(k: $k,)? v: &T) -> Result<(), S::Error> {
+                    self.0.$m($(k as $k,)? &Wide(v))
+                }
+                fn end(self) -> Result<S::Ok, S::Error> {
+                    self.0.end()
+                }
+            }
+        };
+    }
+    compound!(SerializeSeq, serialize_element);
+    compound!(SerializeTuple, serialize_element);
+    compound!(SerializeTupleStruct, serialize_field);
+    compound!(SerializeTupleVariant, serialize_field);
+    compound!(SerializeStruct, serialize_field, &'static str);
+    compound!(SerializeStructVariant, serialize_field, &'static str);
+
+    impl<S: ser::SerializeMap> ser::SerializeMap for W<S> {
+        type Ok = S::Ok;
+        type Error = S::Error;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), S::Error> {
+            self.0.serialize_key(&Wide(k))
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), S::Error> {
+            self.0.serialize_value(&Wide(v))
+        }
+        fn end(self) -> Result<S::Ok, S::Error> {
+            self.0.end()
         }
     }
 }

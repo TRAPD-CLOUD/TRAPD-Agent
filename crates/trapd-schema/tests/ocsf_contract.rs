@@ -744,3 +744,26 @@ fn typed_encoding_matches_value_path_for_hot_classes() {
         assert!(variant_ok, "{name}: decoded as an unintended variant");
     }
 }
+
+/// `f32` payload fields are widened to `f64` exactly as `serde_json::to_value`
+/// does, so the typed encoder emits the same number as the `Value` path.
+#[test]
+fn typed_encoding_widens_f32_like_value_path() {
+    let source = json!({"event_id":"019a0000-0000-7000-8000-000000000001","agent_id":"agent_1",
+        "hostname":"h","timestamp":"2026-10-09T12:34:56.789Z","class":"system",
+        "action":"snapshot","severity":"info","data":{"os":"Linux","kernel":"6.1",
+        "distro":"d","cpu_count":4,"cpu_usage_pct":12.3,"memory_total_mb":1,
+        "memory_used_mb":1,"memory_free_mb":0,"uptime_secs":5,"load_avg":[0.5,0.25,0.125]}});
+    let event: trapd_schema::AgentEvent = serde_json::from_value(source).unwrap();
+    assert!(matches!(
+        event.data,
+        trapd_schema::EventData::SystemSnapshot(_)
+    ));
+    assert_typed_event("f32 snapshot", &event);
+    let bytes = ocsf::encode_event(&event).unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        doc["unmapped"]["trapd"]["data"]["cpu_usage_pct"],
+        json!(f64::from(12.3f32))
+    );
+}
