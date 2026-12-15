@@ -118,8 +118,8 @@ fn mirror_warn_due(total: u64) -> bool {
 
 fn serialize_event(event: &AgentEvent) -> Result<String> {
     let legacy = serde_json::to_value(event)?;
-    Ok(serde_json::to_string(&trapd_schema::ocsf::to_ocsf(
-        &legacy,
+    Ok(serde_json::to_string(&trapd_schema::ocsf::to_ocsf_owned(
+        legacy,
     )?)?)
 }
 

@@ -469,7 +469,7 @@ fn encode_event_batch(
     ocsf: bool,
     limit: usize,
 ) -> Result<EncodedBatch, trapd_schema::ocsf::ContractError> {
-    use trapd_schema::ocsf::{to_ocsf, ContractError};
+    use trapd_schema::ocsf::{to_ocsf_owned, ContractError};
     let mut selected = Vec::new();
     let mut unconvertible = Vec::new();
     let mut raw = vec![b'['];
@@ -479,7 +479,7 @@ fn encode_event_batch(
         let encoded = if ocsf {
             serde_json::to_value(&entry.event)
                 .ok()
-                .and_then(|legacy| to_ocsf(&legacy).ok())
+                .and_then(|legacy| to_ocsf_owned(legacy).ok())
                 .and_then(|w| serde_json::to_vec(&w).ok())
         } else {
             serde_json::to_vec(&entry.event).ok()
