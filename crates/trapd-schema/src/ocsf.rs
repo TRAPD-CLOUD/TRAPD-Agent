@@ -3,6 +3,7 @@
 //! Standard fields are authoritative. `unmapped.trapd` preserves source
 //! evidence not represented by OCSF and permits lossless legacy processing.
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 pub const OCSF_VERSION: &str = "1.9.0";
@@ -228,10 +229,24 @@ pub fn to_ocsf_owned(mut v: Value) -> Result<Value, ContractError> {
     Ok(out)
 }
 
-/// The conversion proper. `data` is the source payload (`v` itself may lack
-/// it); `unmapped.trapd.data` is left `null` for the caller to fill, which
-/// [`validate_standard`] never inspects.
-fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
+/// Source fields and classification shared by both output builders.
+struct Pre<'a> {
+    uid: &'a str,
+    agent: &'a str,
+    hostname: &'a str,
+    timestamp: &'a str,
+    time: i64,
+    class: &'a str,
+    action: &'a str,
+    sev: &'a str,
+    severity_id: u64,
+    cid: u64,
+    aid: u64,
+}
+
+/// Parse, check and classify the source: every input error of the
+/// conversion is raised here, in the original order.
+fn prepare<'a>(v: &'a Value, data: &Value) -> Result<Pre<'a>, ContractError> {
     let uid = string(v, "event_id")?;
     uuid::Uuid::parse_str(uid).map_err(|_| ContractError("invalid event_id"))?;
     let agent = string(v, "agent_id")?;
@@ -292,6 +307,38 @@ fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
         cid = 0;
         aid = 99;
     }
+    Ok(Pre {
+        uid,
+        agent,
+        hostname,
+        timestamp,
+        time,
+        class,
+        action,
+        sev,
+        severity_id: severity(sev)?,
+        cid,
+        aid,
+    })
+}
+
+/// The conversion proper. `data` is the source payload (`v` itself may lack
+/// it); `unmapped.trapd.data` is left `null` for the caller to fill, which
+/// [`validate_standard`] never inspects.
+fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
+    let Pre {
+        uid,
+        agent,
+        hostname,
+        timestamp,
+        time,
+        class,
+        action,
+        sev,
+        severity_id,
+        cid,
+        aid,
+    } = prepare(v, data)?;
     let mut ext = json!({"schema_version":1,"class":class,"action":action,"severity":sev,"data":null,"timestamp":timestamp});
     if let Some(origin) = v.get("origin") {
         ext["origin"] = origin.clone();
@@ -301,7 +348,7 @@ fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
     if let Some(mark) = v.get("validation").filter(|m| !m.is_null()) {
         ext["validation"] = mark.clone();
     }
-    let mut out = json!({"metadata":{"version":OCSF_VERSION,"uid":uid,"profiles":["host"],"product":{"name":"TRAPD Agent","vendor_name":"TRAPD"}},"time":time,"category_uid":cid/1000,"class_uid":cid,"activity_id":aid,"type_uid":cid*100+aid,"severity_id":severity(sev)?,"device":{"uid":agent,"hostname":hostname,"type_id":0},"unmapped":{"trapd":ext}});
+    let mut out = json!({"metadata":{"version":OCSF_VERSION,"uid":uid,"profiles":["host"],"product":{"name":"TRAPD Agent","vendor_name":"TRAPD"}},"time":time,"category_uid":cid/1000,"class_uid":cid,"activity_id":aid,"type_uid":cid*100+aid,"severity_id":severity_id,"device":{"uid":agent,"hostname":hostname,"type_id":0},"unmapped":{"trapd":ext}});
     if aid == 99 {
         out["activity_name"] = json!(action);
         let caption = match cid {
@@ -485,6 +532,778 @@ fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
     }
     validate_standard(&out)?;
     Ok(out)
+}
+
+/// Every `data` key [`convert`] (with `classification`, `process`, `actor`,
+/// `kernel_file_actor`) reads. [`encode_event`] captures only these from the
+/// typed payload, so a key read by `convert` but missing here would change
+/// its output: keep the two in step (`encode_event` asserts equivalence with
+/// the `Value` path in debug builds and the contract tests cover every class).
+const READ_KEYS: &[&str] = &[
+    "actor",
+    "actor_evidence",
+    "addr",
+    "child_comm",
+    "child_pid",
+    "client_addr",
+    "cmd",
+    "cmdline",
+    "comm",
+    "command_id",
+    "correlation",
+    "cpid",
+    "description",
+    "detail",
+    "details",
+    "dst_addr",
+    "dst_port",
+    "evidence",
+    "exe",
+    "exe_sha256",
+    "exit_code",
+    "gid",
+    "image",
+    "name",
+    "old_path",
+    "parent_comm",
+    "parent_name",
+    "parent_pid",
+    "parent_username",
+    "path",
+    "pid",
+    "port",
+    "ppid",
+    "process",
+    "protocol",
+    "qname",
+    "qtype",
+    "remote_port",
+    "resolved_ips",
+    "rule_id",
+    "sender_pid",
+    "server_addr",
+    "src_addr",
+    "src_port",
+    "state",
+    "success",
+    "target_comm",
+    "target_name",
+    "target_pid",
+    "title",
+    "uid",
+    "username",
+];
+/// Keys whose object value `convert` reads into (one level, scalar keys only).
+const NESTED_KEYS: &[&str] = &["actor", "correlation", "evidence"];
+
+/// Serializes the OCSF form of `event` straight to JSON bytes.
+///
+/// Same content and errors as `to_ocsf_owned(serde_json::to_value(event)?)`,
+/// but without materialising the payload as a `Value` twice: only the few
+/// `data` fields the mapping reads are captured ([`READ_KEYS`]), the mapping
+/// and its [`validate_standard`] run unchanged on that projection, and
+/// `unmapped.trapd.data` is serialized directly from the borrowed
+/// [`EventData`](crate::EventData). Key order inside `unmapped.trapd.data`
+/// follows the struct instead of being sorted; parsed JSON is identical.
+pub fn encode_event(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractError> {
+    let encoded = encode_event_inner(event);
+    #[cfg(debug_assertions)]
+    {
+        let reference = serde_json::to_value(event)
+            .map_err(|_| ContractError("unserializable event"))
+            .and_then(to_ocsf_owned);
+        match (&encoded, reference) {
+            (Ok(bytes), Ok(expected)) => debug_assert_eq!(
+                serde_json::from_slice::<Value>(bytes).ok().as_ref(),
+                Some(&expected),
+                "typed OCSF encoding diverged from the Value path"
+            ),
+            (Err(a), Err(b)) => debug_assert_eq!(a, &b),
+            (a, b) => panic!("typed OCSF encoding diverged: {a:?} vs {b:?}"),
+        }
+    }
+    encoded
+}
+
+fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractError> {
+    let ser = |_| ContractError("unserializable event");
+    let Ok(data) = event.data.serialize(capture::Capture { nested: true }) else {
+        // Not an object, or a shape the projection does not handle: the
+        // general path decides (and rejects a non-object payload).
+        let legacy = serde_json::to_value(event).map_err(ser)?;
+        return serde_json::to_vec(&to_ocsf_owned(legacy)?).map_err(ser);
+    };
+    let mut header = serde_json::Map::new();
+    header.insert(
+        "event_id".into(),
+        serde_json::to_value(event.event_id).map_err(ser)?,
+    );
+    header.insert("agent_id".into(), Value::String(event.agent_id.clone()));
+    header.insert("hostname".into(), Value::String(event.hostname.clone()));
+    header.insert(
+        "timestamp".into(),
+        serde_json::to_value(event.timestamp).map_err(ser)?,
+    );
+    header.insert(
+        "class".into(),
+        serde_json::to_value(&event.class).map_err(ser)?,
+    );
+    header.insert(
+        "action".into(),
+        serde_json::to_value(&event.action).map_err(ser)?,
+    );
+    header.insert(
+        "severity".into(),
+        serde_json::to_value(event.severity).map_err(ser)?,
+    );
+    if let Some(origin) = &event.origin {
+        header.insert("origin".into(), serde_json::to_value(origin).map_err(ser)?);
+    }
+    if let Some(mark) = &event.validation {
+        header.insert(
+            "validation".into(),
+            serde_json::to_value(mark).map_err(ser)?,
+        );
+    }
+    let (header, data) = (Value::Object(header), Value::Object(data));
+    let pre = prepare(&header, &data)?;
+    if let Some(doc) = typed::build(&header, &data, &pre, &event.data) {
+        let mut out = Vec::with_capacity(1024);
+        serde_json::to_writer(&mut out, &doc).map_err(ser)?;
+        return Ok(out);
+    }
+    let out = convert(&header, &data)?;
+    serde_json::to_vec(&capture::Splice {
+        value: &out,
+        path: &["unmapped", "trapd", "data"],
+        data: &event.data,
+    })
+    .map_err(ser)
+}
+
+/// Borrowed OCSF documents for the hot classes, serialized without building a
+/// `Value` tree. [`build`](typed::build) mirrors [`convert`] field for field
+/// and returns `None` (the caller then runs `convert`) for every case it does
+/// not mirror, so its output is `convert`'s or nothing.
+///
+/// Validation: `convert` runs [`validate_standard`] on its result. A typed
+/// document satisfies every check of `validate_standard` by construction
+/// (classification from the same table; class objects always present;
+/// identities required before an object is emitted; IPs parsed before being
+/// copied; source pids and ports range-checked in [`prepare`]); the two
+/// checks construction does not settle -- time range and pids taken from an
+/// unchecked nested `actor` -- are performed in `build`, which declines on
+/// failure so `convert` reports the error. The contract tests and the debug
+/// assertion in [`encode_event`] hold it to the `Value` path.
+mod typed {
+    use super::{Pre, OCSF_VERSION};
+    use serde::Serialize;
+    use serde_json::Value;
+
+    /// `copy`: the first of `keys` that is neither null nor `""`.
+    fn pick<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+        keys.iter().find_map(|k| {
+            data.get(*k)
+                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        })
+    }
+    /// `copy` into `ip`: the picked value, only if it parses as an IP.
+    fn pick_ip<'a>(data: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+        pick(data, keys).filter(|v| {
+            v.as_str()
+                .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+        })
+    }
+    fn nonempty_str(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Doc<'a, D> {
+        metadata: Metadata<'a>,
+        time: i64,
+        category_uid: u64,
+        class_uid: u64,
+        activity_id: u64,
+        type_uid: u64,
+        severity_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activity_name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        type_name: Option<String>,
+        device: Device<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor: Option<Actor<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process: Option<Process<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<File<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        src_endpoint: Option<Endpoint<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dst_endpoint: Option<Endpoint<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        connection_info: Option<ConnectionInfo<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finding_info: Option<FindingInfo<'a>>,
+        unmapped: Unmapped<'a, D>,
+    }
+    #[derive(Serialize)]
+    struct Metadata<'a> {
+        version: &'static str,
+        uid: &'a str,
+        profiles: [&'static str; 1],
+        product: Product,
+    }
+    #[derive(Serialize)]
+    struct Product {
+        name: &'static str,
+        vendor_name: &'static str,
+    }
+    #[derive(Serialize)]
+    struct Device<'a> {
+        uid: &'a str,
+        hostname: &'a str,
+        type_id: u8,
+    }
+    #[derive(Serialize, Default)]
+    struct Actor<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process: Option<Process<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user: Option<User<'a>>,
+    }
+    #[derive(Serialize)]
+    struct User<'a> {
+        name: &'a str,
+    }
+    #[derive(Serialize, Default)]
+    struct Process<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pid: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cmd_line: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file: Option<File<'a>>,
+    }
+    #[derive(Serialize)]
+    struct File<'a> {
+        path: &'a str,
+        name: &'a str,
+        type_id: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hashes: Option<[Hash; 1]>,
+    }
+    #[derive(Serialize)]
+    struct Hash {
+        algorithm_id: u8,
+        value: String,
+    }
+    #[derive(Serialize)]
+    struct Endpoint<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        port: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hostname: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uid: Option<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct ConnectionInfo<'a> {
+        protocol_name: &'a str,
+        direction_id: u8,
+    }
+    #[derive(Serialize)]
+    struct FindingInfo<'a> {
+        uid: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        desc: Option<&'a Value>,
+    }
+    #[derive(Serialize)]
+    struct Unmapped<'a, D> {
+        trapd: Ext<'a, D>,
+    }
+    #[derive(Serialize)]
+    struct Ext<'a, D> {
+        schema_version: u8,
+        class: &'a str,
+        action: &'a str,
+        severity: &'a str,
+        data: &'a D,
+        timestamp: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        validation: Option<&'a Value>,
+    }
+
+    /// `file`.
+    fn file(path: &str) -> File<'_> {
+        File {
+            path,
+            name: path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(path),
+            type_id: 0,
+            hashes: None,
+        }
+    }
+    /// `process`.
+    fn process(data: &Value, target: bool) -> Process<'_> {
+        if !target {
+            return Process {
+                pid: pick(data, &["parent_pid", "ppid"]),
+                name: pick(data, &["parent_comm", "parent_name"]),
+                ..Process::default()
+            };
+        }
+        let mut p = Process {
+            pid: pick(data, &["target_pid", "child_pid", "pid"]),
+            name: pick(data, &["child_comm", "comm", "name", "process"]),
+            cmd_line: pick(data, &["cmdline", "cmd"]),
+            file: None,
+        };
+        if let Some(path) = nonempty_str(data.get("exe").or_else(|| data.get("image"))) {
+            let mut f = file(path);
+            f.hashes = data
+                .get("exe_sha256")
+                .and_then(Value::as_str)
+                .and_then(super::normalize_sha256)
+                .map(|value| {
+                    [Hash {
+                        algorithm_id: 3,
+                        value,
+                    }]
+                });
+            p.file = Some(f);
+        }
+        p
+    }
+    /// `actor`; `None` where `convert` would emit `{}`.
+    fn actor(data: &Value, parent: bool) -> Option<Actor<'_>> {
+        let p = process(data, !parent);
+        let a = Actor {
+            process: p.pid.is_some().then_some(p),
+            user: nonempty_str(data.get(if parent {
+                "parent_username"
+            } else {
+                "username"
+            }))
+            .map(|name| User { name }),
+        };
+        (a.process.is_some() || a.user.is_some()).then_some(a)
+    }
+    /// `pid` passes `validate_standard`'s range check.
+    fn pid_ok(p: Option<&Process<'_>>) -> bool {
+        p.and_then(|p| p.pid)
+            .is_none_or(|pid| pid.as_u64().is_some_and(|n| n <= u32::MAX as u64))
+    }
+
+    pub(super) fn build<'a, D>(
+        v: &'a Value,
+        data: &'a Value,
+        pre: &Pre<'a>,
+        payload: &'a D,
+    ) -> Option<Doc<'a, D>> {
+        let (cid, aid, action) = (pre.cid, pre.aid, pre.action);
+        // `validate_standard`'s time range check.
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(pre.time)?;
+        let mut doc = Doc {
+            metadata: Metadata {
+                version: OCSF_VERSION,
+                uid: pre.uid,
+                profiles: ["host"],
+                product: Product {
+                    name: "TRAPD Agent",
+                    vendor_name: "TRAPD",
+                },
+            },
+            time: pre.time,
+            category_uid: cid / 1000,
+            class_uid: cid,
+            activity_id: aid,
+            type_uid: cid * 100 + aid,
+            severity_id: pre.severity_id,
+            activity_name: None,
+            type_name: None,
+            device: Device {
+                uid: pre.agent,
+                hostname: pre.hostname,
+                type_id: 0,
+            },
+            actor: None,
+            process: None,
+            exit_code: None,
+            file: None,
+            src_endpoint: None,
+            dst_endpoint: None,
+            connection_info: None,
+            finding_info: None,
+            unmapped: Unmapped {
+                trapd: Ext {
+                    schema_version: 1,
+                    class: pre.class,
+                    action,
+                    severity: pre.sev,
+                    data: payload,
+                    timestamp: pre.timestamp,
+                    origin: v.get("origin"),
+                    validation: v.get("validation").filter(|m| !m.is_null()),
+                },
+            },
+        };
+        if aid == 99 {
+            let caption = match cid {
+                4001 => "Network Activity",
+                _ => return None,
+            };
+            doc.activity_name = Some(action);
+            doc.type_name = Some(format!("{caption}: {action}"));
+        }
+        match cid {
+            1007 if action != "ptrace" => {
+                let actor = actor(data, matches!(action, "create" | "exec" | "fork"));
+                let process = process(data, true);
+                // Unidentified process or actor: `convert` demotes to a base event.
+                process.pid?;
+                doc.actor = Some(actor?);
+                doc.process = Some(process);
+                doc.exit_code = pick(data, &["exit_code"]);
+            }
+            1001 => {
+                let actor = actor(data, false).or_else(|| {
+                    if data.get("actor_evidence").and_then(Value::as_str) != Some("kernel") {
+                        return None;
+                    }
+                    actor(data.get("actor").filter(|a| a.is_object())?, false)
+                })?;
+                if !pid_ok(actor.process.as_ref()) {
+                    return None;
+                }
+                doc.actor = Some(actor);
+                doc.file = Some(file(nonempty_str(
+                    data.get("path").or_else(|| data.get("old_path")),
+                )?));
+            }
+            4001 => {
+                let mut src = (pick_ip(data, &["src_addr"]), pick(data, &["src_port"]));
+                let mut dst = (
+                    pick_ip(data, &["dst_addr", "addr"]),
+                    pick(data, &["dst_port", "port"]),
+                );
+                if action == "bind" {
+                    src = dst;
+                    dst = (None, None);
+                }
+                // An endpoint without an IP is dropped by `convert`.
+                let endpoint = |(ip, port): (Option<&'a Value>, Option<&'a Value>)| {
+                    ip.map(|ip| Endpoint {
+                        ip: Some(ip),
+                        port,
+                        hostname: None,
+                        uid: None,
+                    })
+                };
+                doc.src_endpoint = endpoint(src);
+                doc.dst_endpoint = endpoint(dst);
+                doc.connection_info =
+                    data.get("protocol")
+                        .and_then(Value::as_str)
+                        .map(|p| ConnectionInfo {
+                            protocol_name: p,
+                            direction_id: 0,
+                        });
+                if let Some(pid) = data.get("pid").filter(|p| !p.is_null()) {
+                    doc.actor = Some(Actor {
+                        process: Some(Process {
+                            pid: Some(pid),
+                            ..Process::default()
+                        }),
+                        user: None,
+                    });
+                }
+                if doc.src_endpoint.is_none() && doc.dst_endpoint.is_none() {
+                    doc.src_endpoint = Some(Endpoint {
+                        ip: None,
+                        port: None,
+                        hostname: Some(pre.hostname),
+                        uid: Some(pre.agent),
+                    });
+                }
+            }
+            2004 => {
+                doc.finding_info = Some(FindingInfo {
+                    uid: pre.uid,
+                    title: pick(data, &["title", "name", "rule_id"]),
+                    desc: pick(data, &["detail", "description", "details"]),
+                });
+            }
+            _ => return None,
+        }
+        if !pid_ok(doc.process.as_ref())
+            || !pid_ok(doc.actor.as_ref().and_then(|a| a.process.as_ref()))
+        {
+            return None;
+        }
+        Some(doc)
+    }
+}
+
+mod capture {
+    //! A serializer that projects a struct or map onto [`super::READ_KEYS`].
+    use super::{NESTED_KEYS, READ_KEYS};
+    use serde::ser::{self, Error as _, Impossible, Serialize, SerializeMap, SerializeStruct};
+    use serde_json::{Error, Map, Value};
+
+    fn not_object<T>() -> Result<T, Error> {
+        Err(Error::custom("not an object"))
+    }
+
+    /// Yields the projection of an object; any other shape is an error.
+    pub(super) struct Capture {
+        /// Whether [`NESTED_KEYS`] are themselves projected (top level only).
+        pub nested: bool,
+    }
+    pub(super) struct Fields {
+        nested: bool,
+        map: Map<String, Value>,
+        key: Option<String>,
+    }
+    impl Fields {
+        fn field<T: ?Sized + Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+            if READ_KEYS.contains(&key) {
+                let v = if self.nested && NESTED_KEYS.contains(&key) {
+                    match value.serialize(Capture { nested: false }) {
+                        Ok(m) => Value::Object(m),
+                        Err(_) => serde_json::to_value(value)?,
+                    }
+                } else {
+                    serde_json::to_value(value)?
+                };
+                self.map.insert(key.to_owned(), v);
+            }
+            Ok(())
+        }
+    }
+    impl SerializeStruct for Fields {
+        type Ok = Map<String, Value>;
+        type Error = Error;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), Error> {
+            self.field(key, value)
+        }
+        fn end(self) -> Result<Self::Ok, Error> {
+            Ok(self.map)
+        }
+    }
+    impl SerializeMap for Fields {
+        type Ok = Map<String, Value>;
+        type Error = Error;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Error> {
+            // Same key conversion as `serde_json::to_value`.
+            match serde_json::to_value(OneKey(key))? {
+                Value::Object(m) => self.key = m.into_iter().next().map(|(k, _)| k),
+                _ => return not_object(),
+            }
+            Ok(())
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+            let key = self
+                .key
+                .take()
+                .ok_or_else(|| Error::custom("value without key"))?;
+            self.field(&key, value)
+        }
+        fn end(self) -> Result<Self::Ok, Error> {
+            Ok(self.map)
+        }
+    }
+
+    /// `{key: null}`, to reuse `serde_json`'s own map-key conversion.
+    struct OneKey<'a, T: ?Sized>(&'a T);
+    impl<T: ?Sized + Serialize> Serialize for OneKey<'_, T> {
+        fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let mut m = s.serialize_map(Some(1))?;
+            m.serialize_entry(self.0, &())?;
+            m.end()
+        }
+    }
+
+    type No = Impossible<Map<String, Value>, Error>;
+    impl ser::Serializer for Capture {
+        type Ok = Map<String, Value>;
+        type Error = Error;
+        type SerializeSeq = No;
+        type SerializeTuple = No;
+        type SerializeTupleStruct = No;
+        type SerializeTupleVariant = No;
+        type SerializeMap = Fields;
+        type SerializeStruct = Fields;
+        type SerializeStructVariant = No;
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<Fields, Error> {
+            Ok(Fields {
+                nested: self.nested,
+                map: Map::new(),
+                key: None,
+            })
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Fields, Error> {
+            Ok(Fields {
+                nested: self.nested,
+                map: Map::new(),
+                key: None,
+            })
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            value: &T,
+        ) -> Result<Self::Ok, Error> {
+            value.serialize(self)
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Self::Ok, Error> {
+            value.serialize(self)
+        }
+        fn serialize_bool(self, _: bool) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_i8(self, _: i8) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_i16(self, _: i16) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_i32(self, _: i32) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_i64(self, _: i64) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_u8(self, _: u8) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_u16(self, _: u16) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_u32(self, _: u32) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_u64(self, _: u64) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_f32(self, _: f32) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_f64(self, _: f64) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_char(self, _: char) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_str(self, _: &str) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_none(self) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_unit(self) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Error> {
+            not_object()
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<No, Error> {
+            not_object()
+        }
+        fn serialize_tuple(self, _: usize) -> Result<No, Error> {
+            not_object()
+        }
+        fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<No, Error> {
+            not_object()
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<No, Error> {
+            not_object()
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<No, Error> {
+            not_object()
+        }
+    }
+
+    /// `value` with the node at `path` (which must exist) replaced by `data`.
+    pub(super) struct Splice<'a, D> {
+        pub value: &'a Value,
+        pub path: &'a [&'a str],
+        pub data: &'a D,
+    }
+    impl<D: Serialize> Serialize for Splice<'_, D> {
+        fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let (Some((head, rest)), Value::Object(map)) = (self.path.split_first(), self.value)
+            else {
+                return self.data.serialize(s);
+            };
+            let mut m = s.serialize_map(Some(map.len()))?;
+            for (k, v) in map {
+                if k == head {
+                    m.serialize_entry(
+                        k,
+                        &Splice {
+                            value: v,
+                            path: rest,
+                            data: self.data,
+                        },
+                    )?;
+                } else {
+                    m.serialize_entry(k, v)?;
+                }
+            }
+            m.end()
+        }
+    }
 }
 
 /// Validate the supported OCSF classes without integer narrowing or fallback.

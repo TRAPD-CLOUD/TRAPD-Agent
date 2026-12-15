@@ -50,6 +50,16 @@ fn ocsf_bench() {
     .map(|v| serde_json::from_value(v).unwrap())
     .collect();
     const N: usize = 100_000;
+    let typed = || {
+        let a0 = ALLOCS.load(Relaxed);
+        let start = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for i in 0..N {
+            bytes += ocsf::encode_event(&events[i % events.len()]).unwrap().len();
+        }
+        let ns = start.elapsed().as_nanos() / N as u128;
+        (ns, (ALLOCS.load(Relaxed) - a0) / N, bytes)
+    };
     let run = |owned: bool| {
         let a0 = ALLOCS.load(Relaxed);
         let start = std::time::Instant::now();
@@ -70,6 +80,10 @@ fn ocsf_bench() {
         let (old, oa, b1) = run(false);
         let (new, na, b2) = run(true);
         assert_eq!(b1, b2);
+        let (t, ta, b3) = typed();
+        // Same documents; only key order inside `unmapped.trapd.data` differs.
+        assert_eq!(b1, b3);
+        println!("encode_event(&AgentEvent): {t} ns, {ta} allocs/event");
         println!("to_ocsf(&Value): {old} ns, {oa} allocs/event; to_ocsf_owned(Value): {new} ns, {na} allocs/event");
     }
 }

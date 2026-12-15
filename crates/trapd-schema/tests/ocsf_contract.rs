@@ -175,6 +175,34 @@ fn source(class: Value, action: Value, data: Value) -> Value {
         "timestamp":"2026-10-09T12:34:56.789Z", "class":class, "action":action, "severity":"medium", "data":data})
 }
 
+/// Equivalence guard for [`ocsf::encode_event`]: every source that decodes as
+/// an `AgentEvent` encodes to the same document (parsed) and the same error as
+/// the `Value` path on its re-serialized form. Returns whether it decoded.
+fn assert_typed_matches(name: &str, source: &Value) -> bool {
+    let Ok(event) = serde_json::from_value::<trapd_schema::AgentEvent>(source.clone()) else {
+        return false;
+    };
+    assert_typed_event(name, &event);
+    true
+}
+
+fn assert_typed_event(name: &str, event: &trapd_schema::AgentEvent) {
+    let expected = ocsf::to_ocsf_owned(serde_json::to_value(event).unwrap());
+    let typed = ocsf::encode_event(event)
+        .map(|b| serde_json::from_slice::<Value>(&b).expect("typed output is JSON"));
+    assert_eq!(
+        typed, expected,
+        "{name}: encode_event differs from the Value path"
+    );
+    if let Ok(doc) = &typed {
+        assert_eq!(
+            doc["unmapped"]["trapd"]["data"],
+            serde_json::to_value(&event.data).unwrap(),
+            "{name}: payload differs"
+        );
+    }
+}
+
 fn fixture(name: String, source: Value) -> Value {
     let ocsf = ocsf::to_ocsf(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
     // Equivalence guard: the move-based path must produce the same document.
@@ -183,6 +211,7 @@ fn fixture(name: String, source: Value) -> Value {
         Ok(&ocsf),
         "{name}: to_ocsf_owned differs from to_ocsf"
     );
+    assert_typed_matches(&name, &source);
     json!({"name":name,"source":source,"ocsf":ocsf})
 }
 
@@ -576,6 +605,7 @@ fn process_identifier_overflow_is_rejected() {
     ] {
         let src = source(json!(class), json!(action), data);
         let result = ocsf::to_ocsf(&src);
+        assert_typed_matches(&format!("{class}/{action}"), &src);
         assert_eq!(ocsf::to_ocsf_owned(src), result, "{class}/{action}");
         assert!(
             result.is_err(),
@@ -617,6 +647,100 @@ fn owned_conversion_matches_errors() {
         cases.push(v);
     }
     for v in cases {
+        assert_typed_matches("malformed", &v);
         assert_eq!(ocsf::to_ocsf_owned(v.clone()), ocsf::to_ocsf(&v), "{v}");
+    }
+}
+
+/// The hot classes with every field the mapping reads populated, including
+/// nested `actor` / `correlation` / `evidence`, encode identically on the
+/// typed path, and each decodes as the intended payload variant.
+#[test]
+fn typed_encoding_matches_value_path_for_hot_classes() {
+    use trapd_schema::EventData;
+    let lineage = json!({"pid":77,"uid":0,"gid":0,"username":"root","comm":"vim","exe":"/usr/bin/vim","cmdline":"vim /etc/hosts","ancestors":[{"pid":1,"comm":"init"}]});
+    let cases = [
+        (
+            "process",
+            "exec",
+            json!({"pid":4242,"ppid":1,"uid":1000,"gid":1000,"comm":"curl","exe":"/usr/bin/curl",
+            "exe_sha256":"sha256:ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789",
+            "cmdline":"curl -fsSL https://example.test","username":"deploy","parent_comm":"bash","parent_username":"deploy"}),
+        ),
+        (
+            "process",
+            "exec",
+            json!({"pid":4242,"ppid":1,"comm":"","exe":"","cmdline":"","username":""}),
+        ),
+        ("process", "exec", json!({"pid":0,"ppid":0})),
+        (
+            "filesystem",
+            "modify",
+            json!({"path":"/etc/hosts","operation":"modified","source":"realtime","integrity":"violation",
+            "actor":lineage,"actor_evidence":"kernel","change_summary":"+1.2.3.4 evil"}),
+        ),
+        (
+            "filesystem",
+            "modify",
+            json!({"path":"/etc/hosts","operation":"modified","source":"realtime","integrity":"not_checked",
+            "actor":lineage,"actor_evidence":"command_line"}),
+        ),
+        (
+            "filesystem",
+            "delete",
+            json!({"path":"","operation":"deleted","source":"periodic_scan","integrity":"not_checked"}),
+        ),
+        (
+            "network",
+            "connection",
+            json!({"protocol":"tcp","src_addr":"10.0.0.5","src_port":51514,"dst_addr":"198.51.100.7",
+            "dst_port":443,"state":"closed","pid":4242,"process":"curl","bytes_sent":10}),
+        ),
+        (
+            "network",
+            "connection",
+            json!({"protocol":"udp","src_addr":"not-an-ip","src_port":0,"dst_addr":"","dst_port":0,
+            "state":"established","pid":null,"process":null}),
+        ),
+        (
+            "detection",
+            "detected",
+            json!({"rule_id":"lolbin.x","title":"T","category":"lolbin","confidence":80,"subject":"pid 4242",
+            "detail":"bash -> curl","evidence":{"pid":4242,"exe":"/usr/bin/curl","nested":{"pid":"x"}},
+            "correlation":{"process_key":"k","pid":4242,"remote_port":443,"lineage_keys":["a"]},"severity_reasons":["base:high"]}),
+        ),
+        (
+            "detection",
+            "detected",
+            json!({"rule_id":"r","title":"","category":"c","confidence":1,"subject":"","detail":"",
+            "evidence":{"pid":-1}}),
+        ),
+    ];
+    for (class, action, data) in cases {
+        let name = format!("hot/{class}/{action}/{data}");
+        let src = source(json!(class), json!(action), data.clone());
+        if class == "process" {
+            // Untagged decoding prefers the smaller process variants; build
+            // the exec payload the collector actually emits.
+            let mut exec = serde_json::to_value(trapd_schema::ExecEventData::default()).unwrap();
+            exec.as_object_mut()
+                .unwrap()
+                .extend(data.as_object().unwrap().clone());
+            let mut event: trapd_schema::AgentEvent =
+                serde_json::from_value(source(json!(class), json!(action), json!({"path":"/x"})))
+                    .unwrap();
+            event.data = EventData::ProcessExec(Box::new(serde_json::from_value(exec).unwrap()));
+            assert_typed_event(&name, &event);
+            continue;
+        }
+        assert!(assert_typed_matches(&name, &src), "{name}: did not decode");
+        let event: trapd_schema::AgentEvent = serde_json::from_value(src).unwrap();
+        let variant_ok = matches!(
+            (class, &event.data),
+            ("filesystem", EventData::Filesystem(_))
+                | ("network", EventData::NetworkConnection(_))
+                | ("detection", EventData::Detection(_))
+        );
+        assert!(variant_ok, "{name}: decoded as an unintended variant");
     }
 }

@@ -469,18 +469,14 @@ fn encode_event_batch(
     ocsf: bool,
     limit: usize,
 ) -> Result<EncodedBatch, trapd_schema::ocsf::ContractError> {
-    use trapd_schema::ocsf::{to_ocsf_owned, ContractError};
+    use trapd_schema::ocsf::{encode_event, ContractError};
     let mut selected = Vec::new();
     let mut unconvertible = Vec::new();
     let mut raw = vec![b'['];
     for entry in batch {
-        // The legacy form serializes straight to bytes; only OCSF needs the
-        // intermediate `Value` tree (one full extra serialization per event).
+        // Both forms serialize straight from the typed event.
         let encoded = if ocsf {
-            serde_json::to_value(&entry.event)
-                .ok()
-                .and_then(|legacy| to_ocsf_owned(legacy).ok())
-                .and_then(|w| serde_json::to_vec(&w).ok())
+            encode_event(&entry.event).ok()
         } else {
             serde_json::to_vec(&entry.event).ok()
         };
