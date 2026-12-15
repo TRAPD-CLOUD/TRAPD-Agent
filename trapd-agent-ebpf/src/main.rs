@@ -16,6 +16,7 @@ mod namespace;
 mod network;
 mod process_block;
 mod raw_syscalls;
+mod scratch;
 mod ptrace;
 mod setuid;
 mod shm;

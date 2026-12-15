@@ -109,7 +109,7 @@ measured (adversary emulation and a week of idle use per host profile).
 | T1562.012 | `evasion.audit_rules_cleared` (alert) |
 | T1564.001 | `evasion.hidden_exec_in_temp` (alert) |
 | T1574.002 | `defense_evasion.dll_sideload` (shadow) |
-| T1574.006 | `injection.ld_preload` (alert), `injection.ld_preload_runtime` (alert), `injection.ld_audit_runtime` (alert) |
+| T1574.006 | `injection.ld_preload` (alert), `injection.ld_preload_runtime` (alert), `injection.ld_audit_runtime` (shadow, see below) |
 | T1620 | `fileless.memfd_exec` (alert), `memory.memfd_exec` (alert), `memory.deleted_exec` (signal) |
 
 ## TA0006 Credential Access
@@ -183,3 +183,9 @@ measured (adversary emulation and a week of idle use per host profile).
 ## Tactics without any rule
 
 None.
+
+## Rules in shadow mode
+
+| Rule | Since | Review |
+|---|---|---|
+| `injection.ld_audit_runtime` (T1574.006, LD_AUDIT from a non-standard path, trapd-agent#350) | agent release after 0.8.3 | Shadow: matches are counted in the heartbeat `shadow_hits` map and the first 5 per heartbeat interval are written to the agent log (`shadow rule matched (not alerted)`). No finding is emitted, no alert is raised, no response runs. **After 2 weeks of fleet data, review the false positives and switch the rule to `alert`** in `crates/trapd-detection/sensor-rules.json`, or earlier per tenant with a signed rule-mode override. |

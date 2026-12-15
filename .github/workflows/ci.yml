@@ -318,6 +318,15 @@ jobs:
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
           bash agent/tests/native_linux_honeytokens.sh fallback
+      # Informational, never fails the job (issue #306): eBPF time per program
+      # on a file write workload. Compare against main with the same script,
+      # see docs/ebpf-file-hot-path-benchmark.md.
+      - name: File hot-path eBPF cost (informational)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          sudo scripts/bench_file_hot_path.sh target/release/trapd-agent \
+            target/bpfel-unknown-none/release/trapd-agent-exec 100000
 
   # Records the exact tree this run tested (for pull_request runs: the merge
   # result GitHub checked out), once every job above is green. release.yml's

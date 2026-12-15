@@ -123,13 +123,46 @@ pub fn is_early_return(code: &[u8]) -> bool {
     }
 }
 
-/// Normalized lower-case path prefixes from the operator allowlist.
+/// Normalized lower-case directory prefixes from the operator allowlist.
+///
+/// Secure default: unset or empty means **no** hook is ever excused. Customers
+/// opt in per security product. Each entry must be an absolute directory with
+/// at least two path components below a drive (`C:\Program Files\VendorEDR`)
+/// or a UNC share; a trailing `\` is added so `...\VendorEDR` never matches
+/// `...\VendorEDR-evil\`. Drive roots, relative paths, `..` and entries
+/// under `\Windows\` (where any hook target would be excused) are dropped.
 pub fn parse_hook_allow(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or("")
         .split(';')
-        .map(|s| s.trim().to_ascii_lowercase().replace('/', "\\"))
-        .filter(|s| s.len() >= 4)
+        .filter_map(|s| normalize_allow_entry(s.trim()))
         .collect()
+}
+
+fn normalize_allow_entry(entry: &str) -> Option<String> {
+    let mut p = entry.to_ascii_lowercase().replace('/', "\\");
+    if !p.ends_with('\\') {
+        p.push('\\');
+    }
+    let rest = if let Some(r) = p.strip_prefix("\\\\") {
+        // UNC: \\server\share\dir\ -> needs server, share and one dir.
+        r
+    } else {
+        let b = p.as_bytes();
+        if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+            return None;
+        }
+        &p[3..]
+    };
+    let parts: Vec<&str> = rest.split('\\').filter(|c| !c.is_empty()).collect();
+    let min = if p.starts_with("\\\\") { 3 } else { 2 };
+    if parts.len() < min
+        || parts.iter().any(|c| *c == ".." || *c == ".")
+        || rest.contains("\\\\")
+        || (min == 2 && parts[0] == "windows")
+    {
+        return None;
+    }
+    Some(p)
 }
 
 fn normalize(path: &str) -> String {
@@ -561,8 +594,8 @@ mod tests {
 
     #[test]
     fn only_allowlisted_security_product_hooks_are_excused() {
-        let allow = parse_hook_allow(Some(r" C:\Program Files\VendorEDR\ ; x ;D:/Sec/"));
-        assert_eq!(allow, [r"c:\program files\vendoredr\", r"d:\sec\"]);
+        let allow = parse_hook_allow(Some(r" C:\Program Files\VendorEDR\ ; x ;D:/Sec/Hooks"));
+        assert_eq!(allow, [r"c:\program files\vendoredr\", r"d:\sec\hooks\"]);
         let hooked = with_prefix(&[0xE9, 0, 0, 0, 0]);
         let jump = decode_jump(&hooked, 0x1000);
         let edr = r"C:\Program Files\VendorEDR\hook64.dll";
@@ -580,7 +613,7 @@ mod tests {
             }
         );
         let planted = r"C:\Users\bob\AppData\Local\x.dll";
-        let allow_all = parse_hook_allow(Some(r"c:\"));
+        let allow_all = vec![r"c:\".to_string()];
         assert!(matches!(
             judge(
                 &AMSI_ORIG,
@@ -623,6 +656,46 @@ mod tests {
                 patch: "early_return",
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn hook_allowlist_is_empty_by_default_and_rejects_broad_entries() {
+        assert!(parse_hook_allow(None).is_empty());
+        assert!(parse_hook_allow(Some("")).is_empty());
+        assert!(parse_hook_allow(Some(" ; ;")).is_empty());
+        for bad in [
+            r"c:\",
+            r"C:",
+            r"c:\program files",
+            r"c:\windows\system32",
+            r"program files\vendor",
+            r"\program files\vendor",
+            r"c:\program files\..\users",
+            r"c:\program files\\vendor",
+            r"\\server\share",
+            r"*",
+        ] {
+            assert!(parse_hook_allow(Some(bad)).is_empty(), "{bad} accepted");
+        }
+        assert_eq!(
+            parse_hook_allow(Some(r"\\srv\share\edr")),
+            [r"\\srv\share\edr\"]
+        );
+        // Prefix match stops at a directory boundary.
+        let allow = parse_hook_allow(Some(r"C:\Program Files\VendorEDR"));
+        let hooked = with_prefix(&[0xE9, 0, 0, 0, 0]);
+        let jump = decode_jump(&hooked, 0x1000);
+        let sibling = r"C:\Program Files\VendorEDR-evil\x.dll";
+        assert!(matches!(
+            judge(&AMSI_ORIG, &hooked, jump, Some(sibling), &allow, &|_| true),
+            Verdict::Tampered { .. }
+        ));
+        // With the default (empty) list even a real vendor hook is reported.
+        let edr = r"C:\Program Files\VendorEDR\hook64.dll";
+        assert!(matches!(
+            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &[], &|_| true),
+            Verdict::Tampered { .. }
         ));
     }
 

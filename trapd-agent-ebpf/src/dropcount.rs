@@ -62,10 +62,12 @@ pub const SLOT_MMAP: u32 = 16;
 pub const SLOT_PTRACE: u32 = 17;
 pub const SLOT_KILL: u32 = 18;
 pub const SLOT_SENSITIVE_READ: u32 = 19;
+/// A path handler found its per-CPU buffer in use (`scratch.rs`) and skipped.
+pub const SLOT_SCRATCH_BUSY: u32 = 20;
 
 /// Number of slots — also the `max_entries` of the `DROPPED` map. Bump this
 /// (and add a `SLOT_*` above) when a new event ring buffer is introduced.
-pub const SLOT_COUNT: u32 = 20;
+pub const SLOT_COUNT: u32 = 21;
 
 /// Per-CPU drop counters, indexed by `SLOT_*`. Map name `DROPPED` is the lookup
 /// key used by userspace.
