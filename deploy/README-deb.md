@@ -132,8 +132,10 @@ Interaction between dpkg and the self-update:
 the agent `Wants=` it, and the guard only ever *starts* the agent (`systemctl start`, never
 `restart`, which would propagate back). Each watches the other through
 `/run/trapd/guard.sock` (root, `0600`, in the root-only runtime directory both units keep)
-and a pidfd; a silent peer (`kill -STOP`) is killed and restarted after 10 s, a dead one at
-once, with at most 3 restarts per 10 minutes. The guard unit has no network, one
+and a pidfd. A peer the kernel reports stopped (`kill -STOP`, ptrace stop; state `T`/`t`
+in `/proc/<pid>/stat`) is killed and restarted after 5 s (finding reason `stopped`), a peer
+that is running but silent after 30 s (reason `hung`), a dead one at once (reason `died`),
+with at most 3 restarts per 10 minutes. The guard unit has no network, one
 capability (`CAP_KILL`) and `Restart=on-failure`, so an authorized stop stays stopped.
 Findings are `selfprotect.peer_lost` / `selfprotect.peer_binary_tampered`; the guard leaves
 them in `/var/lib/trapd/guard-events/` for the agent to ship. `TRAPD_GUARD=0` in

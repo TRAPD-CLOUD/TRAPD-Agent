@@ -226,6 +226,9 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
                 }
             }
             _ = tick.tick() => {
+                if let Some(p) = peer_proc.filter(|p| Some(p.pid) == monitor.pid()) {
+                    monitor.observe_stopped(Instant::now(), p.is_stopped());
+                }
                 // One loss at a time; the monitor is polled again once it is handled.
                 if let Some(mut sup) = supervisor.take() {
                     match monitor.poll(Instant::now()) {
