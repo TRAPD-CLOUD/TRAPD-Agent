@@ -26,7 +26,7 @@
 //! record simply never completed) while real corruption escalates to
 //! `recovery_required`.
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 
 use serde::{Deserialize, Serialize};
 
@@ -179,7 +179,8 @@ pub fn encode(record: &JournalRecord) -> Result<Vec<u8>, serde_json::Error> {
     })?;
     let crc = crc32(&payload);
     let mut out = Vec::with_capacity(payload.len() + 24);
-    out.extend_from_slice(format!("{crc:08x} {} ", payload.len()).as_bytes());
+    // Header written in place: avoids a temporary String per record.
+    let _ = write!(out, "{crc:08x} {} ", payload.len());
     out.extend_from_slice(&payload);
     out.push(b'\n');
     Ok(out)
