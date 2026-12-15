@@ -2163,7 +2163,6 @@ dependencies = [
  "hex",
  "hostname",
  "inotify 0.10.2",
- "ipnet",
  "libc",
  "md-5",
  "nix",
