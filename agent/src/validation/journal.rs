@@ -31,24 +31,29 @@ fn file(state: &Path) -> PathBuf {
 
 /// Write the journal atomically with mode `0600`.
 pub fn write(state: &Path, j: &Journal) -> std::io::Result<()> {
+    let body = serde_json::to_vec(j).map_err(std::io::Error::other)?;
+    write_private(state, "journal.json", &body)
+}
+
+/// Writes `<state>/validation/<name>` durably and owner-only: into
+/// `<name>.tmp` (mode `0600`, synced), then renamed into place.
+pub fn write_private(state: &Path, name: &str, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let d = dir(state);
     std::fs::create_dir_all(&d)?;
-    let tmp = d.join("journal.json.tmp");
-    let body = serde_json::to_vec(j).map_err(std::io::Error::other)?;
+    let tmp = d.join(format!("{name}.tmp"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&body)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, file(state))
+    let mut f = opts.open(&tmp)?;
+    f.write_all(body)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, d.join(name))
 }
 
 pub fn clear(state: &Path) {
