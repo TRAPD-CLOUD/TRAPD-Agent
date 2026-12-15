@@ -25,7 +25,7 @@ pub struct FileUnlinkEvent {
     /// zero when unknown. Bytes, so the record gains no padding. Appended:
     /// userspace built against the shorter record ignores it.
     pub start_ns: [u8; 8],
-    /// Program file of the process (`task::current_image_into`): kernel
+    /// Program file of the process (`task::current_exe_dev_call`, `task::current_exe_ino_call`): kernel
     /// `dev_t` (major << 20 | minor) and inode number, native-endian, both all
     /// zero when unknown. Appended after `start_ns`, so the comm (which a
     /// process sets itself) is no longer the only name of the writer.
@@ -48,7 +48,7 @@ pub struct FileRenameEvent {
     /// zero when unknown. Bytes, so the record gains no padding. Appended:
     /// userspace built against the shorter record ignores it.
     pub start_ns: [u8; 8],
-    /// Program file of the process (`task::current_image_into`): kernel
+    /// Program file of the process (`task::current_exe_dev_call`, `task::current_exe_ino_call`): kernel
     /// `dev_t` (major << 20 | minor) and inode number, native-endian, both all
     /// zero when unknown. Appended after `start_ns`, so the comm (which a
     /// process sets itself) is no longer the only name of the writer.
@@ -69,7 +69,7 @@ pub struct FileChmodEvent {
     /// zero when unknown. Bytes, so the record gains no padding. Appended:
     /// userspace built against the shorter record ignores it.
     pub start_ns: [u8; 8],
-    /// Program file of the process (`task::current_image_into`): kernel
+    /// Program file of the process (`task::current_exe_dev_call`, `task::current_exe_ino_call`): kernel
     /// `dev_t` (major << 20 | minor) and inode number, native-endian, both all
     /// zero when unknown. Appended after `start_ns`, so the comm (which a
     /// process sets itself) is no longer the only name of the writer.
@@ -92,7 +92,7 @@ pub struct FileChownEvent {
     /// zero when unknown. Bytes, so the record gains no padding. Appended:
     /// userspace built against the shorter record ignores it.
     pub start_ns: [u8; 8],
-    /// Program file of the process (`task::current_image_into`): kernel
+    /// Program file of the process (`task::current_exe_dev_call`, `task::current_exe_ino_call`): kernel
     /// `dev_t` (major << 20 | minor) and inode number, native-endian, both all
     /// zero when unknown. Appended after `start_ns`, so the comm (which a
     /// process sets itself) is no longer the only name of the writer.
@@ -214,7 +214,8 @@ pub(crate) fn unlink_enter(path_uptr: u64) -> Result<(), i64> {
     ev.path_len = written as u32;
 
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
-    crate::task::current_image_into(&mut ev.exe_dev, &mut ev.exe_ino);
+    ev.exe_dev = crate::task::current_exe_dev_call().to_ne_bytes();
+    ev.exe_ino = crate::task::current_exe_ino_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -267,7 +268,8 @@ pub(crate) fn rename_enter(old_uptr: u64, new_uptr: u64) -> Result<(), i64> {
     ev.new_path_len = new_written as u32;
 
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
-    crate::task::current_image_into(&mut ev.exe_dev, &mut ev.exe_ino);
+    ev.exe_dev = crate::task::current_exe_dev_call().to_ne_bytes();
+    ev.exe_ino = crate::task::current_exe_ino_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -310,7 +312,8 @@ pub(crate) fn chmod_enter(path_uptr: u64, mode: u64) -> Result<(), i64> {
     ev.path_len = written as u32;
 
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
-    crate::task::current_image_into(&mut ev.exe_dev, &mut ev.exe_ino);
+    ev.exe_dev = crate::task::current_exe_dev_call().to_ne_bytes();
+    ev.exe_ino = crate::task::current_exe_ino_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -356,7 +359,8 @@ pub(crate) fn chown_enter(path_uptr: u64, new_uid: u64, new_gid: u64) -> Result<
     ev.path_len = written as u32;
 
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
-    crate::task::current_image_into(&mut ev.exe_dev, &mut ev.exe_ino);
+    ev.exe_dev = crate::task::current_exe_dev_call().to_ne_bytes();
+    ev.exe_ino = crate::task::current_exe_ino_call().to_ne_bytes();
     entry.submit(0);
     Ok(())
 }

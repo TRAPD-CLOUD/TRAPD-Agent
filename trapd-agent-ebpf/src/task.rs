@@ -120,16 +120,21 @@ pub(crate) fn current_image() -> Image {
     image
 }
 
-/// [`current_image`]'s program file written straight into an event record:
-/// device and inode, native-endian, both all zero when unknown. A call of its
-/// own for the same reason as [`current_start_ns_call`]: the file handlers have
-/// no stack left for the reads, so the result goes into ring-buffer memory, not
-/// through the caller's frame.
+/// Device of [`current_image`]'s program file (kernel `dev_t`), 0 when
+/// unknown. Calls of their own returning a scalar, like
+/// [`current_start_ns_call`]: the path handlers are inlined into the raw
+/// `sys_enter` dispatcher, whose frame has no room left for the reads or for
+/// an `Image` on the stack.
 #[inline(never)]
-pub(crate) fn current_image_into(dev: &mut [u8; 8], ino: &mut [u8; 8]) {
-    let image = current_image();
-    *dev = image.dev.to_ne_bytes();
-    *ino = image.ino.to_ne_bytes();
+pub(crate) fn current_exe_dev_call() -> u64 {
+    current_image().dev
+}
+
+/// Inode of [`current_image`]'s program file, 0 when unknown. See
+/// [`current_exe_dev_call`].
+#[inline(never)]
+pub(crate) fn current_exe_ino_call() -> u64 {
+    current_image().ino
 }
 
 /// [`current_start_ns`] as a call of its own. The path-syscall handlers are
