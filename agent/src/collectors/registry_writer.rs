@@ -1109,6 +1109,11 @@ pub fn value_key(data: &RegistryEventData) -> ValueKey {
     fold(&data.key_path, &data.value_name)
 }
 
+/// A value and the data an event leaves it with (`None` once deleted).
+fn observed_state(data: &RegistryEventData) -> (ValueKey, Option<String>) {
+    (value_key(data), data.new_value.clone())
+}
+
 /// The values whose state differs between two snapshots: what a poll
 /// reports as snapshot changes.
 pub fn changed_values(old: &Snapshot, new: &Snapshot) -> HashSet<ValueKey> {
@@ -1557,9 +1562,9 @@ pub struct AttributionRetry {
     attempts: u32,
     /// The values without a writer on the first plan.
     first: HashSet<ValueKey>,
-    /// Those changes as the first plan had them: the snapshot saw them, so
-    /// they are reported even when the value is back before the last
-    /// attempt.
+    /// The states snapshots showed for values without a writer, one entry
+    /// per value and data: the snapshot saw them, so they are reported even
+    /// when the value is back or overwritten before the last attempt.
     held: Vec<Planned>,
 }
 
@@ -1567,9 +1572,9 @@ impl AttributionRetry {
     /// Decide after a poll was planned. `counters` are the poll's scratch
     /// counters; on commit they also receive the retry outcome.
     ///
-    /// On commit a change of the first plan that the final plan no longer
-    /// has (the value went back while the poll waited) is added to
-    /// `planned`, marked short-lived.
+    /// On commit a state a held-back plan showed that the final plan no
+    /// longer leaves (the value went back or was overwritten while the poll
+    /// waited) is added to `planned`, marked short-lived.
     pub fn decide(
         &mut self,
         planned: &mut Vec<Planned>,
@@ -1592,15 +1597,16 @@ impl AttributionRetry {
         {
             if self.attempts == 0 {
                 self.first = missing.clone();
-                self.held = planned
-                    .iter()
-                    .filter(|p| unattributed(p))
-                    .cloned()
-                    .map(|mut p| {
-                        p.reverted_at = Some(cutoff);
-                        p
-                    })
-                    .collect();
+            }
+            // Every state a snapshot showed is kept, not only the first:
+            // a value overwritten while the poll waits had both.
+            for p in planned.iter().filter(|p| unattributed(p)) {
+                let state = observed_state(&p.data);
+                if !self.held.iter().any(|h| observed_state(&h.data) == state) {
+                    let mut p = p.clone();
+                    p.reverted_at = Some(cutoff);
+                    self.held.push(p);
+                }
             }
             self.attempts += 1;
             for (key_path, value_name) in &missing {
@@ -1615,10 +1621,11 @@ impl AttributionRetry {
             return Attempt::Retry;
         }
         if self.attempts > 0 {
-            let present: HashSet<ValueKey> = planned.iter().map(|p| value_key(&p.data)).collect();
+            let present: HashSet<(ValueKey, Option<String>)> =
+                planned.iter().map(|p| observed_state(&p.data)).collect();
             for mut gone in std::mem::take(&mut self.held)
                 .into_iter()
-                .filter(|p| !present.contains(&value_key(&p.data)))
+                .filter(|p| !present.contains(&observed_state(&p.data)))
             {
                 tracing::debug!(
                     target: LOG,
@@ -3190,6 +3197,49 @@ mod tests {
             ));
         }
         assert_ne!(ids[0], ids[1], "a second occurrence is no duplicate");
+        assert_eq!(collector.count("retry_reverted"), 2);
+    }
+
+    #[test]
+    fn a_change_overwritten_while_waiting_for_its_writer_keeps_both_states() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "malicious.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.write("x", "benign.exe");
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "snapshot:create:x:-->benign.exe:-",
+                "snapshot:create:x:-->malicious.exe:-"
+            ]
+        );
+        assert_eq!(planned[0].data.short_lived, None);
+        assert_eq!(planned[1].data.short_lived, Some(true));
+        assert_eq!(collector.count("retry_reverted"), 1);
+    }
+
+    #[test]
+    fn a_state_seen_only_on_a_later_attempt_is_kept_too() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "a.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        collector.world.write("x", "b.exe");
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        collector.world.remove("x");
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "snapshot:create:x:-->a.exe:-",
+                "snapshot:create:x:-->b.exe:-"
+            ]
+        );
         assert_eq!(collector.count("retry_reverted"), 2);
     }
 }
