@@ -1109,6 +1109,13 @@ pub fn value_key(data: &RegistryEventData) -> ValueKey {
     fold(&data.key_path, &data.value_name)
 }
 
+/// Whether an event says what a value holds afterwards: a delete, or a
+/// write whose data is known. A write ETW saw without data does not.
+fn known_state(p: &Planned) -> bool {
+    p.data.category != "storm"
+        && (matches!(p.action, EventAction::Delete) || p.data.new_value.is_some())
+}
+
 /// A value and the data an event leaves it with (`None` once deleted).
 fn observed_state(data: &RegistryEventData) -> (ValueKey, Option<String>) {
     (value_key(data), data.new_value.clone())
@@ -1598,9 +1605,11 @@ impl AttributionRetry {
             if self.attempts == 0 {
                 self.first = missing.clone();
             }
-            // Every state a snapshot showed is kept, not only the first:
-            // a value overwritten while the poll waits had both.
-            for p in planned.iter().filter(|p| unattributed(p)) {
+            // Every state a plan showed is kept, not only the first and not
+            // only the unattributed: a value overwritten while the poll
+            // waits had both, and a value deleted meanwhile is replanned
+            // from writes that may not carry its data.
+            for p in planned.iter().filter(|p| known_state(p)) {
                 let state = observed_state(&p.data);
                 if !self.held.iter().any(|h| observed_state(&h.data) == state) {
                     let mut p = p.clone();
@@ -1621,23 +1630,6 @@ impl AttributionRetry {
             return Attempt::Retry;
         }
         if self.attempts > 0 {
-            let present: HashSet<(ValueKey, Option<String>)> =
-                planned.iter().map(|p| observed_state(&p.data)).collect();
-            for mut gone in std::mem::take(&mut self.held)
-                .into_iter()
-                .filter(|p| !present.contains(&observed_state(&p.data)))
-            {
-                tracing::debug!(
-                    target: LOG,
-                    key = %gone.data.key_path,
-                    value = %gone.data.value_name,
-                    "snapshot change gone again while waiting for its writer; reported as seen"
-                );
-                gone.data.short_lived = Some(true);
-                counters.short_lived_events.fetch_add(1, Ordering::Relaxed);
-                counters.retry_reverted.fetch_add(1, Ordering::Relaxed);
-                planned.push(gone);
-            }
             counters
                 .attribution_retries
                 .fetch_add(u64::from(self.attempts), Ordering::Relaxed);
@@ -1652,6 +1644,47 @@ impl AttributionRetry {
             counters
                 .late_attributed
                 .fetch_add(late as u64, Ordering::Relaxed);
+            let present: HashSet<(ValueKey, Option<String>)> = planned
+                .iter()
+                .filter(|p| known_state(p))
+                .map(|p| observed_state(&p.data))
+                .collect();
+            let mut gone_states = Vec::new();
+            for held in std::mem::take(&mut self.held)
+                .into_iter()
+                .filter(|p| !present.contains(&observed_state(&p.data)))
+            {
+                // A write without data that happened before the snapshot
+                // which saw the value is that state: it gets the data
+                // instead of a second event for the same occurrence.
+                let seen_at = held.reverted_at.unwrap_or(i64::MAX);
+                let key = value_key(&held.data);
+                let unknown = planned
+                    .iter_mut()
+                    .filter(|p| {
+                        matches!(p.action, EventAction::Create | EventAction::Modify)
+                            && p.data.new_value.is_none()
+                            && p.observed_at.is_some_and(|at| at <= seen_at)
+                            && value_key(&p.data) == key
+                    })
+                    .max_by_key(|p| p.observed_at);
+                match unknown {
+                    Some(write) => write.data.new_value = held.data.new_value.clone(),
+                    None => gone_states.push(held),
+                }
+            }
+            for mut gone in gone_states {
+                tracing::debug!(
+                    target: LOG,
+                    key = %gone.data.key_path,
+                    value = %gone.data.value_name,
+                    "snapshot change gone again while waiting for its writer; reported as seen"
+                );
+                counters.short_lived_events.fetch_add(1, Ordering::Relaxed);
+                counters.retry_reverted.fetch_add(1, Ordering::Relaxed);
+                gone.data.short_lived = Some(true);
+                planned.push(gone);
+            }
         }
         if sensor_active {
             counters
@@ -3241,5 +3274,51 @@ mod tests {
             ]
         );
         assert_eq!(collector.count("retry_reverted"), 2);
+    }
+
+    #[test]
+    fn a_late_write_without_data_takes_the_data_the_held_snapshot_saw() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "malicious.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        // Its write arrives late and without data, and so does the delete.
+        collector
+            .hub
+            .record(op("x", OpKind::Set(None), 100, T0 - 5));
+        collector.hub.record(op("x", OpKind::Delete, 100, T0 + 500));
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(
+            describe(&planned),
+            ["etw:create:x:-->malicious.exe:100", "etw:delete:x:-->-:100"],
+            "one create, with the data, and its delete"
+        );
+        assert_eq!(collector.count("retry_reverted"), 0);
+    }
+
+    #[test]
+    fn an_attributed_value_deleted_during_another_values_retry_keeps_its_data() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "a.exe");
+        collector.world.write("y", "b.exe");
+        collector
+            .hub
+            .record(op("y", OpKind::Set(None), 100, T0 - 5));
+        assert!(collector.poll(T0, T0 + 20).is_none(), "x has no writer");
+        collector.world.remove("y");
+        collector.hub.record(op("y", OpKind::Delete, 100, T0 + 500));
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        let y: Vec<_> = describe(&planned)
+            .into_iter()
+            .filter(|d| d.contains(":y:"))
+            .collect();
+        assert_eq!(
+            y,
+            ["etw:create:y:-->b.exe:100", "etw:delete:y:-->-:100"],
+            "the data the first snapshot saw is kept"
+        );
     }
 }
