@@ -1217,3 +1217,18 @@ fn windows_persistence_paths_are_sensitive() {
     }
     assert!(!super::is_security_sensitive_path(r"C:\build\obj\foo.o"));
 }
+
+#[test]
+fn unnormalised_absolute_paths_are_sensitive() {
+    for p in [
+        "/tmp/../etc/systemd/system/evil.service",
+        "/etc//systemd/system/evil.service",
+        "/tmp/./x",
+        "/tmp/..",
+        r"C:\temp\..\Windows\System32\Tasks\x",
+        r"C:\temp\.\x",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    assert!(!super::is_security_sensitive_path("/tmp/a..b/.hidden"));
+}

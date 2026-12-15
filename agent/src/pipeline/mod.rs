@@ -172,6 +172,15 @@ fn is_absolute_path(path: &str) -> bool {
             && (b[2] == b'\\' || b[2] == b'/'))
 }
 
+/// Contains `.`/`..` segments or empty segments (`//`) in either separator style.
+fn is_unnormalised(path: &str) -> bool {
+    path.contains("//")
+        || path
+            .split(['/', '\\'])
+            .skip(1)
+            .any(|seg| seg == "." || seg == "..")
+}
+
 /// Paths whose modification is a persistence, credential or anti-forensics
 /// signal and must therefore keep the reserved (non-bulk) lane: cron, systemd
 /// and init units, SSH keys, account/credential databases, the dynamic-loader
@@ -184,6 +193,11 @@ pub fn is_security_sensitive_path(path: &str) -> bool {
     // relative to an unknown cwd (`mv x evil.service` inside
     // /etc/systemd/system). Unresolvable means "could be anything": keep it.
     if !is_absolute_path(path) {
+        return true;
+    }
+    // Non-normalised absolute paths (`/tmp/../etc/cron.d/x`, `/etc//systemd/..`)
+    // would dodge the prefix checks below; keep them too.
+    if is_unnormalised(path) {
         return true;
     }
     // Windows persistence locations (Startup folder, scheduled tasks, hosts,
