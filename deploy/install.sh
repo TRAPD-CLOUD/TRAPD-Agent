@@ -192,6 +192,26 @@ try:
             artifact(payload, asset_name)
             if asset_name == "trapd-agent-linux-x86_64":
                 artifact(payload.get("ebpf"), "trapd-agent-exec")
+                # binary.sig anchors the agent's startup integrity check in the
+                # pinned key, so a rewritten binary.sha256 cannot vouch for a
+                # swapped binary. Verified here like the statement itself.
+                binary_sig = stage / "binary.sig"
+                binary_sig.unlink(missing_ok=True)
+                encoded = payload.get("binary_signature")
+                if encoded is not None:
+                    if not isinstance(encoded, str):
+                        reject("malformed binary signature")
+                    raw_sig = base64.b64decode(encoded, validate=True)
+                    if len(raw_sig) != 64:
+                        reject("invalid binary signature length")
+                    digest_path, check_path = stage / "binary.digest", stage / "binary.sig.check"
+                    digest_path.write_bytes(bytes.fromhex(payload["sha256"]))
+                    check_path.write_bytes(raw_sig)
+                    try:
+                        subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", str(stage / "release-key.der"), "-in", str(digest_path), "-sigfile", str(check_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except subprocess.CalledProcessError:
+                        reject("binary signature does not verify under the pinned release key")
+                    binary_sig.write_bytes(raw_sig)
     else:
         reject("unknown verification mode")
 except (ValueError, TypeError, KeyError, OSError, subprocess.CalledProcessError) as error:
@@ -325,6 +345,18 @@ stage_verified_release() {
         --expect-ebpf-asset-name "$EBPF_BINARY_NAME" --ebpf-artifact "$RELEASE_STAGE/$EBPF_BINARY_NAME"
     verify_v2_bundle release-updater.bundle.json trapd-update.sh
 }
+
+# Install the verified binary.sig staged by the v1 path into config dir $1, or
+# remove a stale one. A v2 bundle stages none: its signature is under a
+# delegated key the agent only knows once its trust state caches the delegation.
+install_binary_signature() {
+    if [[ -f "$RELEASE_STAGE/binary.sig" ]]; then
+        install -m 0600 -o root -g root "$RELEASE_STAGE/binary.sig" "$1/.binary.sig.new"
+        mv -f "$1/.binary.sig.new" "$1/binary.sig"
+    else
+        rm -f "$1/binary.sig"
+    fi
+}
 # END GENERATED RELEASE VERIFIER
 
 RELEASE_KEY_DIR="/etc/trapd-release"
@@ -357,10 +389,12 @@ command -v restorecon &>/dev/null && restorecon -F "$INSTALL_BIN" "$EBPF_INSTALL
 mkdir -p "$ENV_DIR"
 echo "sha256:$(sha256sum "$INSTALL_BIN" | awk '{print $1}')" > "${ENV_DIR}/binary.sha256"
 chmod 600 "${ENV_DIR}/binary.sha256"
-# The downloaded binary passed checksum verification before replacement.
-# A prior self-update's signature cannot authenticate this new installation.
-# Preserve the independently provisioned release verification key.
-rm -f "${ENV_DIR}/binary.sig"
+# binary.sig: the release's own signature over the binary digest, verified
+# above under the pinned key. Without it a root attacker could swap the binary
+# and rewrite binary.sha256 unnoticed (#337). A prior signature can never
+# authenticate this new binary, so it is removed when the release has none.
+# The independently provisioned release verification key is preserved.
+install_binary_signature "$ENV_DIR"
 
 # ── Create directories ───────────────────────────────────────────────────────
 # systemd's StateDirectory=/LogsDirectory= also create these, but doing it here
