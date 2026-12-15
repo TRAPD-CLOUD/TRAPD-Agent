@@ -148,8 +148,9 @@ install software or change services on the test host.
 
 ## Changing the backend
 
-The agent records the backend URL and the SHA-256 of `/etc/trapd/ca.crt` it
-last ran with (`/var/lib/trapd/backend_binding.json`). When either differs on
+The agent records the backend URL and the SHA-256 of `/etc/trapd/ca.crt` and
+`/etc/trapd/command_signing.pub` it last ran with
+(`/var/lib/trapd/backend_binding.json`). When any of them differs on
 the next start, it raises a High `selfprotect.backend_changed` finding, tries
 once to deliver it to the previous backend, queues it for the new one and
 writes it to the local security log (event id 124). Only `https://` URLs are

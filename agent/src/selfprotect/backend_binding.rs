@@ -5,8 +5,9 @@
 //! agent. Before this module the only trace was the generic service-stop
 //! signal, so telemetry could be redirected to a sink without an alert.
 //!
-//! On every online start the agent compares the normalised backend origin and
-//! the SHA-256 of `ca.crt` with the binding recorded in its private state dir
+//! On every online start the agent compares the normalised backend origin, the
+//! SHA-256 of `ca.crt` and the SHA-256 of `command_signing.pub` (the trust
+//! anchor for signed commands and config, #338) with the binding recorded in its private state dir
 //! (`backend_binding.json`). On a difference it
 //!
 //! 1. records a High `selfprotect.backend_changed` finding in the local
@@ -56,6 +57,13 @@ pub struct Binding {
     pub backend: String,
     /// `sha256:<hex>` of `ca.crt`, `None` when no CA is pinned.
     pub ca_sha256: Option<String>,
+    /// `sha256:<hex>` of `command_signing.pub`, `None` when absent.
+    #[serde(default)]
+    pub command_key_sha256: Option<String>,
+    /// False for a binding written before the command key was tracked; its
+    /// first comparison then adopts the current key silently (upgrade path).
+    #[serde(default)]
+    pub command_key_tracked: bool,
 }
 
 /// A detected change that still has to be handed to the spool.
@@ -76,8 +84,11 @@ pub fn normalise(raw: &str) -> String {
 }
 
 fn ca_fingerprint(config_dir: &Path) -> Option<String> {
-    let bytes =
-        crate::paths::bounded_regular_bytes(&config_dir.join("ca.crt"), MAX_CA_BYTES).ok()?;
+    file_fingerprint(config_dir, "ca.crt")
+}
+
+fn file_fingerprint(config_dir: &Path, name: &str) -> Option<String> {
+    let bytes = crate::paths::bounded_regular_bytes(&config_dir.join(name), MAX_CA_BYTES).ok()?;
     Some(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
 }
 
@@ -85,6 +96,8 @@ pub fn current(backend_url: &str, config_dir: &Path) -> Binding {
     Binding {
         backend: normalise(backend_url),
         ca_sha256: ca_fingerprint(config_dir),
+        command_key_sha256: file_fingerprint(config_dir, "command_signing.pub"),
+        command_key_tracked: true,
     }
 }
 
@@ -99,7 +112,8 @@ pub fn read(dir: &Path) -> Option<Binding> {
     let raw = crate::paths::bounded_regular_bytes(&dir.join(STATE_FILE), MAX_STATE_BYTES).ok()?;
     let b: Binding = serde_json::from_slice(&raw).ok()?;
     let backend_ok = b.backend.starts_with("https://") || b.backend.starts_with("http://");
-    (backend_ok && valid_fingerprint(&b.ca_sha256)).then_some(b)
+    (backend_ok && valid_fingerprint(&b.ca_sha256) && valid_fingerprint(&b.command_key_sha256))
+        .then_some(b)
 }
 
 pub fn write(dir: &Path, binding: &Binding) {
@@ -114,6 +128,7 @@ pub fn write(dir: &Path, binding: &Binding) {
 pub fn event(previous: &Binding, current: &Binding, agent_id: &str, hostname: &str) -> AgentEvent {
     let backend_changed = previous.backend != current.backend;
     let ca_changed = previous.ca_sha256 != current.ca_sha256;
+    let command_key_changed = previous.command_key_sha256 != current.command_key_sha256;
     let detection = DetectionData {
         rule_id: RULE_ID.into(),
         title: "Agent backend target changed".into(),
@@ -122,7 +137,7 @@ pub fn event(previous: &Binding, current: &Binding, agent_id: &str, hostname: &s
         mitre_technique: Some("T1562.006".into()),
         confidence: 80,
         subject: "trapd-agent".into(),
-        detail: "The backend URL or pinned CA certificate differs from the one this agent \
+        detail: "The backend URL, pinned CA certificate or command signing key differs from the one this agent \
                  last ran with. Telemetry now goes to the new target. Expected only after a \
                  planned backend migration."
             .into(),
@@ -133,11 +148,15 @@ pub fn event(previous: &Binding, current: &Binding, agent_id: &str, hostname: &s
             "previous_ca_sha256": previous.ca_sha256,
             "current_ca_sha256": current.ca_sha256,
             "ca_changed": ca_changed,
+            "previous_command_key_sha256": previous.command_key_sha256,
+            "current_command_key_sha256": current.command_key_sha256,
+            "command_key_changed": command_key_changed,
         }),
         dedup_key: Some(format!(
-            "{RULE_ID}:{}:{}",
+            "{RULE_ID}:{}:{}:{}",
             current.backend,
-            current.ca_sha256.as_deref().unwrap_or("none")
+            current.ca_sha256.as_deref().unwrap_or("none"),
+            current.command_key_sha256.as_deref().unwrap_or("none")
         )),
         ..Default::default()
     };
@@ -159,6 +178,16 @@ pub fn compare(
 ) -> Result<Option<(Binding, Binding)>, Binding> {
     match previous {
         None => Err(current),
+        Some(mut prev) if !prev.command_key_tracked => {
+            // Legacy binding: adopt the current key, compare the rest as before.
+            prev.command_key_sha256 = current.command_key_sha256.clone();
+            prev.command_key_tracked = true;
+            if prev == current {
+                Err(current)
+            } else {
+                Ok(Some((prev, current)))
+            }
+        }
         Some(prev) if prev == current => Ok(None),
         Some(prev) => Ok(Some((prev, current))),
     }
@@ -186,6 +215,7 @@ pub async fn check(
         previous = %previous.backend,
         current = %current.backend,
         ca_changed = previous.ca_sha256 != current.ca_sha256,
+        command_key_changed = previous.command_key_sha256 != current.command_key_sha256,
         "backend target changed since the last start"
     );
     crate::selfprotect::local_log::record(&event);
@@ -235,7 +265,58 @@ mod tests {
         Binding {
             backend: url.into(),
             ca_sha256: ca.map(str::to_string),
+            command_key_sha256: None,
+            command_key_tracked: true,
         }
+    }
+
+    #[test]
+    fn changed_command_key_is_reported() {
+        let k1 = format!("sha256:{}", "c".repeat(64));
+        let k2 = format!("sha256:{}", "d".repeat(64));
+        let mut prev = b("https://a.example", None);
+        prev.command_key_sha256 = Some(k1);
+        let mut cur = prev.clone();
+        cur.command_key_sha256 = Some(k2);
+        let Ok(Some((p, c))) = compare(Some(prev), cur) else {
+            panic!("key swap not reported")
+        };
+        let EventData::Detection(d) = &event(&p, &c, "a", "h").data else {
+            panic!("not a detection")
+        };
+        assert_eq!(d.evidence["command_key_changed"], true);
+        assert_eq!(d.evidence["backend_changed"], false);
+    }
+
+    #[test]
+    fn legacy_binding_adopts_command_key_silently() {
+        let dir = tmp("legacy");
+        std::fs::write(
+            dir.join(STATE_FILE),
+            br#"{"backend":"https://a.example","ca_sha256":null}"#,
+        )
+        .unwrap();
+        let legacy = read(&dir).expect("legacy binding parses");
+        assert!(!legacy.command_key_tracked);
+        let mut cur = b("https://a.example", None);
+        cur.command_key_sha256 = Some(format!("sha256:{}", "e".repeat(64)));
+        assert_eq!(compare(Some(legacy.clone()), cur.clone()), Err(cur.clone()));
+        // A legacy binding still reports a changed URL.
+        let moved = b("https://evil.example", None);
+        assert!(matches!(compare(Some(legacy), moved), Ok(Some(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_key_fingerprint_tracks_key_file() {
+        let dir = tmp("key");
+        assert_eq!(current("https://a.example", &dir).command_key_sha256, None);
+        std::fs::write(dir.join("command_signing.pub"), [1u8; 32]).unwrap();
+        let one = current("https://a.example", &dir).command_key_sha256;
+        std::fs::write(dir.join("command_signing.pub"), [2u8; 32]).unwrap();
+        let two = current("https://a.example", &dir).command_key_sha256;
+        assert!(one.is_some() && two.is_some() && one != two);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
