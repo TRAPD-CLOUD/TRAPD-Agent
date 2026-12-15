@@ -109,8 +109,8 @@ pub struct ArtifactProbes {
 
 impl ArtifactProbes {
     /// A file was created/overwritten or written (`closed == false`) or its
-    /// writer's handle was cleaned up (`closed == true`). The newest actor
-    /// wins: the last writer is the one whose content is read.
+    /// writer's handle was cleaned up (`closed == true`). The latest write
+    /// names the actor; a cleanup sets it only for a path not yet pending.
     pub fn note(
         &mut self,
         path: &str,
@@ -123,9 +123,15 @@ impl ArtifactProbes {
         }
         let key = path.to_lowercase();
         if let Some(p) = self.pending.get_mut(&key) {
+            if closed {
+                // A cleanup only makes the path ready: the handle may be an
+                // older one than the latest write, so it never changes the
+                // writer of a pending path.
+                p.closed = true;
+                return;
+            }
             p.last_ms = now_ms;
-            p.closed |= closed;
-            // The latest touch decides: an unidentified writer clears an
+            // The latest write decides: an unidentified writer clears an
             // earlier actor rather than leaving it on content it may not
             // have written.
             p.actor = actor;
@@ -342,6 +348,14 @@ mod tests {
         let due = q.due(1, 10);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].actor.as_ref().unwrap().pid, 7);
+
+        // Cleanup of an older handle does not replace the latest writer.
+        q.note("C:\\e", Some(lineage(20)), false, 0);
+        q.note("C:\\e", Some(lineage(21)), false, 1);
+        q.note("C:\\e", Some(lineage(20)), true, 2);
+        let due = q.due(2, 10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].actor.as_ref().unwrap().pid, 21);
 
         // An unidentified later touch clears the earlier actor.
         q.note("C:\\d", Some(lineage(8)), false, 0);
