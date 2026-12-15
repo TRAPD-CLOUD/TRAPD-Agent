@@ -355,7 +355,8 @@ install_exit() {
     [[ -n "${RELEASE_STAGE:-}" ]] && rm -rf "$RELEASE_STAGE"
     if [[ "$rc" -ne 0 && "$AGENT_STOPPED_FOR_INSTALL" == 1 ]]; then
         echo "Install failed; restarting the previously running agent." >&2
-        systemctl start trapd-agent.service trapd-guard.service || true
+        systemctl start trapd-agent.service || true
+        systemctl cat trapd-guard.service &>/dev/null && { systemctl start trapd-guard.service || true; }
     fi
 }
 trap install_exit EXIT
@@ -382,11 +383,18 @@ write_planned_stop_marker() {
 if systemctl is-active --quiet trapd-agent.service; then
     echo "Stopping running TRAPD agent for the install..."
     write_planned_stop_marker
-    if ! systemctl stop trapd-agent.service trapd-guard.service; then
+    # Set before the stop: a stop that fails half-way (process killed, job
+    # failed) must still be undone by the EXIT trap.
+    AGENT_STOPPED_FOR_INSTALL=1
+    stop_units=(trapd-agent.service)
+    # Older layouts have no guard unit; stopping a missing unit fails.
+    if systemctl cat trapd-guard.service &>/dev/null; then
+        stop_units+=(trapd-guard.service)
+    fi
+    if ! systemctl stop "${stop_units[@]}"; then
         rm -f "${STATE_DIR}/maintenance/authorized_stop.json"
         exit 1
     fi
-    AGENT_STOPPED_FOR_INSTALL=1
 fi
 
 install -d -m 0755 -o root -g root "$RELEASE_KEY_DIR"
