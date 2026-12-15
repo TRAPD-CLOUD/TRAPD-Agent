@@ -764,6 +764,7 @@ mod tests {
     async fn a_pin_change_is_never_answered_by_a_connection_from_the_old_policy() {
         let (port, seen) = pq_server();
         let state = Arc::new(super::tls_pin::PinState::default());
+        state.set_enforcement(super::tls_pin::PinEnforcement::Enforce);
         let client = backend_client(Arc::clone(&state));
         assert_eq!(fetch(&client, port).await.unwrap(), "ok");
 
@@ -776,6 +777,26 @@ mod tests {
         state.set_policy(enforce(&[leaf_pin()]));
         assert_eq!(fetch(&client, port).await.unwrap(), "ok");
         assert_eq!(seen.accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// Report-only (the current default): a mismatching chain still connects,
+    /// over a fresh handshake that recorded the mismatch.
+    #[tokio::test]
+    async fn report_only_mismatch_connects_and_is_recorded() {
+        let (port, seen) = pq_server();
+        let state = Arc::new(super::tls_pin::PinState::default());
+        let client = backend_client(Arc::clone(&state));
+        state.set_policy(enforce(&[OTHER_PIN.to_string()]));
+        assert_eq!(fetch(&client, port).await.unwrap(), "ok");
+        let m = state.take_mismatches();
+        assert_eq!(m.len(), 1);
+        assert!(!m[0].enforced);
+        assert_eq!(m[0].observed, [leaf_pin()]);
+
+        // Switching to enforce drops the pooled connection and refuses.
+        state.set_enforcement(super::tls_pin::PinEnforcement::Enforce);
+        assert!(fetch(&client, port).await.is_err());
+        assert_eq!(seen.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

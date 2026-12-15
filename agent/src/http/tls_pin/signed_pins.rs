@@ -116,6 +116,8 @@ pub enum StoreAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
     pub policy: PinPolicy,
+    /// Drives the mismatch mode (see [`super::effective_mode`]).
+    pub source: super::PinSource,
     pub store: StoreAction,
     pub removal: Option<RemovalNotice>,
 }
@@ -132,6 +134,7 @@ pub fn resolve(local: &PinPolicy, signed: &SignedPins, hw: &HighWaterState) -> R
     if signed.disabled {
         return Resolution {
             policy: local.clone(),
+            source: super::PinSource::Local,
             store: match hw {
                 HighWaterState::Absent => StoreAction::Keep,
                 _ => StoreAction::Clear,
@@ -152,6 +155,7 @@ pub fn resolve(local: &PinPolicy, signed: &SignedPins, hw: &HighWaterState) -> R
         };
         return Resolution {
             policy: with_local_inspection(&signed.inspection, local, &signed.pins),
+            source: super::PinSource::Signed,
             store,
             removal: None,
         };
@@ -159,17 +163,20 @@ pub fn resolve(local: &PinPolicy, signed: &SignedPins, hw: &HighWaterState) -> R
     match hw {
         HighWaterState::Absent => Resolution {
             policy: local.clone(),
+            source: super::PinSource::Local,
             store: StoreAction::Keep,
             removal: None,
         },
         HighWaterState::Known(k) => Resolution {
             policy: with_local_inspection(&k.inspection, local, &k.pins),
+            source: super::PinSource::AntiTamper,
             store: StoreAction::Keep,
             removal: (!k.removal_reported).then_some(RemovalNotice {
                 enforced_pins: k.pins.len(),
             }),
         },
         HighWaterState::Unreadable => Resolution {
+            source: super::PinSource::AntiTamper,
             policy: PinPolicy {
                 enforce: true,
                 ..Default::default()
@@ -226,6 +233,9 @@ impl PinState {
         if let Ok(mut slot) = self.pins_removed.lock() {
             *slot = res.removal.clone();
         }
+        // Mode before policy: a stricter mode must be in place before the
+        // new pins can be evaluated by a handshake.
+        self.set_source(res.source);
         self.set_policy(res.policy);
     }
 
@@ -394,6 +404,55 @@ mod tests {
             PinDecision::Mismatch,
             "restart keeps enforcing"
         );
+    }
+
+    #[test]
+    fn signed_pins_enforce_by_default_and_anti_tamper_paths_always_enforce() {
+        use crate::http::tls_pin::{ModeConfig, PinEnforcement, PinSource};
+        let report_default = ModeConfig {
+            explicit: None,
+            local_default: PinEnforcement::ReportOnly,
+        };
+        let explicit_report = ModeConfig {
+            explicit: Some(PinEnforcement::ReportOnly),
+            local_default: PinEnforcement::ReportOnly,
+        };
+
+        // Signed pins: enforce although the local default is report-only.
+        let path = tmp("mode-signed");
+        let state = PinState::with_policy(PinPolicy::default());
+        state.set_mode_config(report_default);
+        assert_eq!(state.enforcement(), PinEnforcement::ReportOnly);
+        state.apply_signed(&signed(&[A], &[], false), &path);
+        assert_eq!(state.enforcement(), PinEnforcement::Enforce);
+        // An explicit report_only is honoured for signed pins.
+        state.set_mode_config(explicit_report);
+        assert_eq!(state.enforcement(), PinEnforcement::ReportOnly);
+
+        // pins_removed: always enforce, even with an explicit report_only.
+        state.apply_signed(&SignedPins::default(), &path);
+        assert_eq!(
+            resolve(
+                &PinPolicy::default(),
+                &SignedPins::default(),
+                &load_high_water(&path)
+            )
+            .source,
+            PinSource::AntiTamper
+        );
+        assert_eq!(state.enforcement(), PinEnforcement::Enforce);
+
+        // Unreadable high-water file: always enforce.
+        let bad = tmp("mode-unreadable");
+        std::fs::write(&bad, b"{garbage").unwrap();
+        let s2 = PinState::with_policy(PinPolicy::default());
+        s2.set_mode_config(explicit_report);
+        s2.apply_signed(&SignedPins::default(), &bad);
+        assert_eq!(s2.enforcement(), PinEnforcement::Enforce);
+
+        // Explicit signed disable: back to the local mode.
+        state.apply_signed(&signed(&[], &[], true), &path);
+        assert_eq!(state.enforcement(), PinEnforcement::ReportOnly);
     }
 
     #[test]
