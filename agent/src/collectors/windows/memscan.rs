@@ -113,6 +113,7 @@ impl ApiIntegrity {
         start: u64,
         name: &str,
         trigger: Option<&'static str>,
+        budget: usize,
     ) -> SweepFindings {
         let Ok(reader) = winproc::ProcessReader::open(pid, start) else {
             return Vec::new();
@@ -156,15 +157,19 @@ impl ApiIntegrity {
                     None => None,
                 };
                 let target_module = target.and_then(module_at);
-                let verdict = api::judge(&want, &now, jump, target_module, &self.allow);
+                let verdict = api::judge(
+                    &want,
+                    &now,
+                    jump,
+                    target_module,
+                    &self.allow,
+                    &module_write_locked,
+                );
                 if let api::Verdict::ExcusedHook { module } = &verdict {
                     tracing::debug!(pid, function, module = %module, "allowlisted inline hook");
                     continue;
                 }
                 let key = (pid, start, function, now.clone());
-                if self.seen.contains(&key) {
-                    continue;
-                }
                 let facts = api::TamperFacts {
                     pid,
                     process_name: name,
@@ -175,21 +180,21 @@ impl ApiIntegrity {
                     trigger,
                 };
                 if let Some((severity, mut det)) = api::detection(&facts, &verdict) {
-                    if self.seen.len() >= MAX_API_SEEN {
-                        self.seen.clear();
-                        crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+                    // Budget is applied before the key is recorded, so a
+                    // dropped finding is reported by a later sweep.
+                    if !api::admit(&mut self.seen, key, out.len(), budget, MAX_API_SEEN) {
+                        continue;
                     }
-                    self.seen.insert(key);
                     det.evidence["process_start_time"] = start.into();
                     det.correlation = Some(crate::schema::CorrelationKeys {
                         pid: Some(pid),
                         exe: crate::telemetry::identity::windows_process_image(pid),
                         ..Default::default()
                     });
-                    det.dedup_key = format!(
+                    det.dedup_key = Some(format!(
                         "memory.api_patched:{}:{function}:{pid}:{start}",
                         api::file_name(&m.path)
-                    );
+                    ));
                     out.push((severity, det));
                 }
             }
@@ -200,6 +205,21 @@ impl ApiIntegrity {
         }
         out
     }
+}
+
+/// Whether only SYSTEM, Administrators and TrustedInstaller can modify the
+/// module file and its directory (a hook module a user could replace or
+/// plant next to is not trusted). Any read failure counts as not locked.
+fn module_write_locked(path: &str) -> bool {
+    let file = std::path::Path::new(path);
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    [file, dir].iter().all(|p| {
+        trapd_platform::winacl::get_file_security(p)
+            .map(|sddl| api::sddl_is_write_locked(&sddl))
+            .unwrap_or(false)
+    })
 }
 
 /// `(function, rva, expected first bytes)` for the watched exports of the
@@ -298,11 +318,8 @@ fn sweep(
         };
         live.insert((pid, process_start_time));
         let name = process.name().to_string();
-        for f in api_state.check(pid, process_start_time, &name, None) {
-            if findings.len() < MAX_SWEEP_FINDINGS {
-                findings.push(f);
-            }
-        }
+        let budget = MAX_SWEEP_FINDINGS.saturating_sub(findings.len());
+        findings.extend(api_state.check(pid, process_start_time, &name, None, budget));
         // Unreadable (protected / exited) processes are skipped silently: a
         // sweep that fails per process must not fail as a whole.
         let Ok(regions) = winproc::inspect_unbacked_executable(pid, MAX_REGIONS_PER_PROCESS) else {
@@ -445,7 +462,7 @@ impl Collector for MemScanCollector {
                 .unwrap_or((false, 30));
             if !enabled {
                 last_sweep = None;
-                let _ = api::take_requests(); // nothing is scanned while disabled
+                let _ = api::take_requests(usize::MAX); // nothing is scanned while disabled
                 continue;
             }
             // Triggered single-process scans run on every tick, independent of
@@ -453,10 +470,12 @@ impl Collector for MemScanCollector {
             let now = tokio::time::Instant::now();
             self.triggered
                 .retain(|_, at| now.duration_since(*at) < TRIGGER_COOLDOWN);
-            let due: Vec<ScanRequest> = api::take_requests()
+            // At most MAX_TRIGGERED_PER_TICK are taken; the rest stay queued.
+            // A request inside its cooldown was just served: dropping it is
+            // intentional de-duplication.
+            let due: Vec<ScanRequest> = api::take_requests(MAX_TRIGGERED_PER_TICK)
                 .into_iter()
                 .filter(|r| !self.triggered.contains_key(&(r.pid, r.process_start_time)))
-                .take(MAX_TRIGGERED_PER_TICK)
                 .collect();
             if !due.is_empty() {
                 for r in &due {
@@ -475,7 +494,13 @@ impl Collector for MemScanCollector {
                         let name = crate::telemetry::identity::windows_process_image(r.pid)
                             .map(|p| api::file_name(&p))
                             .unwrap_or_default();
-                        out.extend(state.check(r.pid, r.process_start_time, &name, Some(r.reason)));
+                        out.extend(state.check(
+                            r.pid,
+                            r.process_start_time,
+                            &name,
+                            Some(r.reason),
+                            MAX_SWEEP_FINDINGS,
+                        ));
                     }
                     (out, state)
                 })

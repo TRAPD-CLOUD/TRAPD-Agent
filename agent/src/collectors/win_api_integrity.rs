@@ -26,7 +26,8 @@
 // Windows scanner calls them.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::hash::Hash;
 use std::sync::{Mutex, OnceLock};
 
 use crate::schema::{DetectionData, Severity};
@@ -179,6 +180,7 @@ pub fn judge(
     jump: Option<Jump>,
     jump_target_module: Option<&str>,
     allow: &[String],
+    write_locked: &dyn Fn(&str) -> bool,
 ) -> Verdict {
     if expected == actual {
         return Verdict::Intact;
@@ -202,7 +204,10 @@ pub fn judge(
         },
         Some(m) => {
             let n = normalize(m);
-            if !user_writable(m) && allow.iter().any(|a| n.starts_with(a.as_str())) {
+            if !user_writable(m)
+                && allow.iter().any(|a| n.starts_with(a.as_str()))
+                && write_locked(m)
+            {
                 Verdict::ExcusedHook {
                     module: m.to_string(),
                 }
@@ -214,6 +219,90 @@ pub fn judge(
             }
         }
     }
+}
+
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+fn trusted_trustee(t: &str) -> bool {
+    matches!(t, "SY" | "BA" | "S-1-5-18" | "S-1-5-32-544") || t == TRUSTED_INSTALLER
+}
+
+/// Rights that let a trustee change a file or add files to a directory.
+fn grants_write(rights: &str) -> bool {
+    const WRITE_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA / ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / ADD_SUBDIRECTORY
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+    if let Some(hex) = rights
+        .strip_prefix("0x")
+        .or_else(|| rights.strip_prefix("0X"))
+    {
+        return u32::from_str_radix(hex, 16).map_or(true, |m| m & WRITE_MASK != 0);
+    }
+    if rights.is_empty() || !rights.len().is_multiple_of(2) {
+        return true; // unparsable: fail closed
+    }
+    rights.as_bytes().chunks(2).any(|t| {
+        matches!(
+            t,
+            b"GA" | b"GW" | b"FA" | b"FW" | b"WD" | b"WO" | b"SD" | b"DC" | b"LC" | b"DT"
+        )
+    })
+}
+
+/// Whether an owner + DACL SDDL string (as `winacl::get_file_security`
+/// renders it) lets only SYSTEM, Administrators and TrustedInstaller modify
+/// the object: the owner is one of them (an owner has implicit WRITE_DAC),
+/// and every allow ACE that applies to the object and grants a write right
+/// names one of them. Inherit-only ACEs do not apply to the object itself.
+/// A null DACL, unknown ACE types or unparsable rights fail closed.
+pub fn sddl_is_write_locked(sddl: &str) -> bool {
+    let Some(owner_at) = sddl.find("O:") else {
+        return false;
+    };
+    let after = &sddl[owner_at + 2..];
+    let end = ["G:", "D:", "S:"]
+        .iter()
+        .filter_map(|m| after.find(m))
+        .min()
+        .unwrap_or(after.len());
+    if !trusted_trustee(&after[..end]) {
+        return false;
+    }
+    let Some(dacl_at) = sddl.find("D:") else {
+        return false;
+    };
+    let dacl = &sddl[dacl_at + 2..];
+    let dacl = dacl.split("S:").next().unwrap_or(dacl);
+    if dacl.contains("NO_ACCESS_CONTROL") {
+        return false;
+    }
+    let Some(first) = dacl.find('(') else {
+        return true; // empty DACL: nobody has access
+    };
+    for ace in dacl[first..].split(')').filter(|a| !a.trim().is_empty()) {
+        let f: Vec<&str> = ace.trim_start_matches('(').split(';').collect();
+        if f.len() < 6 {
+            return false;
+        }
+        match f[0] {
+            "D" | "OD" => continue, // deny ACEs only take rights away
+            "A" => {}
+            _ if trusted_trustee(f[5]) => continue,
+            _ => return false,
+        }
+        if f[1].contains("IO") {
+            continue;
+        }
+        if grants_write(f[2]) && !trusted_trustee(f[5]) {
+            return false;
+        }
+    }
+    true
 }
 
 fn hex(b: &[u8]) -> String {
@@ -332,12 +421,46 @@ pub fn request_scan(r: ScanRequest) -> bool {
     ok
 }
 
-/// Takes every pending request.
-pub fn take_requests() -> Vec<ScanRequest> {
+fn pop(q: &mut VecDeque<ScanRequest>, max: usize) -> Vec<ScanRequest> {
+    let n = q.len().min(max);
+    q.drain(..n).collect()
+}
+
+/// Takes at most `max` pending requests (oldest first); the rest stay queued
+/// for the next call.
+pub fn take_requests(max: usize) -> Vec<ScanRequest> {
     queue()
         .lock()
-        .map(|mut q| q.drain(..).collect())
+        .map(|mut q| pop(&mut q, max))
         .unwrap_or_default()
+}
+
+/// Whether a finding with `key` is emitted. A key already in `seen` is not.
+/// Past the per-sweep `budget` (`emitted >= budget`) the finding is dropped
+/// (counted as rate-limited) *without* recording the key, so it is reported
+/// by a later sweep instead of being suppressed forever. `seen` is bounded by
+/// `cap` (cleared and counted when full).
+pub fn admit<K: Eq + Hash>(
+    seen: &mut HashSet<K>,
+    key: K,
+    emitted: usize,
+    budget: usize,
+    cap: usize,
+) -> bool {
+    if seen.contains(&key) {
+        return false;
+    }
+    if emitted >= budget {
+        crate::telemetry::metrics::metrics()
+            .event_dropped(crate::telemetry::DropReason::RateLimitApplied);
+        return false;
+    }
+    if seen.len() >= cap {
+        seen.clear();
+        crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+    }
+    seen.insert(key);
+    true
 }
 
 /// `csc.exe` started by PowerShell: `Add-Type` compiling C#, the usual way
@@ -367,7 +490,7 @@ mod tests {
     #[test]
     fn identical_bytes_are_intact() {
         assert_eq!(
-            judge(&AMSI_ORIG, &AMSI_ORIG, None, None, &[]),
+            judge(&AMSI_ORIG, &AMSI_ORIG, None, None, &[], &|_| true),
             Verdict::Intact
         );
     }
@@ -378,7 +501,7 @@ mod tests {
         let patched = with_prefix(&[0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3]);
         let jump = decode_jump(&patched, 0x7ff0_0000_1000);
         assert_eq!(jump, None);
-        let v = judge(&AMSI_ORIG, &patched, jump, None, &[]);
+        let v = judge(&AMSI_ORIG, &patched, jump, None, &[], &|_| true);
         assert_eq!(
             v,
             Verdict::Tampered {
@@ -444,13 +567,13 @@ mod tests {
         let jump = decode_jump(&hooked, 0x1000);
         let edr = r"C:\Program Files\VendorEDR\hook64.dll";
         assert_eq!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &allow),
+            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &allow, &|_| true),
             Verdict::ExcusedHook { module: edr.into() }
         );
         // Same jump into an unlisted module, or into a user-writable copy.
         let other = r"C:\Program Files\Other\x.dll";
         assert_eq!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(other), &allow),
+            judge(&AMSI_ORIG, &hooked, jump, Some(other), &allow, &|_| true),
             Verdict::Tampered {
                 patch: "jump_to_module",
                 target_module: Some(other.into())
@@ -459,12 +582,28 @@ mod tests {
         let planted = r"C:\Users\bob\AppData\Local\x.dll";
         let allow_all = parse_hook_allow(Some(r"c:\"));
         assert!(matches!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(planted), &allow_all),
+            judge(
+                &AMSI_ORIG,
+                &hooked,
+                jump,
+                Some(planted),
+                &allow_all,
+                &|_| true
+            ),
             Verdict::Tampered { .. }
+        ));
+        // An allowlisted path whose file or directory non-admins can write
+        // is not trusted.
+        assert!(matches!(
+            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &allow, &|_| false),
+            Verdict::Tampered {
+                patch: "jump_to_module",
+                ..
+            }
         ));
         // Jump into memory no module backs is never excused.
         assert_eq!(
-            judge(&AMSI_ORIG, &hooked, jump, None, &allow),
+            judge(&AMSI_ORIG, &hooked, jump, None, &allow, &|_| true),
             Verdict::Tampered {
                 patch: "jump_to_unbacked_memory",
                 target_module: None
@@ -472,7 +611,14 @@ mod tests {
         );
         // An early return is never excused, whatever the allowlist says.
         assert!(matches!(
-            judge(&AMSI_ORIG, &with_prefix(&[0xC3]), None, Some(edr), &allow),
+            judge(
+                &AMSI_ORIG,
+                &with_prefix(&[0xC3]),
+                None,
+                Some(edr),
+                &allow,
+                &|_| true
+            ),
             Verdict::Tampered {
                 patch: "early_return",
                 ..
@@ -483,7 +629,7 @@ mod tests {
     #[test]
     fn detection_carries_evidence_and_technique() {
         let patched = with_prefix(&[0xC3]);
-        let v = judge(&AMSI_ORIG, &patched, None, None, &[]);
+        let v = judge(&AMSI_ORIG, &patched, None, None, &[], &|_| true);
         let (sev, d) = detection(
             &TamperFacts {
                 pid: 4242,
@@ -545,6 +691,77 @@ mod tests {
             r"cmd.exe",
             Some("powershell.exe")
         ));
+    }
+
+    const TI: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+    #[test]
+    fn write_lock_requires_admin_owner_and_no_foreign_write_aces() {
+        // Typical Program Files DLL: TrustedInstaller owner, users read/execute.
+        let ok = format!(
+            "O:{TI}G:{TI}D:PAI(A;;FA;;;{TI})(A;;0x1200a9;;;BA)(A;;0x1200a9;;;SY)(A;;0x1200a9;;;BU)(A;;0x1200a9;;;AC)"
+        );
+        assert!(sddl_is_write_locked(&ok));
+        assert!(sddl_is_write_locked(
+            "O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)"
+        ));
+        // Users may write / modify / change the DACL.
+        for ace in [
+            "(A;;FW;;;BU)",
+            "(A;;0x1301bf;;;AU)",
+            "(A;;WD;;;WD)",
+            "(A;;GA;;;S-1-5-21-1-2-3-1001)",
+            "(A;;0x2;;;BU)",
+        ] {
+            assert!(
+                !sddl_is_write_locked(&format!("O:BAD:(A;;FA;;;SY){ace}")),
+                "{ace}"
+            );
+        }
+        // Untrusted owner (implicit WRITE_DAC), null DACL, missing parts.
+        assert!(!sddl_is_write_locked("O:S-1-5-21-1-2-3-1001D:(A;;FA;;;SY)"));
+        assert!(!sddl_is_write_locked("O:BAD:NO_ACCESS_CONTROL"));
+        assert!(!sddl_is_write_locked("O:BA"));
+        assert!(!sddl_is_write_locked(""));
+        // Conditional/object ACEs for other trustees fail closed.
+        assert!(!sddl_is_write_locked("O:BAD:(XA;;0x1200a9;;;BU;(x))"));
+    }
+
+    #[test]
+    fn over_budget_findings_are_not_remembered() {
+        let mut seen = HashSet::new();
+        assert!(admit(&mut seen, 1, 0, 1, 8));
+        assert!(!admit(&mut seen, 1, 0, 1, 8), "already reported");
+        // Budget exhausted: dropped, and not marked as seen.
+        assert!(!admit(&mut seen, 2, 1, 1, 8));
+        assert!(!seen.contains(&2));
+        // A later sweep with budget left reports it.
+        assert!(admit(&mut seen, 2, 0, 1, 8));
+        // Cap bounds the set.
+        assert!(admit(&mut seen, 3, 0, 9, 2));
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn taking_requests_keeps_the_remainder_queued() {
+        let mut q = VecDeque::new();
+        for pid in 100..106 {
+            assert!(push(
+                &mut q,
+                ScanRequest {
+                    pid,
+                    process_start_time: 1,
+                    reason: TRIGGER_COMPILER_UNDER_POWERSHELL
+                },
+                32
+            ));
+        }
+        let first: Vec<i32> = pop(&mut q, 4).iter().map(|r| r.pid).collect();
+        assert_eq!(first, [100, 101, 102, 103]);
+        assert_eq!(q.len(), 2);
+        let rest: Vec<i32> = pop(&mut q, 4).iter().map(|r| r.pid).collect();
+        assert_eq!(rest, [104, 105]);
+        assert!(q.is_empty());
     }
 
     #[test]
