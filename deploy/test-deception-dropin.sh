@@ -33,4 +33,15 @@ for f in "$HERE/trapd-agent.service"; do
 done
 grep -q '^ReadOnlyPaths=-/var/lib/trapd-trust$' "$CONF" \
     && echo "ok   drop-in keeps the trust state read-only" || { echo "FAIL: drop-in makes /var/lib/trapd-trust writable" >&2; exit 1; }
+# #339: a re-run must stop the running agent before it writes protected files
+# (binary, units, the drop-in dir), or the agent reports its own install as
+# Critical tamper. The stop must precede the first such write.
+stop_line=$(grep -n '^    systemctl stop trapd-agent.service trapd-guard.service$' "$INSTALL" | head -1 | cut -d: -f1)
+first_write=$(grep -nE '^install -m .*RELEASE_KEY_FILE|^install -m .*INSTALL_BIN' "$INSTALL" | head -1 | cut -d: -f1)
+dropin_line=$(grep -n 'install -d -m 0755 "\$DECEPTION_DROPIN_DIR"' "$INSTALL" | head -1 | cut -d: -f1)
+[[ -n "$stop_line" && -n "$first_write" && -n "$dropin_line" && "$stop_line" -lt "$first_write" && "$stop_line" -lt "$dropin_line" ]] \
+    && echo "ok   install.sh stops the running agent before writing protected files" \
+    || { echo "FAIL: install.sh writes protected files before stopping a running agent" >&2; exit 1; }
+grep -q 'systemctl start trapd-agent.service trapd-guard.service' "$INSTALL" \
+    && echo "ok   failed install restarts a stopped agent" || { echo "FAIL: no restart on failed install" >&2; exit 1; }
 bash -n "$INSTALL" && echo "ok   bash -n install.sh"

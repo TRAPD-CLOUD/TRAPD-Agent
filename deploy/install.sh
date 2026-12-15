@@ -211,8 +211,18 @@ prepare_release_verification() {
         *) echo "ERROR: OpenSSL 3 or newer is required." >&2; return 1 ;;
     esac
     RELEASE_STAGE="$(mktemp -d /tmp/trapd-release.XXXXXXXX)"
-    trap 'rm -rf "$RELEASE_STAGE"' EXIT
+    trap install_exit EXIT
     release_verifier "$1" "$RELEASE_KEY_FILE" "$RELEASE_STAGE"
+}
+
+AGENT_STOPPED_FOR_INSTALL=0
+install_exit() {
+    local rc=$?
+    [[ -n "${RELEASE_STAGE:-}" ]] && rm -rf "$RELEASE_STAGE"
+    if [[ "$rc" -ne 0 && "$AGENT_STOPPED_FOR_INSTALL" == 1 ]]; then
+        echo "Install failed; restarting the previously running agent." >&2
+        systemctl start trapd-agent.service trapd-guard.service || true
+    fi
 }
 
 # Single source of releases: the release CDN. There is deliberately no fallback
@@ -347,6 +357,18 @@ echo "Release: ${LATEST_TAG}"
 # A compromised mirror may replace hashes too; only the independent release
 # key can authorize the exact version, names, sizes and bytes installed here.
 stage_verified_release
+
+# Re-run / upgrade: stop the running pair before touching anything the agent's
+# tamper watcher protects (binary, units, drop-ins, keys). Writing them under a
+# running agent raises Critical agent-tamper signals for a legitimate install
+# (#339). `systemctl enable --now` below starts the pair again; on a failed
+# install the EXIT trap restarts what was running.
+if systemctl is-active --quiet trapd-agent.service; then
+    echo "Stopping running TRAPD agent for the install..."
+    systemctl stop trapd-agent.service trapd-guard.service
+    AGENT_STOPPED_FOR_INSTALL=1
+fi
+
 install -d -m 0755 -o root -g root "$RELEASE_KEY_DIR"
 install -m 0644 -o root -g root "$RELEASE_STAGE/release-key.raw" "$RELEASE_KEY_FILE"
 install -m 0755 "$RELEASE_STAGE/$BINARY_NAME" "${INSTALL_BIN}.new"
