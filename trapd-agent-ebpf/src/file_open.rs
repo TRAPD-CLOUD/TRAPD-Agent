@@ -4,7 +4,7 @@ use aya_ebpf::{
         bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{kprobe, map, tracepoint},
-    maps::{Array, HashMap, RingBuf},
+    maps::{Array, HashMap, PerCpuArray, RingBuf},
     programs::{ProbeContext, TracePointContext},
     EbpfContext,
 };
@@ -86,6 +86,12 @@ pub struct HoneytokenAccessEvent {
     /// unknown. Appended for the same reason.
     pub start_ns: u64,
 }
+
+/// Per-CPU buffer for the path an open names. `open_enter` is inlined into
+/// the raw `sys_enter` dispatcher, whose 512-byte stack cannot also hold a
+/// 256-byte path next to the program-file reads (issue #306).
+#[map]
+static OPEN_PATH_SCRATCH: PerCpuArray<[u8; PATH_LEN]> = PerCpuArray::with_max_entries(1, 0);
 
 /// 512 KiB – openat is frequent; ring buffer drops gracefully under load.
 #[map]
@@ -462,9 +468,15 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     // userspace inserts. We do this for *every* open (including read-only) — the
     // cost is one bounded string copy plus a hash lookup; an event is only ever
     // emitted on a (rare) honeytoken hit, so volume does not increase.
-    let mut path = [0u8; PATH_LEN];
+    let Some(path) = OPEN_PATH_SCRATCH.get_ptr_mut(0) else {
+        return Ok(());
+    };
+    // SAFETY: the per-CPU slot is used by this program only, which does not
+    // sleep between the write here and the last read below.
+    let path = unsafe { &mut *path };
+    *path = [0u8; PATH_LEN];
     let written = unsafe {
-        bpf_probe_read_user_str_bytes(filename_uptr as *const u8, &mut path)
+        bpf_probe_read_user_str_bytes(filename_uptr as *const u8, path)
             .map(|s| s.len())
             .unwrap_or(0)
     };
@@ -473,7 +485,7 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     // matches by inode (robust against symlinks/relative/`..`). Here we only
     // remember a token file/dir open so the matching `sys_exit_openat` can bind
     // the returned fd for mmap/getdents correlation.
-    stash_open_pending(&path, flags);
+    stash_open_pending(path, flags);
 
     // ── Normal file-open telemetry (unchanged read-only suppression) ─────────
     // O_WRONLY=1, O_RDWR=2, O_CREAT=0x40, O_TRUNC=0x200 – skip pure read-only opens to
@@ -499,7 +511,7 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     ev.gid = gid;
     ev.flags = flags;
     ev.comm = comm;
-    ev.filename = path;
+    ev.filename = *path;
     ev.filename_len = written as u32;
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     ev.exe_dev = crate::task::current_exe_dev_call().to_ne_bytes();
