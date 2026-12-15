@@ -99,6 +99,53 @@ fn build_inode_pid_map(wanted: &HashSet<u64>) -> HashMap<u64, (i32, u64)> {
     map
 }
 
+/// Socket inode -> owning process generation, from the flows already known.
+fn known_owners(
+    tcp: &HashMap<String, FlowInfo>,
+    udp: &HashMap<String, FlowInfo>,
+) -> HashMap<u64, (i32, u64)> {
+    tcp.values()
+        .chain(udp.values())
+        .filter(|f| f.inode != 0)
+        .filter_map(|f| Some((f.inode, (f.pid?, f.process_start_time?))))
+        .collect()
+}
+
+/// Split `wanted` into inodes whose known owner is still the same live process
+/// (attributed without a scan) and the rest, which still need one.
+fn reuse_live_owners(
+    known: &HashMap<u64, (i32, u64)>,
+    wanted: HashSet<u64>,
+) -> (HashMap<u64, (i32, u64)>, HashSet<u64>) {
+    reuse_owners_if(known, wanted, |pid, start| {
+        crate::telemetry::identity::process_start_time(pid) == Some(start)
+    })
+}
+
+fn reuse_owners_if(
+    known: &HashMap<u64, (i32, u64)>,
+    wanted: HashSet<u64>,
+    mut alive: impl FnMut(i32, u64) -> bool,
+) -> (HashMap<u64, (i32, u64)>, HashSet<u64>) {
+    let mut reused = HashMap::new();
+    let mut alive_cache: HashMap<(i32, u64), bool> = HashMap::new();
+    let rest = wanted
+        .into_iter()
+        .filter(|inode| match known.get(inode) {
+            Some(&(pid, start))
+                if *alive_cache
+                    .entry((pid, start))
+                    .or_insert_with(|| alive(pid, start)) =>
+            {
+                reused.insert(*inode, (pid, start));
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    (reused, rest)
+}
+
 fn resolve_pid_name(
     inode: u64,
     inode_map: &HashMap<u64, (i32, u64)>,
@@ -320,49 +367,55 @@ impl Collector for NetworkCollector {
         loop {
             ticker.tick().await;
 
-            let (tcp_entries, udp_entries, inode_map, diag) = tokio::task::spawn_blocking(|| {
-                let tcp = read_tables::<procfs::net::TcpNetEntries>(
-                    ["/proc/net/tcp", "/proc/net/tcp6"],
-                    tcp_established_line,
-                )
-                .map(|(tables, truncated)| {
-                    let entries = tables
-                        .into_iter()
-                        .flat_map(|table| table.0)
-                        .filter(|entry| entry.state == TcpState::Established)
-                        .collect::<Vec<_>>();
-                    (entries, truncated)
-                });
-                let udp = read_tables::<procfs::net::UdpNetEntries>(
-                    ["/proc/net/udp", "/proc/net/udp6"],
-                    any_line,
-                )
-                .map(|(tables, truncated)| {
-                    let entries = tables
-                        .into_iter()
-                        .flat_map(|table| table.0)
-                        .collect::<Vec<_>>();
-                    (entries, truncated)
-                });
-                let wanted = tcp
-                    .iter()
-                    .flat_map(|(entries, _)| entries)
-                    .map(|entry| entry.inode)
-                    .chain(
-                        udp.iter()
-                            .flat_map(|(entries, _)| entries)
-                            .map(|entry| entry.inode),
+            // Sockets already attributed last poll keep their owner while it
+            // lives: only new or orphaned inodes need the full /proc/*/fd walk,
+            // which is O(all descriptors on the host) and ran every 5 s.
+            let known_owners = known_owners(&self.known_tcp, &self.known_udp);
+            let (tcp_entries, udp_entries, inode_map, diag) =
+                tokio::task::spawn_blocking(move || {
+                    let tcp = read_tables::<procfs::net::TcpNetEntries>(
+                        ["/proc/net/tcp", "/proc/net/tcp6"],
+                        tcp_established_line,
                     )
-                    .collect();
-                let inode_map = build_inode_pid_map(&wanted);
-                let diag = if tcp.as_ref().is_ok_and(|(t, _)| !t.is_empty()) {
-                    super::inet_diag::query_tcp()
-                } else {
-                    HashMap::new()
-                };
-                (tcp, udp, inode_map, diag)
-            })
-            .await?;
+                    .map(|(tables, truncated)| {
+                        let entries = tables
+                            .into_iter()
+                            .flat_map(|table| table.0)
+                            .filter(|entry| entry.state == TcpState::Established)
+                            .collect::<Vec<_>>();
+                        (entries, truncated)
+                    });
+                    let udp = read_tables::<procfs::net::UdpNetEntries>(
+                        ["/proc/net/udp", "/proc/net/udp6"],
+                        any_line,
+                    )
+                    .map(|(tables, truncated)| {
+                        let entries = tables
+                            .into_iter()
+                            .flat_map(|table| table.0)
+                            .collect::<Vec<_>>();
+                        (entries, truncated)
+                    });
+                    let wanted = tcp
+                        .iter()
+                        .flat_map(|(entries, _)| entries)
+                        .map(|entry| entry.inode)
+                        .chain(
+                            udp.iter()
+                                .flat_map(|(entries, _)| entries)
+                                .map(|entry| entry.inode),
+                        )
+                        .collect::<HashSet<u64>>();
+                    let (mut inode_map, wanted) = reuse_live_owners(&known_owners, wanted);
+                    inode_map.extend(build_inode_pid_map(&wanted));
+                    let diag = if tcp.as_ref().is_ok_and(|(t, _)| !t.is_empty()) {
+                        super::inet_diag::query_tcp()
+                    } else {
+                        HashMap::new()
+                    };
+                    (tcp, udp, inode_map, diag)
+                })
+                .await?;
             tcp_coverage.set_failed(tcp_entries.is_err());
             udp_coverage.set_failed(udp_entries.is_err());
             if let Ok((tcp_entries, tcp_truncated)) = tcp_entries {
@@ -857,6 +910,23 @@ mod tests {
             "duration measured from first-seen"
         );
         assert!(prev.is_empty(), "closed flow dropped from tracking");
+    }
+
+    #[test]
+    fn known_live_owners_skip_the_fd_scan_and_dead_ones_do_not() {
+        let known: HashMap<u64, (i32, u64)> = [(10, (100, 1)), (11, (100, 1)), (20, (200, 2))]
+            .into_iter()
+            .collect();
+        let wanted: HashSet<u64> = [10, 11, 20, 30].into_iter().collect();
+        let mut probes = 0;
+        let (reused, rest) = reuse_owners_if(&known, wanted, |pid, _| {
+            probes += 1;
+            pid == 100 // pid 200 has exited
+        });
+        assert_eq!(reused.len(), 2);
+        assert_eq!(reused[&10], (100, 1));
+        assert_eq!(rest, [20, 30].into_iter().collect());
+        assert_eq!(probes, 2, "one liveness probe per owner, not per socket");
     }
 
     #[test]
