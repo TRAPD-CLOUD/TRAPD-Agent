@@ -229,6 +229,12 @@ async fn rotate_log(log_file: &std::path::Path) -> Result<()> {
         let src = format!("{base}.{i}");
         if fs::try_exists(&src).await.unwrap_or(false) {
             if i == MAX_ROTATED_FILES {
+                // `src` may be a `/proc/self/fd/N/...` alias: record the name
+                // the tamper watcher sees.
+                #[cfg(not(windows))]
+                crate::paths::note_self_removal(
+                    &crate::paths::log_dir().join(format!("events.ndjson.{i}")),
+                );
                 fs::remove_file(&src).await?;
             } else {
                 let dst = format!("{base}.{}", i + 1);

@@ -67,7 +67,19 @@ pub(crate) enum Scope {
     /// Rotated by the agent and logrotate (rename + recreate): only removal and
     /// attribute changes count (`events.ndjson`).
     RotatedLog,
+    /// A rotated generation (`events.ndjson.N`, `events.ndjson-DATE[.gz]`):
+    /// only an unlink counts, reported at low severity unless a verified log
+    /// rotator did it (see [`super::rotated_log`]).
+    RotatedGeneration,
 }
+
+/// Wait for the eBPF unlink record before judging a rotated-generation
+/// deletion: the kernel event and the inotify event race.
+const ROTATED_ATTRIBUTION_WAIT: Duration = Duration::from_millis(750);
+/// How far before the inotify event an unlink record may lie.
+const ROTATED_ATTRIBUTION_SLACK: Duration = Duration::from_secs(2);
+/// Rotated-generation deletions awaiting attribution.
+const MAX_PENDING_ROTATED: usize = 64;
 
 /// The rule for one watched directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -75,11 +87,19 @@ pub(crate) struct DirRule {
     /// Every entry is protected with `Scope::Always` (drop-in and key dirs).
     pub all: Option<Scope>,
     pub names: BTreeMap<String, Scope>,
+    /// The agent log directory: rotated generations are watched by pattern.
+    pub rotated_generations: bool,
 }
 
 impl DirRule {
     fn scope_of(&self, name: &str) -> Option<Scope> {
-        self.names.get(name).copied().or(self.all)
+        self.names.get(name).copied().or_else(|| {
+            if self.rotated_generations && super::rotated_log::is_rotated_generation(name) {
+                Some(Scope::RotatedGeneration)
+            } else {
+                self.all
+            }
+        })
     }
 }
 
@@ -171,6 +191,9 @@ pub(crate) fn watch_plan(l: &Layout) -> BTreeMap<PathBuf, DirRule> {
         &l.log_dir.join("events.ndjson"),
         Scope::RotatedLog,
     );
+    plan.entry(l.log_dir.clone())
+        .or_default()
+        .rotated_generations = true;
 
     // Executables: the running binary, its updater and the eBPF object.
     if let Some(bin) = &l.binary {
@@ -253,6 +276,56 @@ pub(crate) fn map_change(mask: EventMask, scope: Scope) -> Option<&'static str> 
             } else {
                 None
             }
+        }
+        // Renames are rotation; only an unlink destroys a generation.
+        Scope::RotatedGeneration => mask.contains(EventMask::DELETE).then_some(ROTATED_DELETE),
+    }
+}
+
+/// Tamper action of a rotated-generation deletion.
+pub(crate) const ROTATED_DELETE: &str = "delete_rotated";
+
+/// Severity of a tamper event: a rotated-generation deletion is low, every
+/// other protected change critical.
+pub(crate) fn severity_of(action: &str) -> Severity {
+    if action == ROTATED_DELETE {
+        Severity::Low
+    } else {
+        Severity::Critical
+    }
+}
+
+/// Decide a rotated-generation deletion seen at `seen`: `false` when a
+/// verified log rotator did it (logged only), `true` when it must be reported.
+fn judge_rotated(path: &Path, seen: Instant) -> bool {
+    let since = seen.checked_sub(ROTATED_ATTRIBUTION_SLACK).unwrap_or(seen);
+    let who = super::rotated_log::take(path, since);
+    let stat = |p: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(p).ok().map(|m| (m.uid(), m.mode()))
+    };
+    match who
+        .as_ref()
+        .and_then(|w| w.excused_as(&stat).map(|r| (w, r)))
+    {
+        Some((w, rotator)) => {
+            info!(
+                path = %path.display(),
+                pid = w.pid,
+                rotator,
+                "rotated agent log removed by a verified log rotator"
+            );
+            false
+        }
+        None => {
+            info!(
+                path = %path.display(),
+                pid = ?who.as_ref().map(|w| w.pid),
+                comm = ?who.as_ref().map(|w| w.comm.as_str()),
+                exe = ?who.as_ref().and_then(|w| w.exe.as_deref()),
+                "rotated agent log removed by an unverified process"
+            );
+            true
         }
     }
 }
@@ -436,14 +509,51 @@ fn run_protect_sync(
     let mut budget = Budget::new();
     let mut last_emit: HashMap<(String, &'static str), Instant> = HashMap::new();
     let mut buf = [0u8; 4096];
+    let mut pending_rotated: VecDeque<(PathBuf, Instant)> = VecDeque::new();
+    let emit = |path: String, action: &'static str| -> bool {
+        let ev = AgentEvent::new(
+            agent_id.clone(),
+            hostname.clone(),
+            EventClass::Filesystem,
+            EventAction::AgentTamper,
+            severity_of(action),
+            EventData::AgentTamper(AgentTamperData {
+                path,
+                action: action.to_string(),
+            }),
+        );
+        crate::pipeline::try_emit(&tx, ev, "agent_protect") || !tx.is_closed()
+    };
     loop {
         // Re-arm on a timer: a directory that did not exist at start (spool,
         // /etc/trapd/rules) or was replaced must not stay unwatched forever.
         if tx.is_closed() {
             return;
         }
-        if !wait_readable(&inotify) {
-            arm(&inotify, &plan, &mut wd_map);
+        // Rotated-generation deletions whose attribution window has passed.
+        let now = Instant::now();
+        while let Some((path, seen)) = pending_rotated.front().cloned() {
+            if now.saturating_duration_since(seen) < ROTATED_ATTRIBUTION_WAIT {
+                break;
+            }
+            pending_rotated.pop_front();
+            if judge_rotated(&path, seen)
+                && !emit(path.to_string_lossy().into_owned(), ROTATED_DELETE)
+            {
+                return;
+            }
+        }
+        let timeout = pending_rotated
+            .front()
+            .map_or(RESCAN_INTERVAL_MS, |(_, seen)| {
+                let left =
+                    ROTATED_ATTRIBUTION_WAIT.saturating_sub(now.saturating_duration_since(*seen));
+                (left.as_millis() as i32).clamp(1, RESCAN_INTERVAL_MS)
+            });
+        if !wait_readable_for(&inotify, timeout) {
+            if pending_rotated.is_empty() {
+                arm(&inotify, &plan, &mut wd_map);
+            }
             continue;
         }
         let events = match inotify.read_events(&mut buf) {
@@ -532,18 +642,18 @@ fn run_protect_sync(
                 continue;
             }
 
-            let ev = AgentEvent::new(
-                agent_id.clone(),
-                hostname.clone(),
-                EventClass::Filesystem,
-                EventAction::AgentTamper,
-                Severity::Critical,
-                EventData::AgentTamper(AgentTamperData {
-                    path: path_str.clone(),
-                    action: action.to_string(),
-                }),
-            );
-            if !crate::pipeline::try_emit(&tx, ev, "agent_protect") && tx.is_closed() {
+            if scope == Scope::RotatedGeneration {
+                if pending_rotated.len() >= MAX_PENDING_ROTATED {
+                    // No room to wait for attribution: report unattributed.
+                    if !emit(path_str.clone(), action) {
+                        return;
+                    }
+                } else {
+                    pending_rotated.push_back((path.clone(), now));
+                }
+                continue;
+            }
+            if !emit(path_str.clone(), action) {
                 return;
             }
 
@@ -667,6 +777,15 @@ mod tests {
         assert_eq!(scope(&p, "/s/spool", "queue.journal"), Some(Scope::Journal));
         assert_eq!(scope(&p, "/l", "events.ndjson"), Some(Scope::RotatedLog));
         assert_eq!(
+            scope(&p, "/l", "events.ndjson.2"),
+            Some(Scope::RotatedGeneration)
+        );
+        assert_eq!(
+            scope(&p, "/l", "events.ndjson-20261215.gz"),
+            Some(Scope::RotatedGeneration)
+        );
+        assert_eq!(scope(&p, "/l", "other.log"), None);
+        assert_eq!(
             scope(&p, "/opt/x", "trapd-agent"),
             Some(Scope::UpdateManaged)
         );
@@ -732,6 +851,46 @@ mod tests {
         // Rotated log: rename-away is rotation, unlink is not.
         assert_eq!(map_change(M::MOVED_FROM, Scope::RotatedLog), None);
         assert_eq!(map_change(M::DELETE, Scope::RotatedLog), Some("delete"));
+        // Rotated generation: only an unlink, reported low.
+        assert_eq!(
+            map_change(M::DELETE, Scope::RotatedGeneration),
+            Some(ROTATED_DELETE)
+        );
+        for m in [M::MOVED_FROM, M::MOVED_TO, M::CREATE, M::MODIFY, M::ATTRIB] {
+            assert_eq!(map_change(m, Scope::RotatedGeneration), None, "{m:?}");
+        }
+        assert_eq!(severity_of(ROTATED_DELETE), Severity::Low);
+        assert_eq!(severity_of("delete"), Severity::Critical);
+    }
+
+    #[test]
+    fn rotated_deletion_without_a_verified_rotator_is_reported() {
+        let p = Path::new("/var/log/trapd-judge-test/events.ndjson.3");
+        let seen = Instant::now();
+        // No eBPF attribution at all.
+        assert!(judge_rotated(p, seen));
+        // Attributed, but the image could not be verified.
+        super::super::rotated_log::record(
+            p,
+            super::super::rotated_log::Unlinker {
+                pid: 7,
+                uid: 0,
+                comm: "logrotate".into(),
+                exe: None,
+            },
+        );
+        assert!(judge_rotated(p, seen));
+        // An image path that is not a rotator.
+        super::super::rotated_log::record(
+            p,
+            super::super::rotated_log::Unlinker {
+                pid: 7,
+                uid: 0,
+                comm: "logrotate".into(),
+                exe: Some("/tmp/logrotate".into()),
+            },
+        );
+        assert!(judge_rotated(p, seen));
     }
 
     #[test]

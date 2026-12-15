@@ -250,7 +250,7 @@ reject config from a backend not updated in lockstep.
 | Capability | Status |
 |------------|--------|
 | Anti-ptrace (userspace poll + eBPF `ptrace`) | ✅ |
-| Agent-tamper collector (`agent_protect`) | 🟡 watches `$HOME/.trapd` only when it exists, and applies `chattr +i` to legacy paths (`/etc/trapd/agent.conf`, `credentials`, `enrollment.json`) that the agent no longer writes. Config tamper is covered by `FilesystemCollector` instead |
+| Agent-tamper collector (`agent_protect`) | 🟡 watches `$HOME/.trapd` only when it exists, and applies `chattr +i` to legacy paths (`/etc/trapd/agent.conf`, `credentials`, `enrollment.json`) that the agent no longer writes. Config tamper is covered by `FilesystemCollector` instead. Deleting a rotated generation of the local event log (`events.ndjson.N`, `events.ndjson-DATE[.gz]`) is a **low** agent-tamper event (`action: delete_rotated`). Excluded: the agent's own rotation, and logrotate / systemd-journald when the eBPF unlink attribution resolves a root process whose image (start time checked against the kernel's, same mount view) is exactly `/usr/sbin/logrotate`, `/usr/bin/logrotate`, `/sbin/logrotate` or `/usr/lib/systemd/systemd-journald` / `/lib/systemd/systemd-journald` on a root-owned, non-writable path. The name/`comm` alone never excludes. Without eBPF, or when the image cannot be verified, the deletion is reported (see `agent/src/collectors/linux/rotated_log.rs`) |
 | Binary integrity (SHA-256 + optional Ed25519) | ✅ |
 | Watchdog (survives SIGKILL, re-execs) | ✅ |
 | Kernel-hardening audit (sysctl posture) | ✅ |
