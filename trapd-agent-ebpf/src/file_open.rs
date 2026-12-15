@@ -26,6 +26,12 @@ pub struct FileOpenEvent {
     /// zero when unknown. Bytes, so the record gains no padding. Appended:
     /// userspace built against the shorter record ignores it.
     pub start_ns: [u8; 8],
+    /// Program file of the process (`task::current_image_into`): kernel
+    /// `dev_t` (major << 20 | minor) and inode number, native-endian, both all
+    /// zero when unknown. Appended after `start_ns`, so the comm (which a
+    /// process sets itself) is no longer the only name of the writer.
+    pub exe_dev: [u8; 8],
+    pub exe_ino: [u8; 8],
 }
 
 // ── Honeytoken access kinds ─────────────────────────────────────────────────
@@ -244,17 +250,25 @@ pub(crate) fn emit_honeytoken_buf(
 /// it through the honeytoken gate. Used by tracepoints that only have a user
 /// pointer to the path (open/openat2/stat/statx/readlink/linkat/unlink/rename).
 #[inline(always)]
-pub(crate) fn check_honeytoken_user(path_uptr: u64, flags: u64, access_kind: u32) {
+pub(crate) fn check_honeytoken_user(
+    path_uptr: u64,
+    flags: u64,
+    access_kind: u32,
+    scratch: &crate::scratch::Scratch,
+) {
     if path_uptr == 0 {
         return;
     }
-    let mut path = [0u8; PATH_LEN];
+    let Some(mut claimed) = crate::scratch::claim(scratch) else {
+        return;
+    };
+    let path = claimed.path();
     let written = unsafe {
-        bpf_probe_read_user_str_bytes(path_uptr as *const u8, &mut path)
+        bpf_probe_read_user_str_bytes(path_uptr as *const u8, path)
             .map(|s| s.len())
             .unwrap_or(0)
     };
-    emit_honeytoken_buf(&path, written as u32, flags, access_kind);
+    emit_honeytoken_buf(path, written as u32, flags, access_kind);
 }
 
 /// Front half of `mmap`/`getdents64` correlation for the `open` family: if the
@@ -263,17 +277,20 @@ pub(crate) fn check_honeytoken_user(path_uptr: u64, flags: u64, access_kind: u32
 /// The content-read *detection* itself is done by inode in the `vfs_open`
 /// kprobe, so this no longer emits an access event.
 #[inline(always)]
-pub(crate) fn track_open_for_fd(path_uptr: u64, flags: u64) {
+pub(crate) fn track_open_for_fd(path_uptr: u64, flags: u64, scratch: &crate::scratch::Scratch) {
     let _ = HT_INODE_PENDING.remove(&bpf_get_current_pid_tgid());
     let _ = HT_OPEN_PENDING.remove(&bpf_get_current_pid_tgid());
     if path_uptr == 0 {
         return;
     }
-    let mut path = [0u8; PATH_LEN];
-    unsafe {
-        let _ = bpf_probe_read_user_str_bytes(path_uptr as *const u8, &mut path);
+    let Some(mut claimed) = crate::scratch::claim(scratch) else {
+        return;
     };
-    stash_open_pending(&path, flags);
+    let path = claimed.path();
+    unsafe {
+        let _ = bpf_probe_read_user_str_bytes(path_uptr as *const u8, path);
+    };
+    stash_open_pending(path, flags);
 }
 
 /// If `path` is a tracked token file or token directory, record a pending fd
@@ -429,14 +446,18 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
 fn try_file_open(ctx: &TracePointContext) -> Result<(), i64> {
     let filename_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     let flags: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
-    open_enter(filename_uptr, flags)
+    open_enter(filename_uptr, flags, &crate::scratch::SCRATCH_OPENAT)
 }
 
 /// Shared by `sys_enter_openat` and the raw `sys_enter` dispatcher (which also
 /// routes open/openat2/creat here): honeytoken fd stash plus write-open
 /// telemetry.
 #[inline(always)]
-pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
+pub(crate) fn open_enter(
+    filename_uptr: u64,
+    flags: u64,
+    scratch: &crate::scratch::Scratch,
+) -> Result<(), i64> {
     let _ = HT_INODE_PENDING.remove(&bpf_get_current_pid_tgid());
     let _ = HT_OPEN_PENDING.remove(&bpf_get_current_pid_tgid());
     if filename_uptr == 0 {
@@ -456,9 +477,12 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     // userspace inserts. We do this for *every* open (including read-only) — the
     // cost is one bounded string copy plus a hash lookup; an event is only ever
     // emitted on a (rare) honeytoken hit, so volume does not increase.
-    let mut path = [0u8; PATH_LEN];
+    let Some(mut claimed) = crate::scratch::claim(scratch) else {
+        return Ok(());
+    };
+    let path = claimed.path();
     let written = unsafe {
-        bpf_probe_read_user_str_bytes(filename_uptr as *const u8, &mut path)
+        bpf_probe_read_user_str_bytes(filename_uptr as *const u8, path)
             .map(|s| s.len())
             .unwrap_or(0)
     };
@@ -467,7 +491,7 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     // matches by inode (robust against symlinks/relative/`..`). Here we only
     // remember a token file/dir open so the matching `sys_exit_openat` can bind
     // the returned fd for mmap/getdents correlation.
-    stash_open_pending(&path, flags);
+    stash_open_pending(path, flags);
 
     // ── Normal file-open telemetry (unchanged read-only suppression) ─────────
     // O_WRONLY=1, O_RDWR=2, O_CREAT=0x40, O_TRUNC=0x200 – skip pure read-only opens to
@@ -493,9 +517,11 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     ev.gid = gid;
     ev.flags = flags;
     ev.comm = comm;
-    ev.filename = path;
+    ev.filename = *path;
     ev.filename_len = written as u32;
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
+    // SAFETY: exe_dev and exe_ino are 16 adjacent bytes of the record.
+    unsafe { crate::task::current_image_into(ev.exe_dev.as_mut_ptr()) };
 
     entry.submit(0);
     Ok(())
@@ -519,7 +545,7 @@ pub fn sys_enter_open(ctx: TracePointContext) -> u32 {
         Err(_) => return 0,
     };
     let flags: u64 = match unsafe { ctx.read_at(crate::tp::sys(24)) } { Ok(v) => v, Err(_) => return 0 };
-    track_open_for_fd(filename_uptr, flags);
+    track_open_for_fd(filename_uptr, flags, &crate::scratch::SCRATCH_OPEN);
     0
 }
 
@@ -542,7 +568,7 @@ pub fn sys_enter_openat2(ctx: TracePointContext) -> u32 {
     };
     let how: u64 = match unsafe { ctx.read_at(crate::tp::sys(32)) } { Ok(v) => v, Err(_) => return 0 };
     let flags: u64 = match unsafe { bpf_probe_read_user(how as *const u64) } { Ok(v) => v, Err(_) => return 0 };
-    track_open_for_fd(filename_uptr, flags);
+    track_open_for_fd(filename_uptr, flags, &crate::scratch::SCRATCH_OPENAT2);
     0
 }
 
@@ -559,7 +585,7 @@ pub fn sys_enter_newfstatat(ctx: TracePointContext) -> u32 {
         Ok(v) => v,
         Err(_) => return 0,
     };
-    check_honeytoken_user(pathname_uptr, 0, ACCESS_STAT);
+    check_honeytoken_user(pathname_uptr, 0, ACCESS_STAT, &crate::scratch::SCRATCH_NEWFSTATAT);
     0
 }
 
@@ -573,7 +599,7 @@ pub fn sys_enter_statx(ctx: TracePointContext) -> u32 {
         Ok(v) => v,
         Err(_) => return 0,
     };
-    check_honeytoken_user(pathname_uptr, 0, ACCESS_STATX);
+    check_honeytoken_user(pathname_uptr, 0, ACCESS_STATX, &crate::scratch::SCRATCH_STATX);
     0
 }
 
@@ -587,7 +613,7 @@ pub fn sys_enter_readlinkat(ctx: TracePointContext) -> u32 {
         Ok(v) => v,
         Err(_) => return 0,
     };
-    check_honeytoken_user(pathname_uptr, 0, ACCESS_READLINK);
+    check_honeytoken_user(pathname_uptr, 0, ACCESS_READLINK, &crate::scratch::SCRATCH_READLINKAT);
     0
 }
 
@@ -610,7 +636,7 @@ pub fn sys_enter_linkat(ctx: TracePointContext) -> u32 {
         Ok(v) => v,
         Err(_) => return 0,
     };
-    check_honeytoken_user(oldname_uptr, 0, ACCESS_LINK);
+    check_honeytoken_user(oldname_uptr, 0, ACCESS_LINK, &crate::scratch::SCRATCH_LINKAT);
     0
 }
 

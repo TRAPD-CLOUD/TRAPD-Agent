@@ -27,3 +27,4 @@ mod kernel_btf;
 mod task_layout;
 mod tls_flow;
 pub mod tracepoint_layout;
+mod writer_image;

@@ -25,6 +25,10 @@ mod prevention;
 #[cfg(target_os = "linux")]
 mod rootkit;
 use trapd_schema as schema;
+
+/// Shadow-rule matches written to the local log per rule and heartbeat
+/// interval, so a false-positive review can see what matched.
+const SHADOW_LOG_PER_RULE: u64 = 5;
 mod selfprotect;
 mod sigv2;
 mod telemetry;
@@ -934,8 +938,17 @@ pub(crate) async fn consume_batch_with(
             | detection::sensor_policy::Disposition::Suppressed
                 if event.validation.is_some() => {}
             detection::sensor_policy::Disposition::Shadow(rule) => {
-                // Shadow rules are counted, never emitted or acted on.
-                telemetry::coverage::shadow_hit(&rule);
+                // Shadow rules are counted, never emitted or acted on. The
+                // first few matches per rule and heartbeat are also written
+                // to the local log so a false-positive review can see what
+                // matched; values are Debug-escaped and truncated.
+                let n = telemetry::coverage::shadow_hit(&rule);
+                if (1..=SHADOW_LOG_PER_RULE).contains(&n) {
+                    if let schema::EventData::Detection(d) = &event.data {
+                        let detail: String = d.detail.chars().take(256).collect();
+                        tracing::info!(rule = %rule, detail = ?detail, "shadow rule matched (not alerted)");
+                    }
+                }
                 #[cfg(any(windows, test))]
                 pipeline::receipt::complete_discarded(event.event_id);
                 continue;

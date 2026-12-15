@@ -317,17 +317,21 @@ fn shadow() -> &'static Mutex<BTreeMap<String, u64>> {
     S.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Count one finding of a rule running in shadow mode.
-pub fn shadow_hit(rule_id: &str) {
+/// Count one finding of a rule running in shadow mode. Returns the count for
+/// this rule since the last heartbeat (`0` when the map is full).
+pub fn shadow_hit(rule_id: &str) -> u64 {
     if let Ok(mut m) = shadow().lock() {
         if let Some(n) = m.get_mut(rule_id) {
             *n = n.saturating_add(1);
+            return *n;
         } else if m.len() < MAX_SHADOW_RULES {
             m.insert(rule_id.to_string(), 1);
+            return 1;
         } else {
             super::metrics::metrics().state_capacity_dropped(1);
         }
     }
+    0
 }
 
 /// Take the counters for a heartbeat (reset to zero).
@@ -428,7 +432,11 @@ mod tests {
         assert_eq!(taken.get("execution.powershell_encoded"), Some(&2));
         assert!(take_shadow_hits().is_empty());
         restore_shadow_hits(taken);
-        shadow_hit("lolbin.mshta_remote");
+        assert_eq!(
+            shadow_hit("lolbin.mshta_remote"),
+            2,
+            "returns the running count"
+        );
         let again = take_shadow_hits();
         assert_eq!(again.get("lolbin.mshta_remote"), Some(&2));
     }

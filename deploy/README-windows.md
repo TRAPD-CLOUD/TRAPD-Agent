@@ -69,6 +69,31 @@ Remove the source file after installation.
 TLS pinning fails closed unless `TRAPD_TLS_ALLOW_SYSTEM_ROOTS=1` is explicitly
 configured. First enrollment needs a reachable backend and a valid token.
 
+### AMSI/ETW hook allowlist (`TRAPD_API_HOOK_ALLOW`)
+
+The memory scanner reports any change to the first bytes of
+`AmsiScanBuffer`, `EtwEventWrite` and `NtTraceEvent` in processes that loaded
+`amsi.dll`. Other security products sometimes inline-hook these functions.
+**By default the allowlist is empty: no hook is excused, so every hook is
+reported.** Customers must opt in explicitly, one product directory at a time:
+
+```text
+TRAPD_API_HOOK_ALLOW=C:\Program Files\VendorEDR;C:\Program Files\OtherAV\bin
+```
+
+- Entries are `;`-separated absolute directories. A trailing `\` is implied, so
+  the match stops at a directory boundary.
+- An entry needs at least two levels below the drive (`C:\Program Files\X`,
+  or `\\server\share\dir`). Drive roots, relative paths, `.`/`..`, and anything
+  under `C:\Windows` are rejected; the agent logs a warning with the count of
+  rejected entries and logs the active list at startup.
+- An excused hook must also jump into a module that is not in a user-writable
+  location and whose file and directory only administrators, SYSTEM or
+  TrustedInstaller can write. Early returns, jumps into unbacked memory and any
+  other byte change are never excused.
+- Add only directories of products you have verified. Every entry is a place
+  where an attacker with admin rights could hide an AMSI/ETW bypass.
+
 An optional `trapd-agent-windows-install.ps1` release selector downloads the MSI
 and its checksum from the release CDN (`https://updates.trapd.de`, channel
 pointer `agent/channels/<channel>.json`, see `RELEASE-RUNBOOK.md`), with

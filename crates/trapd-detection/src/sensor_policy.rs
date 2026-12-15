@@ -423,13 +423,35 @@ mod tests {
     }
 
     #[test]
-    fn ld_audit_runtime_alerts_like_ld_preload_runtime() {
-        for id in ["injection.ld_preload_runtime", "injection.ld_audit_runtime"] {
-            let mut e = finding(id, 80, Severity::High);
-            classify(&mut e);
-            assert_eq!(mode(&e), Some(DetectionMode::Alert), "{id}");
-            assert_eq!(e.severity, Severity::High, "{id}");
+    fn ld_preload_runtime_alerts() {
+        let mut e = finding("injection.ld_preload_runtime", 80, Severity::High);
+        assert_eq!(classify(&mut e), Disposition::Forward);
+        assert_eq!(mode(&e), Some(DetectionMode::Alert));
+        assert_eq!(e.severity, Severity::High);
+    }
+
+    /// Owner decision (dec7): the experimental LD_AUDIT rule runs in shadow
+    /// mode. Matches are counted (heartbeat `shadow_hits`), never emitted,
+    /// alerted or acted on. Switch to `alert` after a 2-week false-positive
+    /// review; see docs/attack-coverage.md.
+    #[test]
+    fn ld_audit_runtime_is_shadow_only() {
+        let entry = lookup("injection.ld_audit_runtime").expect("catalogued");
+        assert_eq!(entry.mode, DetectionMode::Shadow);
+        for confidence in [50, 80, 100] {
+            let mut e = finding("injection.ld_audit_runtime", confidence, Severity::Critical);
+            assert_eq!(
+                classify(&mut e),
+                Disposition::Shadow("injection.ld_audit_runtime".into())
+            );
+            assert_eq!(mode(&e), Some(DetectionMode::Shadow));
         }
+        // A finding cannot promote itself out of shadow.
+        let mut e = finding("injection.ld_audit_runtime", 100, Severity::Critical);
+        if let EventData::Detection(d) = &mut e.data {
+            d.mode = Some(DetectionMode::Alert);
+        }
+        assert!(matches!(classify(&mut e), Disposition::Shadow(_)));
     }
 
     #[test]

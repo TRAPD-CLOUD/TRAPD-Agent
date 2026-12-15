@@ -18,7 +18,7 @@ use crate::schema::EbpfDropsData;
 
 /// Number of drop-counter slots. MUST equal `SLOT_COUNT` in
 /// `trapd-agent-ebpf/src/dropcount.rs`.
-pub const SLOT_COUNT: usize = 20;
+pub const SLOT_COUNT: usize = 21;
 
 /// Human-readable program name per slot. Index == slot. MUST stay in sync with
 /// the `SLOT_*` indices in `trapd-agent-ebpf/src/dropcount.rs`.
@@ -43,6 +43,7 @@ pub const SLOT_NAMES: [&str; SLOT_COUNT] = [
     "ptrace",         // SLOT_PTRACE      = 17
     "kill",           // SLOT_KILL        = 18
     "sensitive_read", // SLOT_SENSITIVE_READ = 19
+    "scratch_busy",   // SLOT_SCRATCH_BUSY = 20
 ];
 
 /// Reads and tracks the shared `DROPPED` per-CPU drop-counter map.

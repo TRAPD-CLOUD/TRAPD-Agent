@@ -120,6 +120,67 @@ pub(crate) fn current_image() -> Image {
     image
 }
 
+/// Read 8 bytes of kernel memory at `base + offset` into `slot` and return
+/// them; 0 when `base` is 0 or the read fails. `slot` is event memory, so the
+/// read needs no stack.
+#[inline(always)]
+unsafe fn step(slot: *mut u8, base: u64, offset: u64) -> u64 {
+    if base == 0 {
+        return 0;
+    }
+    let src = base.wrapping_add(offset) as *const core::ffi::c_void;
+    if aya_ebpf::helpers::gen::bpf_probe_read_kernel(slot as *mut core::ffi::c_void, 8, src) != 0 {
+        return 0;
+    }
+    core::ptr::read_unaligned(slot as *const u64)
+}
+
+#[inline(always)]
+fn slot_offset(slot: u32) -> u64 {
+    match TASK_LAYOUT.get(slot) {
+        Some(&offset) if offset <= MAX_TASK_OFFSET => offset as u64,
+        _ => 0,
+    }
+}
+
+/// [`current_image`]'s program file written into an event: `out` points to
+/// 16 bytes of the record, device (kernel `dev_t`) then inode, native-endian,
+/// both zero when unknown. The path handlers are inlined into the raw
+/// `sys_enter` dispatcher, whose frame is nearly 512 bytes; every intermediate
+/// pointer goes through the record itself, so this call adds (almost) no
+/// stack to that chain.
+///
+/// # Safety
+/// `out` must point to 16 writable bytes of a reserved ring-buffer record.
+#[inline(never)]
+pub(crate) unsafe fn current_image_into(out: *mut u8) {
+    let dev = out;
+    let ino = out.add(8);
+    core::ptr::write_unaligned(dev as *mut u64, 0);
+    core::ptr::write_unaligned(ino as *mut u64, 0);
+    if TASK_LAYOUT.get(11).copied() != Some(1) {
+        return;
+    }
+    let task = bpf_get_current_task();
+    // task->mm->exe_file->f_inode, through the inode slot.
+    let mut at = step(ino, task, slot_offset(3));
+    at = step(ino, at, slot_offset(4));
+    let inode = step(ino, at, slot_offset(5));
+    let sb = step(ino, inode, slot_offset(7));
+    let number = step(ino, inode, slot_offset(6));
+    if sb == 0 || number == 0 {
+        core::ptr::write_unaligned(ino as *mut u64, 0);
+        return;
+    }
+    // s_dev is 32 bits: read it into the low half of a zeroed slot.
+    core::ptr::write_unaligned(dev as *mut u64, 0);
+    let src = sb.wrapping_add(slot_offset(8)) as *const core::ffi::c_void;
+    if aya_ebpf::helpers::gen::bpf_probe_read_kernel(dev as *mut core::ffi::c_void, 4, src) != 0 {
+        core::ptr::write_unaligned(dev as *mut u64, 0);
+        core::ptr::write_unaligned(ino as *mut u64, 0);
+    }
+}
+
 /// [`current_start_ns`] as a call of its own. The path-syscall handlers are
 /// all inlined into one program whose frame is nearly full with path buffers;
 /// inlining the reads there as well exceeds the 512-byte stack.
