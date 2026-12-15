@@ -153,6 +153,9 @@ pub mod registry_writer;
 // Windows memory classification rules (pure; the scanner does the I/O).
 pub mod win_mem_rules;
 
+// AMSI/ETW entry-point integrity rules and the triggered-scan queue (pure).
+pub mod win_api_integrity;
+
 // Restart-with-backoff wrapper for collectors; used by the Windows runtime.
 #[cfg(any(target_os = "windows", test))]
 pub mod supervisor;
