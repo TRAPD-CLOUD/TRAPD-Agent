@@ -929,7 +929,11 @@ pub(crate) async fn consume_batch_with(
         // Findings the host raises itself carry the mode and severity that
         // local auto-response acts on (and the backend recomputes).
         match detection::sensor_policy::classify(&mut event) {
-            detection::sensor_policy::Disposition::Forward => {}
+            detection::sensor_policy::Disposition::Forward => {
+                if is_uncatalogued(&event) {
+                    telemetry::metrics::metrics().detection_uncatalogued();
+                }
+            }
             // A validation run must see its own findings at the backend, which
             // evaluates shadow and suppression in its validation lane (the
             // chain view names "suppression" as the break). Locally they are
@@ -1027,6 +1031,13 @@ fn validate_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Res
 
 /// Interpret an environment variable as a boolean flag.
 /// True for `1`, `true`, `yes`, `on` (case-insensitive); false otherwise.
+/// A finding from a rule the local catalog does not know: `classify` marks it
+/// with the `signal:uncatalogued` severity reason.
+fn is_uncatalogued(event: &schema::AgentEvent) -> bool {
+    matches!(&event.data, schema::EventData::Detection(d)
+        if d.severity_reasons.iter().any(|r| r == "signal:uncatalogued"))
+}
+
 fn env_truthy(key: &str) -> bool {
     std::env::var(key)
         .map(|v| {
