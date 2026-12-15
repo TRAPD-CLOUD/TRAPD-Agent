@@ -70,6 +70,13 @@ pub const HUNG_AFTER: Duration = Duration::from_secs(30);
 /// A peer that announced a stop and then goes quiet is shutting down, not
 /// hung; it gets this long to actually die before it counts as hung.
 pub const SHUTDOWN_HANG_AFTER: Duration = Duration::from_secs(60);
+/// A peer the kernel reports as stopped (`kill -STOP`, a ptrace stop) for
+/// this long counts as lost without waiting for [`HUNG_AFTER`]. A stopped
+/// process is unambiguous, unlike a slow one, so it needs no load margin; the
+/// few seconds only skip a momentary stop (a short `strace`, a shell `^Z` that
+/// is resumed at once). Linux only: Windows has no cheap equivalent and keeps
+/// relying on [`HUNG_AFTER`].
+pub const STOPPED_AFTER: Duration = Duration::from_secs(5);
 /// Bound for one ping/pong exchange.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A peer never heard from since the watcher started is given this long.
@@ -124,6 +131,9 @@ pub enum LossReason {
     Died,
     /// Still running but silent for too long (suspended, deadlocked, wedged).
     Hung,
+    /// The kernel reports the process stopped (`SIGSTOP`/`SIGTSTP`, ptrace
+    /// stop) for longer than [`STOPPED_AFTER`].
+    Stopped,
 }
 
 impl LossReason {
@@ -131,7 +141,14 @@ impl LossReason {
         match self {
             Self::Died => "died",
             Self::Hung => "hung",
+            Self::Stopped => "stopped",
         }
+    }
+
+    /// The process still exists and has to be killed before it can be
+    /// started again.
+    pub fn alive(self) -> bool {
+        matches!(self, Self::Hung | Self::Stopped)
     }
 }
 
@@ -305,6 +322,7 @@ pub struct PeerMonitor {
     exited: bool,
     lost_since: Option<Instant>,
     last_loss: Option<Instant>,
+    stopped_since: Option<Instant>,
 }
 
 impl PeerMonitor {
@@ -317,6 +335,7 @@ impl PeerMonitor {
             exited: false,
             lost_since: None,
             last_loss: None,
+            stopped_since: None,
         }
     }
 
@@ -340,8 +359,20 @@ impl PeerMonitor {
             self.notice = notice;
         }
         self.last_seen = Some(now);
+        // It answered, so it ran.
+        self.stopped_since = None;
         if pid.is_some() {
             self.pid = pid;
+        }
+    }
+
+    /// The kernel's run state of the peer process, sampled every tick: `true`
+    /// while it is stopped. Any sample that is not stopped ends the stretch.
+    pub fn observe_stopped(&mut self, now: Instant, stopped: bool) {
+        if stopped {
+            self.stopped_since.get_or_insert(now);
+        } else {
+            self.stopped_since = None;
         }
     }
 
@@ -360,6 +391,7 @@ impl PeerMonitor {
         self.last_seen = None;
         self.exited = false;
         self.notice = None;
+        self.stopped_since = None;
     }
 
     fn hung_after(&self) -> Duration {
@@ -376,6 +408,11 @@ impl PeerMonitor {
     pub fn poll(&mut self, now: Instant) -> Option<Loss> {
         let reason = if self.exited {
             LossReason::Died
+        } else if self
+            .stopped_since
+            .is_some_and(|since| now.duration_since(since) >= STOPPED_AFTER)
+        {
+            LossReason::Stopped
         } else {
             match self.last_seen {
                 Some(seen) if now.duration_since(seen) > self.hung_after() => LossReason::Hung,
@@ -511,6 +548,16 @@ pub fn parse_tracer_pid(status: &str) -> Option<u32> {
         .find_map(|l| l.strip_prefix("TracerPid:"))
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|p| *p > 0)
+}
+
+/// Whether a `/proc/<pid>/stat` line reports the process stopped: state `T`
+/// (job-control stop) or `t` (ptrace stop). The state follows the last `)`,
+/// since `comm` may itself contain parentheses and spaces.
+#[cfg(any(target_os = "linux", test))]
+pub fn stat_is_stopped(stat: &str) -> bool {
+    stat.rfind(')')
+        .and_then(|i| stat[i + 1..].trim_start().chars().next())
+        .is_some_and(|c| c == 'T' || c == 't')
 }
 
 fn valid_hash(h: &str) -> bool {

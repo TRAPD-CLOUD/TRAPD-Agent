@@ -20,6 +20,8 @@ pub mod backoff;
 pub mod exec_repeat;
 pub mod journal;
 #[cfg(any(windows, test))]
+pub mod logical_parent;
+#[cfg(any(windows, test))]
 pub mod process_merge;
 #[cfg(any(windows, test))]
 pub mod receipt;
@@ -134,16 +136,122 @@ pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, mut event: AgentEvent, source: &s
 }
 
 /// High-volume telemetry that must not displace security-critical events:
-/// ordinary file opens (no sensitive-file match) and passively captured
-/// DNS/TLS metadata. Honeytoken hits, sensitive reads, exec, privilege and
-/// self-protection events are never bulk.
+/// ordinary file opens (no sensitive-file match), passively captured DNS/TLS
+/// metadata, fork/exit bookkeeping and file create/modify/delete/rename
+/// activity outside [`is_security_sensitive_path`]. A local load generator
+/// (`stress-ng --fork --hdd --dentry`, a build, `find /`) produces exactly
+/// these, and they used to compete on equal terms with the exec, persistence
+/// and credential events an attacker hides inside the noise (issue #335).
+/// Honeytoken hits, sensitive reads, exec, network, privilege, chmod and
+/// self-protection events are never bulk; neither are detections/prevention.
 pub fn is_bulk(event: &AgentEvent) -> bool {
     use crate::schema::EventData;
     match &event.data {
         EventData::FileOpen(open) => open.sensitive_class.is_none(),
         EventData::DnsResolution(_) | EventData::TlsHandshake(_) => true,
+        EventData::Fork(_) | EventData::ProcessTerminate(_) => true,
+        EventData::Filesystem(fs) => {
+            !matches!(fs.integrity, crate::schema::IntegrityStatus::Violation)
+                && !is_security_sensitive_path(&fs.path)
+        }
+        EventData::FileUnlink(f) => !is_security_sensitive_path(&f.path),
+        EventData::FileRename(f) => {
+            !is_security_sensitive_path(&f.old_path) && !is_security_sensitive_path(&f.new_path)
+        }
         _ => false,
     }
+}
+
+/// Absolute POSIX path, Windows drive path (`C:\` or `C:/`) or UNC/verbatim
+/// (`\\server`, `\\?\`).
+fn is_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// Contains `.`/`..` segments or empty segments (`//`) in either separator style.
+fn is_unnormalised(path: &str) -> bool {
+    path.contains("//")
+        || path
+            .split(['/', '\\'])
+            .skip(1)
+            .any(|seg| seg == "." || seg == "..")
+}
+
+/// Paths whose modification is a persistence, credential or anti-forensics
+/// signal and must therefore keep the reserved (non-bulk) lane: cron, systemd
+/// and init units, SSH keys, account/credential databases, the dynamic-loader
+/// preload list, sudoers, PAM, shell start-up files and shell history.
+///
+/// Deliberately a cheap prefix/suffix check on the already-resolved path: it
+/// runs on the hot ring-buffer path and must not touch the filesystem.
+pub fn is_security_sensitive_path(path: &str) -> bool {
+    // eBPF rename/unlink carry the syscall's path argument, which may be
+    // relative to an unknown cwd (`mv x evil.service` inside
+    // /etc/systemd/system). Unresolvable means "could be anything": keep it.
+    if !is_absolute_path(path) {
+        return true;
+    }
+    // Non-normalised absolute paths (`/tmp/../etc/cron.d/x`, `/etc//systemd/..`)
+    // would dodge the prefix checks below; keep them too.
+    if is_unnormalised(path) {
+        return true;
+    }
+    // Windows persistence locations (Startup folder, scheduled tasks, hosts,
+    // agent data) share the collector's own definition.
+    if crate::collectors::fs_plan::is_security_critical(&crate::collectors::fs_plan::normalise(
+        path,
+    )) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "/etc/cron",
+        "/etc/anacrontab",
+        "/var/spool/cron",
+        "/etc/systemd/",
+        "/lib/systemd/",
+        "/usr/lib/systemd/",
+        "/etc/init.d/",
+        "/etc/rc.local",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/sudoers",
+        "/etc/ld.so.preload",
+        "/etc/pam.d/",
+        "/etc/profile",
+        "/etc/bash.bashrc",
+        "/etc/ssh/",
+    ];
+    const NAME_SUFFIXES: &[&str] = &[
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".zshrc",
+        ".bash_logout",
+    ];
+    // A prefix that names a directory (`/etc/systemd/`) also matches that
+    // directory itself, so renaming or deleting the directory is kept too.
+    let dir_match =
+        |p: &&str| path.starts_with(p) || p.strip_suffix('/').is_some_and(|d| path == d);
+    if PREFIXES.iter().any(dir_match)
+        || path.contains("/.ssh/")
+        || path.ends_with("/.ssh")
+        || path.ends_with("\\.ssh")
+    {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    // Any "*history*" name: `.bash_history`, `.zsh_history`, and the
+    // `ln -sf /dev/null ~/.x_history_y` style history-wipe links.
+    name.contains("history") || NAME_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
 /// Forward an event to a secondary consumer (prevention, detection tee).

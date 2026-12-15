@@ -386,6 +386,7 @@ impl Collector for FimCollector {
                         actor: None,
                         actor_evidence: None,
                         change_summary: None,
+                        content_kind: None,
                     }),
                 );
                 if tx.send(event).await.is_err() {

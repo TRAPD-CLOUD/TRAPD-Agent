@@ -192,6 +192,26 @@ try:
             artifact(payload, asset_name)
             if asset_name == "trapd-agent-linux-x86_64":
                 artifact(payload.get("ebpf"), "trapd-agent-exec")
+                # binary.sig anchors the agent's startup integrity check in the
+                # pinned key, so a rewritten binary.sha256 cannot vouch for a
+                # swapped binary. Verified here like the statement itself.
+                binary_sig = stage / "binary.sig"
+                binary_sig.unlink(missing_ok=True)
+                encoded = payload.get("binary_signature")
+                if encoded is not None:
+                    if not isinstance(encoded, str):
+                        reject("malformed binary signature")
+                    raw_sig = base64.b64decode(encoded, validate=True)
+                    if len(raw_sig) != 64:
+                        reject("invalid binary signature length")
+                    digest_path, check_path = stage / "binary.digest", stage / "binary.sig.check"
+                    digest_path.write_bytes(bytes.fromhex(payload["sha256"]))
+                    check_path.write_bytes(raw_sig)
+                    try:
+                        subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", str(stage / "release-key.der"), "-in", str(digest_path), "-sigfile", str(check_path)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except subprocess.CalledProcessError:
+                        reject("binary signature does not verify under the pinned release key")
+                    binary_sig.write_bytes(raw_sig)
     else:
         reject("unknown verification mode")
 except (ValueError, TypeError, KeyError, OSError, subprocess.CalledProcessError) as error:
@@ -325,6 +345,18 @@ stage_verified_release() {
         --expect-ebpf-asset-name "$EBPF_BINARY_NAME" --ebpf-artifact "$RELEASE_STAGE/$EBPF_BINARY_NAME"
     verify_v2_bundle release-updater.bundle.json trapd-update.sh
 }
+
+# Install the verified binary.sig staged by the v1 path into config dir $1, or
+# remove a stale one. A v2 bundle stages none: its signature is under a
+# delegated key the agent only knows once its trust state caches the delegation.
+install_binary_signature() {
+    if [[ -f "$RELEASE_STAGE/binary.sig" ]]; then
+        install -m 0600 -o root -g root "$RELEASE_STAGE/binary.sig" "$1/.binary.sig.new"
+        mv -f "$1/.binary.sig.new" "$1/binary.sig"
+    else
+        rm -f "$1/binary.sig"
+    fi
+}
 # END GENERATED RELEASE VERIFIER
 
 RELEASE_KEY_DIR="/etc/trapd-release"
@@ -347,6 +379,56 @@ echo "Release: ${LATEST_TAG}"
 # A compromised mirror may replace hashes too; only the independent release
 # key can authorize the exact version, names, sizes and bytes installed here.
 stage_verified_release
+
+AGENT_STOPPED_FOR_INSTALL=0
+# Replaces the verifier's staging-cleanup trap; keeps that cleanup.
+install_exit() {
+    local rc=$?
+    [[ -n "${RELEASE_STAGE:-}" ]] && rm -rf "$RELEASE_STAGE"
+    if [[ "$rc" -ne 0 && "$AGENT_STOPPED_FOR_INSTALL" == 1 ]]; then
+        echo "Install failed; restarting the previously running agent." >&2
+        systemctl start trapd-agent.service || true
+        systemctl cat trapd-guard.service &>/dev/null && { systemctl start trapd-guard.service || true; }
+    fi
+}
+trap install_exit EXIT
+
+# Re-run / upgrade: stop the running pair before touching anything the agent's
+# tamper watcher protects (binary, units, drop-ins, keys). Writing them under a
+# running agent raises Critical agent-tamper signals for a legitimate install
+# (#339). `systemctl enable --now` below starts the pair again; on a failed
+# install the EXIT trap restarts what was running.
+# The stop is planned: write the single-use, <= 5 min planned-stop marker the
+# agent consumes on SIGTERM (agent/src/selfprotect/stop_marker.rs), so it sends
+# informational selfprotect.service_stop_authorized instead of the high
+# service_stop_requested. Root-only path, same trust as every other installer
+# write; the agent re-validates lifetime and shape and consumes it once.
+write_planned_stop_marker() {
+    local dir="${STATE_DIR}/maintenance" now tmp
+    now="$(date +%s)"
+    install -d -m 0700 -o root -g root "$dir"
+    tmp="$(mktemp "${dir}/.authorized_stop.XXXXXX")"
+    printf '{"v":1,"reason":"upgrade","issued_at":%s,"expires_at":%s}\n' "$now" "$((now + 300))" > "$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "${dir}/authorized_stop.json"
+}
+if systemctl is-active --quiet trapd-agent.service; then
+    echo "Stopping running TRAPD agent for the install..."
+    write_planned_stop_marker
+    # Set before the stop: a stop that fails half-way (process killed, job
+    # failed) must still be undone by the EXIT trap.
+    AGENT_STOPPED_FOR_INSTALL=1
+    stop_units=(trapd-agent.service)
+    # Older layouts have no guard unit; stopping a missing unit fails.
+    if systemctl cat trapd-guard.service &>/dev/null; then
+        stop_units+=(trapd-guard.service)
+    fi
+    if ! systemctl stop "${stop_units[@]}"; then
+        rm -f "${STATE_DIR}/maintenance/authorized_stop.json"
+        exit 1
+    fi
+fi
+
 install -d -m 0755 -o root -g root "$RELEASE_KEY_DIR"
 install -m 0644 -o root -g root "$RELEASE_STAGE/release-key.raw" "$RELEASE_KEY_FILE"
 install -m 0755 "$RELEASE_STAGE/$BINARY_NAME" "${INSTALL_BIN}.new"
@@ -357,10 +439,12 @@ command -v restorecon &>/dev/null && restorecon -F "$INSTALL_BIN" "$EBPF_INSTALL
 mkdir -p "$ENV_DIR"
 echo "sha256:$(sha256sum "$INSTALL_BIN" | awk '{print $1}')" > "${ENV_DIR}/binary.sha256"
 chmod 600 "${ENV_DIR}/binary.sha256"
-# The downloaded binary passed checksum verification before replacement.
-# A prior self-update's signature cannot authenticate this new installation.
-# Preserve the independently provisioned release verification key.
-rm -f "${ENV_DIR}/binary.sig"
+# binary.sig: the release's own signature over the binary digest, verified
+# above under the pinned key. Without it a root attacker could swap the binary
+# and rewrite binary.sha256 unnoticed (#337). A prior signature can never
+# authenticate this new binary, so it is removed when the release has none.
+# The independently provisioned release verification key is preserved.
+install_binary_signature "$ENV_DIR"
 
 # ── Create directories ───────────────────────────────────────────────────────
 # systemd's StateDirectory=/LogsDirectory= also create these, but doing it here

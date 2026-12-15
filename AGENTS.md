@@ -33,6 +33,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/selfprotect/maintenance.rs`: maintenance tokens (phase 08 WP4). Ed25519 token (`base64url(payload).base64url(sig)`, domain-separated, agent-bound, purpose `stop|upgrade|uninstall`, <= 1 h, 128-bit nonce) verified offline against the dedicated `maintenance_signing.pub` (release key dir: `/etc/trapd-release` on Linux, `config\` on Windows). Single use via atomic `create_new` records in `<state>/maintenance/consumed/`; uses are reported to `POST /api/v1/agents/:id/maintenance-token/consume` and retried until acknowledged. CLI: `trapd-agent maintenance --purpose stop --token-file <path>` (token from a file only, never argv/env). `authorize_from_file` is the entry point for the MSI uninstall custom action. Windows: the service DACL denies Administrators `SERVICE_STOP`, so the `maintenance` verb only pre-checks the token (read-only), drops it into `<state>/maintenance/requests/` (add-only for Administrators) and sends the user-defined control 128; the SYSTEM service re-verifies, claims the nonce and stops itself (`StopSource::MaintenanceToken`). Windows MSI uninstall requires `msiexec /x ... MAINTENANCE_TOKEN_FILE=<path>` (deferred CA `RequireUninstallToken` -> `trapd-agent.exe uninstall-gate`, Return=check, only for REMOVE=ALL outside a major upgrade; only devices that are not enrolled are not gated: an enrolled device without `maintenance_signing.pub` is denied, fail closed; the consumption is reported to the backend synchronously, <= 5 s, before the uninstall continues). Planned stops (MSI upgrade/uninstall, signed self-update incl. its rollback, Linux maintenance stop) write a <= 5 min single-use marker `<state>/maintenance/authorized_stop.json` (`selfprotect/stop_marker.rs`); the agent consumes it on stop and sends informational `selfprotect.service_stop_authorized` instead of the high `selfprotect.service_stop_requested`. On Windows the service-side token stop reports `selfprotect.service_stop_authorized` directly from `StopSource::MaintenanceToken` (no marker). `trapd-agent stop-marker` is SYSTEM/root only.
 - `agent/src/selfprotect/acl_policy.rs` / `acl_guard.rs`: self-protection WP2/WP3. `acl_policy` (portable, unit-tested) holds the expected SDDL for the service (`SERVICE_DACL_SDDL`, legacy variant), the service and agent registry keys, the directories and the add-only request dir, an SDDL reader and the drift comparison, plus the findings `selfprotect.service_acl_changed` and `selfprotect.service_registry_changed` (high, T1562.001). `acl_guard` (Windows) checks and re-applies them at start and every 10 min, watches `Services\trapd-agent` and its `Security` subkey with `RegNotifyChangeKeyValue`, and implements the MSI verbs `acl apply` / `acl legacy`. `TRAPD_LEGACY_ACLS=1` (MSI) installs the previous ACLs and writes `HKLM\SOFTWARE\TRAPD\Agent\LegacyAcls=1`, which switches the DACL drift check off. Every descriptor carries an `OWNER RIGHTS` ACE (objects created by SYSTEM are owned by Administrators, whose implicit WRITE_DAC would otherwise defeat the DACL). Detection, not prevention: take-ownership / SeDebugPrivilege still bypass.
 - `agent/src/collectors/registry_watch.rs` + `registry_notify.rs` + `registry_writer.rs` (pure) and `windows/{regwatch,regnotify,regwriter}.rs`: Windows registry persistence sensor. `registry_watch` holds the watch table (`SPECS`: Run keys, services, IFEO, Winlogon, AppInit, Defender, per-user COM servers, UAC shell handlers, scheduled tasks), snapshot, diff, persisted baseline and the per-category storm budget (40 events / 60 s, the rest as one `storm` summary); `registry_notify` wakes the 10 s poll early through `RegNotifyChangeKeyValue`. `registry_writer` + `windows/regwriter.rs` add the writing process and short-lived values from an own ETW session `TRAPD-Agent-Registry` on Microsoft-Windows-Kernel-Registry (keywords SetValueKey, DeleteValueKey, CreateKey, OpenKey) plus Kernel-Process starts/stops for writers that exit early. The callback parses the raw payload, follows key objects to names (at most 8192, cleared when full or when the session loses events) and keeps only writes to watched values; those wait in a queue of at most 2048, limited to 20/s (burst 200), and each poll reconciles them with the diff (`plan_with_writers`). The session stops itself after 5000 lost events and is retried after 15 minutes. Switch: `registry_writer_etw_enabled` in the signed config (and `etw_enabled`). State and counters: coverage `registry_writer_sensor` (`etw|off|unavailable|shed`) and `registry_writer_counters`. Event ids, field names and keyword masks are checked against the published manifest only; behaviour and CPU cost are **not verified on a Windows host**, see the module notes in `registry_writer.rs`.
+- `agent/src/collectors/file_artifact.rs` (pure) + `windows/etw.rs` (`EtwFileActorCollector`): dump and hive files by content (G17, issue #305). The file-actor Kernel-File session (own session `TRAPD-Agent-File`, enabled only with `TRAPD_ETW_FILE_ACTOR=1`) queues every file it sees created/overwritten or written by a process other than System (pid > 4) on a drive-letter path (no UNC, named pipes or unmapped devices); after 2 s without a further write (at most 10 s after the first, or at once on handle cleanup) the first 8 bytes are read (share read/write/delete, reparse points not followed, offline/cloud placeholders skipped), at most 50 files per second, at most 512 pending (overflow counted as `state_capacity_dropped`). `MDMP` with version `0xA793` and `regf` become a `filesystem`/`create` event with `content_kind` `minidump`/`registry_hive`, whatever the name or path, with the writer as `actor` (`pid`, `process_start_time`, `exe`; evidence `kernel`), once per path and kind per 10 min. Rules on these events live in the backend. Timing against `MiniDumpWriteDump`/`RegSaveKey`, delivery of Cleanup records under the session's keywords and the CPU cost are **not verified on a Windows host**; a file deleted within the settle window is missed.
 - `agent/src/transport/mod.rs`: event ingest transport.
 - `agent/src/output/mod.rs`: local stdout/file NDJSON output.
 - `agent/src/http/mod.rs`: shared HTTP client, TLS pinning, mTLS, timeouts.
@@ -112,10 +113,16 @@ prefix cannot drive an unbounded allocation during recovery.
 
 The durable spool retains at most 16,384 events and 16 MiB of serialized
 payload. Operators can lower either ceiling with `TRAPD_SPOOL_MAX` or
-`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest** event is evicted and
-counted as `persistent_queue_full`: during an outage an operator investigating a
-live incident needs the last few minutes, and refusing new events would blind
-the agent for the rest of the outage.
+`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest bulk** event (see
+`pipeline::is_bulk`: plain file opens, DNS/TLS metadata, fork/exit and file
+create/modify/delete/rename outside `pipeline::is_security_sensitive_path`) is
+evicted first, looking at most 1024 entries from the front; otherwise the
+oldest event goes. Either way it is counted as `persistent_queue_full`: during
+an outage an operator investigating a live incident needs the last few minutes,
+and refusing new events would blind the agent for the rest of the outage. The
+same `is_bulk` classification keeps `RESERVED_CRITICAL_SLOTS` of the collector
+channel free for non-bulk events, so local load noise (issue #335) is shed
+before exec, persistence and credential events.
 
 A full disk or read-only mount does not stop the agent: the journal is marked
 degraded, collection continues in memory, and the lost durability is logged and
@@ -372,11 +379,33 @@ log
   "username": "string",
   "exe_sha256": "string, optional",
   "process_start_time": "u64, optional",
+  "parent_start_time": "u64, optional",
+  "parent_exe": "string, optional",
+  "logical_parent": {
+    "kind": "service|scheduled_task",
+    "name": "string",
+    "account": "string, optional",
+    "logon_id": "string, optional",
+    "registered_at": "RFC 3339",
+    "source": "string (e.g. Security:4698)"
+  },
   "enrichment_status": "complete|partial|failed, optional",
   "enrichment_errors": "object, optional",
   "truncated_fields": "object, optional"
 }
 ```
+
+`logical_parent` (Windows, optional) names the registration that caused a
+process whose technical parent is a broker: `services.exe` (Security 4697 /
+System 7045) or the Task Scheduler `svchost.exe` / `taskeng.exe` (Security
+4698 / 4702; 4699 forgets the task). It is set by `pipeline::logical_parent`
+only when the parent image is the broker at `%SystemRoot%\System32`, the
+registration predates the child (services 24 h, tasks 7 days), the image
+matches, a task's arguments equal the child's argument part exactly (tasks
+without arguments are never linked), and exactly one registration fits. `ppid` stays the technical parent.
+The creator is identified by account and logon session, not by process: the
+records carry no creator pid. WMI starts under `WmiPrvSE.exe` are not linked
+yet.
 
 ### Process identity: never key on PID alone
 

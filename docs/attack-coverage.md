@@ -109,7 +109,7 @@ measured (adversary emulation and a week of idle use per host profile).
 | T1562.012 | `evasion.audit_rules_cleared` (alert) |
 | T1564.001 | `evasion.hidden_exec_in_temp` (alert) |
 | T1574.002 | `defense_evasion.dll_sideload` (shadow) |
-| T1574.006 | `injection.ld_preload` (alert), `injection.ld_preload_runtime` (alert) |
+| T1574.006 | `injection.ld_preload` (alert), `injection.ld_preload_runtime` (alert), `injection.ld_audit_runtime` (alert) |
 | T1620 | `fileless.memfd_exec` (alert), `memory.memfd_exec` (alert), `memory.deleted_exec` (signal) |
 
 ## TA0006 Credential Access

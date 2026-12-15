@@ -28,7 +28,7 @@ else on Windows is type-checked and unit-tested on shared logic only.
 | Ransomware indicators (entropy, mass-write, extension, backup deletion) | ✅ | ✅ shared heuristics over registered local profile paths (including relocated/Entra profiles), plus the default Users tree; remote redirected folders need separate coverage |
 | Agent / binary tamper detection | 🟡 `/etc/trapd` (config) watched by `FilesystemCollector`; state dir not watched; `agent_protect` watches only `$HOME/.trapd` | ✅ config/install directories and their replacement; parent watches rearm protected paths, independent of generic scope changes; integrity-file changes reported immediately; update-aware |
 | FIM (periodic hashing) | ✅ | ✅ |
-| Process-memory injection scan | ✅ maps: RWX, memfd, deleted exec | ✅ `VirtualQueryEx`: thread started in unbacked executable memory (alert), injected PE (alert), RWX alone (context) |
+| Process-memory injection scan | ✅ maps: RWX, memfd, deleted exec | ✅ `VirtualQueryEx`: thread started in unbacked executable memory (alert), injected PE (alert), RWX alone (context). 🧪 AMSI/ETW patch check (`memory.api_patched`): first 16 bytes of `AmsiScanBuffer`, `EtwEventWrite`, `NtTraceEvent` vs. the image on disk, only in processes that loaded `amsi.dll` (64-bit modules only); every sweep, plus an immediate single-process scan of PowerShell when it starts `csc.exe`. Inline hooks into modules under `TRAPD_API_HOOK_ALLOW` path prefixes (other security products) are excused; early returns and jumps into unbacked memory never are |
 | Rootkit cross-view detection | ✅ | ⏳ not planned: depends on `/proc`, `getdents`, `sock_diag` |
 | Process kill / freeze (with PID-reuse guard) | ✅ automatic `SIGKILL` / `SIGSTOP` through a generation-checked pidfd | ✅ `TerminateProcess` / idempotent `NtSuspendProcess` bound to creation time; manual kill/freeze/thaw require the signed observed generation; core system processes are never targets |
 | Network containment (block IP, isolate) | ✅ nftables / iptables, current backend DNS/config allowances | ✅ native `INetFwPolicy2` / `INetFwRule`, current backend DNS/config allowances, requires every active profile to enforce local rules; preserves profile defaults; native CI |
@@ -108,7 +108,7 @@ back through the pipeline (persist + backend + auto-response).
 
 | Capability | Status | Notes |
 |------------|--------|-------|
-| ATT&CK-mapped behavioural heuristics | ✅ | reverse shell, LOLBin, fileless, creds, persistence, GTFOBins, LD_PRELOAD |
+| ATT&CK-mapped behavioural heuristics | ✅ | reverse shell, LOLBin, fileless, creds, persistence, GTFOBins, LD_PRELOAD, LD_AUDIT |
 | Stateful IOA attack-chain correlation | ✅ | process-tree lineage + sliding-window chains |
 | IOC matching (hash / IP / domain) | ✅ | hot-reloaded `<config>/iocs.json` |
 | Beaconing / DNS-tunnel / port-scan / lateral / IMDS | ✅ | cadence + windowed analytics |

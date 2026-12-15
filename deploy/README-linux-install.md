@@ -48,6 +48,13 @@ Signatures cover version, OS/architecture, complete artifact URL, size and SHA25
 The verifier requires the requested tag and expected artifact names. Missing or
 invalid signatures, missing companions, bad keys and altered files abort before
 installation. Published `.sha256` files are informational and provide no fallback.
+The `binary_signature` embedded in `release-linux.json` (Ed25519 over the raw
+binary SHA-256, pinned key) is verified too and installed as
+`/etc/trapd/binary.sig` (0600), so the agent's startup integrity check is
+anchored in the release key rather than only in the root-writable
+`binary.sha256`. An invalid one aborts; a release without one (and every v2
+bundle install, whose signature is under a delegated key) removes any stale
+`binary.sig` instead.
 A replacement cannot downgrade the installed version; an unknown installed
 version aborts. An equal version may be reinstalled for repair. On a new host,
 release freshness still depends on selecting the intended signed release.
@@ -148,8 +155,9 @@ install software or change services on the test host.
 
 ## Changing the backend
 
-The agent records the backend URL and the SHA-256 of `/etc/trapd/ca.crt` it
-last ran with (`/var/lib/trapd/backend_binding.json`). When either differs on
+The agent records the backend URL and the SHA-256 of `/etc/trapd/ca.crt` and
+`/etc/trapd/command_signing.pub` it last ran with
+(`/var/lib/trapd/backend_binding.json`). When any of them differs on
 the next start, it raises a High `selfprotect.backend_changed` finding, tries
 once to deliver it to the previous backend, queues it for the new one and
 writes it to the local security log (event id 124). Only `https://` URLs are

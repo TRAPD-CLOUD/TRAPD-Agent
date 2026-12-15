@@ -494,4 +494,26 @@ mod tests {
         clear(&d.0);
         assert!(consume(&d.0, NOW).is_none());
     }
+
+    /// install.sh writes the planned-stop marker from shell (#339): its exact
+    /// JSON must be a valid, consumable marker.
+    #[test]
+    fn install_sh_marker_is_valid() {
+        let script = include_str!("../../../deploy/install.sh");
+        let line = script
+            .lines()
+            .find(|l| l.contains(r#"printf '{"v":1,"reason":"#))
+            .expect("install.sh marker printf");
+        let fmt = line.split('\'').nth(1).expect("printf format");
+        let json = fmt
+            .replacen("%s", &NOW.to_string(), 1)
+            .replacen("%s", &(NOW + MAX_TTL_SECS).to_string(), 1)
+            .replace("\\n", "");
+        let d = tmp();
+        std::fs::create_dir_all(d.0.join("maintenance")).unwrap();
+        std::fs::write(marker_path(&d.0), json).unwrap();
+        let m = consume(&d.0, NOW + 1).expect("valid marker");
+        assert_eq!(m.reason, Reason::Upgrade);
+        assert!(consume(&d.0, NOW + 1).is_none(), "single use");
+    }
 }

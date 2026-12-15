@@ -470,3 +470,39 @@ fn a_record_with_a_malformed_tracer_is_rejected() {
         assert!(!base.clone().with_tracer(Some(bad)).validate());
     }
 }
+
+#[test]
+fn a_stopped_peer_is_lost_after_the_stopped_window_not_the_hung_window() {
+    let s = t0();
+    let mut m = PeerMonitor::new(s);
+    m.observe(s, Some(7), None);
+    m.observe_stopped(s + secs(1), true);
+    assert!(m.poll(s + secs(5)).is_none(), "momentary stops are skipped");
+    let loss = m.poll(s + secs(1) + STOPPED_AFTER).expect("lost");
+    assert_eq!(loss.reason, LossReason::Stopped);
+    assert!(loss.first);
+    assert!(STOPPED_AFTER < HUNG_AFTER);
+}
+
+#[test]
+fn a_stop_that_is_resumed_or_answered_in_time_is_not_a_loss() {
+    let s = t0();
+    let mut m = PeerMonitor::new(s);
+    m.observe(s, Some(7), None);
+    m.observe_stopped(s + secs(1), true);
+    m.observe_stopped(s + secs(3), false);
+    m.observe_stopped(s + secs(4), true);
+    assert!(m.poll(s + secs(8)).is_none(), "the stretch restarted");
+    m.observe(s + secs(8), Some(7), None);
+    assert!(m.poll(s + secs(12)).is_none(), "an answer ends the stretch");
+}
+
+#[test]
+fn the_stopped_state_is_read_after_the_last_parenthesis() {
+    assert!(stat_is_stopped("42 (trapd-agent) T 1 42 42 0 -1"));
+    assert!(stat_is_stopped("42 (gdb) target) t 1 42"));
+    assert!(!stat_is_stopped("42 (a) T) S 1 42"));
+    assert!(!stat_is_stopped("42 (trapd-agent) R 1"));
+    assert!(!stat_is_stopped("garbage"));
+    assert!(!stat_is_stopped(""));
+}
