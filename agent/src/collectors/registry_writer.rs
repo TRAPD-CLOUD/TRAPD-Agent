@@ -867,10 +867,13 @@ pub struct Counters {
     /// Snapshot changes reverted while their poll waited for a writer;
     /// reported from the first snapshot.
     pub retry_reverted: AtomicU64,
+    /// Held states in an unreadable scope dropped because too many waited
+    /// for their scope already.
+    pub unread_overflow: AtomicU64,
 }
 
 impl Counters {
-    fn labelled(&self) -> [(&'static str, &AtomicU64); 21] {
+    fn labelled(&self) -> [(&'static str, &AtomicU64); 22] {
         [
             ("events_seen", &self.events_seen),
             ("events_lost", &self.events_lost),
@@ -893,6 +896,7 @@ impl Counters {
             ("unattributed_changes", &self.unattributed_changes),
             ("short_lived_events", &self.short_lived_events),
             ("retry_reverted", &self.retry_reverted),
+            ("unread_overflow", &self.unread_overflow),
         ]
     }
 
@@ -1592,7 +1596,15 @@ pub struct AttributionRetry {
     /// snapshot or a write saw them, so they are reported even when the
     /// value is back or overwritten before the last attempt.
     held: Vec<Planned>,
+    /// Held states whose scope the committing scan could not read. They
+    /// outlive the poll until a scan reads the scope again: a value still
+    /// there is reported by the snapshot diff, one gone is reported from
+    /// here.
+    unread: Vec<Planned>,
 }
+
+/// The most held states that wait for an unreadable scope.
+const MAX_UNREAD_HELD: usize = 64;
 
 impl AttributionRetry {
     /// Decide after a poll was planned. `counters` are the poll's scratch
@@ -1649,7 +1661,7 @@ impl AttributionRetry {
             }
             return Attempt::Retry;
         }
-        if self.attempts > 0 {
+        if self.attempts > 0 || !self.unread.is_empty() {
             counters
                 .attribution_retries
                 .fetch_add(u64::from(self.attempts), Ordering::Relaxed);
@@ -1670,7 +1682,9 @@ impl AttributionRetry {
                 .map(|p| observed_state(&p.data))
                 .collect();
             let mut gone_states = Vec::new();
-            for held in std::mem::take(&mut self.held)
+            let mut pending = std::mem::take(&mut self.held);
+            pending.append(&mut self.unread);
+            for held in pending
                 .into_iter()
                 .filter(|p| !present.contains(&observed_state(&p.data)))
             {
@@ -1699,18 +1713,23 @@ impl AttributionRetry {
             }
             for mut gone in gone_states {
                 // A value the last scan could not read is not gone: the
-                // retained baseline stands in for it. It is reported once
-                // the scope is readable again, by the snapshot diff.
+                // retained baseline stands in for it. It waits for a scan
+                // that reads the scope again.
                 if commit
                     .unread
                     .covers(&gone.data.key_path, gone.data.user_sid.as_deref())
                 {
-                    tracing::debug!(
-                        target: LOG,
-                        key = %gone.data.key_path,
-                        value = %gone.data.value_name,
-                        "held snapshot change in an unreadable scope; left to the next readable poll"
-                    );
+                    if self.unread.len() < MAX_UNREAD_HELD {
+                        tracing::debug!(
+                            target: LOG,
+                            key = %gone.data.key_path,
+                            value = %gone.data.value_name,
+                            "held snapshot change in an unreadable scope; kept for the next readable poll"
+                        );
+                        self.unread.push(gone);
+                    } else {
+                        counters.unread_overflow.fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 // The scratch gate that admitted it on the held-back plan
@@ -1747,7 +1766,10 @@ impl AttributionRetry {
                 );
             }
         }
-        *self = Self::default();
+        *self = Self {
+            unread: std::mem::take(&mut self.unread),
+            ..Self::default()
+        };
         Attempt::Commit
     }
 }
@@ -3449,6 +3471,64 @@ mod tests {
                 .unwrap(),
         };
         assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+    }
+
+    #[test]
+    fn a_held_change_gone_while_its_scope_was_unreadable_is_reported_once_readable() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        // Still unreadable: the change keeps waiting.
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        // Readable again, the value is gone: the seen change is reported.
+        collector.unread = Unread::default();
+        let planned = collector
+            .poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(planned[0].data.short_lived, Some(true));
+        assert_eq!(collector.count("retry_reverted"), 1);
+        let planned = collector
+            .poll(T0 + 4 * SECOND, T0 + 4 * SECOND + 20)
+            .unwrap();
+        assert!(
+            planned.is_empty(),
+            "reported once: {:?}",
+            describe(&planned)
+        );
+    }
+
+    #[test]
+    fn held_changes_waiting_for_an_unreadable_scope_are_bounded() {
+        let mut collector = Collector::new();
+        let mut at = T0;
+        for round in 0..5 {
+            collector.unread = Unread::default();
+            for i in 0..ATTRIBUTION_RETRY_MAX_CHANGES {
+                collector.world.write(&format!("v{round}-{i}"), "calc.exe");
+            }
+            assert!(collector.poll(at, at + 20).is_none(), "held back");
+            for i in 0..ATTRIBUTION_RETRY_MAX_CHANGES {
+                collector.world.remove(&format!("v{round}-{i}"));
+            }
+            collector.unread = Unread::scopes([r"HKU"], &[]);
+            at += SECOND;
+            let planned = collector.poll(at, at + 20).unwrap();
+            assert!(planned.is_empty(), "{:?}", describe(&planned));
+            at += SECOND;
+        }
+        assert_eq!(collector.retry.unread.len(), MAX_UNREAD_HELD);
+        assert_eq!(
+            collector.count("unread_overflow"),
+            (5 * ATTRIBUTION_RETRY_MAX_CHANGES - MAX_UNREAD_HELD) as u64
+        );
     }
 
     #[test]
