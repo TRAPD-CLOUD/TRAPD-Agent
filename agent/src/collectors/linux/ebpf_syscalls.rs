@@ -1694,7 +1694,7 @@ impl Collector for EbpfSyscallCollector {
             }
         };
         // Paths of the programs behind file events (issue #306).
-        let mut image_names = writer_image::ImageNames::default();
+        let image_names = writer_image::ImageNames::default();
         let mut drop_ticker = interval(DROP_POLL_INTERVAL);
         // Don't burst-catch-up missed ticks (e.g. after the loop was busy); a
         // single delayed poll is enough since the counters are cumulative.
@@ -1763,7 +1763,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm: cstr(&ev.comm).to_string(),
                                                path: cstr(&ev.filename).to_string(),
                                                flags: ev.flags,
-            exe: writer_image::image_at(&item, FILE_OPEN_FIXED + 8).and_then(|image| image_names.name(ev.pid, image)),
+            exe: match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image).await, None => None },
             process_start_time: start_time_after(&item, FILE_OPEN_FIXED),
             cmdline: None,
             cmdline_evidence: None,
@@ -1872,7 +1872,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm: cstr(&ev.comm).to_string(),
                                                path: cstr(&ev.path).to_string(),
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()),
-                                               exe: writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8).and_then(|image| image_names.name(ev.pid, image)),
+                                               exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image).await, None => None },
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1907,7 +1907,7 @@ impl Collector for EbpfSyscallCollector {
                                                old_path: cstr(&ev.old_path).to_string(),
                                                new_path: cstr(&ev.new_path).to_string(),
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileRenameEvent>()),
-                                               exe: writer_image::image_at(&item, std::mem::size_of::<RawFileRenameEvent>() + 8).and_then(|image| image_names.name(ev.pid, image)),
+                                               exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileRenameEvent>() + 8) { Some(image) => image_names.name(ev.pid, image).await, None => None },
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1937,7 +1937,7 @@ impl Collector for EbpfSyscallCollector {
                                                path: cstr(&ev.path).to_string(),
                                                mode: ev.mode,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChmodEvent>()),
-                                               exe: writer_image::image_at(&item, std::mem::size_of::<RawFileChmodEvent>() + 8).and_then(|image| image_names.name(ev.pid, image)),
+                                               exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileChmodEvent>() + 8) { Some(image) => image_names.name(ev.pid, image).await, None => None },
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -1968,7 +1968,7 @@ impl Collector for EbpfSyscallCollector {
                                                new_uid: ev.new_uid,
                                                new_gid: ev.new_gid,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChownEvent>()),
-                                               exe: writer_image::image_at(&item, std::mem::size_of::<RawFileChownEvent>() + 8).and_then(|image| image_names.name(ev.pid, image)),
+                                               exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileChownEvent>() + 8) { Some(image) => image_names.name(ev.pid, image).await, None => None },
                                            }),
                                        );
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
