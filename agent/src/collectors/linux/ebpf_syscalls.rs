@@ -793,6 +793,38 @@ fn stamp_writer(
     );
 }
 
+/// Remember who unlinked a rotated agent log generation, with the image read
+/// now (while the process most likely still runs) and checked against the
+/// kernel's start time. The tamper watcher decides on it; see
+/// [`super::rotated_log`].
+fn record_rotated_log_unlink(ev: &RawFileUnlinkEvent, item: &[u8]) {
+    let raw = cstr(&ev.path);
+    if raw.len() >= PATH_LEN - 1 {
+        return;
+    }
+    let path = std::path::Path::new(raw);
+    if !super::rotated_log::watched(path, crate::paths::log_dir()) {
+        return;
+    }
+    // Verified by file identity, not by mount namespace: the shipped unit
+    // gives the agent its own mount namespace (ProtectSystem=strict).
+    let exe = super::rotated_log::verify_rotator(
+        ev.pid,
+        start_time_after(item, std::mem::size_of::<RawFileUnlinkEvent>()),
+        crate::paths::log_dir(),
+    )
+    .map(str::to_string);
+    super::rotated_log::record(
+        path,
+        super::rotated_log::Unlinker {
+            pid: ev.pid,
+            uid: ev.uid,
+            comm: cstr(&ev.comm).to_string(),
+            exe,
+        },
+    );
+}
+
 /// Whether `pid` resolves absolute paths like the agent does: same mount
 /// namespace and same root. A container or chrooted process names files of
 /// another tree, so its stamp would point at an unrelated host path. Read
@@ -1860,6 +1892,7 @@ impl Collector for EbpfSyscallCollector {
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       record_rotated_log_unlink(&ev, &item);
                                        let event = AgentEvent::new(
                                            agent_id.clone(), hostname.clone(),
                                            EventClass::Filesystem, EventAction::Unlink,

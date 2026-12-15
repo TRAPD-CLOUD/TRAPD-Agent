@@ -663,6 +663,13 @@ fn note_self_write(path: &Path) {
     }
 }
 
+/// Remember that this process is about to remove `path` (log rotation), so
+/// the tamper watcher does not report the agent's own deletion.
+#[cfg(not(windows))]
+pub fn note_self_removal(path: &Path) {
+    note_self_write(path);
+}
+
 /// Whether this process replaced `path` through [`write_atomic`] within `within`.
 #[cfg(not(windows))]
 pub fn was_self_written(path: &Path, within: std::time::Duration) -> bool {

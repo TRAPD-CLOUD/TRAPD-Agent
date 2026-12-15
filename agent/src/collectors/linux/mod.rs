@@ -20,6 +20,7 @@ pub mod proc_enrich;
 pub mod process;
 pub mod recent_exec;
 pub mod rootkit;
+pub mod rotated_log;
 pub mod sensitive_files;
 
 mod honeytoken_layout;
