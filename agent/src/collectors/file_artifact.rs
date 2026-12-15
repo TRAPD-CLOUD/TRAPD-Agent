@@ -195,6 +195,7 @@ impl ArtifactProbes {
         true
     }
 
+    #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
