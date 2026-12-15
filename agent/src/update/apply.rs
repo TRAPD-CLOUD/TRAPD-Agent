@@ -813,7 +813,16 @@ fn clear_staging(paths: &StagingPaths) -> Result<()> {
 
 /// Read a staged file and require it to match the signed size and digest.
 fn read_verified(path: &Path, size: u64, sha256: &[u8; 32], what: &str) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path).with_context(|| format!("update: read staged {what}"))?;
+    // Bounded by the signed size: an oversized (or non-regular) staged file is
+    // refused before it is loaded into memory.
+    let bytes = match crate::paths::bounded_regular_bytes(path, size) {
+        Ok(bytes) => bytes,
+        // Larger than signed (or not a regular file): cannot match the digest.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            bail!("update: staged {what} does not match the signed digest")
+        }
+        Err(e) => return Err(e).with_context(|| format!("update: read staged {what}")),
+    };
     if bytes.len() as u64 != size || Sha256::digest(&bytes).as_slice() != sha256 {
         bail!("update: staged {what} does not match the signed digest");
     }
@@ -1121,6 +1130,24 @@ fn wait_for_healthy(paths: &StagingPaths, version: &str, timeout: Duration) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_verified_rejects_oversized_staged_file_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!("trapd-read-verified-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("artifact");
+        let good = b"payload";
+        let digest: [u8; 32] = Sha256::digest(good).into();
+        std::fs::write(&path, good).unwrap();
+        assert_eq!(read_verified(&path, 7, &digest, "artifact").unwrap(), good);
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let err = read_verified(&path, 7, &digest, "artifact").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the signed digest"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(unix)]
     #[test]

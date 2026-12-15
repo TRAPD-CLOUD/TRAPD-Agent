@@ -127,6 +127,63 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     (kept, total)
 }
 
+#[cfg(windows)]
+mod win_job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    /// Kill-on-close Job Object holding a spawned script. Dropping it
+    /// terminates every process still in the job.
+    pub(super) struct Job(HANDLE);
+
+    impl Job {
+        /// Best effort: `None` if the job cannot be created or the child not
+        /// assigned (the interpreter is then still killed directly).
+        pub(super) fn assign(child: &tokio::process::Child) -> Option<Job> {
+            let process = child.raw_handle()? as HANDLE;
+            // SAFETY: plain Win32 calls on a job handle owned by `Job` and the
+            // live child's process handle; the info struct outlives the call.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let job = Job(handle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 || AssignProcessToJobObject(job.0, process) == 0 {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+    }
+
+    // SAFETY: a job handle is a kernel object handle, usable from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this struct and closed exactly once.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// Run a signed RTR script with bounded output and a hard deadline.
 ///
 /// The script runs in its own process group. On timeout the whole group is
@@ -174,6 +231,10 @@ pub async fn run_bounded(
         }
     };
     let pgid = child.id();
+    // Windows has no process groups: a kill-on-close Job Object plays that
+    // role, so terminating it on any outcome takes the script's children too.
+    #[cfg(windows)]
+    let job = win_job::Job::assign(&child);
     let out = tokio::spawn(read_bounded(child.stdout.take(), cap));
     let err = tokio::spawn(read_bounded(child.stderr.take(), cap));
     let (status, note) = match tokio::time::timeout(timeout, child.wait()).await {
@@ -192,6 +253,8 @@ pub async fn run_bounded(
     }
     #[cfg(not(unix))]
     let _ = pgid;
+    #[cfg(windows)]
+    drop(job);
     let _ = child.kill().await;
     // The pipes close once the group is gone; bound the wait regardless, in
     // case a descendant left the group and still holds them.
