@@ -1088,3 +1088,167 @@ fn sensitive_reads_and_non_telemetry_are_not_bulk() {
     assert!(!super::is_bulk(&exec_event_with_cmdline(8)));
     assert!(!super::is_bulk(&dummy_event()));
 }
+
+fn fork_event() -> AgentEvent {
+    AgentEvent::new(
+        "agent-test".to_string(),
+        "test-host".to_string(),
+        EventClass::Process,
+        EventAction::Fork,
+        Severity::Info,
+        EventData::Fork(crate::schema::ForkData {
+            parent_pid: 1,
+            child_pid: 2,
+            parent_comm: "stress-ng".to_string(),
+            child_comm: "stress-ng".to_string(),
+        }),
+    )
+}
+
+#[test]
+fn load_noise_is_bulk_but_persistence_and_credential_paths_are_not() {
+    assert!(super::is_bulk(&fork_event()));
+    for p in [
+        "/etc/cron.d/rtlab-x",
+        "/var/spool/cron/crontabs/root",
+        "/etc/systemd/system/evil.service",
+        "/home/u/.ssh/authorized_keys",
+        "/root/.ssh/authorized_keys",
+        "/etc/shadow",
+        "/etc/ld.so.preload",
+        "/etc/sudoers.d/x",
+        "/tmp/.rt_history_x",
+        "/home/u/.bash_history",
+        "/home/u/.bashrc",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    for p in [
+        "/tmp/stress-ng-123/hdd-0",
+        "/home/u/build/target/foo.o",
+        "/root/stress-ng-1/file",
+        "/etc/hostname",
+    ] {
+        assert!(!super::is_security_sensitive_path(p), "{p}");
+    }
+}
+
+#[test]
+fn spool_at_capacity_evicts_bulk_before_security_events() {
+    let mut s = Spool::in_memory(4);
+    let exec = s.push(dummy_event()).unwrap();
+    s.push(fork_event()).unwrap();
+    s.push(fork_event()).unwrap();
+    s.push(fork_event()).unwrap();
+    // Two more events must evict the two oldest *bulk* entries, not the exec.
+    s.push(fork_event()).unwrap();
+    let exec2 = s.push(dummy_event()).unwrap();
+    assert_eq!(s.len(), 4);
+    assert!(s.contains_seq(exec));
+    assert!(s.contains_seq(exec2));
+}
+
+#[test]
+fn spool_without_bulk_entries_still_evicts_oldest_first() {
+    let mut s = Spool::in_memory(2);
+    let a = s.push(dummy_event()).unwrap();
+    let b = s.push(dummy_event()).unwrap();
+    let c = s.push(dummy_event()).unwrap();
+    assert!(!s.contains_seq(a));
+    assert!(s.contains_seq(b) && s.contains_seq(c));
+}
+
+fn fs_event(path: &str, integrity: crate::schema::IntegrityStatus) -> AgentEvent {
+    use crate::schema::{FilesystemEventData, FilesystemOperation, FilesystemSource};
+    AgentEvent::new(
+        "agent-test".to_string(),
+        "test-host".to_string(),
+        EventClass::Filesystem,
+        EventAction::Modify,
+        Severity::Info,
+        EventData::Filesystem(FilesystemEventData {
+            path: path.to_string(),
+            operation: FilesystemOperation::Modified,
+            source: FilesystemSource::PeriodicScan,
+            integrity,
+            expected_hash: None,
+            actual_hash: None,
+            size_delta: None,
+            actor: None,
+            actor_evidence: None,
+            change_summary: None,
+        }),
+    )
+}
+
+#[test]
+fn integrity_violations_are_never_bulk() {
+    use crate::schema::IntegrityStatus;
+    assert!(super::is_bulk(&fs_event(
+        "/tmp/x",
+        IntegrityStatus::NotChecked
+    )));
+    assert!(!super::is_bulk(&fs_event(
+        "/tmp/x",
+        IntegrityStatus::Violation
+    )));
+}
+
+#[test]
+fn relative_paths_are_kept_conservatively() {
+    for p in ["evil.service", "./authorized_keys", "../cron.d/x", ""] {
+        assert!(super::is_security_sensitive_path(p), "{p:?}");
+    }
+    assert!(!super::is_bulk(&fs_event(
+        "evil.service",
+        crate::schema::IntegrityStatus::NotChecked
+    )));
+}
+
+#[test]
+fn windows_persistence_paths_are_sensitive() {
+    for p in [
+        r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.lnk",
+        r"C:\Windows\System32\Tasks\Evil",
+        r"\\?\C:\Windows\System32\drivers\etc\hosts",
+        "c:/programdata/trapd/config.json",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    assert!(!super::is_security_sensitive_path(r"C:\build\obj\foo.o"));
+}
+
+#[test]
+fn unnormalised_absolute_paths_are_sensitive() {
+    for p in [
+        "/tmp/../etc/systemd/system/evil.service",
+        "/etc//systemd/system/evil.service",
+        "/tmp/./x",
+        "/tmp/..",
+        r"C:\temp\..\Windows\System32\Tasks\x",
+        r"C:\temp\.\x",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    assert!(!super::is_security_sensitive_path("/tmp/a..b/.hidden"));
+}
+
+#[test]
+fn protected_directories_themselves_are_sensitive() {
+    for p in [
+        "/home/u/.ssh",
+        "/root/.ssh",
+        r"C:\Users\u\.ssh",
+        "/etc/cron.d",
+        "/etc/systemd",
+        "/etc/systemd/system",
+        "/usr/lib/systemd",
+        "/etc/pam.d",
+        "/etc/init.d",
+        "/etc/ssh",
+        "/var/spool/cron",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    assert!(!super::is_security_sensitive_path("/home/u/.sshx"));
+}
