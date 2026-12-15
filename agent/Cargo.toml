@@ -43,7 +43,7 @@ base64             = "0.22"
 # for the Windows cross build, unlike zstd bindings.
 flate2             = "1"
 globset            = "0.4"
-getrandom          = "0.3"
+getrandom          = "0.4"
 zeroize            = { version = "1", features = ["derive"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 # Custom ServerCertVerifier for SPKI pinning (selfprotect::network_guard::tls_pin).
