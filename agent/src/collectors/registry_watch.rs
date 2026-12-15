@@ -662,6 +662,44 @@ fn unavailable(index: &BTreeSet<String>, path: &str) -> bool {
     }
 }
 
+/// What a raw scan could not see: its failed scopes and the user hives it did
+/// not observe. A value there is retained from the baseline, so its absence
+/// in the retained snapshot says nothing about the registry.
+#[derive(Clone, Debug, Default)]
+pub struct Unread {
+    scopes: BTreeSet<String>,
+    /// `None`: no scan was restricted to some users (the default).
+    observed_users: Option<BTreeSet<String>>,
+}
+
+impl Unread {
+    /// Taken from the raw scan, before [`retain_unavailable`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn of(raw: &Snapshot) -> Self {
+        Self {
+            scopes: prefix_index(&raw.unavailable),
+            observed_users: Some(raw.users.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn scopes<'a>(scopes: impl IntoIterator<Item = &'a str>, users: &[&str]) -> Self {
+        Self {
+            scopes: scopes.into_iter().map(str::to_ascii_lowercase).collect(),
+            observed_users: Some(users.iter().map(|user| user.to_string()).collect()),
+        }
+    }
+
+    pub fn covers(&self, key_path: &str, user_sid: Option<&str>) -> bool {
+        unavailable(&self.scopes, key_path)
+            || user_sid.is_some_and(|sid| {
+                self.observed_users
+                    .as_ref()
+                    .is_some_and(|users| !users.contains(sid))
+            })
+    }
+}
+
 /// Keep offline hives and failed reads so recovery compares against the last
 /// known state. Capacity evicts only inactive user baselines, never machine
 /// scopes or users protected by a failed root enumeration.

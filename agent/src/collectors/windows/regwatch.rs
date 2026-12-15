@@ -23,10 +23,11 @@ use super::registry::{self, Hive};
 use crate::collectors::registry_notify::WakeScheduler;
 use crate::collectors::registry_watch::{
     encode_baseline, load_baseline, retain_unavailable, snapshot_with_preferred_users,
-    stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader, Snapshot, StormGate, SPECS,
+    stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader, Snapshot, StormGate, Unread,
+    SPECS,
 };
 use crate::collectors::registry_writer::{
-    self, plan_with_writers, reverted_event_id, writer_event_id, Attempt, AttributionRetry,
+    self, plan_with_writers, reverted_event_id, writer_event_id, Attempt, AttributionRetry, Commit,
     Counters, Shadow, ATTRIBUTION_RETRY_AFTER,
 };
 use crate::collectors::Collector;
@@ -211,6 +212,7 @@ impl Collector for RegistryWatchCollector {
                         "registry reads incomplete; retaining last known values for unavailable scopes"
                     );
                 }
+                let unread = Unread::of(&current);
                 let next = match previous.as_ref() {
                     Some(prev) => match retain_unavailable(prev, current) {
                         Ok(next) => next,
@@ -266,8 +268,11 @@ impl Collector for RegistryWatchCollector {
                 if attribution.decide(
                     &mut planned,
                     cutoff,
-                    &mut next_gate,
-                    std::time::Instant::now(),
+                    Commit {
+                        gate: &mut next_gate,
+                        now: std::time::Instant::now(),
+                        unread: &unread,
+                    },
                     writers.is_active(),
                     &scratch,
                 ) == Attempt::Retry

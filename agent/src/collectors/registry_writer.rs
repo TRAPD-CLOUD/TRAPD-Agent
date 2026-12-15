@@ -71,7 +71,7 @@ use super::etw_map::RateGate;
 use super::registry_watch::{
     category_for_path, diff, escaped_value_name, render_value, snapshot_value_name, storm_event,
     truncate_value, valid_sid, Change, Comparable, EntryKey, Scope, Shape, Snapshot, Spec,
-    StormGate,
+    StormGate, Unread,
 };
 use crate::schema::{EventAction, RegistryEventData};
 
@@ -1567,6 +1567,14 @@ pub enum Attempt {
     Commit,
 }
 
+/// What the poll a [`AttributionRetry`] may commit holds besides its plan:
+/// the storm gate it commits, its time, and what its scan could not read.
+pub struct Commit<'a> {
+    pub gate: &'a mut StormGate,
+    pub now: Instant,
+    pub unread: &'a Unread,
+}
+
 /// A snapshot change can be read before ETW delivers the write that made it:
 /// the write lands after the poll flushed the session, or the delivery of a
 /// buffer lags. Such a write must not be lost (it is the only evidence of the
@@ -1580,9 +1588,9 @@ pub struct AttributionRetry {
     attempts: u32,
     /// The values without a writer on the first plan.
     first: HashSet<ValueKey>,
-    /// The states snapshots showed for values without a writer, one entry
-    /// per value and data: the snapshot saw them, so they are reported even
-    /// when the value is back or overwritten before the last attempt.
+    /// The states held-back plans showed, one entry per value and data: a
+    /// snapshot or a write saw them, so they are reported even when the
+    /// value is back or overwritten before the last attempt.
     held: Vec<Planned>,
 }
 
@@ -1597,8 +1605,7 @@ impl AttributionRetry {
         &mut self,
         planned: &mut Vec<Planned>,
         cutoff: i64,
-        gate: &mut StormGate,
-        now: Instant,
+        commit: Commit<'_>,
         sensor_active: bool,
         counters: &Counters,
     ) -> Attempt {
@@ -1691,9 +1698,27 @@ impl AttributionRetry {
                 }
             }
             for mut gone in gone_states {
+                // A value the last scan could not read is not gone: the
+                // retained baseline stands in for it. It is reported once
+                // the scope is readable again, by the snapshot diff.
+                if commit
+                    .unread
+                    .covers(&gone.data.key_path, gone.data.user_sid.as_deref())
+                {
+                    tracing::debug!(
+                        target: LOG,
+                        key = %gone.data.key_path,
+                        value = %gone.data.value_name,
+                        "held snapshot change in an unreadable scope; left to the next readable poll"
+                    );
+                    continue;
+                }
                 // The scratch gate that admitted it on the held-back plan
                 // was discarded: the committed one is charged now.
-                if !gate.admit(watched_category(&gone.data.category), now) {
+                if !commit
+                    .gate
+                    .admit(watched_category(&gone.data.category), commit.now)
+                {
                     continue;
                 }
                 tracing::debug!(
@@ -2979,6 +3004,7 @@ mod tests {
         represented_until: i64,
         retry: AttributionRetry,
         active: bool,
+        unread: Unread,
     }
 
     impl Collector {
@@ -2990,6 +3016,7 @@ mod tests {
                 represented_until: T0 - SECOND,
                 retry: AttributionRetry::default(),
                 active: true,
+                unread: Unread::default(),
             }
         }
 
@@ -3018,8 +3045,11 @@ mod tests {
             if self.retry.decide(
                 &mut planned,
                 cutoff,
-                &mut gate,
-                Instant::now(),
+                Commit {
+                    gate: &mut gate,
+                    now: Instant::now(),
+                    unread: &self.unread,
+                },
                 self.active,
                 &scratch,
             ) == Attempt::Retry
@@ -3394,5 +3424,40 @@ mod tests {
             ]
         );
         assert_eq!(planned[2].data.short_lived, Some(true));
+    }
+
+    #[test]
+    fn a_held_change_in_a_scope_unreadable_on_retry_is_not_reverted() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        // The scope fails to read: the retained baseline has no value.
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        assert_eq!(collector.count("retry_reverted"), 0);
+        // Readable again with the value unchanged: one create.
+        collector.unread = Unread::default();
+        collector.world.write("x", "calc.exe");
+        let planned = collector.poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20);
+        let planned = match planned {
+            Some(planned) => planned,
+            None => collector
+                .poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20)
+                .or_else(|| collector.poll(T0 + 4 * SECOND, T0 + 4 * SECOND + 20))
+                .unwrap(),
+        };
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+    }
+
+    #[test]
+    fn unread_covers_failed_scopes_and_unseen_users() {
+        let unread = Unread::scopes([r"HKLM\Software\A"], &["S-1-5-21-1"]);
+        assert!(unread.covers(r"hklm\software\a\b", None));
+        assert!(!unread.covers(r"HKLM\Software\AB", None));
+        assert!(unread.covers(r"HKU\S-1-5-21-2\x", Some("S-1-5-21-2")));
+        assert!(!unread.covers(r"HKU\S-1-5-21-1\x", Some("S-1-5-21-1")));
+        assert!(!Unread::default().covers(r"HKU\S\x", Some("S")));
     }
 }
