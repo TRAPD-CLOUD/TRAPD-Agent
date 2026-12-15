@@ -98,20 +98,7 @@ mod process {
     }
 
     fn username_for_uid(uid: u32) -> String {
-        let passwd =
-            crate::paths::bounded_regular_bytes(std::path::Path::new("/etc/passwd"), 1024 * 1024)
-                .unwrap_or_default();
-        std::str::from_utf8(&passwd)
-            .unwrap_or_default()
-            .lines()
-            .find_map(|line| {
-                let mut f = line.splitn(7, ':');
-                let name = f.next()?;
-                let _ = f.next();
-                let u = f.next()?.parse::<u32>().ok()?;
-                (u == uid).then(|| name.to_string())
-            })
-            .unwrap_or_else(|| format!("uid:{uid}"))
+        crate::forensics::username_for_uid(uid).unwrap_or_else(|| format!("uid:{uid}"))
     }
 
     #[cfg(test)]
