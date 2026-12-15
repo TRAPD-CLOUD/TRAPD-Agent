@@ -1242,6 +1242,7 @@ impl From<&Change> for RegistryEventData {
             suppressed: None,
             pid: None,
             process_start_time: None,
+            short_lived: None,
         }
     }
 }
@@ -1306,6 +1307,7 @@ pub fn storm_event(category: &str, suppressed: u32) -> RegistryEventData {
         suppressed: Some(suppressed),
         pid: None,
         process_start_time: None,
+        short_lived: None,
     }
 }
 
@@ -2003,6 +2005,7 @@ pub mod tests {
                 suppressed: None,
                 pid: None,
                 process_start_time: None,
+                short_lived: None,
             }),
         )
         .with_source("windows_registry_snapshot")
