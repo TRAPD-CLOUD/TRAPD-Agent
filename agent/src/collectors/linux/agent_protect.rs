@@ -188,6 +188,10 @@ pub(crate) fn watch_plan(l: &Layout) -> BTreeMap<PathBuf, DirRule> {
             add_name(&mut plan, &dir.join(f), Scope::Always);
         }
         for d in UNIT_DROPIN_DIRS {
+            // The drop-in dir usually does not exist; creating it (e.g.
+            // `systemctl edit`) must itself be a signal, since the file
+            // written into it lands before the timer re-arm (#339).
+            add_name(&mut plan, &dir.join(d), Scope::Always);
             add_all(&mut plan, &dir.join(d), Scope::Always);
         }
     }
@@ -456,6 +460,7 @@ fn run_protect_sync(
         };
 
         let mut moved: Vec<inotify::WatchDescriptor> = Vec::new();
+        let mut rearm = false;
         for event in events {
             let mask = event.mask;
             if mask.contains(EventMask::Q_OVERFLOW) {
@@ -500,6 +505,11 @@ fn run_protect_sync(
             let Some(action) = map_change(mask, scope) else {
                 continue;
             };
+            // A planned directory just appeared: watch it now, not on the
+            // next timer tick, so files written into it are seen.
+            if action == "create" && plan.contains_key(&path) {
+                rearm = true;
+            }
             if scope == Scope::UpdateManaged && update_in_progress(&layout.state_dir) {
                 continue;
             }
@@ -544,7 +554,7 @@ fn run_protect_sync(
                 apply_chattr_immutable(&path_str);
             }
         }
-        if !moved.is_empty() {
+        if !moved.is_empty() || rearm {
             for wd in moved {
                 let _ = inotify.watches().remove(wd.clone());
                 wd_map.remove(&wd);
@@ -670,6 +680,14 @@ mod tests {
             scope(&p, "/etc/systemd/system/trapd-agent.service.d", "o.conf"),
             Some(Scope::Always)
         );
+        // #339: creating the drop-in directory itself is a signal.
+        for d in UNIT_DIRS {
+            assert_eq!(
+                scope(&p, d, "trapd-agent.service.d"),
+                Some(Scope::Always),
+                "{d}"
+            );
+        }
         assert_eq!(
             scope(
                 &p,
