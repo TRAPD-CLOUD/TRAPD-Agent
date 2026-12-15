@@ -1041,6 +1041,11 @@ pub struct Planned {
     /// `Some` for a write only ETW saw (FILETIME ticks); `None` for a
     /// snapshot change.
     pub observed_at: Option<i64>,
+    /// For a snapshot change that was gone again before its poll was
+    /// committed: the cutoff (FILETIME ticks) of the snapshot that saw it.
+    /// The committed baseline does not change for such a change, so this
+    /// is what tells one occurrence from the next.
+    pub reverted_at: Option<i64>,
 }
 
 /// What the event stream has said about values whose snapshot state differs:
@@ -1219,6 +1224,7 @@ pub fn plan_with_writers(
             data: storm_event(category, suppressed),
             writer: None,
             observed_at: None,
+            reverted_at: None,
         })
         .collect();
     let changes = diff(old, new);
@@ -1486,6 +1492,7 @@ pub fn plan_with_writers(
                 data: RegistryEventData::from(change),
                 writer: writers[index],
                 observed_at: None,
+                reverted_at: None,
             });
         }
     }
@@ -1510,6 +1517,7 @@ pub fn plan_with_writers(
                 },
                 writer: Some(candidate.writer),
                 observed_at: Some(candidate.at),
+                reverted_at: None,
             });
         }
     }
@@ -1565,6 +1573,7 @@ impl AttributionRetry {
     pub fn decide(
         &mut self,
         planned: &mut Vec<Planned>,
+        cutoff: i64,
         sensor_active: bool,
         counters: &Counters,
     ) -> Attempt {
@@ -1587,6 +1596,10 @@ impl AttributionRetry {
                     .iter()
                     .filter(|p| unattributed(p))
                     .cloned()
+                    .map(|mut p| {
+                        p.reverted_at = Some(cutoff);
+                        p
+                    })
                     .collect();
             }
             self.attempts += 1;
@@ -1654,6 +1667,24 @@ impl AttributionRetry {
 
 /// Identity of an event only ETW saw. Deterministic over what was observed,
 /// so a retried handoff repeats the id and the backend stores it once.
+/// The id of a snapshot change reported after it was gone again: one id per
+/// occurrence, stable while the batch is handed over again.
+pub fn reverted_event_id(
+    reverted_at: i64,
+    action: &EventAction,
+    data: &RegistryEventData,
+) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"trapd/registry-reverted-event/v1\0");
+    hasher.update(reverted_at.to_le_bytes());
+    hasher.update(serde_json::to_vec(&(action, data)).unwrap_or_default());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
 pub fn writer_event_id(
     observed_at: i64,
     writer: Writer,
@@ -2922,7 +2953,11 @@ mod tests {
                 &self.world.shadow,
                 &scratch,
             );
-            if self.retry.decide(&mut planned, self.active, &scratch) == Attempt::Retry {
+            if self
+                .retry
+                .decide(&mut planned, cutoff, self.active, &scratch)
+                == Attempt::Retry
+            {
                 self.hub.requeue(drained);
                 return None;
             }
@@ -3130,5 +3165,31 @@ mod tests {
                 "etw:delete:y:c.exe->-:200"
             ]
         );
+    }
+
+    #[test]
+    fn each_reverted_occurrence_gets_its_own_id() {
+        let mut collector = Collector::new();
+        let mut ids = Vec::new();
+        for round in 0..2 {
+            let at = T0 + round * 10 * SECOND;
+            collector.world.write("x", "calc.exe");
+            assert!(collector.poll(at, at + 20).is_none());
+            collector.world.remove("x");
+            let planned = collector.poll(at + SECOND, at + SECOND + 20).unwrap();
+            assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+            assert_eq!(
+                planned[0].reverted_at,
+                Some(at),
+                "the first snapshot's cutoff"
+            );
+            ids.push(reverted_event_id(
+                planned[0].reverted_at.unwrap(),
+                &planned[0].action,
+                &planned[0].data,
+            ));
+        }
+        assert_ne!(ids[0], ids[1], "a second occurrence is no duplicate");
+        assert_eq!(collector.count("retry_reverted"), 2);
     }
 }

@@ -26,8 +26,8 @@ use crate::collectors::registry_watch::{
     stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader, Snapshot, StormGate, SPECS,
 };
 use crate::collectors::registry_writer::{
-    self, plan_with_writers, writer_event_id, Attempt, AttributionRetry, Counters, Shadow,
-    ATTRIBUTION_RETRY_AFTER,
+    self, plan_with_writers, reverted_event_id, writer_event_id, Attempt, AttributionRetry,
+    Counters, Shadow, ATTRIBUTION_RETRY_AFTER,
 };
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventClass, EventData, Severity};
@@ -263,7 +263,8 @@ impl Collector for RegistryWatchCollector {
                     // The first snapshot is the silent baseline.
                     None => (Vec::new(), Shadow::new()),
                 };
-                if attribution.decide(&mut planned, writers.is_active(), &scratch) == Attempt::Retry
+                if attribution.decide(&mut planned, cutoff, writers.is_active(), &scratch)
+                    == Attempt::Retry
                 {
                     // Nothing of this plan is emitted or committed; its
                     // writes wait for the next attempt with the late ones.
@@ -281,9 +282,10 @@ impl Collector for RegistryWatchCollector {
                         // snapshot change keeps the id it has without the
                         // sensor, also when a crash regenerates it.
                         let observed = planned.observed_at.zip(planned.writer);
-                        let event_id = match observed {
-                            Some((at, writer)) => writer_event_id(at, writer, &action, &data),
-                            None => stable_event_id(&epoch, action.clone(), &data),
+                        let event_id = match (observed, planned.reverted_at) {
+                            (Some((at, writer)), _) => writer_event_id(at, writer, &action, &data),
+                            (None, Some(at)) => reverted_event_id(at, &action, &data),
+                            (None, None) => stable_event_id(&epoch, action.clone(), &data),
                         };
                         if let Some(writer) = planned.writer.filter(|writer| writer.pid > 0) {
                             data.pid = Some(writer.pid);
