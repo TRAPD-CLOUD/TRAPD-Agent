@@ -210,6 +210,9 @@ async fn link_loop() {
                 }
             }
         }
+        if let Some(p) = peer_proc.filter(|p| Some(p.pid) == monitor.pid()) {
+            monitor.observe_stopped(Instant::now(), p.is_stopped());
+        }
         if let Some(mut sup) = supervisor.take() {
             match monitor.poll(Instant::now()) {
                 Some(loss) => {

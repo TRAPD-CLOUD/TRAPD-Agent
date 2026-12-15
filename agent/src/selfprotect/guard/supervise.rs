@@ -18,8 +18,7 @@ use tracing::{error, info, warn};
 
 use super::control::ProcessIdentity;
 use super::{
-    decide, write_record, Loss, LossReason, Peer, Record, RestartLimiter, RestartOutcome,
-    RestartPolicy, Tracer,
+    decide, write_record, Loss, Peer, Record, RestartLimiter, RestartOutcome, RestartPolicy, Tracer,
 };
 
 /// Grace before acting on a loss: a `systemctl stop` / SCM stop of both
@@ -138,9 +137,7 @@ impl<A: Actions> Supervisor<A> {
                     let actions = Arc::clone(&self.actions);
                     let (peer, kill) = (
                         self.peer,
-                        (loss.reason == LossReason::Hung)
-                            .then_some(peer_proc)
-                            .flatten(),
+                        loss.reason.alive().then_some(peer_proc).flatten(),
                     );
                     let result =
                         tokio::task::spawn_blocking(move || actions.restart(peer, kill)).await;
@@ -202,7 +199,7 @@ impl<A: Actions> Supervisor<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selfprotect::guard::{read_records, RecordKind, StopClass};
+    use crate::selfprotect::guard::{read_records, LossReason, RecordKind, StopClass};
     use std::sync::Mutex;
 
     fn id(pid: u32) -> ProcessIdentity {
@@ -302,6 +299,20 @@ mod tests {
             restarts,
             vec![(Peer::Agent, Some(id(4242))), (Peer::Agent, None)]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_peer_is_killed_before_the_restart() {
+        let (fake, d) = (Fake::ok(), dir());
+        let mut s = sup(&fake, &d);
+        s.handle(loss(LossReason::Stopped, None, true), Some(id(77)))
+            .await;
+        assert_eq!(
+            fake.restarts.lock().unwrap().clone(),
+            vec![(Peer::Agent, Some(id(77)))]
+        );
+        assert_eq!(read_records(&d)[0].1.reason, LossReason::Stopped);
         let _ = std::fs::remove_dir_all(&d);
     }
 

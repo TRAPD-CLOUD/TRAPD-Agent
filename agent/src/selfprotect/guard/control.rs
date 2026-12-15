@@ -58,6 +58,25 @@ impl ProcessIdentity {
     }
 }
 
+impl ProcessIdentity {
+    /// Whether this process generation is stopped right now (Linux; always
+    /// `false` elsewhere). A pid that now belongs to another process, or an
+    /// unknown start time, is never reported stopped.
+    pub fn is_stopped(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.start.is_some()
+                && crate::telemetry::identity::process_start_time(self.pid as i32) == self.start
+                && std::fs::read_to_string(format!("/proc/{}/stat", self.pid))
+                    .is_ok_and(|s| super::stat_is_stopped(&s))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
 /// Kill a hung peer, bound to the observed process generation (pidfd / process handle opened before
 /// the start time is compared), so a pid reused during the settle delay is never hit.
 fn kill_hung_peer(id: ProcessIdentity) {
