@@ -26,4 +26,5 @@ mod honeytoken_layout;
 mod kernel_btf;
 mod task_layout;
 mod tls_flow;
+mod writer_image;
 pub mod tracepoint_layout;

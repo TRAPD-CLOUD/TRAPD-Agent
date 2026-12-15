@@ -120,6 +120,18 @@ pub(crate) fn current_image() -> Image {
     image
 }
 
+/// [`current_image`]'s program file written straight into an event record:
+/// device and inode, native-endian, both all zero when unknown. A call of its
+/// own for the same reason as [`current_start_ns_call`]: the file handlers have
+/// no stack left for the reads, so the result goes into ring-buffer memory, not
+/// through the caller's frame.
+#[inline(never)]
+pub(crate) fn current_image_into(dev: &mut [u8; 8], ino: &mut [u8; 8]) {
+    let image = current_image();
+    *dev = image.dev.to_ne_bytes();
+    *ino = image.ino.to_ne_bytes();
+}
+
 /// [`current_start_ns`] as a call of its own. The path-syscall handlers are
 /// all inlined into one program whose frame is nearly full with path buffers;
 /// inlining the reads there as well exceeds the 512-byte stack.

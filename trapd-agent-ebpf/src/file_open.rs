@@ -26,6 +26,12 @@ pub struct FileOpenEvent {
     /// zero when unknown. Bytes, so the record gains no padding. Appended:
     /// userspace built against the shorter record ignores it.
     pub start_ns: [u8; 8],
+    /// Program file of the process (`task::current_image_into`): kernel
+    /// `dev_t` (major << 20 | minor) and inode number, native-endian, both all
+    /// zero when unknown. Appended after `start_ns`, so the comm (which a
+    /// process sets itself) is no longer the only name of the writer.
+    pub exe_dev: [u8; 8],
+    pub exe_ino: [u8; 8],
 }
 
 // ── Honeytoken access kinds ─────────────────────────────────────────────────
@@ -496,6 +502,7 @@ pub(crate) fn open_enter(filename_uptr: u64, flags: u64) -> Result<(), i64> {
     ev.filename = path;
     ev.filename_len = written as u32;
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
+    crate::task::current_image_into(&mut ev.exe_dev, &mut ev.exe_ino);
 
     entry.submit(0);
     Ok(())
