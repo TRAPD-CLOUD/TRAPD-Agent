@@ -45,6 +45,8 @@ const SERVICE_TTL: Duration = Duration::hours(24);
 const TASK_TTL: Duration = Duration::days(7);
 /// Clock skew allowed between the registration record and the child's time.
 const SKEW: Duration = Duration::seconds(2);
+/// How far apart 4697 and 7045 of one installation may be.
+const MERGE_WINDOW: Duration = Duration::seconds(60);
 /// Longest name, account or logon id copied from a record.
 const MAX_TEXT: usize = 512;
 
@@ -161,7 +163,7 @@ fn task_actions(xml: &str) -> Vec<(Image, Option<String>)> {
 
 enum Record {
     Register(Registration),
-    ForgetTask(String),
+    Forget(LogicalParentKind, String),
 }
 
 fn record(log: &LogEventData) -> Option<Record> {
@@ -184,13 +186,15 @@ fn record(log: &LogEventData) -> Option<Record> {
             (None, None),
         ),
         4698 | 4702 if security => {
-            // A truncated definition may have lost an action: do not guess.
+            // A truncated definition may have lost an action: do not guess,
+            // and do not keep linking to what the task did before.
             if log
                 .truncated_fields
                 .as_ref()
                 .is_some_and(|t| t.keys().any(|k| k.starts_with("fields.TaskContent")))
             {
-                return None;
+                return bounded(field(log, "TaskName"))
+                    .map(|name| Record::Forget(LogicalParentKind::ScheduledTask, name));
             }
             let content = if id == 4698 {
                 field(log, "TaskContent")
@@ -204,7 +208,10 @@ fn record(log: &LogEventData) -> Option<Record> {
                 subject(log),
             )
         }
-        4699 if security => return bounded(field(log, "TaskName")).map(Record::ForgetTask),
+        4699 if security => {
+            return bounded(field(log, "TaskName"))
+                .map(|name| Record::Forget(LogicalParentKind::ScheduledTask, name))
+        }
         _ => return None,
     };
     let name = bounded(name)?;
@@ -215,8 +222,10 @@ fn record(log: &LogEventData) -> Option<Record> {
             !(kind == LogicalParentKind::Service && image.file_name() == "svchost.exe")
         })
         .collect();
+    // Nothing to link any more: an earlier registration of the same name
+    // no longer describes what runs.
     if images.is_empty() {
-        return None;
+        return Some(Record::Forget(kind, name));
     }
     Some(Record::Register(Registration {
         kind,
@@ -229,17 +238,70 @@ fn record(log: &LogEventData) -> Option<Record> {
     }))
 }
 
-fn broker(parent_exe: &str) -> Option<LogicalParentKind> {
-    match file_name(&parent_exe.to_lowercase()) {
+/// Lower-case Windows directory with `\` separators, e.g. `c:\windows`.
+fn system_root() -> String {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|r| r.len() > 2)
+        .unwrap_or_else(|| r"C:\Windows".into());
+    normalize(&root).trim_end_matches('\\').to_string()
+}
+
+fn normalize(path: &str) -> String {
+    let path = path.trim().replace('/', "\\").to_lowercase();
+    for prefix in [r"\??\", r"\\?\"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    path
+}
+
+/// The broker kind of a parent image, only at its real location: a copy
+/// named `services.exe` elsewhere is not a broker.
+fn broker(system_root: &str, parent_exe: &str) -> Option<LogicalParentKind> {
+    let parent = normalize(parent_exe);
+    let name = parent
+        .strip_prefix(system_root)?
+        .strip_prefix(r"\system32\")?;
+    match name {
         "services.exe" => Some(LogicalParentKind::Service),
         "svchost.exe" | "taskeng.exe" => Some(LogicalParentKind::ScheduledTask),
         _ => None,
     }
 }
 
-#[derive(Debug, Default)]
+/// The argument part of a command line, after its image path.
+fn arguments<'a>(cmdline: &'a str, exe: &str) -> &'a str {
+    let cmdline = cmdline.trim();
+    let rest = if let Some(quoted) = cmdline.strip_prefix('"') {
+        quoted.split_once('"').map_or("", |(_, rest)| rest)
+    } else if cmdline
+        .get(..exe.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(exe))
+    {
+        &cmdline[exe.len()..]
+    } else {
+        cmdline
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest)
+    };
+    rest.trim()
+}
+
+#[derive(Debug)]
 pub struct LogicalParents {
     registrations: VecDeque<Registration>,
+    system_root: String,
+}
+
+impl Default for LogicalParents {
+    fn default() -> Self {
+        Self {
+            registrations: VecDeque::new(),
+            system_root: system_root(),
+        }
+    }
 }
 
 impl LogicalParents {
@@ -249,13 +311,16 @@ impl LogicalParents {
 
     /// Learn registrations from `batch` first, then annotate its creates.
     pub fn annotate(&mut self, batch: &mut [AgentEvent]) {
+        if let Some(latest) = batch.iter().map(|e| e.timestamp).max() {
+            self.prune(latest);
+        }
         for event in batch.iter() {
             if let EventData::Log(log) = &event.data {
                 match record(log) {
                     Some(Record::Register(r)) => self.remember(r),
-                    Some(Record::ForgetTask(name)) => self.registrations.retain(|r| {
-                        !(r.kind == LogicalParentKind::ScheduledTask && r.name == name)
-                    }),
+                    Some(Record::Forget(kind, name)) => self
+                        .registrations
+                        .retain(|r| !(r.kind == kind && r.name == name)),
                     None => {}
                 }
             }
@@ -270,6 +335,17 @@ impl LogicalParents {
         }
     }
 
+    /// Drop registrations no create could link to any more.
+    fn prune(&mut self, now: DateTime<Utc>) {
+        self.registrations.retain(|r| {
+            now - r.at
+                <= match r.kind {
+                    LogicalParentKind::Service => SERVICE_TTL,
+                    LogicalParentKind::ScheduledTask => TASK_TTL,
+                }
+        });
+    }
+
     fn remember(&mut self, new: Registration) {
         let previous = self
             .registrations
@@ -278,8 +354,12 @@ impl LogicalParents {
         let mut new = new;
         if let Some(i) = previous {
             let old = self.registrations.remove(i).expect("index in range");
-            // 7045 and 4697 describe the same installation; keep the installer.
-            if new.account.is_none() && old.images == new.images {
+            // 7045 and 4697 describe the same installation only when they
+            // were written together; otherwise the installer stays unknown.
+            if new.account.is_none()
+                && old.images == new.images
+                && (new.at - old.at).abs() <= MERGE_WINDOW
+            {
                 new.account = old.account;
                 new.logon_id = old.logon_id;
                 new.source = old.source;
@@ -293,21 +373,26 @@ impl LogicalParents {
     }
 
     fn lookup(&self, child: &ProcessCreateData, at: DateTime<Utc>) -> Option<LogicalParent> {
-        let kind = broker(child.parent_exe.as_deref()?)?;
+        let kind = broker(&self.system_root, child.parent_exe.as_deref()?)?;
         let ttl = match kind {
             LogicalParentKind::Service => SERVICE_TTL,
             LogicalParentKind::ScheduledTask => TASK_TTL,
         };
-        let cmdline = child.cmdline.to_lowercase();
+        let args_seen = arguments(&child.cmdline, &child.exe);
         let mut found = self.registrations.iter().filter(|r| {
             r.kind == kind
                 && r.at <= at + SKEW
                 && at - r.at <= ttl
                 && r.images.iter().any(|(image, args)| {
+                    // A task is identified by its exact arguments; one without
+                    // arguments says too little to be told apart.
                     image.matches(&child.exe)
-                        && args
-                            .as_ref()
-                            .is_none_or(|a| cmdline.contains(&a.to_lowercase()))
+                        && match kind {
+                            LogicalParentKind::Service => true,
+                            LogicalParentKind::ScheduledTask => {
+                                args.as_deref().is_some_and(|a| a.trim() == args_seen)
+                            }
+                        }
                 })
         });
         let r = found.next()?;
@@ -392,7 +477,14 @@ mod tests {
         );
         let mut f = subject().to_vec();
         f.push(("TaskName", name));
-        f.push(("TaskContent", &xml));
+        f.push((
+            if id == 4702 {
+                "TaskContentNew"
+            } else {
+                "TaskContent"
+            },
+            &xml,
+        ));
         log("Security", SEC, id, at, &f)
     }
 
@@ -529,10 +621,10 @@ mod tests {
         // Re-registering the same task replaces it rather than doubling it.
         let mut stage = LogicalParents::new();
         stage.annotate(&mut [
-            task(4698, 0, r"\A", r"C:\x\a.exe", ""),
-            task(4702, 1, r"\A", r"C:\x\a.exe", ""),
+            task(4698, 0, r"\A", r"C:\x\a.exe", "-x"),
+            task(4702, 1, r"\A", r"C:\x\a.exe", "-x"),
         ]);
-        let mut batch = [create(10, SCHED, r"C:\x\a.exe", "")];
+        let mut batch = [create(10, SCHED, r"C:\x\a.exe", r"C:\x\a.exe -x")];
         stage.annotate(&mut batch);
         assert!(parent_of(&batch[0]).is_some());
     }
@@ -633,5 +725,147 @@ mod tests {
         let mut first = [create(1, SCHED, r"C:\x\0.exe", "")];
         stage.annotate(&mut first);
         assert!(parent_of(&first[0]).is_none());
+    }
+
+    #[test]
+    fn broker_must_sit_in_system32() {
+        let mut stage = LogicalParents::new();
+        stage.annotate(&mut [
+            service(0, "evil", r"C:\x\a.exe"),
+            task(4698, 0, r"\T", r"C:\x\b.exe", "-run"),
+        ]);
+        let mut batch = [
+            create(1, r"C:\Users\Public\services.exe", r"C:\x\a.exe", ""),
+            create(
+                1,
+                r"C:\Users\Public\svchost.exe",
+                r"C:\x\b.exe",
+                r"C:\x\b.exe -run",
+            ),
+            create(1, r"C:\Windows\System32\x\services.exe", r"C:\x\a.exe", ""),
+            create(
+                1,
+                r"\??\c:\windows\system32\SERVICES.EXE",
+                r"C:\x\a.exe",
+                "",
+            ),
+            create(
+                1,
+                "c:/windows/system32/svchost.exe",
+                r"C:\x\b.exe",
+                r"C:\x\b.exe -run",
+            ),
+        ];
+        stage.annotate(&mut batch);
+        assert!(parent_of(&batch[0]).is_none());
+        assert!(parent_of(&batch[1]).is_none());
+        assert!(parent_of(&batch[2]).is_none());
+        assert_eq!(parent_of(&batch[3]).unwrap().name, "evil");
+        assert_eq!(parent_of(&batch[4]).unwrap().name, r"\T");
+    }
+
+    #[test]
+    fn task_arguments_must_match_exactly() {
+        let mut stage = LogicalParents::new();
+        stage.annotate(&mut [
+            task(4698, 0, r"\T", r"C:\x\b.exe", "-Run Job"),
+            task(4698, 0, r"\Empty", r"C:\x\e.exe", ""),
+        ]);
+        let mut batch = [
+            create(1, SCHED, r"C:\x\b.exe", r"C:\x\b.exe -run job"),
+            create(1, SCHED, r"C:\x\b.exe", r"C:\x\b.exe -Run Job extra"),
+            create(1, SCHED, r"C:\x\b.exe", r"C:\x\b.exe prefix -Run Job"),
+            create(1, SCHED, r"C:\x\e.exe", r"C:\x\e.exe"),
+            create(1, SCHED, r"C:\x\b.exe", r#""C:\x\b.exe"  -Run Job "#),
+        ];
+        stage.annotate(&mut batch);
+        for e in &batch[..4] {
+            assert!(parent_of(e).is_none());
+        }
+        assert_eq!(parent_of(&batch[4]).unwrap().name, r"\T");
+    }
+
+    #[test]
+    fn arguments_follow_the_image() {
+        let exe = r"C:\Program Files\A B\x.exe";
+        assert_eq!(
+            arguments(r#""C:\Program Files\A B\x.exe" -a "b c""#, exe),
+            r#"-a "b c""#
+        );
+        assert_eq!(arguments(r"c:\program files\a b\x.exe -a", exe), "-a");
+        assert_eq!(arguments("x.exe -a", exe), "-a");
+        assert_eq!(arguments(r#""unterminated"#, exe), "");
+    }
+
+    #[test]
+    fn unusable_task_update_forgets_the_old_definition() {
+        for update in [
+            task(4702, 5, r"\T", "", ""),
+            {
+                let mut t = task(4702, 5, r"\T", r"C:\x\b.exe", "-run");
+                if let EventData::Log(l) = &mut t.data {
+                    l.fields.insert("TaskContentNew".into(), "<Task".into());
+                }
+                t
+            },
+            {
+                let mut t = task(4702, 5, r"\T", r"C:\x\b.exe", "-run");
+                if let EventData::Log(l) = &mut t.data {
+                    l.truncated_fields = Some(
+                        [(
+                            "fields.TaskContentNew".to_string(),
+                            crate::telemetry::limits::truncate_str(&"x".repeat(20), 4)
+                                .1
+                                .unwrap(),
+                        )]
+                        .into(),
+                    );
+                }
+                t
+            },
+        ] {
+            let mut stage = LogicalParents::new();
+            stage.annotate(&mut [task(4698, 0, r"\T", r"C:\x\b.exe", "-run"), update]);
+            assert!(stage.registrations.is_empty());
+        }
+    }
+
+    #[test]
+    fn far_apart_7045_does_not_inherit_the_installer() {
+        let scm = |at| {
+            log(
+                "System",
+                "Service Control Manager",
+                7045,
+                at,
+                &[("ServiceName", "S"), ("ImagePath", r"C:\x\s.exe")],
+            )
+        };
+        let mut stage = LogicalParents::new();
+        let mut batch = [
+            service(0, "S", r"C:\x\s.exe"),
+            scm(3600),
+            create(3601, SCM, r"C:\x\s.exe", ""),
+        ];
+        stage.annotate(&mut batch);
+        let p = parent_of(&batch[2]).unwrap();
+        assert_eq!(p.account, None);
+        assert_eq!(p.source, "System:7045");
+        let mut stage = LogicalParents::new();
+        let mut batch = [
+            service(0, "S", r"C:\x\s.exe"),
+            scm(30),
+            create(31, SCM, r"C:\x\s.exe", ""),
+        ];
+        stage.annotate(&mut batch);
+        assert_eq!(parent_of(&batch[2]).unwrap().source, "Security:4697");
+    }
+
+    #[test]
+    fn expired_registrations_are_dropped() {
+        let mut stage = LogicalParents::new();
+        stage.annotate(&mut [service(0, "S", r"C:\x\s.exe")]);
+        stage.annotate(&mut [create(SERVICE_TTL.num_seconds() + 1, SCM, r"C:\y.exe", "")]);
+        assert!(stage.registrations.is_empty());
     }
 }

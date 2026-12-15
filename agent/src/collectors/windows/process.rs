@@ -130,6 +130,7 @@ impl ProcessCollector {
             // Filled by `build_baseline` from the full table.
             parent_start_time: None,
             parent_exe: None,
+            logical_parent: None,
             enrichment: notes.finish(0),
         })
     }
@@ -325,6 +326,7 @@ impl Collector for ProcessCollector {
                         current.get(&ppid).and_then(|(_, start)| *start),
                     ),
                     parent_exe: None,
+                    logical_parent: None,
                     enrichment: notes.finish(0),
                 };
                 crate::deception::activity::record_exec(&data.username, &data.exe);
