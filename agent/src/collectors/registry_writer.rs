@@ -1330,10 +1330,12 @@ pub fn plan_with_writers(
                     State::Known(value) => value.clone(),
                     State::Unknown => None,
                 };
-                // The previous write created the value without its data.
-                let after_uncaptured = uncaptured_create
-                    .take()
-                    .is_some_and(|at| at + 1 == candidates.len());
+                // The previous write, by this same process, created the value
+                // without its data. A write by another process is its own
+                // change: it does not complete someone else's create.
+                let after_uncaptured = uncaptured_create.take().is_some_and(|at| {
+                    at + 1 == candidates.len() && candidates[at].writer == writer
+                });
                 match &op.kind {
                     OpKind::Set(Some(value)) if state == State::Known(Some(value.clone())) => {
                         counters.unchanged_writes.fetch_add(1, Ordering::Relaxed);
@@ -3100,5 +3102,33 @@ mod tests {
         let planned = world.poll(vec![op("x", OpKind::Delete, 100, T0 + SECOND)]);
         assert_eq!(describe(&planned), ["etw:delete:x:-->-:100"]);
         assert!(world.shadow.is_empty());
+    }
+
+    #[test]
+    fn another_process_writing_after_an_uncaptured_create_keeps_the_creator() {
+        let mut world = World::new();
+        world.write("x", "b.exe");
+        let planned = world.poll(vec![
+            op("x", OpKind::Set(None), 100, T0),
+            set("x", "b.exe", 200, T0 + 1),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            ["etw:create:x:-->-:100", "snapshot:create:x:-->b.exe:200"]
+        );
+        // The same with a value no snapshot saw.
+        let planned = world.poll(vec![
+            op("y", OpKind::Set(None), 100, T0 + 2),
+            set("y", "c.exe", 200, T0 + 3),
+            op("y", OpKind::Delete, 200, T0 + 4),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:y:-->-:100",
+                "etw:modify:y:-->c.exe:200",
+                "etw:delete:y:c.exe->-:200"
+            ]
+        );
     }
 }
