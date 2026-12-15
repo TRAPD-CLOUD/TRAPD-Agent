@@ -71,9 +71,14 @@ use super::etw_map::RateGate;
 use super::registry_watch::{
     category_for_path, diff, escaped_value_name, render_value, snapshot_value_name, storm_event,
     truncate_value, valid_sid, Change, Comparable, EntryKey, Scope, Shape, Snapshot, Spec,
-    StormGate,
+    StormGate, Unread,
 };
 use crate::schema::{EventAction, RegistryEventData};
+
+/// Target of the reconciliation's debug lines: `RUST_LOG=info,trapd::registry_writer=debug`
+/// shows why each write did or did not become an event. They name keys,
+/// values and writers, never the written data.
+const LOG: &str = "trapd::registry_writer";
 
 /// Microsoft-Windows-Kernel-Registry.
 pub const KERNEL_REGISTRY: u128 = 0x70eb4f03_c1de_4f73_a051_33d13d5413bd;
@@ -605,6 +610,17 @@ pub enum OpKind {
     Delete,
 }
 
+impl OpKind {
+    /// For logs: what kind of write, without its data.
+    pub fn label(&self) -> &'static str {
+        match self {
+            OpKind::Set(Some(_)) => "set",
+            OpKind::Set(None) => "set_uncaptured",
+            OpKind::Delete => "delete",
+        }
+    }
+}
+
 /// One successful write to a watched value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteOp {
@@ -839,11 +855,25 @@ pub struct Counters {
     /// Snapshot changes dropped because the write was reported already.
     pub already_reported: AtomicU64,
     pub shadow_overflow: AtomicU64,
+    /// Polls planned again because a snapshot change had no writer yet.
+    pub attribution_retries: AtomicU64,
+    /// Snapshot changes that gained their writer on such a repeated poll:
+    /// without it they would have gone out unattributed.
+    pub late_attributed: AtomicU64,
+    /// Snapshot changes reported without a writer while the sensor ran.
+    pub unattributed_changes: AtomicU64,
+    /// Events built from ETW alone, for states no snapshot saw.
+    pub short_lived_events: AtomicU64,
+    /// Snapshot changes reverted while their poll waited for a writer;
+    /// reported from the first snapshot.
+    pub retry_reverted: AtomicU64,
+    /// Held states in an unreadable scope dropped because too many waited
+    /// for their scope already.
+    pub unread_overflow: AtomicU64,
 }
 
 impl Counters {
-    /// Non-zero counters by their stable label.
-    pub fn snapshot(&self) -> BTreeMap<String, u64> {
+    fn labelled(&self) -> [(&'static str, &AtomicU64); 22] {
         [
             ("events_seen", &self.events_seen),
             ("events_lost", &self.events_lost),
@@ -861,11 +891,30 @@ impl Counters {
             ("unreconciled", &self.unreconciled),
             ("already_reported", &self.already_reported),
             ("shadow_overflow", &self.shadow_overflow),
+            ("attribution_retries", &self.attribution_retries),
+            ("late_attributed", &self.late_attributed),
+            ("unattributed_changes", &self.unattributed_changes),
+            ("short_lived_events", &self.short_lived_events),
+            ("retry_reverted", &self.retry_reverted),
+            ("unread_overflow", &self.unread_overflow),
         ]
-        .into_iter()
-        .map(|(label, counter)| (label.to_string(), counter.load(Ordering::Relaxed)))
-        .filter(|(_, count)| *count > 0)
-        .collect()
+    }
+
+    /// Non-zero counters by their stable label.
+    pub fn snapshot(&self) -> BTreeMap<String, u64> {
+        self.labelled()
+            .into_iter()
+            .map(|(label, counter)| (label.to_string(), counter.load(Ordering::Relaxed)))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+
+    /// Add `other` to these counters. A poll plans with scratch counters and
+    /// adds them once it is final, so a repeated plan is not counted twice.
+    pub fn add(&self, other: &Counters) {
+        for ((_, mine), (_, theirs)) in self.labelled().into_iter().zip(other.labelled()) {
+            mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
@@ -938,15 +987,35 @@ impl WriterHub {
 
     /// Take the writes stamped at or before `cutoff`, oldest first. Later
     /// ones stay for the next poll: the snapshot may not hold their effect.
+    ///
+    /// The session delivers per-CPU buffers, so the queue is not in time
+    /// order: a delete can arrive before the set it undoes. Every write up to
+    /// the cutoff is taken, wherever it sits, and sorted by its stamp.
     pub fn drain_until(&self, cutoff: i64) -> Vec<WriteOp> {
         let Ok(mut queue) = self.queue.lock() else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        while queue.ops.front().is_some_and(|op| op.at <= cutoff) {
-            out.extend(queue.ops.pop_front());
-        }
+        let (out, later): (VecDeque<WriteOp>, VecDeque<WriteOp>) =
+            queue.ops.drain(..).partition(|op| op.at <= cutoff);
+        queue.ops = later;
+        let mut out = Vec::from(out);
+        // Stable: writes with one stamp keep their delivery order.
+        out.sort_by_key(|op| op.at);
         out
+    }
+
+    /// Put drained writes back for a poll that is planned again. They were
+    /// accepted once, so neither the rate limit nor the queue bound refuses
+    /// them; the queue holds at most twice its bound for that while.
+    pub fn requeue(&self, ops: Vec<WriteOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        let Ok(mut queue) = self.queue.lock() else {
+            return;
+        };
+        queue.ops.extend(ops);
+        queue.ops.make_contiguous().sort_by_key(|op| op.at);
     }
 }
 
@@ -976,11 +1045,35 @@ pub struct Planned {
     /// `Some` for a write only ETW saw (FILETIME ticks); `None` for a
     /// snapshot change.
     pub observed_at: Option<i64>,
+    /// For a snapshot change that was gone again before its poll was
+    /// committed: the cutoff (FILETIME ticks) of the snapshot that saw it.
+    /// The committed baseline does not change for such a change, so this
+    /// is what tells one occurrence from the next.
+    pub reverted_at: Option<i64>,
 }
 
 /// What the event stream has said about values whose snapshot state differs:
 /// a write was reported, the snapshot did not show it (yet).
-pub type Shadow = BTreeMap<EntryKey, Option<String>>;
+pub type Shadow = BTreeMap<EntryKey, Reported>;
+
+/// The state an event reported for a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reported {
+    /// This data, or absent.
+    Value(Option<String>),
+    /// Created, but its data was not captured.
+    Created,
+}
+
+impl Reported {
+    /// The snapshot state is the one reported: nothing new to say about it.
+    fn explains(&self, snapshot: Option<&String>) -> bool {
+        match self {
+            Reported::Value(value) => value.as_ref() == snapshot,
+            Reported::Created => snapshot.is_some(),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum State {
@@ -1003,12 +1096,44 @@ pub type ValueKey = (String, String);
 /// literal name in any other case, like `(default)`, is a different value
 /// and must not fold onto it.
 fn folded(key: &EntryKey) -> ValueKey {
-    let name = if key.value_name == "(Default)" {
+    fold(&key.key_path, &key.value_name)
+}
+
+fn fold(key_path: &str, value_name: &str) -> ValueKey {
+    let name = if value_name == "(Default)" {
         "\0".to_string()
     } else {
-        key.value_name.to_ascii_lowercase()
+        value_name.to_ascii_lowercase()
     };
-    (key.key_path.to_ascii_lowercase(), name)
+    (key_path.to_ascii_lowercase(), name)
+}
+
+/// The value an event is about, folded like [`changed_values`].
+pub fn value_key(data: &RegistryEventData) -> ValueKey {
+    fold(&data.key_path, &data.value_name)
+}
+
+/// The watch category as the storm gate keys it. Every regwatch event
+/// carries one of [`SPECS`](super::registry_watch::SPECS); anything else
+/// shares one bucket so it is still rate limited.
+fn watched_category(name: &str) -> &'static str {
+    super::registry_watch::SPECS
+        .iter()
+        .map(|spec| spec.category)
+        .find(|category| *category == name)
+        .unwrap_or("other")
+}
+
+/// Whether an event says what a value holds afterwards: a delete, or a
+/// write whose data is known. A write ETW saw without data does not.
+fn known_state(p: &Planned) -> bool {
+    p.data.category != "storm"
+        && (matches!(p.action, EventAction::Delete) || p.data.new_value.is_some())
+}
+
+/// A value and the data an event leaves it with (`None` once deleted).
+fn observed_state(data: &RegistryEventData) -> (ValueKey, Option<String>) {
+    (value_key(data), data.new_value.clone())
 }
 
 /// The values whose state differs between two snapshots: what a poll
@@ -1073,7 +1198,22 @@ pub fn drop_represented(
     let before = ops.len();
     let kept: Vec<WriteOp> = ops
         .into_iter()
-        .filter(|op| !(op.at <= represented_until && represented.contains(&folded(&op.key))))
+        .filter(|op| {
+            let drop = op.at <= represented_until && represented.contains(&folded(&op.key));
+            if drop {
+                tracing::debug!(
+                    target: LOG,
+                    key = %op.key.key_path,
+                    value = %op.key.value_name,
+                    op = op.kind.label(),
+                    pid = op.pid,
+                    at = op.at,
+                    represented_until,
+                    "write dropped: the previous snapshot already reported it"
+                );
+            }
+            !drop
+        })
         .collect();
     counters
         .already_reported
@@ -1111,6 +1251,7 @@ pub fn plan_with_writers(
             data: storm_event(category, suppressed),
             writer: None,
             observed_at: None,
+            reverted_at: None,
         })
         .collect();
     let changes = diff(old, new);
@@ -1144,6 +1285,14 @@ pub fn plan_with_writers(
                 .clone();
             if !comparable.check(&key) {
                 counters.not_comparable.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: LOG,
+                    key = %key.key_path,
+                    value = %key.value_name,
+                    op = op.kind.label(),
+                    pid = op.pid,
+                    "write ignored: its hive is not compared by this snapshot"
+                );
                 continue;
             }
             by_entry.entry(key).or_default().push(op);
@@ -1158,23 +1307,54 @@ pub fn plan_with_writers(
             if ops.is_empty() {
                 // A reported state with no follow-up write.
                 match (change, shadowed) {
-                    (Some(index), Some(reported)) if *reported == changes[index].new => {
+                    (Some(index), Some(reported))
+                        if reported.explains(changes[index].new.as_ref()) =>
+                    {
                         reported_already[index] = true;
                         counters.already_reported.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            target: LOG,
+                            key = %key.key_path,
+                            value = %key.value_name,
+                            "snapshot change dropped: an earlier write event reported it"
+                        );
                     }
-                    (None, Some(reported)) if *reported != snapshot_now => {
+                    (None, Some(reported)) if !reported.explains(snapshot_now.as_ref()) => {
                         counters.unreconciled.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            target: LOG,
+                            key = %key.key_path,
+                            value = %key.value_name,
+                            "reported state neither confirmed nor explained by the snapshot"
+                        );
                     }
                     _ => {}
                 }
                 continue;
             }
-            let mut state = State::Known(match shadowed {
-                Some(reported) => reported.clone(),
-                None => old.entries.get(&key).cloned(),
-            });
+            let mut state = match shadowed {
+                Some(Reported::Value(value)) => State::Known(value.clone()),
+                Some(Reported::Created) => State::Unknown,
+                None => State::Known(old.entries.get(&key).cloned()),
+            };
             let mut candidates: Vec<Candidate> = Vec::new();
+            // The candidate a create with uncaptured data opened, while no
+            // later write has followed it.
+            let mut uncaptured_create: Option<usize> = None;
             for op in &ops {
+                tracing::debug!(
+                    target: LOG,
+                    key = %key.key_path,
+                    value = %key.value_name,
+                    op = op.kind.label(),
+                    pid = op.pid,
+                    at = op.at,
+                    known = matches!(state, State::Known(Some(_))),
+                    absent = state == State::Known(None),
+                    in_diff = change.is_some(),
+                    in_snapshot = snapshot_now.is_some(),
+                    "reconciling write"
+                );
                 let writer = Writer {
                     pid: op.pid,
                     process_start_time: op.process_start_time,
@@ -1183,13 +1363,23 @@ pub fn plan_with_writers(
                     State::Known(value) => value.clone(),
                     State::Unknown => None,
                 };
+                // The previous write, by this same process, created the value
+                // without its data. A write by another process is its own
+                // change: it does not complete someone else's create.
+                let after_uncaptured = uncaptured_create.take().is_some_and(|at| {
+                    at + 1 == candidates.len() && candidates[at].writer == writer
+                });
                 match &op.kind {
                     OpKind::Set(Some(value)) if state == State::Known(Some(value.clone())) => {
                         counters.unchanged_writes.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(target: LOG, key = %key.key_path, value = %key.value_name, "write repeats the known data");
                     }
                     OpKind::Set(Some(value)) => {
+                        // Data written right after an uncaptured create is
+                        // that create's data: one create, not two.
+                        let created = after_uncaptured && candidates.pop().is_some();
                         candidates.push(Candidate {
-                            action: if state == State::Known(None) {
+                            action: if created || state == State::Known(None) {
                                 EventAction::Create
                             } else {
                                 EventAction::Modify
@@ -1201,12 +1391,32 @@ pub fn plan_with_writers(
                         });
                         state = State::Known(Some(value.clone()));
                     }
-                    // Data that was not captured in full cannot be told from
-                    // a rewrite of the same data: it can explain a snapshot
-                    // change but is no event by itself.
-                    OpKind::Set(None) => state = State::Unknown,
+                    // A value that did not exist was created: that much is
+                    // known without the data. The event carries no data.
+                    OpKind::Set(None) if state == State::Known(None) => {
+                        uncaptured_create = Some(candidates.len());
+                        candidates.push(Candidate {
+                            action: EventAction::Create,
+                            old: None,
+                            new: None,
+                            at: op.at,
+                            writer,
+                        });
+                        state = State::Unknown;
+                    }
+                    // Otherwise data that was not captured in full cannot be
+                    // told from a rewrite of the same data: it can explain a
+                    // snapshot change but is no event by itself.
+                    OpKind::Set(None) => {
+                        if after_uncaptured {
+                            // Still nothing known beyond the create.
+                            uncaptured_create = Some(candidates.len() - 1);
+                        }
+                        state = State::Unknown;
+                    }
                     OpKind::Delete if state == State::Known(None) => {
                         counters.unchanged_writes.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(target: LOG, key = %key.key_path, value = %key.value_name, "delete of a value already known absent");
                     }
                     OpKind::Delete => {
                         candidates.push(Candidate {
@@ -1232,6 +1442,12 @@ pub fn plan_with_writers(
                         None => {
                             reported_already[index] = true;
                             counters.already_reported.fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!(
+                                target: LOG,
+                                key = %key.key_path,
+                                value = %key.value_name,
+                                "snapshot change dropped: an earlier write event reported it"
+                            );
                         }
                     }
                 } else if let (State::Unknown, Some(last), true) =
@@ -1242,8 +1458,19 @@ pub fn plan_with_writers(
                             pid: last.pid,
                             process_start_time: last.process_start_time,
                         });
+                        // The snapshot change is that create, with its data.
+                        if uncaptured_create.is_some_and(|at| at + 1 == candidates.len()) {
+                            candidates.pop();
+                        }
                     }
                 }
+                tracing::debug!(
+                    target: LOG,
+                    key = %key.key_path,
+                    value = %key.value_name,
+                    writer = writers[index].map(|writer| writer.pid),
+                    "snapshot change reconciled"
+                );
             }
             // What the event stream now says about this value. A snapshot
             // change, when there is one, has the last word.
@@ -1252,14 +1479,30 @@ pub fn plan_with_writers(
             } else {
                 state
             };
-            if let State::Known(reported) = reported {
-                if reported != snapshot_now {
-                    if next_shadow.len() < MAX_SHADOW {
-                        next_shadow.insert(key.clone(), reported);
-                    } else {
-                        counters.shadow_overflow.fetch_add(1, Ordering::Relaxed);
-                    }
+            // `Unknown` only follows a write without captured data, so the
+            // value exists: a create reported without data still dedups a
+            // later snapshot create of the same value.
+            let reported = match reported {
+                State::Known(value) => Reported::Value(value),
+                State::Unknown => Reported::Created,
+            };
+            if !reported.explains(snapshot_now.as_ref()) {
+                if next_shadow.len() < MAX_SHADOW {
+                    next_shadow.insert(key.clone(), reported);
+                } else {
+                    counters.shadow_overflow.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            for candidate in &candidates {
+                tracing::debug!(
+                    target: LOG,
+                    key = %key.key_path,
+                    value = %key.value_name,
+                    action = ?candidate.action,
+                    pid = candidate.writer.pid,
+                    at = candidate.at,
+                    "state no snapshot saw: reported from the write itself"
+                );
             }
             transients.extend(candidates.into_iter().map(|c| (key.clone(), c)));
         }
@@ -1276,12 +1519,14 @@ pub fn plan_with_writers(
                 data: RegistryEventData::from(change),
                 writer: writers[index],
                 observed_at: None,
+                reverted_at: None,
             });
         }
     }
     transients.sort_by_key(|(_, candidate)| candidate.at);
     for (key, candidate) in transients {
         if gate.admit(key.category, now) {
+            counters.short_lived_events.fetch_add(1, Ordering::Relaxed);
             out.push(Planned {
                 action: candidate.action,
                 data: RegistryEventData {
@@ -1295,9 +1540,11 @@ pub fn plan_with_writers(
                     suppressed: None,
                     pid: None,
                     process_start_time: None,
+                    short_lived: Some(true),
                 },
                 writer: Some(candidate.writer),
                 observed_at: Some(candidate.at),
+                reverted_at: None,
             });
         }
     }
@@ -1305,8 +1552,256 @@ pub fn plan_with_writers(
     (out, next_shadow)
 }
 
+/// How often one poll is planned again while a snapshot change has no
+/// writer. Bounds the delay such a change sees to about two seconds.
+pub const ATTRIBUTION_RETRIES: u32 = 2;
+/// Wait before a poll is planned again. The poll then flushes the session
+/// and settles once more, so a write is waited for about a second in all.
+pub const ATTRIBUTION_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(750);
+/// More unattributed changes than this are a bulk change (an installer, a
+/// policy refresh): holding them back would delay much for little.
+pub const ATTRIBUTION_RETRY_MAX_CHANGES: usize = 16;
+
+/// What a planned poll does next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attempt {
+    /// Discard the plan, put the writes back and plan again later.
+    Retry,
+    /// Hand the plan off.
+    Commit,
+}
+
+/// What the poll a [`AttributionRetry`] may commit holds besides its plan:
+/// the storm gate it commits, its time, and what its scan could not read.
+pub struct Commit<'a> {
+    pub gate: &'a mut StormGate,
+    pub now: Instant,
+    pub unread: &'a Unread,
+}
+
+/// A snapshot change can be read before ETW delivers the write that made it:
+/// the write lands after the poll flushed the session, or the delivery of a
+/// buffer lags. Such a write must not be lost (it is the only evidence of the
+/// writer) and must not produce a second event for the change. So a poll
+/// whose changes lack a writer is not handed off: its writes go back to the
+/// queue, and the poll is planned again from the same committed state, with
+/// a fresh snapshot. Nothing of a discarded plan was emitted or committed, so
+/// the repeated plan cannot report anything twice.
+#[derive(Debug, Default)]
+pub struct AttributionRetry {
+    attempts: u32,
+    /// The values without a writer on the first plan.
+    first: HashSet<ValueKey>,
+    /// The states held-back plans showed, one entry per value and data: a
+    /// snapshot or a write saw them, so they are reported even when the
+    /// value is back or overwritten before the last attempt.
+    held: Vec<Planned>,
+    /// Held states whose scope the committing scan could not read. They
+    /// outlive the poll until a scan reads the scope again: a value still
+    /// there is reported by the snapshot diff, one gone is reported from
+    /// here.
+    unread: Vec<Planned>,
+}
+
+/// The most held states that wait for an unreadable scope.
+const MAX_UNREAD_HELD: usize = 64;
+
+impl AttributionRetry {
+    /// Decide after a poll was planned. `counters` are the poll's scratch
+    /// counters; on commit they also receive the retry outcome.
+    ///
+    /// On commit a state a held-back plan showed that the final plan no
+    /// longer leaves (the value went back or was overwritten while the poll
+    /// waited) is added to `planned`, marked short-lived.
+    pub fn decide(
+        &mut self,
+        planned: &mut Vec<Planned>,
+        cutoff: i64,
+        commit: Commit<'_>,
+        sensor_active: bool,
+        counters: &Counters,
+    ) -> Attempt {
+        let unattributed = |p: &Planned| {
+            p.observed_at.is_none() && p.writer.is_none() && p.data.category != "storm"
+        };
+        let missing: HashSet<ValueKey> = planned
+            .iter()
+            .filter(|p| unattributed(p))
+            .map(|p| value_key(&p.data))
+            .collect();
+        if sensor_active
+            && !missing.is_empty()
+            && missing.len() <= ATTRIBUTION_RETRY_MAX_CHANGES
+            && self.attempts < ATTRIBUTION_RETRIES
+        {
+            if self.attempts == 0 {
+                self.first = missing.clone();
+            }
+            // Every state a plan showed is kept, not only the first and not
+            // only the unattributed: a value overwritten while the poll
+            // waits had both, and a value deleted meanwhile is replanned
+            // from writes that may not carry its data.
+            for p in planned.iter().filter(|p| known_state(p)) {
+                let state = observed_state(&p.data);
+                if !self.held.iter().any(|h| observed_state(&h.data) == state) {
+                    let mut p = p.clone();
+                    p.reverted_at = Some(cutoff);
+                    self.held.push(p);
+                }
+            }
+            self.attempts += 1;
+            for (key_path, value_name) in &missing {
+                tracing::debug!(
+                    target: LOG,
+                    key = %key_path,
+                    value = %value_name,
+                    attempt = self.attempts,
+                    "snapshot change has no writer yet; planning the poll again"
+                );
+            }
+            return Attempt::Retry;
+        }
+        if self.attempts > 0 || !self.unread.is_empty() {
+            counters
+                .attribution_retries
+                .fetch_add(u64::from(self.attempts), Ordering::Relaxed);
+            let late = planned
+                .iter()
+                .filter(|p| {
+                    p.observed_at.is_none()
+                        && p.writer.is_some()
+                        && self.first.contains(&value_key(&p.data))
+                })
+                .count();
+            counters
+                .late_attributed
+                .fetch_add(late as u64, Ordering::Relaxed);
+            let present: HashSet<(ValueKey, Option<String>)> = planned
+                .iter()
+                .filter(|p| known_state(p))
+                .map(|p| observed_state(&p.data))
+                .collect();
+            let mut gone_states = Vec::new();
+            // One state, one report: a state still waiting for its scope
+            // may be held again by a poll that read the scope in between.
+            // The older entry keeps its identity.
+            let mut pending = std::mem::take(&mut self.unread);
+            for held in std::mem::take(&mut self.held) {
+                let state = observed_state(&held.data);
+                if !pending.iter().any(|p| observed_state(&p.data) == state) {
+                    pending.push(held);
+                }
+            }
+            for held in pending
+                .into_iter()
+                .filter(|p| !present.contains(&observed_state(&p.data)))
+            {
+                // The last write before the snapshot that saw the value is
+                // that state when ETW missed its data: it gets the data
+                // instead of a second event for the same occurrence. A
+                // delete or a write with other data in between means the
+                // value was written again after it, by a write ETW missed.
+                let seen_at = held.reverted_at.unwrap_or(i64::MAX);
+                let key = value_key(&held.data);
+                let last = planned
+                    .iter_mut()
+                    .filter(|p| {
+                        p.observed_at.is_some_and(|at| at <= seen_at) && value_key(&p.data) == key
+                    })
+                    .max_by_key(|p| p.observed_at)
+                    .filter(|p| {
+                        held.data.new_value.is_some()
+                            && matches!(p.action, EventAction::Create | EventAction::Modify)
+                            && p.data.new_value.is_none()
+                    });
+                match last {
+                    Some(write) => write.data.new_value = held.data.new_value.clone(),
+                    None => gone_states.push(held),
+                }
+            }
+            for mut gone in gone_states {
+                // A value the last scan could not read is not gone: the
+                // retained baseline stands in for it. It waits for a scan
+                // that reads the scope again.
+                if commit
+                    .unread
+                    .covers(&gone.data.key_path, gone.data.user_sid.as_deref())
+                {
+                    if self.unread.len() < MAX_UNREAD_HELD {
+                        tracing::debug!(
+                            target: LOG,
+                            key = %gone.data.key_path,
+                            value = %gone.data.value_name,
+                            "held snapshot change in an unreadable scope; kept for the next readable poll"
+                        );
+                        self.unread.push(gone);
+                    } else {
+                        counters.unread_overflow.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                // The scratch gate that admitted it on the held-back plan
+                // was discarded: the committed one is charged now.
+                if !commit
+                    .gate
+                    .admit(watched_category(&gone.data.category), commit.now)
+                {
+                    continue;
+                }
+                tracing::debug!(
+                    target: LOG,
+                    key = %gone.data.key_path,
+                    value = %gone.data.value_name,
+                    "snapshot change gone again while waiting for its writer; reported as seen"
+                );
+                counters.short_lived_events.fetch_add(1, Ordering::Relaxed);
+                counters.retry_reverted.fetch_add(1, Ordering::Relaxed);
+                gone.data.short_lived = Some(true);
+                planned.push(gone);
+            }
+        }
+        if sensor_active {
+            counters
+                .unattributed_changes
+                .fetch_add(missing.len() as u64, Ordering::Relaxed);
+            for (key_path, value_name) in &missing {
+                tracing::debug!(
+                    target: LOG,
+                    key = %key_path,
+                    value = %value_name,
+                    attempts = self.attempts,
+                    "snapshot change reported without writer"
+                );
+            }
+        }
+        *self = Self {
+            unread: std::mem::take(&mut self.unread),
+            ..Self::default()
+        };
+        Attempt::Commit
+    }
+}
+
 /// Identity of an event only ETW saw. Deterministic over what was observed,
 /// so a retried handoff repeats the id and the backend stores it once.
+/// The id of a snapshot change reported after it was gone again: one id per
+/// occurrence, stable while the batch is handed over again.
+pub fn reverted_event_id(
+    reverted_at: i64,
+    action: &EventAction,
+    data: &RegistryEventData,
+) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"trapd/registry-reverted-event/v1\0");
+    hasher.update(reverted_at.to_le_bytes());
+    hasher.update(serde_json::to_vec(&(action, data)).unwrap_or_default());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
 pub fn writer_event_id(
     observed_at: i64,
     writer: Writer,
@@ -2431,5 +2926,657 @@ mod tests {
         let now = filetime_now();
         let unix = crate::collectors::etw_map::filetime_timestamp(now).unwrap();
         assert!((chrono::Utc::now() - unix).num_seconds().abs() < 5);
+    }
+
+    #[test]
+    fn draining_takes_out_of_order_writes_and_sorts_them() {
+        let hub = WriterHub::default();
+        // Per-CPU buffers: the delete is delivered before the set it undoes,
+        // and a later write sits in between.
+        hub.record(op("x", OpKind::Delete, 100, T0 + 3));
+        hub.record(set("later", "a", 100, T0 + 5 * SECOND));
+        hub.record(set("x", "p.exe", 100, T0));
+        let drained = hub.drain_until(T0 + SECOND);
+        assert_eq!(
+            drained.iter().map(|op| op.at).collect::<Vec<_>>(),
+            [T0, T0 + 3]
+        );
+        // Put back, they merge in time order with what stayed.
+        hub.record(set("y", "b", 100, T0 + 2 * SECOND));
+        hub.requeue(drained);
+        let all = hub.drain_until(i64::MAX);
+        assert_eq!(
+            all.iter().map(|op| op.at).collect::<Vec<_>>(),
+            [T0, T0 + 3, T0 + 2 * SECOND, T0 + 5 * SECOND]
+        );
+    }
+
+    #[test]
+    fn requeued_writes_bypass_the_rate_limit_and_the_bound() {
+        let hub = WriterHub::default();
+        let ops: Vec<WriteOp> = (0..(MAX_PENDING_OPS as i64 + 10))
+            .map(|n| set(&format!("v{n}"), "a", 1, T0 + n))
+            .collect();
+        hub.requeue(ops);
+        assert_eq!(hub.drain_until(i64::MAX).len(), MAX_PENDING_OPS + 10);
+        assert_eq!(hub.counters.rate_limited.load(Ordering::Relaxed), 0);
+        assert_eq!(hub.counters.queue_full.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_value_that_lived_between_two_snapshots_is_reported_from_its_writes() {
+        // `New-ItemProperty`, 300 ms, `Remove-ItemProperty`: no snapshot
+        // ever sees the value. The delete is delivered first.
+        let hub = WriterHub::default();
+        hub.record(op("f300", OpKind::Delete, 100, T0 + 3));
+        hub.record(set("f300", "p.exe", 100, T0));
+        let mut world = World::new();
+        let planned = world.poll(hub.drain_until(T0 + SECOND));
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:f300:-->p.exe:100",
+                "etw:delete:f300:p.exe->-:100"
+            ]
+        );
+        assert!(planned.iter().all(|p| p.data.short_lived == Some(true)));
+        assert_eq!(world.counters.short_lived_events.load(Ordering::Relaxed), 2);
+        assert_eq!(world.counters.unchanged_writes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_short_lived_value_whose_data_was_not_captured_is_still_reported() {
+        let mut world = World::new();
+        let planned = world.poll(vec![
+            op("f300", OpKind::Set(None), 100, T0),
+            op("f300", OpKind::Delete, 100, T0 + 3),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            ["etw:create:f300:-->-:100", "etw:delete:f300:-->-:100"]
+        );
+        assert!(planned.iter().all(|p| p.data.short_lived == Some(true)));
+    }
+
+    #[test]
+    fn an_uncaptured_create_the_snapshot_shows_is_one_create() {
+        let mut world = World::new();
+        world.write("x", "long.exe");
+        let planned = world.poll(vec![op("x", OpKind::Set(None), 100, T0)]);
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->long.exe:100"]);
+        assert_eq!(planned[0].data.short_lived, None);
+        // Data written right after the create belongs to it.
+        world.write("y", "b.exe");
+        let planned = world.poll(vec![
+            op("y", OpKind::Set(None), 100, T0 + 1),
+            op("y", OpKind::Set(None), 100, T0 + 2),
+            set("y", "b.exe", 100, T0 + 3),
+        ]);
+        assert_eq!(describe(&planned), ["snapshot:create:y:-->b.exe:100"]);
+        // And with a delete after it, one create and one delete.
+        let planned = world.poll(vec![
+            op("z", OpKind::Set(None), 100, T0 + 4),
+            set("z", "c.exe", 100, T0 + 5),
+            op("z", OpKind::Delete, 100, T0 + 6),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            ["etw:create:z:-->c.exe:100", "etw:delete:z:c.exe->-:100"]
+        );
+    }
+
+    /// The collector's poll: drain, plan with scratch counters, retry or
+    /// commit, exactly like `regwatch`.
+    struct Collector {
+        world: World,
+        hub: WriterHub,
+        reported: HashSet<ValueKey>,
+        represented_until: i64,
+        retry: AttributionRetry,
+        active: bool,
+        unread: Unread,
+    }
+
+    impl Collector {
+        fn new() -> Self {
+            Self {
+                world: World::new(),
+                hub: WriterHub::default(),
+                reported: HashSet::new(),
+                represented_until: T0 - SECOND,
+                retry: AttributionRetry::default(),
+                active: true,
+                unread: Unread::default(),
+            }
+        }
+
+        /// `None` when the poll is planned again.
+        fn poll(&mut self, cutoff: i64, snapshot_done: i64) -> Option<Vec<Planned>> {
+            let new = snapshot(&self.world.reg, SPECS);
+            let scratch = Counters::default();
+            let drained = self.hub.drain_until(cutoff);
+            let seen = drop_represented(
+                drained.clone(),
+                &self.world.old,
+                &self.reported,
+                self.represented_until,
+                &scratch,
+            );
+            let mut gate = self.world.gate.clone();
+            let (mut planned, shadow) = plan_with_writers(
+                &self.world.old,
+                &new,
+                &mut gate,
+                Instant::now(),
+                seen,
+                &self.world.shadow,
+                &scratch,
+            );
+            if self.retry.decide(
+                &mut planned,
+                cutoff,
+                Commit {
+                    gate: &mut gate,
+                    now: Instant::now(),
+                    unread: &self.unread,
+                },
+                self.active,
+                &scratch,
+            ) == Attempt::Retry
+            {
+                self.hub.requeue(drained);
+                return None;
+            }
+            self.hub.counters.add(&scratch);
+            self.reported = changed_values(&self.world.old, &new);
+            self.represented_until = snapshot_done;
+            self.world.old = new;
+            self.world.shadow = shadow;
+            self.world.gate = gate;
+            Some(planned)
+        }
+
+        fn count(&self, label: &str) -> u64 {
+            self.hub
+                .counters
+                .snapshot()
+                .get(label)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn a_write_delivered_after_its_snapshot_gets_its_writer_on_the_retry() {
+        // `reg add` lands after the flush: the snapshot shows the value, the
+        // write is delivered a moment later, stamped after the cutoff.
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.hub.record(set("x", "calc.exe", 100, T0 + 10));
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:100"]);
+        assert_eq!(collector.count("attribution_retries"), 1);
+        assert_eq!(collector.count("late_attributed"), 1);
+        assert_eq!(collector.count("unattributed_changes"), 0);
+        assert_eq!(collector.count("already_reported"), 0);
+        // Nothing is reported twice, also when the write is delivered again.
+        collector.hub.record(set("x", "calc.exe", 100, T0 + 10));
+        let planned = collector.poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20);
+        assert_eq!(planned.map(|p| p.len()), Some(0));
+    }
+
+    #[test]
+    fn an_etw_event_after_the_snapshot_and_after_the_retries_is_dropped_once() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(collector.count("attribution_retries"), 2);
+        assert_eq!(collector.count("unattributed_changes"), 1);
+        assert_eq!(collector.count("late_attributed"), 0);
+        // Too late to lend its writer: dropped, not a second create.
+        collector.hub.record(set("x", "calc.exe", 100, T0 + 10));
+        let planned = collector.poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20);
+        assert_eq!(planned.map(|p| p.len()), Some(0));
+        assert_eq!(collector.count("already_reported"), 1);
+    }
+
+    #[test]
+    fn a_retry_keeps_the_writes_it_had_and_reports_a_transient_once() {
+        let mut collector = Collector::new();
+        // A transient that ETW saw in full, plus a change still lacking
+        // its write.
+        collector.hub.record(set("t", "p.exe", 100, T0 - 5));
+        collector.hub.record(op("t", OpKind::Delete, 100, T0 - 4));
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        collector.hub.record(set("x", "calc.exe", 200, T0 + 10));
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:t:-->p.exe:100",
+                "etw:delete:t:p.exe->-:100",
+                "snapshot:create:x:-->calc.exe:200"
+            ]
+        );
+        assert_eq!(collector.count("short_lived_events"), 2, "counted once");
+    }
+
+    #[test]
+    fn no_retry_without_the_sensor_or_for_a_bulk_change() {
+        let mut collector = Collector::new();
+        collector.active = false;
+        collector.world.write("x", "calc.exe");
+        let planned = collector.poll(T0, T0 + 20).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(collector.count("attribution_retries"), 0);
+        assert_eq!(collector.count("unattributed_changes"), 0);
+
+        let mut collector = Collector::new();
+        for n in 0..=ATTRIBUTION_RETRY_MAX_CHANGES {
+            collector.world.write(&format!("bulk{n}"), "a.exe");
+        }
+        let planned = collector.poll(T0, T0 + 20).unwrap();
+        assert!(!planned.is_empty());
+        assert_eq!(collector.count("attribution_retries"), 0);
+    }
+
+    #[test]
+    fn counters_add_up_and_name_the_new_labels() {
+        let total = Counters::default();
+        let one = Counters::default();
+        one.late_attributed.fetch_add(2, Ordering::Relaxed);
+        one.short_lived_events.fetch_add(1, Ordering::Relaxed);
+        total.add(&one);
+        total.add(&one);
+        let labels = total.snapshot();
+        assert_eq!(labels["late_attributed"], 4);
+        assert_eq!(labels["short_lived_events"], 2);
+        assert_eq!(labels.len(), 2);
+    }
+
+    #[test]
+    fn a_change_reverted_while_waiting_for_its_writer_is_still_reported() {
+        // The snapshot sees a value without a writer; before the retry the
+        // value is gone again and no write event ever arrives.
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(planned[0].data.short_lived, Some(true));
+        assert_eq!(collector.count("retry_reverted"), 1);
+        assert_eq!(collector.count("short_lived_events"), 1);
+        assert_eq!(collector.count("attribution_retries"), 1);
+        // The value stays gone: nothing more to say about it.
+        let planned = collector.poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20);
+        assert_eq!(planned.map(|p| p.len()), Some(0));
+    }
+
+    #[test]
+    fn a_change_still_there_after_the_retry_is_reported_once() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(planned[0].data.short_lived, None);
+        assert_eq!(collector.count("retry_reverted"), 0);
+        assert_eq!(collector.count("unattributed_changes"), 1);
+    }
+
+    #[test]
+    fn an_uncaptured_create_a_later_snapshot_shows_is_not_reported_twice() {
+        // The create's event is planned before the snapshot sees the value.
+        let mut world = World::new();
+        let planned = world.poll(vec![op("x", OpKind::Set(None), 100, T0)]);
+        assert_eq!(describe(&planned), ["etw:create:x:-->-:100"]);
+        assert_eq!(world.shadow.len(), 1);
+        world.write("x", "late.exe");
+        let planned = world.poll(Vec::new());
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        assert_eq!(world.counters.already_reported.load(Ordering::Relaxed), 1);
+        assert!(world.shadow.is_empty());
+        // A real change after that is reported again.
+        world.write("x", "other.exe");
+        let planned = world.poll(Vec::new());
+        assert_eq!(
+            describe(&planned),
+            ["snapshot:modify:x:late.exe->other.exe:-"]
+        );
+    }
+
+    #[test]
+    fn an_uncaptured_create_followed_by_its_delete_in_a_later_poll_is_a_delete() {
+        let mut world = World::new();
+        world.poll(vec![op("x", OpKind::Set(None), 100, T0)]);
+        let planned = world.poll(vec![op("x", OpKind::Delete, 100, T0 + SECOND)]);
+        assert_eq!(describe(&planned), ["etw:delete:x:-->-:100"]);
+        assert!(world.shadow.is_empty());
+    }
+
+    #[test]
+    fn another_process_writing_after_an_uncaptured_create_keeps_the_creator() {
+        let mut world = World::new();
+        world.write("x", "b.exe");
+        let planned = world.poll(vec![
+            op("x", OpKind::Set(None), 100, T0),
+            set("x", "b.exe", 200, T0 + 1),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            ["etw:create:x:-->-:100", "snapshot:create:x:-->b.exe:200"]
+        );
+        // The same with a value no snapshot saw.
+        let planned = world.poll(vec![
+            op("y", OpKind::Set(None), 100, T0 + 2),
+            set("y", "c.exe", 200, T0 + 3),
+            op("y", OpKind::Delete, 200, T0 + 4),
+        ]);
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:y:-->-:100",
+                "etw:modify:y:-->c.exe:200",
+                "etw:delete:y:c.exe->-:200"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_reverted_occurrence_gets_its_own_id() {
+        let mut collector = Collector::new();
+        let mut ids = Vec::new();
+        for round in 0..2 {
+            let at = T0 + round * 10 * SECOND;
+            collector.world.write("x", "calc.exe");
+            assert!(collector.poll(at, at + 20).is_none());
+            collector.world.remove("x");
+            let planned = collector.poll(at + SECOND, at + SECOND + 20).unwrap();
+            assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+            assert_eq!(
+                planned[0].reverted_at,
+                Some(at),
+                "the first snapshot's cutoff"
+            );
+            ids.push(reverted_event_id(
+                planned[0].reverted_at.unwrap(),
+                &planned[0].action,
+                &planned[0].data,
+            ));
+        }
+        assert_ne!(ids[0], ids[1], "a second occurrence is no duplicate");
+        assert_eq!(collector.count("retry_reverted"), 2);
+    }
+
+    #[test]
+    fn a_change_overwritten_while_waiting_for_its_writer_keeps_both_states() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "malicious.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.write("x", "benign.exe");
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "snapshot:create:x:-->benign.exe:-",
+                "snapshot:create:x:-->malicious.exe:-"
+            ]
+        );
+        assert_eq!(planned[0].data.short_lived, None);
+        assert_eq!(planned[1].data.short_lived, Some(true));
+        assert_eq!(collector.count("retry_reverted"), 1);
+    }
+
+    #[test]
+    fn a_state_seen_only_on_a_later_attempt_is_kept_too() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "a.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        collector.world.write("x", "b.exe");
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        collector.world.remove("x");
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "snapshot:create:x:-->a.exe:-",
+                "snapshot:create:x:-->b.exe:-"
+            ]
+        );
+        assert_eq!(collector.count("retry_reverted"), 2);
+    }
+
+    #[test]
+    fn a_late_write_without_data_takes_the_data_the_held_snapshot_saw() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "malicious.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        // Its write arrives late and without data, and so does the delete.
+        collector
+            .hub
+            .record(op("x", OpKind::Set(None), 100, T0 - 5));
+        collector.hub.record(op("x", OpKind::Delete, 100, T0 + 500));
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(
+            describe(&planned),
+            ["etw:create:x:-->malicious.exe:100", "etw:delete:x:-->-:100"],
+            "one create, with the data, and its delete"
+        );
+        assert_eq!(collector.count("retry_reverted"), 0);
+    }
+
+    #[test]
+    fn an_attributed_value_deleted_during_another_values_retry_keeps_its_data() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "a.exe");
+        collector.world.write("y", "b.exe");
+        collector
+            .hub
+            .record(op("y", OpKind::Set(None), 100, T0 - 5));
+        assert!(collector.poll(T0, T0 + 20).is_none(), "x has no writer");
+        collector.world.remove("y");
+        collector.hub.record(op("y", OpKind::Delete, 100, T0 + 500));
+        assert!(collector.poll(T0 + SECOND, T0 + SECOND + 20).is_none());
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        let y: Vec<_> = describe(&planned)
+            .into_iter()
+            .filter(|d| d.contains(":y:"))
+            .collect();
+        assert_eq!(
+            y,
+            ["etw:create:y:-->b.exe:100", "etw:delete:y:-->-:100"],
+            "the data the first snapshot saw is kept"
+        );
+    }
+
+    #[test]
+    fn reverted_changes_are_charged_to_the_storm_budget() {
+        // One event of budget left: without charging the committed gate,
+        // every round of create-and-remove would be reported.
+        let mut collector = Collector::new();
+        let now = Instant::now();
+        for _ in 0..STORM_MAX_PER_WINDOW - 1 {
+            assert!(collector.world.gate.admit("run_key", now));
+        }
+        let mut reported = 0;
+        for round in 0..3 {
+            let at = T0 + round * 10 * SECOND;
+            let name = format!("x{round}");
+            collector.world.write(&name, "calc.exe");
+            if collector.poll(at, at + 20).is_some() {
+                continue;
+            }
+            collector.world.remove(&name);
+            reported += collector.poll(at + SECOND, at + SECOND + 20).unwrap().len();
+        }
+        assert_eq!(reported, 1);
+        assert_eq!(collector.count("retry_reverted"), 1);
+    }
+
+    #[test]
+    fn a_write_deleted_before_the_snapshot_does_not_take_its_data() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "malicious.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        // Late: a create and delete both before the snapshot, so the value
+        // it saw was written again by a write ETW never delivered.
+        collector
+            .hub
+            .record(op("x", OpKind::Set(None), 100, T0 - 20));
+        collector.hub.record(op("x", OpKind::Delete, 100, T0 - 10));
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(
+            describe(&planned),
+            [
+                "etw:create:x:-->-:100",
+                "etw:delete:x:-->-:100",
+                "snapshot:create:x:-->malicious.exe:-"
+            ]
+        );
+        assert_eq!(planned[2].data.short_lived, Some(true));
+    }
+
+    #[test]
+    fn a_held_change_in_a_scope_unreadable_on_retry_is_not_reverted() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        // The scope fails to read: the retained baseline has no value.
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        assert_eq!(collector.count("retry_reverted"), 0);
+        // Readable again with the value unchanged: one create.
+        collector.unread = Unread::default();
+        collector.world.write("x", "calc.exe");
+        let planned = collector.poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20);
+        let planned = match planned {
+            Some(planned) => planned,
+            None => collector
+                .poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20)
+                .or_else(|| collector.poll(T0 + 4 * SECOND, T0 + 4 * SECOND + 20))
+                .unwrap(),
+        };
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+    }
+
+    #[test]
+    fn a_held_change_gone_while_its_scope_was_unreadable_is_reported_once_readable() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        // Still unreadable: the change keeps waiting.
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        // Readable again, the value is gone: the seen change is reported.
+        collector.unread = Unread::default();
+        let planned = collector
+            .poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        assert_eq!(planned[0].data.short_lived, Some(true));
+        assert_eq!(collector.count("retry_reverted"), 1);
+        let planned = collector
+            .poll(T0 + 4 * SECOND, T0 + 4 * SECOND + 20)
+            .unwrap();
+        assert!(
+            planned.is_empty(),
+            "reported once: {:?}",
+            describe(&planned)
+        );
+    }
+
+    #[test]
+    fn a_change_held_again_while_waiting_for_its_scope_is_reported_once() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none(), "held back");
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        // Readable for one scan, the value unchanged: held again.
+        collector.unread = Unread::default();
+        collector.world.write("x", "calc.exe");
+        assert!(collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .is_none());
+        // Unreadable on the retry again.
+        collector.world.remove("x");
+        collector.unread = Unread::scopes([r"HKU"], &[]);
+        let planned = collector
+            .poll(T0 + 3 * SECOND, T0 + 3 * SECOND + 20)
+            .unwrap();
+        assert!(planned.is_empty(), "{:?}", describe(&planned));
+        assert_eq!(collector.retry.unread.len(), 1);
+        // Readable, the value gone: one report.
+        collector.unread = Unread::default();
+        let planned = collector
+            .poll(T0 + 4 * SECOND, T0 + 4 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+    }
+
+    #[test]
+    fn held_changes_waiting_for_an_unreadable_scope_are_bounded() {
+        let mut collector = Collector::new();
+        let mut at = T0;
+        for round in 0..5 {
+            collector.unread = Unread::default();
+            for i in 0..ATTRIBUTION_RETRY_MAX_CHANGES {
+                collector.world.write(&format!("v{round}-{i}"), "calc.exe");
+            }
+            assert!(collector.poll(at, at + 20).is_none(), "held back");
+            for i in 0..ATTRIBUTION_RETRY_MAX_CHANGES {
+                collector.world.remove(&format!("v{round}-{i}"));
+            }
+            collector.unread = Unread::scopes([r"HKU"], &[]);
+            at += SECOND;
+            let planned = collector.poll(at, at + 20).unwrap();
+            assert!(planned.is_empty(), "{:?}", describe(&planned));
+            at += SECOND;
+        }
+        assert_eq!(collector.retry.unread.len(), MAX_UNREAD_HELD);
+        assert_eq!(
+            collector.count("unread_overflow"),
+            (5 * ATTRIBUTION_RETRY_MAX_CHANGES - MAX_UNREAD_HELD) as u64
+        );
+    }
+
+    #[test]
+    fn unread_covers_failed_scopes_and_unseen_users() {
+        let unread = Unread::scopes([r"HKLM\Software\A"], &["S-1-5-21-1"]);
+        assert!(unread.covers(r"hklm\software\a\b", None));
+        assert!(!unread.covers(r"HKLM\Software\AB", None));
+        assert!(unread.covers(r"HKU\S-1-5-21-2\x", Some("S-1-5-21-2")));
+        assert!(!unread.covers(r"HKU\S-1-5-21-1\x", Some("S-1-5-21-1")));
+        assert!(!Unread::default().covers(r"HKU\S\x", Some("S")));
     }
 }
