@@ -34,6 +34,11 @@ use super::commands::{CommandEnvelope, Verdict, Verifier, WireCommand};
 const POLL_FAILURE_ALERT_THRESHOLD: u32 = 5;
 
 /// How long the backend is asked to hold an empty poll open.
+/// Upper bound for one polled command batch. Commands are small (scripts and
+/// honeytoken bodies are a few KiB); the cap only stops a hostile or broken
+/// backend from making the agent buffer an unbounded reply.
+const MAX_COMMAND_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
 const LONG_POLL_WAIT_SECS: u64 = 25;
 /// Request timeout for a held poll: the hold plus slack for the round trip. The
 /// shared control client's 30 s would sit too close to the 25 s hold.
@@ -203,7 +208,7 @@ impl CommandPuller {
             return PollOutcome::Failed;
         }
 
-        let body = match resp.bytes().await {
+        let body = match crate::http::bounded_body(resp, MAX_COMMAND_BATCH_BYTES).await {
             Ok(body) => body,
             Err(e) => {
                 warn!("command poll body failed: {e}");
