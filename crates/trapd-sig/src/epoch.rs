@@ -80,13 +80,26 @@ impl EpochStore for FileEpochStore {
     }
 
     fn store(&self, epoch: u64) -> io::Result<()> {
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
+        // A fresh name opened with `create_new` (O_EXCL): it never follows a
+        // planted symlink and two concurrent writers never share a temp file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = self.path.with_file_name(name);
+        let written = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             writeln!(f, "{epoch}")?;
             f.sync_all()?;
+            std::fs::rename(&tmp, &self.path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, &self.path)?;
+        written?;
         if let Some(dir) = self.path.parent() {
             // Best effort: make the rename durable on filesystems that need it.
             if let Ok(d) = std::fs::File::open(dir) {
@@ -94,5 +107,37 @@ impl EpochStore for FileEpochStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod file_store_tests {
+    use super::*;
+
+    #[test]
+    fn store_roundtrips_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("trapd_epoch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FileEpochStore::new(dir.join("epoch"));
+        assert_eq!(store.load().unwrap(), 0);
+        store.store(7).unwrap();
+        store.store(9).unwrap();
+        assert_eq!(store.load().unwrap(), 9);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_never_writes_through_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!("trapd_epoch_ln_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        // The old code wrote to the predictable `<path>.tmp`.
+        std::os::unix::fs::symlink(&victim, dir.join("epoch.tmp")).unwrap();
+        FileEpochStore::new(dir.join("epoch")).store(3).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
