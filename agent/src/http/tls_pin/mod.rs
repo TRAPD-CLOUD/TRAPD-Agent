@@ -7,11 +7,24 @@
 //! A pin never replaces normal validation.
 //!
 //! Modes (see [`decide`]):
-//! * no pins configured: **report-only**. The observed SPKI hashes are
-//!   recorded so an operator can copy them into the pin list.
+//! * no pins configured: the observed SPKI hashes are recorded so an operator
+//!   can copy them into the pin list. Nothing is ever refused.
 //! * pins configured: at least one presented certificate (leaf or an
-//!   intermediate the server sends) must match a pin, else the handshake is
-//!   refused and a mismatch is queued for `selfprotect.tls_pin_mismatch`.
+//!   intermediate the server sends) must match a pin. On a mismatch the agent
+//!   logs a warning and queues `selfprotect.tls_pin_mismatch`; whether it also
+//!   refuses the handshake depends on the [`PinEnforcement`] mode:
+//!   - [`PinEnforcement::ReportOnly`] (**current default**): log and report,
+//!     but keep the connection.
+//!   - [`PinEnforcement::Enforce`]: refuse the handshake.
+//!
+//!   Set with `pin_mode` in `network_guard.json` or `TRAPD_TLS_PIN_MODE`
+//!   (`report_only` | `enforce`). A settings file that cannot be read always
+//!   enforces (fail closed), since its mode is unknown.
+//!
+//!   Rollout plan (owner decision dec1): ship report-only for one release
+//!   cycle and watch `selfprotect.tls_pin_mismatch` with `enforced: false`
+//!   across the fleet. In the following release flip [`DEFAULT_ENFORCEMENT`]
+//!   to `Enforce`; `report_only` then stays only as an explicit opt-out.
 //! * a tenant inspection CA pin is accepted like a backend pin, so a corporate
 //!   TLS-inspection proxy keeps working once the tenant approved its CA.
 //!
@@ -41,6 +54,40 @@ pub mod settings;
 pub mod signed_pins;
 
 pub type Pin = [u8; 32];
+
+/// What a pin mismatch does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinEnforcement {
+    /// Log and report the mismatch; keep the connection.
+    #[default]
+    ReportOnly,
+    /// Refuse the handshake.
+    Enforce,
+}
+
+/// Mode used when nothing is configured. Report-only for one release cycle,
+/// then `Enforce` (see the module docs).
+pub const DEFAULT_ENFORCEMENT: PinEnforcement = PinEnforcement::ReportOnly;
+
+impl PinEnforcement {
+    /// `report_only` / `report-only` / `enforce`, case-insensitive.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "report_only" => Ok(Self::ReportOnly),
+            "enforce" => Ok(Self::Enforce),
+            other => Err(format!(
+                "TLS pin mode {other:?} is not one of report_only, enforce"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReportOnly => "report_only",
+            Self::Enforce => "enforce",
+        }
+    }
+}
 
 const MAX_OBSERVED: usize = 64;
 const MAX_MISMATCHES: usize = 16;
@@ -203,7 +250,13 @@ pub struct PinMismatch {
     /// SPKI pins of the chain the server presented (leaf first).
     pub observed: Vec<String>,
     pub count: u64,
+    /// The handshake was refused (enforce mode). `false`: report-only, the
+    /// connection went ahead.
+    pub enforced: bool,
 }
+
+/// `(host, observed chain pins, enforced)`.
+type MismatchKey = (String, Vec<String>, bool);
 
 struct MismatchSlot {
     rec: PinMismatch,
@@ -224,7 +277,10 @@ pub struct PinState {
     /// high-water file so a failed write cannot enable a later implicit downgrade.
     signed_memory: Mutex<Option<signed_pins::HighWater>>,
     observed: Mutex<BTreeSet<String>>,
-    mismatches: Mutex<HashMap<(String, Vec<String>), MismatchSlot>>,
+    mismatches: Mutex<HashMap<MismatchKey, MismatchSlot>>,
+    /// `true`: a pin mismatch refuses the handshake ([`PinEnforcement::Enforce`]).
+    /// `false` (the `Default`): report-only.
+    enforce_mismatch: AtomicBool,
     /// Signed `require_pq_kex`: offer and accept only the hybrid post-quantum
     /// key exchange (TLS 1.3 only). Applied like the signed pins.
     require_pq_kex: AtomicBool,
@@ -242,6 +298,30 @@ impl PinState {
             local: policy,
             ..Default::default()
         })
+    }
+
+    /// Same as [`Self::with_policy`], with an explicit mismatch mode.
+    pub fn with_policy_and_mode(policy: PinPolicy, mode: PinEnforcement) -> Arc<Self> {
+        let s = Self::with_policy(policy);
+        s.set_enforcement(mode);
+        s
+    }
+
+    pub fn enforcement(&self) -> PinEnforcement {
+        if self.enforce_mismatch.load(Ordering::SeqCst) {
+            PinEnforcement::Enforce
+        } else {
+            PinEnforcement::ReportOnly
+        }
+    }
+
+    /// Change the mismatch mode; a change moves the generation so pooled
+    /// connections accepted under report-only are not reused after enforce.
+    pub fn set_enforcement(&self, mode: PinEnforcement) {
+        let on = mode == PinEnforcement::Enforce;
+        if self.enforce_mismatch.swap(on, Ordering::SeqCst) != on {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn local_policy(&self) -> &PinPolicy {
@@ -291,13 +371,16 @@ impl PinState {
         }
     }
 
-    fn record_mismatch(&self, host: &str, chain: &[Pin]) {
+    /// Returns `true` the first time this `(host, chain, mode)` is seen.
+    fn record_mismatch(&self, host: &str, chain: &[Pin], enforced: bool) -> bool {
         let observed: Vec<String> = chain.iter().map(encode_pin).collect();
+        let mut new = false;
         if let Ok(mut m) = self.mismatches.lock() {
-            let key = (host.to_string(), observed.clone());
+            let key = (host.to_string(), observed.clone(), enforced);
             if let Some(slot) = m.get_mut(&key) {
                 slot.rec.count += 1;
             } else if m.len() < MAX_MISMATCHES {
+                new = true;
                 m.insert(
                     key,
                     MismatchSlot {
@@ -305,12 +388,14 @@ impl PinState {
                             host: host.to_string(),
                             observed,
                             count: 1,
+                            enforced,
                         },
                         last_taken: None,
                     },
                 );
             }
         }
+        new
     }
 
     /// Observed pins (report-only mode) not yet returned before.
@@ -345,25 +430,31 @@ impl PinState {
 /// document (or one with an unknown field) may well have contained pins, and silently running
 /// report-only would switch the protection off for the life of the process. Reject every backend
 /// certificate instead; the error is loud and the events stay queued until the file is fixed.
-fn policy_from_settings(loaded: Result<settings::Settings, String>) -> PinPolicy {
+///
+/// The mismatch mode comes from the same settings; an unreadable document
+/// enforces, because the mode it asked for is unknown.
+fn policy_from_settings(loaded: Result<settings::Settings, String>) -> (PinPolicy, PinEnforcement) {
     match loaded {
         Ok(settings) => {
             let (policy, err) =
                 PinPolicy::from_lists(&settings.spki_pins, &settings.inspection_ca_pins);
             if let Some(e) = err {
-                tracing::error!(error = %e, "invalid TLS pin in configuration; enforcing the valid pins only");
+                tracing::error!(error = %e, "invalid TLS pin in configuration; checking the valid pins only");
             }
-            policy
+            (policy, settings.pin_mode)
         }
         Err(e) => {
             tracing::error!(
                 error = %e,
                 "network guard settings unreadable; rejecting all backend certificates until fixed"
             );
-            PinPolicy {
-                enforce: true,
-                ..PinPolicy::default()
-            }
+            (
+                PinPolicy {
+                    enforce: true,
+                    ..PinPolicy::default()
+                },
+                PinEnforcement::Enforce,
+            )
         }
     }
 }
@@ -373,17 +464,21 @@ fn policy_from_settings(loaded: Result<settings::Settings, String>) -> PinPolicy
 pub fn global() -> &'static Arc<PinState> {
     static STATE: OnceLock<Arc<PinState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        let policy = policy_from_settings(settings::Settings::load());
+        let (policy, mode) = policy_from_settings(settings::Settings::load());
         if policy.enforce {
             tracing::info!(
                 pins = policy.pins.len(),
                 inspection = policy.inspection.len(),
-                "TLS: backend SPKI pinning enforced"
+                mode = mode.as_str(),
+                "TLS: backend SPKI pins configured"
             );
         } else {
-            tracing::info!("TLS: no SPKI pins configured, running in report-only mode");
+            tracing::info!(
+                mode = mode.as_str(),
+                "TLS: no SPKI pins configured, recording observed pins only"
+            );
         }
-        let state = PinState::with_policy(policy);
+        let state = PinState::with_policy_and_mode(policy, mode);
         // Pins delivered through the signed config apply from the first connection of the process,
         // whichever code path makes it: binary-integrity failure reports and standalone CLI
         // commands open backend connections long before (or without) the normal start-up path
@@ -516,10 +611,26 @@ impl ServerCertVerifier for PinningVerifier {
                 Ok(ok)
             }
             PinDecision::Mismatch => {
-                self.state.record_mismatch(&server_name.to_str(), &chain);
-                Err(TlsError::General(
-                    "backend certificate chain does not match any configured SPKI pin".into(),
-                ))
+                let host = server_name.to_str();
+                let enforce = self.state.enforcement() == PinEnforcement::Enforce;
+                if self.state.record_mismatch(&host, &chain, enforce) {
+                    let observed: Vec<String> = chain.iter().map(encode_pin).collect();
+                    tracing::warn!(
+                        host = %host,
+                        observed = ?observed,
+                        mode = self.state.enforcement().as_str(),
+                        "TLS: backend certificate chain does not match any configured SPKI pin"
+                    );
+                }
+                if enforce {
+                    Err(TlsError::General(
+                        "backend certificate chain does not match any configured SPKI pin".into(),
+                    ))
+                } else {
+                    // Report-only: the chain already passed normal validation.
+                    self.state.record_observed(&chain);
+                    Ok(ok)
+                }
             }
         }
     }
@@ -639,7 +750,8 @@ mod tests {
 
     #[test]
     fn unreadable_settings_reject_instead_of_falling_back_to_report_only() {
-        let p = policy_from_settings(Err("unknown field `spki_pinz`".into()));
+        let (p, mode) = policy_from_settings(Err("unknown field `spki_pinz`".into()));
+        assert_eq!(mode, PinEnforcement::Enforce, "unknown mode fails closed");
         assert!(p.enforce && p.pins.is_empty() && p.inspection.is_empty());
         assert_eq!(decide(&p, &[[1; 32]]), PinDecision::Mismatch);
     }
@@ -650,7 +762,7 @@ mod tests {
         // pinned key; it then appends a certificate that does. WebPKI ignores the extra
         // certificate, so a pin must not match it either.
         let (policy, _) = PinPolicy::from_lists(&[OTHER_PIN.into()], &[]);
-        let state = PinState::with_policy(policy);
+        let state = PinState::with_policy_and_mode(policy, PinEnforcement::Enforce);
         let v = verifier(Arc::clone(&state));
         let r = v.verify_server_cert(
             &der(LEAF),
@@ -699,7 +811,7 @@ mod tests {
     #[test]
     fn pin_mismatch_refuses_and_is_reported_once() {
         let (policy, _) = PinPolicy::from_lists(&[CA_PIN.into()], &[]);
-        let state = PinState::with_policy(policy);
+        let state = PinState::with_policy_and_mode(policy, PinEnforcement::Enforce);
         let v = verifier(Arc::clone(&state));
         // Chain is valid but carries no pinned key (the CA is not sent).
         assert!(verify(&v, LEAF, "backend.test").is_err());
@@ -709,7 +821,71 @@ mod tests {
         assert_eq!(m[0].host, "backend.test");
         assert_eq!(m[0].observed, [LEAF_PIN]);
         assert_eq!(m[0].count, 2);
+        assert!(m[0].enforced);
         assert!(state.take_mismatches().is_empty(), "not repeated at once");
+    }
+
+    #[test]
+    fn default_mode_is_report_only() {
+        assert_eq!(DEFAULT_ENFORCEMENT, PinEnforcement::ReportOnly);
+        assert_eq!(PinEnforcement::default(), DEFAULT_ENFORCEMENT);
+        assert_eq!(PinState::default().enforcement(), DEFAULT_ENFORCEMENT);
+        let (_, mode) = policy_from_settings(Ok(settings::Settings::default()));
+        assert_eq!(mode, DEFAULT_ENFORCEMENT);
+    }
+
+    #[test]
+    fn report_only_mismatch_connects_but_is_logged_and_reported() {
+        let (policy, _) = PinPolicy::from_lists(&[CA_PIN.into()], &[]);
+        let state = PinState::with_policy_and_mode(policy, PinEnforcement::ReportOnly);
+        let v = verifier(Arc::clone(&state));
+        verify(&v, LEAF, "backend.test").unwrap();
+        verify(&v, LEAF, "backend.test").unwrap();
+        let m = state.take_mismatches();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].observed, [LEAF_PIN]);
+        assert_eq!(m[0].count, 2);
+        assert!(!m[0].enforced);
+        assert_eq!(state.observed_pins(), [LEAF_PIN]);
+    }
+
+    #[test]
+    fn report_only_never_relaxes_normal_validation() {
+        let (policy, _) = PinPolicy::from_lists(&[CA_PIN.into()], &[]);
+        let state = PinState::with_policy_and_mode(policy, PinEnforcement::ReportOnly);
+        let v = verifier(Arc::clone(&state));
+        assert!(verify(&v, OTHER, "backend.test").is_err(), "rogue CA");
+        assert!(verify(&v, LEAF, "evil.test").is_err(), "wrong host");
+        assert!(state.take_mismatches().is_empty());
+    }
+
+    #[test]
+    fn switching_to_enforce_refuses_and_moves_the_generation() {
+        let (policy, _) = PinPolicy::from_lists(&[CA_PIN.into()], &[]);
+        let state = PinState::with_policy(policy);
+        let v = verifier(Arc::clone(&state));
+        verify(&v, LEAF, "backend.test").unwrap();
+        let g = state.generation();
+        state.set_enforcement(PinEnforcement::Enforce);
+        assert_ne!(state.generation(), g, "pooled connections are dropped");
+        assert!(verify(&v, LEAF, "backend.test").is_err());
+        let g = state.generation();
+        state.set_enforcement(PinEnforcement::Enforce);
+        assert_eq!(state.generation(), g, "no-op does not move it");
+    }
+
+    #[test]
+    fn pin_mode_parsing() {
+        assert_eq!(
+            PinEnforcement::parse("enforce"),
+            Ok(PinEnforcement::Enforce)
+        );
+        assert_eq!(
+            PinEnforcement::parse(" Report-Only "),
+            Ok(PinEnforcement::ReportOnly)
+        );
+        assert!(PinEnforcement::parse("off").is_err());
+        assert!(PinEnforcement::parse("").is_err());
     }
 
     #[test]
@@ -738,7 +914,7 @@ mod tests {
 
     #[test]
     fn set_policy_takes_effect_for_new_handshakes() {
-        let state = PinState::with_policy(PinPolicy::default());
+        let state = PinState::with_policy_and_mode(PinPolicy::default(), PinEnforcement::Enforce);
         let v = verifier(Arc::clone(&state));
         verify(&v, LEAF, "backend.test").unwrap();
         state.set_policy(PinPolicy::from_lists(&[CA_PIN.into()], &[]).0);

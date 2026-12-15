@@ -1821,6 +1821,21 @@ switch pinning off, the agent keeps enforcing the last set and reports
 `tls_pinning_disabled: true` clears it. Details and limits (a local admin can still
 wipe the state dir) in `agent/src/selfprotect/network_guard/signed_pins.rs`.
 
+**Pin enforcement mode (decision dec1).** What a pin mismatch *does* is a
+separate switch: `pin_mode` in `network_guard.json` or `TRAPD_TLS_PIN_MODE`,
+`report_only` or `enforce`. **The default is `report_only` for one release
+cycle**: a mismatch is logged (`warn`, once per host/chain) and reported as
+`selfprotect.tls_pin_mismatch` with `evidence.enforced: false` and
+`pin_mode: "report_only"`, and the connection proceeds. Normal WebPKI
+validation (trust anchors, hostname, validity) is never relaxed, in either
+mode. `enforce` refuses the handshake. "Keeps enforcing the last set" above
+means the set stays the one checked against; whether a mismatch blocks follows
+this mode. An unreadable settings file or an unknown `pin_mode` value fails
+closed (enforce). Changing the mode drops pooled connections. **Plan:** after
+one release cycle of fleet mismatch telemetry, flip `DEFAULT_ENFORCEMENT` in
+`agent/src/http/tls_pin/mod.rs` to `Enforce`; `report_only` then stays only as
+an explicit opt-out.
+
 **Post-quantum key exchange.** The backend channel (rustls on aws-lc-rs,
 `agent/src/http/mod.rs`) offers the hybrid X25519MLKEM768 first, then X25519,
 P-256, P-384. `require_pq_kex: true` (trailing field after

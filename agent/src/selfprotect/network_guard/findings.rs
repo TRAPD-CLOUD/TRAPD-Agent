@@ -154,14 +154,23 @@ impl Finding {
                 mitre_technique: Some("T1557".into()),
                 confidence: 90,
                 subject: clip(&m.host),
-                detail: "The agent refused the connection: the chain verified against the \
-                         trust anchors but carries none of the pinned keys (TLS interception \
-                         or an unannounced certificate rotation)"
-                    .into(),
+                detail: if m.enforced {
+                    "The agent refused the connection: the chain verified against the \
+                     trust anchors but carries none of the pinned keys (TLS interception \
+                     or an unannounced certificate rotation)"
+                } else {
+                    "Report-only pin mode: the connection was NOT refused. The chain \
+                     verified against the trust anchors but carries none of the pinned keys \
+                     (TLS interception or an unannounced certificate rotation)"
+                }
+                .into(),
                 evidence: serde_json::json!({
                     "host": clip(&m.host),
                     "observed_spki_sha256": m.observed,
-                    "refused_handshakes": m.count,
+                    "mismatched_handshakes": m.count,
+                    "refused_handshakes": if m.enforced { m.count } else { 0 },
+                    "enforced": m.enforced,
+                    "pin_mode": if m.enforced { "enforce" } else { "report_only" },
                     "reason": "no_pin_match",
                 }),
                 ..Default::default()
@@ -314,10 +323,23 @@ mod tests {
             host: "api.trapd.eu".into(),
             observed: vec!["AAA=".into()],
             count: 3,
+            enforced: true,
         });
         let d = f.detection();
         assert_eq!(d.rule_id, RULE_PIN_MISMATCH);
         assert_eq!(d.evidence["refused_handshakes"], 3);
+        assert_eq!(d.evidence["enforced"], true);
+        let r = Finding::PinMismatch(PinMismatch {
+            host: "api.trapd.eu".into(),
+            observed: vec!["AAA=".into()],
+            count: 3,
+            enforced: false,
+        });
+        assert_eq!(r.severity(), f.severity(), "report-only is still reported");
+        let d = r.detection();
+        assert_eq!(d.evidence["refused_handshakes"], 0);
+        assert_eq!(d.evidence["mismatched_handshakes"], 3);
+        assert_eq!(d.evidence["pin_mode"], "report_only");
         assert!(f.allow_keys().is_empty());
         assert_eq!(d.evidence["reason"], "no_pin_match");
     }
