@@ -200,7 +200,8 @@ pub struct Watcher {
     active: BTreeMap<String, Active>,
     pending: BTreeMap<String, Pending>,
     out: VecDeque<Lifecycle>,
-    last_reconcile: Instant,
+    /// `None`: reconcile on the next step (after an inotify queue overflow).
+    last_reconcile: Option<Instant>,
     budget: VecDeque<Instant>,
     /// Owner of the cgroup root (root in production). Directories owned by
     /// anyone else are delegated to that user, who can mkdir/rmdir freely.
@@ -219,7 +220,7 @@ impl Watcher {
             active: BTreeMap::new(),
             pending: BTreeMap::new(),
             out: VecDeque::new(),
-            last_reconcile: Instant::now(),
+            last_reconcile: Some(Instant::now()),
             budget: VecDeque::new(),
         };
         let root = w.root.clone();
@@ -413,7 +414,8 @@ impl Watcher {
                 if mask.contains(EventMask::Q_OVERFLOW) {
                     metrics().event_dropped(DropReason::KernelRingbufferFull);
                     // Re-walk: the lost events may have been containers.
-                    self.last_reconcile = now - RECONCILE;
+                    // Not `now - RECONCILE`: that panics within 30 s of boot.
+                    self.last_reconcile = None;
                     continue;
                 }
                 if mask.contains(EventMask::IGNORED) {
@@ -455,8 +457,11 @@ impl Watcher {
             }
         }
         self.settle_pending(now);
-        if now.duration_since(self.last_reconcile) >= RECONCILE {
-            self.last_reconcile = now;
+        if self
+            .last_reconcile
+            .is_none_or(|t| now.saturating_duration_since(t) >= RECONCILE)
+        {
+            self.last_reconcile = Some(now);
             self.reconcile();
         }
         let mut shipped = Vec::new();
