@@ -300,14 +300,7 @@ pub(crate) fn severity_of(action: &str) -> Severity {
 fn judge_rotated(path: &Path, seen: Instant) -> bool {
     let since = seen.checked_sub(ROTATED_ATTRIBUTION_SLACK).unwrap_or(seen);
     let who = super::rotated_log::take(path, since);
-    let stat = |p: &Path| {
-        use std::os::unix::fs::MetadataExt as _;
-        std::fs::metadata(p).ok().map(|m| (m.uid(), m.mode()))
-    };
-    match who
-        .as_ref()
-        .and_then(|w| w.excused_as(&stat).map(|r| (w, r)))
-    {
+    match who.as_ref().and_then(|w| w.excused_as().map(|r| (w, r))) {
         Some((w, rotator)) => {
             info!(
                 path = %path.display(),

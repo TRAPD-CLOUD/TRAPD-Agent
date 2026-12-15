@@ -805,16 +805,14 @@ fn record_rotated_log_unlink(ev: &RawFileUnlinkEvent, item: &[u8]) {
     if !super::rotated_log::watched(path, crate::paths::log_dir()) {
         return;
     }
-    // A process in another mount view names another file tree: its exe path
-    // would be checked against the host's files. Record it unverified.
-    let exe = if shares_agent_mount_view(ev.pid) {
-        super::rotated_log::verified_exe(
-            ev.pid,
-            start_time_after(item, std::mem::size_of::<RawFileUnlinkEvent>()),
-        )
-    } else {
-        None
-    };
+    // Verified by file identity, not by mount namespace: the shipped unit
+    // gives the agent its own mount namespace (ProtectSystem=strict).
+    let exe = super::rotated_log::verify_rotator(
+        ev.pid,
+        start_time_after(item, std::mem::size_of::<RawFileUnlinkEvent>()),
+        crate::paths::log_dir(),
+    )
+    .map(str::to_string);
     super::rotated_log::record(
         path,
         super::rotated_log::Unlinker {
