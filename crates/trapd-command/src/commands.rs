@@ -475,7 +475,8 @@ impl Verifier {
                     "command lifetime {}s exceeds {MAX_V1_COMMAND_TTL_SECS}s",
                     lifetime.num_seconds()
                 ),
-                Some(cmd.envelope.command_id),
+                // Correlate only commands addressed to this agent.
+                (cmd.envelope.agent_id == self.agent_id).then_some(cmd.envelope.command_id),
             );
         }
         self.check_envelope(&cmd.envelope, now)
@@ -932,6 +933,8 @@ mod cross_lang_tests {
             )
         };
         assert!(uncorrelated(other.verify_at(&cmd, vector_now())));
+        let long = signed_with_expiry("2099-12-31T23:59:59Z");
+        assert!(uncorrelated(other.verify_at(&long, vector_now())));
         assert!(matches!(
             local.verify_at(&cmd, vector_now()),
             Verdict::Ok(_)
