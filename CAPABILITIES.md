@@ -108,7 +108,7 @@ back through the pipeline (persist + backend + auto-response).
 
 | Capability | Status | Notes |
 |------------|--------|-------|
-| ATT&CK-mapped behavioural heuristics | ✅ | reverse shell, LOLBin, fileless, creds, persistence, GTFOBins, LD_PRELOAD, LD_AUDIT |
+| ATT&CK-mapped behavioural heuristics | ✅ | reverse shell, LOLBin, fileless, creds, persistence, GTFOBins, LD_PRELOAD, LD_AUDIT (shadow mode, see docs/attack-coverage.md) |
 | Stateful IOA attack-chain correlation | ✅ | process-tree lineage + sliding-window chains |
 | IOC matching (hash / IP / domain) | ✅ | hot-reloaded `<config>/iocs.json` |
 | Beaconing / DNS-tunnel / port-scan / lateral / IMDS | ✅ | cadence + windowed analytics |

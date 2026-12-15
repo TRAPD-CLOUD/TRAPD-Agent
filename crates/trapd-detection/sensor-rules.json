@@ -57,7 +57,7 @@
   "id": "injection.ld_audit_runtime",
   "base": "high",
   "max": "critical",
-  "mode": "alert",
+  "mode": "shadow",
   "base_from_event": false,
   "tactic": "TA0005 Defense Evasion",
   "technique": "T1574.006"
