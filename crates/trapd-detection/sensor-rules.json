@@ -54,6 +54,15 @@
   "technique": "T1574.006"
  },
  {
+  "id": "injection.ld_audit_runtime",
+  "base": "high",
+  "max": "critical",
+  "mode": "alert",
+  "base_from_event": false,
+  "tactic": "TA0005 Defense Evasion",
+  "technique": "T1574.006"
+ },
+ {
   "id": "deception.honeytoken_tamper",
   "base": "critical",
   "max": "critical",
