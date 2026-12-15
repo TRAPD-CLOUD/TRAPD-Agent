@@ -177,18 +177,18 @@ pub fn sys_enter_fchownat(ctx: TracePointContext) -> u32 {
 #[inline(always)]
 fn try_unlink(ctx: &TracePointContext) -> Result<(), i64> {
     let path_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
-    unlink_enter(path_uptr)
+    unlink_enter(path_uptr, &crate::scratch::SCRATCH_UNLINKAT)
 }
 
 /// Shared with the raw `sys_enter` dispatcher (unlink/unlinkat).
 #[inline(always)]
-pub(crate) fn unlink_enter(path_uptr: u64) -> Result<(), i64> {
+pub(crate) fn unlink_enter(path_uptr: u64, scratch: &crate::scratch::Scratch) -> Result<(), i64> {
     if path_uptr == 0 {
         return Ok(());
     }
 
     // ── Honeytoken tamper gate: a bait file is being deleted ─────────────────
-    crate::file_open::check_honeytoken_user(path_uptr, 0, crate::file_open::ACCESS_UNLINK);
+    crate::file_open::check_honeytoken_user(path_uptr, 0, crate::file_open::ACCESS_UNLINK, scratch);
 
     let (pid, uid, gid, comm) = current_task_info();
 
@@ -224,18 +224,22 @@ pub(crate) fn unlink_enter(path_uptr: u64) -> Result<(), i64> {
 fn try_rename(ctx: &TracePointContext) -> Result<(), i64> {
     let old_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     let new_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(40)).map_err(|_| -1i64)? };
-    rename_enter(old_uptr, new_uptr)
+    rename_enter(old_uptr, new_uptr, &crate::scratch::SCRATCH_RENAMEAT2)
 }
 
 /// Shared with the raw `sys_enter` dispatcher (rename/renameat/renameat2).
 #[inline(always)]
-pub(crate) fn rename_enter(old_uptr: u64, new_uptr: u64) -> Result<(), i64> {
+pub(crate) fn rename_enter(
+    old_uptr: u64,
+    new_uptr: u64,
+    scratch: &crate::scratch::Scratch,
+) -> Result<(), i64> {
     if old_uptr == 0 || new_uptr == 0 {
         return Ok(());
     }
 
     // ── Honeytoken tamper gate: a bait file is being renamed away ────────────
-    crate::file_open::check_honeytoken_user(old_uptr, 0, crate::file_open::ACCESS_RENAME);
+    crate::file_open::check_honeytoken_user(old_uptr, 0, crate::file_open::ACCESS_RENAME, scratch);
 
     let (pid, uid, gid, comm) = current_task_info();
 

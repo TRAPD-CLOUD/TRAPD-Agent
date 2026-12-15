@@ -6,19 +6,22 @@
 //! (`mm->exe_file`, read in the kernel at the event); this module turns that
 //! identity into a path and trusts a path only while it names that very file.
 //!
-//! The path comes from `/proc/<pid>/exe` or from an earlier event of the same
-//! program. Either way it is `stat`ed and must report the kernel's device and
-//! inode, so neither a recycled PID nor a path replaced since (an upgrade
-//! renames a new file over the old one) can lend a writer another program's
-//! name. A file system whose `stat` reports another device than its
+//! The path comes from `/proc/<pid>/exe`, resolved in the background, and is
+//! kept only if `stat` reports the kernel's device and inode, so a recycled
+//! PID cannot lend a writer another program's name. Events never wait for a
+//! lookup: they carry the remembered path, if any. A remembered path is
+//! checked again after 60 s; until then a path whose file was replaced
+//! (an upgrade renames a new file over it) still names the program that was
+//! there, which is the one the kernel saw running. A file system whose `stat` reports another device than its
 //! superblock (btrfs subvolumes, overlayfs) and a program in another mount
 //! namespace fail the comparison: the writer stays unnamed, never misnamed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 
 /// Program files whose path is remembered. Writers are mostly a few daemons
 /// and tools, so a small table holds the busy ones.
@@ -47,24 +50,41 @@ fn names(path: &str, image: (u64, u64)) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| same_file(image, meta.dev(), meta.ino()))
 }
 
-/// How long one lookup may take before the event goes out without a name.
-const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long one lookup may take before it is given up.
+const LOOKUP_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Lookups that may run at once. A lookup that hangs (a program on a network
-/// file system that does not answer) keeps its slot; once all are taken,
-/// further events go out without a name at once instead of waiting.
+/// file system that does not answer) keeps its slot until it returns.
 const MAX_LOOKUPS: usize = 4;
 
-/// Remembered paths of program files, checked again on every use.
+/// Programs waiting for a lookup. Further requests are dropped (the event
+/// goes out without a name; the next event of the program asks again).
+const MAX_PENDING: usize = 256;
+
+/// A remembered path is checked again in the background after this long.
+const RECHECK_AFTER: Duration = Duration::from_secs(60);
+
+struct Entry {
+    path: String,
+    checked: Instant,
+}
+
+/// Remembered paths of program files, by kernel identity.
 #[derive(Default)]
 struct Table {
-    paths: HashMap<(u64, u64), String>,
+    paths: HashMap<(u64, u64), Entry>,
     order: VecDeque<(u64, u64)>,
+    /// Programs with a lookup queued or running.
+    pending: HashSet<(u64, u64)>,
 }
 
 impl Table {
     fn remember(&mut self, image: (u64, u64), path: String) {
-        if self.paths.insert(image, path).is_some() {
+        let entry = Entry {
+            path,
+            checked: Instant::now(),
+        };
+        if self.paths.insert(image, entry).is_some() {
             return;
         }
         self.order.push_back(image);
@@ -79,55 +99,98 @@ impl Table {
 
 /// The path of the program file `image` that process `pid` ran, or `None`
 /// when no path provably names that file. Blocking: `stat` and `readlink`.
-fn lookup(table: &Mutex<Table>, pid: u32, image: (u64, u64)) -> Option<String> {
-    let known = table.lock().ok()?.paths.get(&image).cloned();
-    if let Some(path) = known {
-        if names(&path, image) {
-            return Some(path);
-        }
-        table.lock().ok()?.paths.remove(&image);
+fn lookup(known: Option<String>, pid: u32, image: (u64, u64)) -> Option<String> {
+    if let Some(path) = known.filter(|path| names(path, image)) {
+        return Some(path);
     }
     let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let path = path.to_str()?.to_owned();
-    if !names(&path, image) {
-        return None;
-    }
-    table.lock().ok()?.remember(image, path.clone());
-    Some(path)
+    names(&path, image).then_some(path)
 }
 
-/// Names program files for the eBPF consumer loop without blocking it: the
-/// file system work runs on the blocking pool, bounded in time and count.
+/// Names program files for the eBPF consumer loop without ever making it
+/// wait: [`ImageNames::name`] answers from the table only and queues a lookup
+/// for what it does not know. Lookups run on the blocking pool, at most
+/// [`MAX_LOOKUPS`] at once, each given up after [`LOOKUP_TIMEOUT`].
+///
+/// The table is keyed by the program file's kernel identity (device, inode),
+/// not by process: every process of a program shares the entry, including
+/// one that has exited by the time its event is read, and a recycled PID
+/// cannot reach another program's entry. The first event of a program not
+/// seen before goes out without a name.
+#[derive(Clone)]
 pub(super) struct ImageNames {
     table: Arc<Mutex<Table>>,
-    slots: Arc<Semaphore>,
-    timeout: std::time::Duration,
-}
-
-impl Default for ImageNames {
-    fn default() -> Self {
-        Self {
-            table: Arc::default(),
-            slots: Arc::new(Semaphore::new(MAX_LOOKUPS)),
-            timeout: LOOKUP_TIMEOUT,
-        }
-    }
+    queue: mpsc::Sender<(u32, (u64, u64))>,
 }
 
 impl ImageNames {
-    /// See [`lookup`]. `None` as well when the lookup does not finish within
-    /// [`LOOKUP_TIMEOUT`] or every lookup slot is held by a hung one.
-    ///
-    /// Cost: one `stat` for a known program; `readlink` and `stat` for a new
-    /// one, plus the hand-off to the blocking pool.
-    pub(super) async fn name(&self, pid: u32, image: (u64, u64)) -> Option<String> {
-        let permit = Arc::clone(&self.slots).try_acquire_owned().ok()?;
-        let table = Arc::clone(&self.table);
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            lookup(&table, pid, image)
+    /// Start the lookup worker on the current runtime. It ends when the
+    /// last `ImageNames` is dropped.
+    pub(super) fn spawn() -> Self {
+        Self::spawn_with(LOOKUP_TIMEOUT)
+    }
+
+    fn spawn_with(timeout: Duration) -> Self {
+        let table = Arc::new(Mutex::new(Table::default()));
+        let (queue, mut requests) = mpsc::channel::<(u32, (u64, u64))>(MAX_PENDING);
+        let worker_table = Arc::clone(&table);
+        tokio::spawn(async move {
+            let slots = Arc::new(Semaphore::new(MAX_LOOKUPS));
+            while let Some((pid, image)) = requests.recv().await {
+                let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+                    break;
+                };
+                let table = Arc::clone(&worker_table);
+                tokio::spawn(async move {
+                    let known = table
+                        .lock()
+                        .ok()
+                        .and_then(|t| t.paths.get(&image).map(|e| e.path.clone()));
+                    // The permit goes with the blocking call: a hung `stat`
+                    // keeps its slot after the timeout gives up on it.
+                    let task = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        lookup(known, pid, image)
+                    });
+                    let found = tokio::time::timeout(timeout, task).await;
+                    let Ok(mut table) = table.lock() else {
+                        return;
+                    };
+                    table.pending.remove(&image);
+                    match found {
+                        Ok(Ok(Some(path))) => table.remember(image, path),
+                        // Checked and no longer the file: forget the path.
+                        Ok(Ok(None)) => {
+                            table.paths.remove(&image);
+                        }
+                        // Timed out or failed: keep what is known.
+                        _ => {}
+                    }
+                });
+            }
         });
-        tokio::time::timeout(self.timeout, task).await.ok()?.ok()?
+        Self { table, queue }
+    }
+
+    /// The remembered path of program file `image`, without waiting. Queues a
+    /// lookup (through process `pid`) when the program is unknown or its path
+    /// is due for a check.
+    pub(super) fn name(&self, pid: u32, image: (u64, u64)) -> Option<String> {
+        let Ok(mut table) = self.table.lock() else {
+            return None;
+        };
+        let (path, due) = match table.paths.get(&image) {
+            Some(entry) => (
+                Some(entry.path.clone()),
+                entry.checked.elapsed() >= RECHECK_AFTER,
+            ),
+            None => (None, true),
+        };
+        if due && !table.pending.contains(&image) && self.queue.try_send((pid, image)).is_ok() {
+            table.pending.insert(image);
+        }
+        path
     }
 }
 
@@ -158,62 +221,77 @@ mod tests {
         assert_eq!(image_at(&bytes, 20), None, "kernel could not read it");
     }
 
+    /// Ask until the worker has answered (or give up after ~2 s).
+    async fn settle(names: &ImageNames, pid: u32, image: (u64, u64)) -> Option<String> {
+        for _ in 0..200 {
+            if let Some(path) = names.name(pid, image) {
+                return Some(path);
+            }
+            if !names.table.lock().unwrap().pending.contains(&image) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                return names.name(pid, image);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn the_first_event_does_not_wait_and_later_ones_carry_the_name() {
+        let Some((image, path)) = own_image() else {
+            return;
+        };
+        let me = std::process::id();
+        let names = ImageNames::spawn();
+        // Answered from the table only: unknown at first, queued.
+        assert_eq!(names.name(me, image), None);
+        assert_eq!(settle(&names, me, image).await, Some(path.clone()));
+        // The PID is gone (or never existed): the remembered path still
+        // names the file, so a short-lived writer keeps its name.
+        assert_eq!(names.name(u32::MAX, image), Some(path));
+    }
+
     #[tokio::test]
     async fn a_writer_is_named_only_by_a_path_to_its_own_program() {
         let Some((image, path)) = own_image() else {
             return;
         };
         let me = std::process::id();
-        let names = ImageNames::default();
-        assert_eq!(names.name(me, image).await, Some(path.clone()));
-        // Another file than the one the kernel saw: no name, from /proc or
-        // from the table.
+        let names = ImageNames::spawn();
+        // Another file than the one the kernel saw: never named.
         let other = (image.0, image.1 + 1);
-        assert_eq!(names.name(me, other).await, None);
-        // The PID is gone (or never existed): the remembered path still names
-        // the file, so a short-lived writer keeps its name.
-        assert_eq!(names.name(u32::MAX, image).await, Some(path.clone()));
-        // A remembered path that names another file now is dropped.
-        names.table.lock().unwrap().paths.insert(other, path);
-        assert_eq!(names.name(u32::MAX, other).await, None);
-        assert!(!names.table.lock().unwrap().paths.contains_key(&other));
+        assert_eq!(settle(&names, me, other).await, None);
+        // A remembered path that names another file now is dropped at its
+        // next check.
+        {
+            let mut table = names.table.lock().unwrap();
+            table.remember(other, path);
+            table.paths.get_mut(&other).unwrap().checked -= RECHECK_AFTER;
+        }
+        assert!(names.name(u32::MAX, other).is_some(), "stale until checked");
+        for _ in 0..200 {
+            if !names.table.lock().unwrap().paths.contains_key(&other) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the stale path was not dropped");
     }
 
     #[tokio::test]
-    // The lock is held on purpose: it stands in for a hung file system.
-    #[allow(clippy::await_holding_lock)]
-    async fn a_hung_lookup_does_not_hold_up_events() {
-        let Some((image, path)) = own_image() else {
+    async fn a_hung_lookup_never_holds_up_events() {
+        let Some((image, _)) = own_image() else {
             return;
         };
         let me = std::process::id();
-        let names = ImageNames {
-            timeout: std::time::Duration::from_millis(20),
-            ..ImageNames::default()
-        };
-        // Lookups block while the table is locked, as a stat on a file
-        // system that does not answer would.
-        let guard = names.table.lock().unwrap();
-        let start = std::time::Instant::now();
-        for _ in 0..MAX_LOOKUPS {
-            assert_eq!(names.name(me, image).await, None, "timed out");
+        let names = ImageNames::spawn_with(Duration::from_millis(20));
+        // Flood the queue: every call returns at once, the queue stays bounded.
+        let start = Instant::now();
+        for ino in 0..(MAX_PENDING as u64 * 4) {
+            assert_eq!(names.name(me, (image.0, ino + 1)), None);
         }
-        // Every slot is held by a hung lookup: no wait at all now.
-        let busy = std::time::Instant::now();
-        assert_eq!(names.name(me, image).await, None);
-        assert!(busy.elapsed() < std::time::Duration::from_millis(15));
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        drop(guard);
-        // The slots come back once the hung lookups finish.
-        let mut named = None;
-        for _ in 0..100 {
-            named = names.name(me, image).await;
-            if named.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(named, Some(path));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(names.table.lock().unwrap().pending.len() <= MAX_PENDING);
     }
 
     #[test]
@@ -227,7 +305,7 @@ mod tests {
         assert!(table.paths.contains_key(&(1, MAX_NAMES as u64 + 50)));
     }
 
-    /// Cost on the file event path, `cargo test -p trapd-agent --release
+    /// Cost on the consumer loop, `cargo test -p trapd-agent --release
     /// writer_image -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
@@ -236,19 +314,19 @@ mod tests {
             return;
         };
         let me = std::process::id();
-        let names = ImageNames::default();
-        let rounds = 20_000;
-        let start = std::time::Instant::now();
+        let names = ImageNames::spawn();
+        settle(&names, me, image).await;
+        let rounds = 1_000_000;
+        let start = Instant::now();
         for _ in 0..rounds {
-            std::hint::black_box(names.name(me, image).await);
+            std::hint::black_box(names.name(me, image));
         }
         let hit = start.elapsed() / rounds;
-        let start = std::time::Instant::now();
-        for _ in 0..rounds {
-            names.table.lock().unwrap().paths.clear();
-            std::hint::black_box(names.name(me, image).await);
+        let start = Instant::now();
+        for ino in 0..rounds as u64 {
+            std::hint::black_box(names.name(me, (image.0, ino + 1)));
         }
         let miss = start.elapsed() / rounds;
-        println!("known program: {hit:?} per event, new program: {miss:?} per event");
+        println!("known program: {hit:?} per event, unknown program: {miss:?} per event");
     }
 }
