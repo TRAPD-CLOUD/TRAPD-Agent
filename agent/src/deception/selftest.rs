@@ -313,6 +313,22 @@ fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
+/// Unprivileged identity for the unix test child: the token's owner, else the
+/// owner of its directory, unless that is root. `None` keeps the agent's own.
+#[cfg(unix)]
+fn child_identity(
+    token: Option<&std::fs::Metadata>,
+    parent: Option<&std::fs::Metadata>,
+) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    first_unprivileged([token, parent].map(|m| m.map(|m| (m.uid(), m.gid()))))
+}
+
+#[cfg(unix)]
+fn first_unprivileged(owners: [Option<(u32, u32)>; 2]) -> Option<(u32, u32)> {
+    owners.into_iter().flatten().find(|(uid, _)| *uid != 0)
+}
+
 /// The test child waits for one input byte, then opens the token and exits. It is
 /// a plain shell/`cmd` process (no agent code runs in it), so what the sensor sees
 /// is an ordinary read by an unrelated process.
@@ -325,6 +341,17 @@ fn spawn_child(rec: &Target) -> Result<Child, Failure> {
             .arg(r#"IFS= read -r _l; exec cat -- "$1" >/dev/null 2>&1"#)
             .arg("sh")
             .arg(path);
+        // The child opens the path by name well after the regular-file check;
+        // whoever owns the directory can swap in a symlink, FIFO or device in
+        // between. Run it as that user so a swap reaches nothing they could
+        // not open themselves.
+        let token = std::fs::symlink_metadata(path).ok();
+        let parent = path
+            .parent()
+            .and_then(|p| std::fs::symlink_metadata(p).ok());
+        if let Some((uid, gid)) = child_identity(token.as_ref(), parent.as_ref()) {
+            cmd.uid(uid).gid(gid);
+        }
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -357,6 +384,18 @@ fn spawn_child(rec: &Target) -> Result<Child, Failure> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_test_child_never_keeps_root_for_a_user_owned_token() {
+        use super::first_unprivileged as f;
+        assert_eq!(f([Some((1000, 100)), Some((1000, 100))]), Some((1000, 100)));
+        // Root-owned token in a user's directory: the directory owner can swap it.
+        assert_eq!(f([Some((0, 0)), Some((1001, 1001))]), Some((1001, 1001)));
+        assert_eq!(f([None, Some((1002, 5))]), Some((1002, 5)));
+        // Fully root-owned location: nobody else can swap it, keep root.
+        assert_eq!(f([Some((0, 0)), Some((0, 0))]), None);
+    }
+
     use super::*;
 
     #[test]
