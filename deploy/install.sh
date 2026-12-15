@@ -365,9 +365,27 @@ trap install_exit EXIT
 # running agent raises Critical agent-tamper signals for a legitimate install
 # (#339). `systemctl enable --now` below starts the pair again; on a failed
 # install the EXIT trap restarts what was running.
+# The stop is planned: write the single-use, <= 5 min planned-stop marker the
+# agent consumes on SIGTERM (agent/src/selfprotect/stop_marker.rs), so it sends
+# informational selfprotect.service_stop_authorized instead of the high
+# service_stop_requested. Root-only path, same trust as every other installer
+# write; the agent re-validates lifetime and shape and consumes it once.
+write_planned_stop_marker() {
+    local dir="${STATE_DIR}/maintenance" now tmp
+    now="$(date +%s)"
+    install -d -m 0700 -o root -g root "$dir"
+    tmp="$(mktemp "${dir}/.authorized_stop.XXXXXX")"
+    printf '{"v":1,"reason":"upgrade","issued_at":%s,"expires_at":%s}\n' "$now" "$((now + 300))" > "$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "${dir}/authorized_stop.json"
+}
 if systemctl is-active --quiet trapd-agent.service; then
     echo "Stopping running TRAPD agent for the install..."
-    systemctl stop trapd-agent.service trapd-guard.service
+    write_planned_stop_marker
+    if ! systemctl stop trapd-agent.service trapd-guard.service; then
+        rm -f "${STATE_DIR}/maintenance/authorized_stop.json"
+        exit 1
+    fi
     AGENT_STOPPED_FOR_INSTALL=1
 fi
 
