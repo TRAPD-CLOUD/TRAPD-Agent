@@ -93,6 +93,14 @@ pub struct HoneytokenAccessEvent {
 #[map]
 static OPEN_PATH_SCRATCH: PerCpuArray<[u8; PATH_LEN]> = PerCpuArray::with_max_entries(1, 0);
 
+/// Per-CPU buffer for the path of the honeytoken gates (`check_honeytoken_user`,
+/// `track_open_for_fd`), off the stack of the raw `sys_enter` dispatcher for
+/// the same reason as `OPEN_PATH_SCRATCH`. Each use fills it and reads it back
+/// within one program run, which does not sleep in between; the two users never
+/// nest and never touch `OPEN_PATH_SCRATCH`'s slot.
+#[map]
+static HT_PATH_SCRATCH: PerCpuArray<[u8; PATH_LEN]> = PerCpuArray::with_max_entries(1, 0);
+
 /// 512 KiB – openat is frequent; ring buffer drops gracefully under load.
 #[map]
 static FILE_OPEN_EVENTS: RingBuf = RingBuf::with_byte_size(512 * 1024, 0);
@@ -260,13 +268,18 @@ pub(crate) fn check_honeytoken_user(path_uptr: u64, flags: u64, access_kind: u32
     if path_uptr == 0 {
         return;
     }
-    let mut path = [0u8; PATH_LEN];
+    let Some(path) = HT_PATH_SCRATCH.get_ptr_mut(0) else {
+        return;
+    };
+    // SAFETY: see `HT_PATH_SCRATCH`.
+    let path = unsafe { &mut *path };
+    *path = [0u8; PATH_LEN];
     let written = unsafe {
-        bpf_probe_read_user_str_bytes(path_uptr as *const u8, &mut path)
+        bpf_probe_read_user_str_bytes(path_uptr as *const u8, path)
             .map(|s| s.len())
             .unwrap_or(0)
     };
-    emit_honeytoken_buf(&path, written as u32, flags, access_kind);
+    emit_honeytoken_buf(path, written as u32, flags, access_kind);
 }
 
 /// Front half of `mmap`/`getdents64` correlation for the `open` family: if the
@@ -281,11 +294,16 @@ pub(crate) fn track_open_for_fd(path_uptr: u64, flags: u64) {
     if path_uptr == 0 {
         return;
     }
-    let mut path = [0u8; PATH_LEN];
-    unsafe {
-        let _ = bpf_probe_read_user_str_bytes(path_uptr as *const u8, &mut path);
+    let Some(path) = HT_PATH_SCRATCH.get_ptr_mut(0) else {
+        return;
     };
-    stash_open_pending(&path, flags);
+    // SAFETY: see `HT_PATH_SCRATCH`.
+    let path = unsafe { &mut *path };
+    *path = [0u8; PATH_LEN];
+    unsafe {
+        let _ = bpf_probe_read_user_str_bytes(path_uptr as *const u8, path);
+    };
+    stash_open_pending(path, flags);
 }
 
 /// If `path` is a tracked token file or token directory, record a pending fd
