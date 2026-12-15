@@ -86,8 +86,23 @@ struct ApiIntegrity {
 
 impl ApiIntegrity {
     fn from_env() -> Self {
+        let raw = std::env::var(api::HOOK_ALLOW_ENV).ok();
+        let allow = api::parse_hook_allow(raw.as_deref());
+        let given = raw
+            .as_deref()
+            .map_or(0, |r| r.split(';').filter(|e| !e.trim().is_empty()).count());
+        if given > allow.len() {
+            tracing::warn!(
+                env = api::HOOK_ALLOW_ENV,
+                rejected = given - allow.len(),
+                "ignored hook allowlist entries (must be absolute directories with at least two levels, not under \\Windows)"
+            );
+        }
+        if !allow.is_empty() {
+            tracing::info!(env = api::HOOK_ALLOW_ENV, prefixes = ?allow, "AMSI/ETW hook allowlist active");
+        }
         Self {
-            allow: api::parse_hook_allow(std::env::var(api::HOOK_ALLOW_ENV).ok().as_deref()),
+            allow,
             ..Default::default()
         }
     }
