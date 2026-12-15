@@ -170,6 +170,11 @@ pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+// Dump/hive recognition by magic for files the Kernel-File session saw
+// written (pure; the Windows file-actor collector does the reads).
+#[cfg(any(target_os = "windows", test))]
+pub mod file_artifact;
+
 // ETW record decoding for the Windows sensor; platform-neutral so it is
 // tested on every build host.
 #[cfg(any(target_os = "windows", test))]

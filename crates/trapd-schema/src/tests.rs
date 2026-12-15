@@ -210,6 +210,7 @@ fn filesystem_notifications_share_one_wire_model() {
             actor: None,
             actor_evidence: None,
             change_summary: None,
+            content_kind: None,
         }),
     );
     let value: serde_json::Value =

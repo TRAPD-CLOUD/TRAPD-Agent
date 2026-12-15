@@ -302,8 +302,9 @@ pub fn file_actor_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Emits no events: it feeds `detection::file_actor` so the filesystem
-/// collector can name the process that wrote a changed path.
+/// Feeds `detection::file_actor` so the filesystem collector can name the
+/// process that wrote a changed path, and reports dump and hive files by
+/// their content (`collectors::file_artifact`) with the writing process.
 pub struct EtwFileActorCollector;
 
 struct FileActorState {
@@ -312,35 +313,67 @@ struct FileActorState {
     /// pid → (creation FILETIME, lineage); an entry is used only while the
     /// pid's live creation time still equals the cached one.
     lineages: HashMap<i32, (u64, Arc<crate::schema::ProcessLineage>)>,
+    artifacts: crate::collectors::file_artifact::ArtifactProbes,
+    writers: crate::collectors::file_artifact::Writers,
+    started: std::time::Instant,
 }
 
 impl FileActorState {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
     fn handle(&mut self, rec: &EtwRecord) {
+        use crate::collectors::file_artifact::writer_eligible;
         let Some(touch) = self.objects.observe(rec, &self.devices) else {
             return;
         };
-        let Some(start) = crate::telemetry::identity::process_start_time(touch.pid) else {
-            return;
-        };
-        // PID reuse guard: the process must have existed before the record.
-        if !etw_map::same_process_generation(Some(start), Some(start), rec.timestamp) {
+        if touch.closed {
+            // The writer's handle was cleaned up: read now. Only the lineage
+            // verified when that writer's touch was handled is used; the PID
+            // is never looked up again (it may have been reused since).
+            if writer_eligible(touch.pid) {
+                let actor = self.writers.closed(touch.object);
+                let now = self.now_ms();
+                self.artifacts.note(&touch.path, actor, true, now);
+            } else {
+                self.writers.closed(touch.object);
+            }
             return;
         }
-        let actor = match self.lineages.get(&touch.pid) {
+        let actor = self.actor(touch.pid, rec.timestamp);
+        self.writers.touched(touch.object, actor.clone());
+        if writer_eligible(touch.pid) {
+            let now = self.now_ms();
+            self.artifacts.note(&touch.path, actor.clone(), false, now);
+        }
+        if let Some(actor) = actor {
+            crate::detection::file_actor::record(&touch.path, actor);
+        }
+    }
+
+    /// Lineage of `pid`, when its live generation existed before `observed`.
+    fn actor(&mut self, pid: i32, observed: i64) -> Option<Arc<crate::schema::ProcessLineage>> {
+        let start = crate::telemetry::identity::process_start_time(pid)?;
+        // PID reuse guard: the process must have existed before the record.
+        if !etw_map::same_process_generation(Some(start), Some(start), observed) {
+            return None;
+        }
+        let actor = match self.lineages.get(&pid) {
             Some((s, l)) if *s == start => Arc::clone(l),
             _ => {
-                let exe = crate::telemetry::identity::windows_process_image(touch.pid);
+                let exe = crate::telemetry::identity::windows_process_image(pid);
                 let comm = exe
                     .as_deref()
                     .and_then(|e| e.rsplit('\\').next())
                     .unwrap_or_default()
                     .to_string();
                 let lineage = Arc::new(crate::schema::ProcessLineage {
-                    pid: touch.pid,
+                    pid,
                     process_start_time: Some(start),
                     uid: 0,
                     gid: 0,
-                    username: crate::telemetry::identity::windows_process_account(touch.pid)
+                    username: crate::telemetry::identity::windows_process_account(pid)
                         .unwrap_or_default(),
                     comm,
                     exe,
@@ -352,13 +385,100 @@ impl FileActorState {
                         .state_capacity_dropped(self.lineages.len() as u64);
                     self.lineages.clear();
                 }
-                self.lineages
-                    .insert(touch.pid, (start, Arc::clone(&lineage)));
+                self.lineages.insert(pid, (start, Arc::clone(&lineage)));
                 lineage
             }
         };
-        crate::detection::file_actor::record(&touch.path, actor);
+        Some(actor)
     }
+
+    /// Read the files whose probe is due (bounded per call) and turn
+    /// recognised ones into filesystem events. Blocking I/O: call from
+    /// `spawn_blocking`.
+    fn probe_artifacts(&mut self, agent_id: &str, hostname: &str) -> Vec<AgentEvent> {
+        use crate::collectors::file_artifact::{artifact_event, classify, PROBES_PER_SEC};
+        let mut out = Vec::new();
+        let now = self.now_ms();
+        for probe in self.artifacts.due(now, PROBES_PER_SEC) {
+            let Some(header) = read_header(&probe.path) else {
+                continue;
+            };
+            let Some(kind) = classify(&header) else {
+                continue;
+            };
+            if !self.artifacts.first_report(&probe.path, kind, now) {
+                continue;
+            }
+            out.push(AgentEvent::new(
+                agent_id.to_string(),
+                hostname.to_string(),
+                EventClass::Filesystem,
+                EventAction::Create,
+                Severity::Info,
+                EventData::Filesystem(artifact_event(probe.path, kind, probe.actor)),
+            ));
+        }
+        out
+    }
+}
+
+/// First bytes of a regular local file, without following reparse points and
+/// sharing read/write/delete, so the writer is never blocked by the probe.
+/// `None` for anything else (missing, directory, reparse point, no access).
+fn read_header(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Pin every parent directory, root first, each opened without following
+    // a reparse point and without DELETE sharing, so no component can be (or
+    // become) a junction/symlink/mount point redirecting the read elsewhere,
+    // e.g. to a network share. Held until the read is done.
+    let mut parents = Vec::new();
+    let ancestors: Vec<_> = std::path::Path::new(path).parent()?.ancestors().collect();
+    for parent in ancestors.into_iter().rev() {
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)
+            .ok()?;
+        let meta = dir.metadata().ok()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        parents.push(dir);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let attrs = file.metadata().ok()?.file_attributes();
+    // Cloud placeholders would be downloaded by a read; never trigger that.
+    if attrs
+        & (FILE_ATTRIBUTE_DIRECTORY
+            | FILE_ATTRIBUTE_REPARSE_POINT
+            | FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
+    {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(crate::collectors::file_artifact::HEADER_LEN);
+    file.take(crate::collectors::file_artifact::HEADER_LEN as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    drop(parents);
+    Some(buf)
 }
 
 struct FileSessionGuard(Arc<NativeControl>);
@@ -377,8 +497,8 @@ impl Collector for EtwFileActorCollector {
     async fn run(
         &mut self,
         tx: Sender<AgentEvent>,
-        _agent_id: String,
-        _hostname: String,
+        agent_id: String,
+        hostname: String,
     ) -> Result<()> {
         let (rec_tx, mut rec_rx) = tokio::sync::mpsc::channel::<QueuedRecord>(QUEUE_RECORDS);
         let sink = Arc::new(Sink {
@@ -403,28 +523,49 @@ impl Collector for EtwFileActorCollector {
             devices: device_map(),
             objects: etw_map::FileObjects::default(),
             lineages: HashMap::new(),
+            artifacts: Default::default(),
+            writers: Default::default(),
+            started: std::time::Instant::now(),
         };
         let mut batch: Vec<QueuedRecord> = Vec::with_capacity(DECODE_BATCH);
+        // Probes run at most once per second, whatever the record rate.
+        let mut probe_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             batch.clear();
-            tokio::select! {
-                n = rec_rx.recv_many(&mut batch, DECODE_BATCH) => if n == 0 { break },
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+            let probe = tokio::select! {
+                n = rec_rx.recv_many(&mut batch, DECODE_BATCH) => {
+                    if n == 0 { break }
+                    false
+                }
+                _ = probe_tick.tick() => {
                     if trace_thread.is_finished() { break; }
-                    continue;
+                    true
                 }
                 _ = tx.closed() => return Ok(()),
-            }
+            };
             let records = std::mem::take(&mut batch);
-            let (next_state, recycled) = tokio::task::spawn_blocking(move || {
+            let aid = agent_id.clone();
+            let host = hostname.clone();
+            let (next_state, recycled, events) = tokio::task::spawn_blocking(move || {
                 for rec in &records {
                     state.handle(&rec.record);
                 }
-                (state, records)
+                let events = if probe {
+                    state.probe_artifacts(&aid, &host)
+                } else {
+                    Vec::new()
+                };
+                (state, records, events)
             })
             .await?;
             state = next_state;
             batch = recycled;
+            for event in events {
+                if tx.send(event).await.is_err() {
+                    return Ok(());
+                }
+            }
         }
         warn!("WindowsEtwFileActorCollector: Kernel-File session ended");
         Err(anyhow!("Kernel-File ETW session ended"))
@@ -1417,6 +1558,7 @@ impl DecodeState {
                 .then_some(crate::schema::FileActorEvidence::Kernel),
             actor,
             change_summary: None,
+            content_kind: None,
         })
     }
 

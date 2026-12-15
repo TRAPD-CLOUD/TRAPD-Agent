@@ -237,6 +237,7 @@ fn event(
             actor: None,
             actor_evidence: None,
             change_summary: None,
+            content_kind: None,
         }),
     )
 }

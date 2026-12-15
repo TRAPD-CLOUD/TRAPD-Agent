@@ -728,6 +728,21 @@ pub struct FilesystemEventData {
     /// added/removed lines, truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_summary: Option<String>,
+    /// File type proven by the leading bytes of the content, independent of
+    /// the name or path. Set only by the Windows file-artifact sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_kind: Option<FileContentKind>,
+}
+
+/// File type recognised from its magic bytes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FileContentKind {
+    /// Windows minidump (`MDMP` signature, version `0xA793`), e.g. a
+    /// process memory dump.
+    Minidump,
+    /// Windows registry hive (`regf` signature), e.g. a saved SAM/SYSTEM.
+    RegistryHive,
 }
 
 /// Original object identity for a registry rename. The enclosing event's
