@@ -486,6 +486,105 @@ pub fn thread_start_addresses() -> std::collections::HashMap<i32, Vec<u64>> {
     out
 }
 
+/// A module loaded in another process: full path and mapped range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModule {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+}
+
+/// Bounded upper limit on modules enumerated in one process.
+const MAX_MODULES: usize = 4096;
+
+/// Read-only view of another process for small, targeted reads (function
+/// prologues), with one handle for the whole inspection. Opening it needs
+/// `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`; nothing is ever written.
+pub struct ProcessReader {
+    p: Process,
+}
+
+impl ProcessReader {
+    /// Open `pid` for reading. Fails for reserved PIDs, a vanished process or
+    /// a PID that now belongs to another generation than `expected_start`.
+    pub fn open(pid: i32, expected_start: u64) -> Result<Self> {
+        use windows_sys::Win32::System::Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+        let p = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+        if creation_time(&p) != Some(expected_start) {
+            bail!("pid {pid} is not the expected process generation");
+        }
+        Ok(Self { p })
+    }
+
+    /// Modules loaded in the process (full paths), at most [`MAX_MODULES`].
+    pub fn modules(&self) -> Vec<LoadedModule> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            EnumProcessModulesEx, GetModuleFileNameExW, GetModuleInformation, LIST_MODULES_ALL,
+            MODULEINFO,
+        };
+        let mut handles = vec![std::ptr::null_mut(); 1024];
+        for _ in 0..3 {
+            let mut needed = 0u32;
+            // SAFETY: `handles` holds `cb` bytes; the API writes at most that many.
+            let ok = unsafe {
+                EnumProcessModulesEx(
+                    self.p.0,
+                    handles.as_mut_ptr(),
+                    (handles.len() * std::mem::size_of::<*mut core::ffi::c_void>()) as u32,
+                    &mut needed,
+                    LIST_MODULES_ALL,
+                )
+            };
+            if ok == 0 {
+                return Vec::new();
+            }
+            let count = needed as usize / std::mem::size_of::<*mut core::ffi::c_void>();
+            if count > handles.len() && count <= MAX_MODULES {
+                handles.resize(count + 64, std::ptr::null_mut());
+                continue;
+            }
+            let mut out = Vec::with_capacity(count.min(handles.len()));
+            for &m in &handles[..count.min(handles.len())] {
+                let mut name = [0u16; 1024];
+                // SAFETY: writable buffers of the stated sizes.
+                let n = unsafe {
+                    GetModuleFileNameExW(self.p.0, m, name.as_mut_ptr(), name.len() as u32)
+                } as usize;
+                // SAFETY: zeroed POD out-parameter of the stated size.
+                let mut mi: MODULEINFO = unsafe { std::mem::zeroed() };
+                let ok = unsafe {
+                    GetModuleInformation(
+                        self.p.0,
+                        m,
+                        &mut mi,
+                        std::mem::size_of::<MODULEINFO>() as u32,
+                    )
+                };
+                if n > 0 && n < name.len() && ok != 0 {
+                    out.push(LoadedModule {
+                        path: String::from_utf16_lossy(&name[..n]),
+                        base: mi.lpBaseOfDll as u64,
+                        size: u64::from(mi.SizeOfImage),
+                    });
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// Exactly `len` bytes at `address`, or `None` when any of them is unreadable.
+    /// `len` is capped at 4 KiB: this is for prologues and pointers, not dumps.
+    pub fn read(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        if len > 4096 {
+            return None;
+        }
+        let address = usize::try_from(address).ok()?;
+        let mut buf = vec![0u8; len];
+        (read_at(&self.p, address, &mut buf) == len).then_some(buf)
+    }
+}
+
 /// File names of the modules loaded in `pid` (lower-cased), 32- and 64-bit.
 /// Used to recognise a code-generating engine (CLR, JVM, V8) in a process whose
 /// own image name says nothing about it.

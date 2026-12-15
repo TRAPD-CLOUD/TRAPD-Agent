@@ -9,7 +9,7 @@
 //! Findings are first-class detections carrying the pid in `evidence`, so the
 //! response engine can act on them exactly as it does for Linux.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
@@ -22,6 +22,7 @@ use tracing::info;
 use crate::collectors::mem_finding::{
     finding_to_detection, windows_context_dedup_key, MemFindingKey,
 };
+use crate::collectors::win_api_integrity::{self as api, ScanRequest};
 use crate::collectors::win_mem_rules::{classify, is_jit_module, is_jit_process, RegionContext};
 use crate::collectors::Collector;
 use crate::config::AgentConfig;
@@ -40,6 +41,11 @@ pub struct MemScanCollector {
     /// Already-reported generation/rule/region findings, so a standing condition is
     /// reported once rather than every interval.
     seen: HashSet<MemFindingKey>,
+    /// AMSI/ETW prologue comparison state (expected bytes, reported patches).
+    api: ApiIntegrity,
+    /// Process generations scanned on a trigger, so a burst of triggers for
+    /// the same process does not rescan it within `TRIGGER_COOLDOWN`.
+    triggered: HashMap<(i32, u64), tokio::time::Instant>,
 }
 
 impl MemScanCollector {
@@ -47,8 +53,190 @@ impl MemScanCollector {
         Self {
             cfg,
             seen: HashSet::new(),
+            api: ApiIntegrity::from_env(),
+            triggered: HashMap::new(),
         }
     }
+}
+
+/// A process generation is scanned on a trigger at most once in this window.
+const TRIGGER_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_TRIGGERED_TRACKED: usize = 1024;
+/// Triggered scans served per one-second tick (the rest wait for the next).
+const MAX_TRIGGERED_PER_TICK: usize = 4;
+/// Expected-prologue cache entries (module path + load base).
+const MAX_EXPECTED_CACHE: usize = 128;
+const MAX_API_SEEN: usize = 4096;
+/// Files larger than this are not parsed for an expected prologue.
+const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
+
+type Expected = Vec<(&'static str, u32, Vec<u8>)>;
+
+/// Compares the AMSI/ETW prologues of processes that loaded `amsi.dll` with
+/// the images on disk ([`api`]).
+#[derive(Clone, Default)]
+struct ApiIntegrity {
+    allow: Vec<String>,
+    /// `(normalized module path, load base)` -> `(function, rva, expected bytes)`;
+    /// an empty list when the image could not be parsed.
+    expected: HashMap<(String, u64), Expected>,
+    /// `(pid, start, function, actual bytes)` already reported.
+    seen: HashSet<(i32, u64, &'static str, Vec<u8>)>,
+}
+
+impl ApiIntegrity {
+    fn from_env() -> Self {
+        Self {
+            allow: api::parse_hook_allow(std::env::var(api::HOOK_ALLOW_ENV).ok().as_deref()),
+            ..Default::default()
+        }
+    }
+
+    /// Expected prologues of the watched exports of one loaded module.
+    fn expected_for(&mut self, path: &str, base: u64) -> &Expected {
+        let key = (path.to_ascii_lowercase(), base);
+        if !self.expected.contains_key(&key) && self.expected.len() >= MAX_EXPECTED_CACHE {
+            self.expected.clear();
+            crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+        }
+        let name = api::file_name(path);
+        self.expected
+            .entry(key)
+            .or_insert_with(|| expected_prologues(path, &name, base))
+    }
+
+    /// Findings for one process generation. Empty when it did not load
+    /// `amsi.dll`, cannot be read, or its prologues match the files.
+    fn check(
+        &mut self,
+        pid: i32,
+        start: u64,
+        name: &str,
+        trigger: Option<&'static str>,
+    ) -> SweepFindings {
+        let Ok(reader) = winproc::ProcessReader::open(pid, start) else {
+            return Vec::new();
+        };
+        let modules = reader.modules();
+        if !api::loads_amsi(modules.iter().map(|m| m.path.as_str())) {
+            return Vec::new();
+        }
+        let ranges: Vec<(u64, u64, &str)> = modules
+            .iter()
+            .map(|m| (m.base, m.size, m.path.as_str()))
+            .collect();
+        let module_at = |addr: u64| {
+            ranges
+                .iter()
+                .find(|(b, s, _)| addr >= *b && addr - *b < *s)
+                .map(|(_, _, p)| *p)
+        };
+        let mut out = Vec::new();
+        for m in &modules {
+            let file = api::file_name(&m.path);
+            if !api::WATCHED.iter().any(|(mn, _)| *mn == file) {
+                continue;
+            }
+            let expected = self.expected_for(&m.path, m.base).clone();
+            for (function, rva, want) in expected {
+                let Some(now) = reader.read(m.base + u64::from(rva), want.len()) else {
+                    continue;
+                };
+                if now == want {
+                    continue;
+                }
+                let at = m.base + u64::from(rva);
+                let jump = api::decode_jump(&now, at);
+                let target = match jump {
+                    Some(api::Jump::Direct(t)) => Some(t),
+                    Some(api::Jump::Indirect { slot }) => reader
+                        .read(slot, 8)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u64::from_le_bytes),
+                    None => None,
+                };
+                let target_module = target.and_then(module_at);
+                let verdict = api::judge(&want, &now, jump, target_module, &self.allow);
+                if let api::Verdict::ExcusedHook { module } = &verdict {
+                    tracing::debug!(pid, function, module = %module, "allowlisted inline hook");
+                    continue;
+                }
+                let key = (pid, start, function, now.clone());
+                if self.seen.contains(&key) {
+                    continue;
+                }
+                let facts = api::TamperFacts {
+                    pid,
+                    process_name: name,
+                    module_path: &m.path,
+                    function,
+                    expected: &want,
+                    actual: &now,
+                    trigger,
+                };
+                if let Some((severity, mut det)) = api::detection(&facts, &verdict) {
+                    if self.seen.len() >= MAX_API_SEEN {
+                        self.seen.clear();
+                        crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+                    }
+                    self.seen.insert(key);
+                    det.evidence["process_start_time"] = start.into();
+                    det.correlation = Some(crate::schema::CorrelationKeys {
+                        pid: Some(pid),
+                        exe: crate::telemetry::identity::windows_process_image(pid),
+                        ..Default::default()
+                    });
+                    det.dedup_key = format!(
+                        "memory.api_patched:{}:{function}:{pid}:{start}",
+                        api::file_name(&m.path)
+                    );
+                    out.push((severity, det));
+                }
+            }
+        }
+        // Never attach findings to a PID that changed generation meanwhile.
+        if crate::telemetry::identity::process_start_time(pid) != Some(start) {
+            return Vec::new();
+        }
+        out
+    }
+}
+
+/// `(function, rva, expected first bytes)` for the watched exports of the
+/// module file `name` at `path`, as loaded at `base`. Empty when the file is
+/// unreadable, too large or not a PE32+ image (32-bit WOW64 modules).
+fn expected_prologues(path: &str, name: &str, base: u64) -> Expected {
+    use crate::selfprotect::process_integrity::pe;
+    let functions: Vec<&'static str> = api::WATCHED
+        .iter()
+        .filter(|(m, _)| *m == name)
+        .map(|(_, f)| *f)
+        .collect();
+    if functions.is_empty() {
+        return Vec::new();
+    }
+    let Ok(file) =
+        crate::paths::bounded_regular_bytes(std::path::Path::new(path), MAX_MODULE_BYTES)
+    else {
+        return Vec::new();
+    };
+    let Ok(info) = pe::parse(&file) else {
+        return Vec::new();
+    };
+    let Some(section) = info.text().cloned() else {
+        return Vec::new();
+    };
+    let Some(image) = pe::expected_text(&file, &info, &section, base) else {
+        return Vec::new();
+    };
+    functions
+        .into_iter()
+        .filter_map(|f| {
+            let rva = pe::export_rva(&file, &info, f)?;
+            let bytes = pe::expected_at(&image, &section, rva, api::PROLOGUE)?;
+            Some((f, rva, bytes))
+        })
+        .collect()
 }
 
 // The snapshot must include image paths used by the shared confidence rules.
@@ -78,7 +266,11 @@ fn image_path(process: &sysinfo::Process, pid: i32) -> Option<String> {
 
 /// One blocking sweep over every process. Returns the new findings and the set
 /// of live generations (to forget findings of exited or reused PIDs).
-fn sweep(own_pid: i32, seen: &mut HashSet<MemFindingKey>) -> (SweepFindings, LiveGenerations) {
+fn sweep(
+    own_pid: i32,
+    seen: &mut HashSet<MemFindingKey>,
+    api_state: &mut ApiIntegrity,
+) -> (SweepFindings, LiveGenerations) {
     let sys = snapshot_processes();
     let mut findings = Vec::new();
     let mut live = HashSet::new();
@@ -106,6 +298,11 @@ fn sweep(own_pid: i32, seen: &mut HashSet<MemFindingKey>) -> (SweepFindings, Liv
         };
         live.insert((pid, process_start_time));
         let name = process.name().to_string();
+        for f in api_state.check(pid, process_start_time, &name, None) {
+            if findings.len() < MAX_SWEEP_FINDINGS {
+                findings.push(f);
+            }
+        }
         // Unreadable (protected / exited) processes are skipped silently: a
         // sweep that fails per process must not fail as a whole.
         let Ok(regions) = winproc::inspect_unbacked_executable(pid, MAX_REGIONS_PER_PROCESS) else {
@@ -248,7 +445,57 @@ impl Collector for MemScanCollector {
                 .unwrap_or((false, 30));
             if !enabled {
                 last_sweep = None;
+                let _ = api::take_requests(); // nothing is scanned while disabled
                 continue;
+            }
+            // Triggered single-process scans run on every tick, independent of
+            // the sweep interval.
+            let now = tokio::time::Instant::now();
+            self.triggered
+                .retain(|_, at| now.duration_since(*at) < TRIGGER_COOLDOWN);
+            let due: Vec<ScanRequest> = api::take_requests()
+                .into_iter()
+                .filter(|r| !self.triggered.contains_key(&(r.pid, r.process_start_time)))
+                .take(MAX_TRIGGERED_PER_TICK)
+                .collect();
+            if !due.is_empty() {
+                for r in &due {
+                    if self.triggered.len() >= MAX_TRIGGERED_TRACKED {
+                        self.triggered.clear();
+                    }
+                    self.triggered.insert((r.pid, r.process_start_time), now);
+                }
+                let mut state = self.api.clone();
+                let scanned = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::new();
+                    for r in due {
+                        if r.pid == own_pid {
+                            continue;
+                        }
+                        let name = crate::telemetry::identity::windows_process_image(r.pid)
+                            .map(|p| api::file_name(&p))
+                            .unwrap_or_default();
+                        out.extend(state.check(r.pid, r.process_start_time, &name, Some(r.reason)));
+                    }
+                    (out, state)
+                })
+                .await;
+                if let Ok((findings, state)) = scanned {
+                    self.api = state;
+                    for (severity, det) in findings {
+                        let event = AgentEvent::new(
+                            agent_id.clone(),
+                            hostname.clone(),
+                            EventClass::Detection,
+                            EventAction::Detected,
+                            severity,
+                            EventData::Detection(Box::new(det)),
+                        );
+                        if tx.send(event).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
             }
             if last_sweep
                 .is_some_and(|last| last.elapsed() < Duration::from_secs(interval_secs.max(30)))
@@ -260,16 +507,21 @@ impl Collector for MemScanCollector {
             // A copy, so a panicking sweep cannot drop the dedup state and
             // re-report every known region on the next interval.
             let mut seen = self.seen.clone();
+            let mut api_state = self.api.clone();
             let swept = tokio::task::spawn_blocking(move || {
-                let (findings, live) = sweep(own_pid, &mut seen);
-                (findings, live, seen)
+                let (findings, live) = sweep(own_pid, &mut seen, &mut api_state);
+                (findings, live, seen, api_state)
             })
             .await;
-            let Ok((findings, live, mut seen)) = swept else {
+            let Ok((findings, live, mut seen, mut api_state)) = swept else {
                 continue; // the sweep panicked: skip this interval, keep running
             };
             seen.retain(|key| live.contains(&(key.pid, key.process_start_time)));
+            api_state
+                .seen
+                .retain(|(pid, start, _, _)| live.contains(&(*pid, *start)));
             self.seen = seen;
+            self.api = api_state;
 
             for (severity, det) in findings {
                 let event = AgentEvent::new(
