@@ -1232,3 +1232,23 @@ fn unnormalised_absolute_paths_are_sensitive() {
     }
     assert!(!super::is_security_sensitive_path("/tmp/a..b/.hidden"));
 }
+
+#[test]
+fn protected_directories_themselves_are_sensitive() {
+    for p in [
+        "/home/u/.ssh",
+        "/root/.ssh",
+        r"C:\Users\u\.ssh",
+        "/etc/cron.d",
+        "/etc/systemd",
+        "/etc/systemd/system",
+        "/usr/lib/systemd",
+        "/etc/pam.d",
+        "/etc/init.d",
+        "/etc/ssh",
+        "/var/spool/cron",
+    ] {
+        assert!(super::is_security_sensitive_path(p), "{p}");
+    }
+    assert!(!super::is_security_sensitive_path("/home/u/.sshx"));
+}

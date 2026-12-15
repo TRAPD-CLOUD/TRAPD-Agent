@@ -235,7 +235,15 @@ pub fn is_security_sensitive_path(path: &str) -> bool {
         ".zshrc",
         ".bash_logout",
     ];
-    if PREFIXES.iter().any(|p| path.starts_with(p)) || path.contains("/.ssh/") {
+    // A prefix that names a directory (`/etc/systemd/`) also matches that
+    // directory itself, so renaming or deleting the directory is kept too.
+    let dir_match =
+        |p: &&str| path.starts_with(p) || p.strip_suffix('/').is_some_and(|d| path == d);
+    if PREFIXES.iter().any(dir_match)
+        || path.contains("/.ssh/")
+        || path.ends_with("/.ssh")
+        || path.ends_with("\\.ssh")
+    {
         return true;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
