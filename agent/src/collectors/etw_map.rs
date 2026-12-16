@@ -97,9 +97,9 @@ impl EtwRecord {
             _ => None,
         }
     }
-    fn raw(&self, names: &[&str]) -> Option<Vec<u8>> {
+    fn raw(&self, names: &[&str]) -> Option<&[u8]> {
         match self.get(names)? {
-            EtwValue::Int(_, raw) | EtwValue::Bytes(raw) => Some(raw.clone()),
+            EtwValue::Int(_, raw) | EtwValue::Bytes(raw) => Some(raw),
             EtwValue::Str(_) => None,
         }
     }
@@ -587,7 +587,7 @@ pub fn amsi_scan(rec: &EtwRecord, capture: bool) -> Option<AmsiScan> {
     let mut text = String::new();
     let mut truncation = None;
     let mut omitted = None;
-    match (capture, bytes.as_deref()) {
+    match (capture, bytes) {
         (false, _) => omitted = Some("capture_disabled"),
         (true, Some(b)) => match decode_amsi_text(b) {
             Some(t) => {
@@ -692,19 +692,21 @@ pub fn is_side_load_candidate(process_exe: &str, dll: &str) -> bool {
     trusted_process && writable && !PER_USER_CLIENTS.iter().any(|k| dll_l.contains(k))
 }
 
-/// Address property → text. IPv4 arrives as a 4-byte integer in network
-/// order, IPv6 as 16 raw bytes.
-fn address(rec: &EtwRecord, name: &str) -> Option<String> {
+/// Address property. IPv4 arrives as a 4-byte integer in network order,
+/// IPv6 as 16 raw bytes.
+fn ip(rec: &EtwRecord, name: &str) -> Option<IpAddr> {
     let raw = rec.raw(&[name])?;
-    match raw.len() {
-        4 => Some(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).to_string()),
-        16 => {
-            let mut b = [0u8; 16];
-            b.copy_from_slice(&raw);
-            Some(Ipv6Addr::from(b).to_string())
-        }
-        _ => None,
+    if let Ok(b) = <[u8; 4]>::try_from(raw) {
+        Some(Ipv4Addr::from(b).into())
+    } else {
+        <[u8; 16]>::try_from(raw)
+            .ok()
+            .map(|b| Ipv6Addr::from(b).into())
     }
+}
+
+fn address(rec: &EtwRecord, name: &str) -> Option<String> {
+    ip(rec, name).map(|a| a.to_string())
 }
 
 /// Port property → host order (stored big-endian on the wire).
@@ -1047,7 +1049,8 @@ struct FlowKey {
     pid: i32,
     /// The two endpoints in a fixed order: the provider does not use one
     /// orientation for every event of an accepted connection.
-    ends: ((String, u16), (String, u16)),
+    /// Addresses are kept binary so the per-packet lookup formats nothing.
+    ends: ((IpAddr, u16), (IpAddr, u16)),
 }
 
 struct Flow {
@@ -1071,7 +1074,7 @@ pub struct NetFlows {
     pub untracked: u64,
 }
 
-fn flow_key(pid: i32, a: (String, u16), b: (String, u16)) -> FlowKey {
+fn flow_key(pid: i32, a: (IpAddr, u16), b: (IpAddr, u16)) -> FlowKey {
     let ends = if a <= b { (a, b) } else { (b, a) };
     FlowKey { pid, ends }
 }
@@ -1080,8 +1083,8 @@ fn record_key(rec: &EtwRecord) -> Option<FlowKey> {
     let pid = i32::try_from(rec.int(&["PID"])?).ok()?;
     Some(flow_key(
         pid,
-        (address(rec, "saddr")?, port(rec, "sport")?),
-        (address(rec, "daddr")?, port(rec, "dport")?),
+        (ip(rec, "saddr")?, port(rec, "sport")?),
+        (ip(rec, "daddr")?, port(rec, "dport")?),
     ))
 }
 
@@ -1092,8 +1095,8 @@ impl NetFlows {
         let pid = data.pid?;
         let key = flow_key(
             pid,
-            (data.src_addr.clone(), data.src_port),
-            (data.dst_addr.clone(), data.dst_port),
+            (data.src_addr.parse().ok()?, data.src_port),
+            (data.dst_addr.parse().ok()?, data.dst_port),
         );
         let flow = Flow {
             data: data.clone(),
@@ -2198,6 +2201,26 @@ mod tests {
         // Traffic of a flow that was never seen opening reports nothing.
         assert!(f.observe(&net_rec(10, 9, false)).is_none());
         assert_eq!(f.untracked, 1);
+    }
+
+    /// `cargo test -p trapd-agent --release -- --ignored net_flow_observe_timing --nocapture`
+    #[test]
+    #[ignore]
+    fn net_flow_observe_timing() {
+        let mut f = NetFlows::default();
+        let connect = net_rec(12, 0, false);
+        let data = network_connection(&connect, None).unwrap();
+        f.open(&data, connect.timestamp);
+        let send = net_rec(10, 100, false);
+        let n = 1_000_000u32;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(f.observe(std::hint::black_box(&send)));
+        }
+        eprintln!(
+            "NetFlows::observe: {} ns/event",
+            t.elapsed().as_nanos() / u128::from(n)
+        );
     }
 
     #[test]
