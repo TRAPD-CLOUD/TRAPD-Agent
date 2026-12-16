@@ -469,23 +469,22 @@ fn encode_event_batch(
     ocsf: bool,
     limit: usize,
 ) -> Result<EncodedBatch, trapd_schema::ocsf::ContractError> {
-    use trapd_schema::ocsf::{to_ocsf_owned, ContractError};
+    use trapd_schema::ocsf::{encode_event, ContractError};
     let mut selected = Vec::new();
     let mut unconvertible = Vec::new();
     let mut raw = vec![b'['];
     for entry in batch {
-        // Serialize straight into the batch buffer (no per-event Vec); roll
-        // back with `truncate` if the event fails or does not fit. Only OCSF
-        // needs the intermediate `Value` tree.
+        // Serialize straight into the batch buffer; roll back with
+        // `truncate` if the event fails or does not fit. Both forms encode
+        // straight from the typed event.
         let start = raw.len();
         if !selected.is_empty() {
             raw.push(b',');
         }
         let ok = if ocsf {
-            serde_json::to_value(&entry.event)
-                .ok()
-                .and_then(|legacy| to_ocsf_owned(legacy).ok())
-                .is_some_and(|w| serde_json::to_writer(&mut raw, &w).is_ok())
+            encode_event(&entry.event)
+                .map(|bytes| raw.extend_from_slice(&bytes))
+                .is_ok()
         } else {
             serde_json::to_writer(&mut raw, &entry.event).is_ok()
         };

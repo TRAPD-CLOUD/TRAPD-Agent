@@ -117,10 +117,8 @@ fn mirror_warn_due(total: u64) -> bool {
 }
 
 fn serialize_event(event: &AgentEvent) -> Result<String> {
-    let legacy = serde_json::to_value(event)?;
-    Ok(serde_json::to_string(&trapd_schema::ocsf::to_ocsf_owned(
-        legacy,
-    )?)?)
+    // `encode_event` emits UTF-8 JSON; the check is a cheap scan.
+    Ok(String::from_utf8(trapd_schema::ocsf::encode_event(event)?)?)
 }
 
 /// Write a batch of events to the local output with one serialisation pass
