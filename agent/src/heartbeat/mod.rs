@@ -182,6 +182,22 @@ mod durability_tests {
         .unwrap();
         assert_eq!(default["spool_reserve_state"], "disabled");
     }
+
+    #[test]
+    fn agent_cpu_is_normalised_to_the_whole_machine() {
+        assert_eq!(normalise_cpu(200.0, 4), 50.0);
+        assert_eq!(normalise_cpu(12.0, 0), 12.0, "unknown core count");
+        assert_eq!(normalise_cpu(-1.0, 2), 0.0);
+        assert_eq!(normalise_cpu(900.0, 4), 100.0);
+    }
+
+    #[test]
+    fn agent_self_usage_reports_this_process() {
+        let mut sys = System::new();
+        let (cpu, rss) = agent_self_usage(&mut sys, 1);
+        assert!(rss > 0, "the test process has resident memory");
+        assert!((0.0..=100.0).contains(&cpu));
+    }
 }
 
 /// Live host resource utilisation sampled at beat time.
@@ -200,6 +216,12 @@ struct Metrics {
     load_avg: [f64; 3],
     uptime_secs: u64,
     process_count: usize,
+    /// CPU used by the agent process itself since the previous beat, as a share
+    /// of the whole machine (0–100, like `cpu_usage_pct`). Lets a fleet view
+    /// show the agent's own cost and whether a performance change helped.
+    agent_cpu_pct: f32,
+    /// Resident memory of the agent process itself.
+    agent_rss_mb: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_guard_capacity_sample: Option<crate::telemetry::snapshot::GuardCapacitySample>,
 }
@@ -388,6 +410,7 @@ impl Heartbeat {
         let disk_used = disk_total.saturating_sub(disk_avail);
 
         let load = System::load_average();
+        let (agent_cpu_pct, agent_rss_mb) = agent_self_usage(&mut sys, cpu_cores);
 
         Metrics {
             cpu_usage_pct: cpu_usage,
@@ -403,6 +426,8 @@ impl Heartbeat {
             load_avg: [load.one, load.five, load.fifteen],
             uptime_secs: System::uptime(),
             process_count: proc_count,
+            agent_cpu_pct,
+            agent_rss_mb,
             last_guard_capacity_sample: crate::telemetry::snapshot::GuardCapacitySample::read(
                 crate::paths::state_dir(),
             ),
@@ -438,6 +463,29 @@ fn root_disk_bytes() -> (u64, u64) {
         .find(|d| d.mount_point().to_string_lossy() == root)
         .map(|d| (d.total_space(), d.available_space()))
         .unwrap_or((0, 0))
+}
+
+/// The agent's own CPU share and resident memory. `sys` is reused across
+/// beats, so sysinfo's per-process CPU is the delta since the previous beat;
+/// the very first beat reports 0 CPU. sysinfo reports CPU per core (a busy
+/// process on 4 cores can show 400 %), so it is normalised to the machine.
+fn agent_self_usage(sys: &mut System, cores: usize) -> (f32, u64) {
+    let Ok(pid) = sysinfo::get_current_pid() else {
+        return (0.0, 0);
+    };
+    if !sys.refresh_process(pid) {
+        return (0.0, 0);
+    }
+    sys.process(pid).map_or((0.0, 0), |p| {
+        (
+            normalise_cpu(p.cpu_usage(), cores),
+            p.memory() / 1024 / 1024,
+        )
+    })
+}
+
+fn normalise_cpu(per_core_pct: f32, cores: usize) -> f32 {
+    (per_core_pct / cores.max(1) as f32).clamp(0.0, 100.0)
 }
 
 fn pct(used: u64, total: u64) -> f32 {
