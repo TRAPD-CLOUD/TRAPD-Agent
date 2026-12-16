@@ -233,6 +233,15 @@ impl PolicyStore {
         !self.parent_child.is_empty()
     }
 
+    /// Whether any rule can match a process exec event. `false` lets the
+    /// per-process enforcement path return before any allocation or lookup.
+    pub fn has_exec_rules(&self) -> bool {
+        !(self.sha256.is_empty()
+            && self.comm_rules.is_empty()
+            && self.path_globs.is_empty()
+            && self.parent_child.is_empty())
+    }
+
     /// Match a process exec event.  Returns the highest-severity match
     /// (`Block` wins over `Alert`).
     pub fn match_exec(
@@ -577,6 +586,25 @@ mod tests {
             assert_eq!(matched.action, RuleAction::Alert);
             assert_eq!(matched.rule_id, id);
         }
+    }
+
+    #[test]
+    fn exec_rules_are_detected_only_for_exec_matchable_kinds() {
+        assert!(!PolicyStore::default().has_exec_rules());
+        let network_only = PolicyStore::from_rules(vec![IocRule::Domain {
+            id: "d".into(),
+            value: "evil.example".into(),
+            action: RuleAction::Block,
+        }])
+        .unwrap();
+        assert!(!network_only.has_exec_rules());
+        let comm = PolicyStore::from_rules(vec![IocRule::Comm {
+            id: "c".into(),
+            value: "bash".into(),
+            action: RuleAction::Block,
+        }])
+        .unwrap();
+        assert!(comm.has_exec_rules());
     }
 
     #[test]

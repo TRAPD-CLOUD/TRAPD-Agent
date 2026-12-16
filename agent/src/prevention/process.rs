@@ -107,7 +107,13 @@ pub fn enforce_exec(
     policy: &PolicyHandle,
     audit: &AuditEmitter,
 ) -> Option<String> {
-    let needs_hash = policy.read().has_sha256_rules();
+    let (needs_hash, needs_parent) = {
+        let store = policy.read();
+        if !store.has_exec_rules() {
+            return None;
+        }
+        (store.has_sha256_rules(), store.has_parent_child_rules())
+    };
     let sha = if needs_hash {
         // The collector's digest identifies the executable observed at exec;
         // reopening its path can race an exit, unlink or replacement.
@@ -122,7 +128,7 @@ pub fn enforce_exec(
     // The parent's name is only needed to evaluate parent/child rules; look it up
     // before matching just when such a rule exists, and for the audit record
     // after a match otherwise.
-    let mut parent = if policy.read().has_parent_child_rules() {
+    let mut parent = if needs_parent {
         parent_comm(exec)
     } else {
         None
