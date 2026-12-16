@@ -773,45 +773,41 @@ impl MemScanCollector {
         if let Ok(environ) =
             crate::collectors::read_capped(format!("/proc/{pid}/environ"), 128 * 1024)
         {
-            if let Some(val) = ld_preload_from_environ(&environ) {
-                if is_suspicious_preload(&val) {
-                    // Key on a digest and bound the evidence: the value is
-                    // process-controlled and may be up to the environ cap.
-                    let key = format!("{pid}:{start}:ld_preload:{}", preload_digest(&val));
-                    let val = crate::telemetry::limits::truncate_str(&val, MAX_PRELOAD_EVIDENCE).0;
-                    out.push((key, Severity::High, DetectionData {
-                            rule_id: "injection.ld_preload_runtime".into(),
-                            title: "LD_PRELOAD injection from a non-standard path".into(),
-                            category: "memory".into(),
-                            mitre_tactic: Some("TA0005 Defense Evasion".into()),
-                            mitre_technique: Some("T1574.006".into()),
-                            confidence: 80,
-                            subject: format!("pid {pid} ({comm})"),
-                            detail: format!("PID {pid} ({comm}) runs with LD_PRELOAD={val}"),
-                            evidence: serde_json::json!({ "pid": pid, "comm": comm, "ld_preload": val }),
-                            ..Default::default()
-                        }, Fold::None));
-                }
-            }
             // LD_AUDIT parity with LD_PRELOAD: same loader injection, same
             // trusted-path test, same bounded evidence and digest key.
-            if let Some(val) = ld_audit_from_environ(&environ) {
-                if is_suspicious_preload(&val) {
-                    let key = format!("{pid}:{start}:ld_audit:{}", preload_digest(&val));
-                    let val = crate::telemetry::limits::truncate_str(&val, MAX_PRELOAD_EVIDENCE).0;
-                    out.push((key, Severity::High, DetectionData {
-                            rule_id: "injection.ld_audit_runtime".into(),
-                            title: "LD_AUDIT injection from a non-standard path".into(),
-                            category: "memory".into(),
-                            mitre_tactic: Some("TA0005 Defense Evasion".into()),
-                            mitre_technique: Some("T1574.006".into()),
-                            confidence: 80,
-                            subject: format!("pid {pid} ({comm})"),
-                            detail: format!("PID {pid} ({comm}) runs with LD_AUDIT={val}"),
-                            evidence: serde_json::json!({ "pid": pid, "comm": comm, "ld_audit": val }),
-                            ..Default::default()
-                        }, Fold::None));
-                }
+            let loader_vars: [(&str, &str, Option<String>); 2] = [
+                (
+                    "LD_PRELOAD",
+                    "ld_preload",
+                    ld_preload_from_environ(&environ),
+                ),
+                ("LD_AUDIT", "ld_audit", ld_audit_from_environ(&environ)),
+            ];
+            for (var, tag, val) in loader_vars {
+                let Some(val) = val.filter(|v| is_suspicious_preload(v)) else {
+                    continue;
+                };
+                // Key on a digest and bound the evidence: the value is
+                // process-controlled and may be up to the environ cap.
+                let key = format!("{pid}:{start}:{tag}:{}", preload_digest(&val));
+                let val = crate::telemetry::limits::truncate_str(&val, MAX_PRELOAD_EVIDENCE).0;
+                out.push((
+                    key,
+                    Severity::High,
+                    DetectionData {
+                        rule_id: format!("injection.{tag}_runtime"),
+                        title: format!("{var} injection from a non-standard path"),
+                        category: "memory".into(),
+                        mitre_tactic: Some("TA0005 Defense Evasion".into()),
+                        mitre_technique: Some("T1574.006".into()),
+                        confidence: 80,
+                        subject: format!("pid {pid} ({comm})"),
+                        detail: format!("PID {pid} ({comm}) runs with {var}={val}"),
+                        evidence: serde_json::json!({ "pid": pid, "comm": comm, (tag): val }),
+                        ..Default::default()
+                    },
+                    Fold::None,
+                ));
             }
         }
 
