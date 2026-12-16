@@ -841,10 +841,14 @@ impl IssuedAtStore {
             self.path.parent().is_some_and(Path::is_dir),
             "config replay state directory is unavailable"
         );
-        let bytes = serde_json::to_vec(&IssuedAtRecord {
-            issued_at,
-            config: Some(config.clone()),
-        })?;
+        // Borrowing twin of `IssuedAtRecord` (same field order and names, so
+        // the bytes are identical) — avoids deep-cloning the config per accept.
+        #[derive(Serialize)]
+        struct IssuedAtRecordRef<'a> {
+            issued_at: DateTime<Utc>,
+            config: &'a AgentConfig,
+        }
+        let bytes = serde_json::to_vec(&IssuedAtRecordRef { issued_at, config })?;
         anyhow::ensure!(
             bytes.len() <= MAX_CONFIG_BYTES,
             "normalized config exceeds the stored size limit"
