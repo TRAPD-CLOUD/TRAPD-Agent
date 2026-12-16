@@ -16,6 +16,7 @@
 pub mod accessor_correlation;
 pub mod file_actor;
 pub mod fs_heuristics;
+pub mod fs_rules;
 #[cfg(target_os = "linux")] // fed only by the eBPF file-open gate
 pub mod honeytoken;
 pub mod honeytoken_policy;
