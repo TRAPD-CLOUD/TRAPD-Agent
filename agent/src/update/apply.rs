@@ -378,11 +378,7 @@ impl Installed {
                 if !self.verify_newly_installed()? {
                     return Ok(());
                 }
-                match std::fs::remove_file(&self.target) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e).context("update: remove newly installed file"),
-                }
+                remove_if_present(&self.target, "update: remove newly installed file")
             }
         }
     }
@@ -493,11 +489,7 @@ fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
 /// `remove_file` unlinks a symlink itself; `create_new` (O_EXCL) plus
 /// O_NOFOLLOW then refuses anything re-planted in between.
 fn create_fresh_temp(path: &Path, mode: u32) -> Result<std::fs::File> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("update: remove stale temporary file"),
-    }
+    remove_if_present(path, "update: remove stale temporary file")?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -561,16 +553,16 @@ fn install_file(
         file.sync_all().context("update: sync new file")?;
     }
 
+    let new_digest = hex::encode(Sha256::digest(bytes));
     let installed = if target.exists() {
         Installed {
             target: target.to_path_buf(),
             prev: Some(prev_path(target)),
             original_sha256: Some(original_digest(target)?),
-            authorized_new_sha256: Some(hex::encode(Sha256::digest(bytes))),
+            authorized_new_sha256: Some(new_digest),
             absence_evidence: None,
         }
     } else {
-        let new_digest = hex::encode(Sha256::digest(bytes));
         let evidence = ProtectedAbsence::new(
             authority,
             target,
@@ -660,24 +652,14 @@ pub(super) fn resume_completed_staging(paths: &StagingPaths) -> Result<Option<Ou
 fn clear_completed_staging(paths: &StagingPaths) -> Result<()> {
     // Remove the journal before the signed offer: a retained journal without
     // its offer would be impossible to authenticate on the next helper run.
-    match std::fs::remove_file(paths.recovery()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("update: clear completed recovery"),
-    }
+    remove_if_present(&paths.recovery(), "update: clear completed recovery")?;
     clear_staging(paths)
 }
 
 fn clear_absence_evidence(installed: &[Installed]) -> Result<()> {
     for entry in installed {
         if let Some(evidence) = &entry.absence_evidence {
-            match std::fs::remove_file(&evidence.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).context("update: clear completed absence evidence")
-                }
-            }
+            remove_if_present(&evidence.path, "update: clear completed absence evidence")?;
         }
     }
     Ok(())
@@ -802,13 +784,17 @@ fn recover_update_unmarked(
 fn clear_staging(paths: &StagingPaths) -> Result<()> {
     // Offer last: retain a retry trigger if deleting any artifact fails.
     for path in [paths.artifact(), paths.ebpf_artifact(), paths.offer()] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("update: clear completed staging"),
-        }
+        remove_if_present(&path, "update: clear completed staging")?;
     }
     Ok(())
+}
+
+/// Remove `path`; a file that is already gone counts as removed.
+fn remove_if_present(path: &Path, what: &'static str) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context(what),
+        _ => Ok(()),
+    }
 }
 
 /// Read a staged file and require it to match the signed size and digest.
@@ -879,7 +865,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
             .as_ref()
             .map_or(ctx.verify.current_version, |r| r.previous_version.as_str()),
         now: verify_now,
-        ..clone_ctx(&ctx.verify)
+        ..ctx.verify
     };
     let verified = verify_offer(&offer, &verify)
         .map_err(|r| anyhow::anyhow!("update: staged offer rejected: {r}"))?;
@@ -984,13 +970,9 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     // A previous helper may have failed to stop/restore/restart the service.
     // Authenticate its staged offer above, then resume recovery instead of
     // reinstalling the failed artifact over the known-good .prev backups.
+    let signed_directive_sha256 = hex::encode(Sha256::digest(offer.directive_bytes()));
     if let Some(mut recovery) = pending_recovery {
-        recovery.validate(
-            ctx,
-            &verified.version,
-            &intended,
-            &hex::encode(Sha256::digest(offer.directive_bytes())),
-        )?;
+        recovery.validate(ctx, &verified.version, &intended, &signed_directive_sha256)?;
         return recover_update(ctx, platform, &recovery);
     }
 
@@ -998,7 +980,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         version: verified.version.clone(),
         previous_version: ctx.verify.current_version.to_string(),
         installed: Vec::new(),
-        signed_directive_sha256: hex::encode(Sha256::digest(offer.directive_bytes())),
+        signed_directive_sha256,
     };
     // The new binary's startup integrity check needs its delegated release
     // key before it runs; stage it without moving any floor or the committed
@@ -1093,21 +1075,6 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     } else {
         tracing::error!(version = %verified.version, "update: new agent not healthy in time, rolling back");
         recover_update(ctx, platform, &recovery)
-    }
-}
-
-fn clone_ctx<'a>(c: &VerifyContext<'a>) -> VerifyContext<'a> {
-    VerifyContext {
-        release_key: c.release_key,
-        command_key: c.command_key,
-        agent_id: c.agent_id,
-        current_version: c.current_version,
-        os: c.os,
-        arch: c.arch,
-        last_issued_at: c.last_issued_at,
-        v2: c.v2,
-        now: c.now,
-        chain: c.chain,
     }
 }
 
