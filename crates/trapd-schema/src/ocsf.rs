@@ -209,6 +209,29 @@ fn kernel_file_actor(data: &Value) -> Option<Value> {
 
 /// Map a legacy source event at the delivery boundary, never minting identity.
 pub fn to_ocsf(v: &Value) -> Result<Value, ContractError> {
+    let data = v.get("data").unwrap_or(&Value::Null);
+    let mut out = convert(v, data)?;
+    out["unmapped"]["trapd"]["data"] = data.clone();
+    Ok(out)
+}
+
+/// [`to_ocsf`] for a source event the caller no longer needs: the payload is
+/// moved into `unmapped.trapd.data` instead of deep-cloned. Same output and
+/// errors as [`to_ocsf`].
+pub fn to_ocsf_owned(mut v: Value) -> Result<Value, ContractError> {
+    let data = v
+        .as_object_mut()
+        .and_then(|o| o.remove("data"))
+        .unwrap_or(Value::Null);
+    let mut out = convert(&v, &data)?;
+    out["unmapped"]["trapd"]["data"] = data;
+    Ok(out)
+}
+
+/// The conversion proper. `data` is the source payload (`v` itself may lack
+/// it); `unmapped.trapd.data` is left `null` for the caller to fill, which
+/// [`validate_standard`] never inspects.
+fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
     let uid = string(v, "event_id")?;
     uuid::Uuid::parse_str(uid).map_err(|_| ContractError("invalid event_id"))?;
     let agent = string(v, "agent_id")?;
@@ -220,10 +243,9 @@ pub fn to_ocsf(v: &Value) -> Result<Value, ContractError> {
     let class = string(v, "class")?;
     let action = string(v, "action")?;
     let sev = string(v, "severity")?;
-    let data = v
-        .get("data")
-        .filter(|d| d.is_object())
-        .ok_or(ContractError("invalid event data"))?;
+    if !data.is_object() {
+        return Err(ContractError("invalid event data"));
+    }
     for key in [
         "pid",
         "ppid",
@@ -270,7 +292,7 @@ pub fn to_ocsf(v: &Value) -> Result<Value, ContractError> {
         cid = 0;
         aid = 99;
     }
-    let mut ext = json!({"schema_version":1,"class":class,"action":action,"severity":sev,"data":data,"timestamp":timestamp});
+    let mut ext = json!({"schema_version":1,"class":class,"action":action,"severity":sev,"data":null,"timestamp":timestamp});
     if let Some(origin) = v.get("origin") {
         ext["origin"] = origin.clone();
     }
@@ -627,7 +649,7 @@ fn validate_standard(v: &Value) -> Result<(), ContractError> {
                 return Err(ContractError("missing endpoint identity"));
             }
         }
-        if let Some(ip) = v.pointer(&format!("/{ep}/ip")) {
+        if let Some(ip) = v.get(ep).and_then(|e| e.get("ip")) {
             if !ip
                 .as_str()
                 .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
@@ -635,7 +657,7 @@ fn validate_standard(v: &Value) -> Result<(), ContractError> {
                 return Err(ContractError("invalid endpoint IP"));
             }
         }
-        if let Some(port) = v.pointer(&format!("/{ep}/port")) {
+        if let Some(port) = v.get(ep).and_then(|e| e.get("port")) {
             if !port.as_u64().is_some_and(|n| n <= 65535) {
                 return Err(ContractError("invalid endpoint port"));
             }

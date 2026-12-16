@@ -177,6 +177,12 @@ fn source(class: Value, action: Value, data: Value) -> Value {
 
 fn fixture(name: String, source: Value) -> Value {
     let ocsf = ocsf::to_ocsf(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
+    // Equivalence guard: the move-based path must produce the same document.
+    assert_eq!(
+        ocsf::to_ocsf_owned(source.clone()).as_ref(),
+        Ok(&ocsf),
+        "{name}: to_ocsf_owned differs from to_ocsf"
+    );
     json!({"name":name,"source":source,"ocsf":ocsf})
 }
 
@@ -568,7 +574,9 @@ fn process_identifier_overflow_is_rejected() {
             json!({"src_addr":"192.0.2.1","pid":u64::MAX}),
         ),
     ] {
-        let result = ocsf::to_ocsf(&source(json!(class), json!(action), data));
+        let src = source(json!(class), json!(action), data);
+        let result = ocsf::to_ocsf(&src);
+        assert_eq!(ocsf::to_ocsf_owned(src), result, "{class}/{action}");
         assert!(
             result.is_err(),
             "{class}/{action}: overflowing process identifier accepted"
@@ -594,4 +602,21 @@ fn validation_marker_round_trips_through_ocsf() {
     assert!(ocsf["unmapped"]["trapd"].get("validation").is_none());
     let back = trapd_schema::ocsf::from_ocsf(&ocsf).unwrap();
     assert!(back.get("validation").is_none());
+}
+
+/// Malformed sources fail identically on both paths.
+#[test]
+fn owned_conversion_matches_errors() {
+    let good = source(json!("process"), json!("exec"), json!({"pid":1}));
+    let mut cases = vec![json!(null), json!([]), json!({})];
+    for key in ["event_id", "timestamp", "data", "severity", "class"] {
+        let mut v = good.clone();
+        v.as_object_mut().unwrap().remove(key);
+        cases.push(v.clone());
+        v[key] = json!(7);
+        cases.push(v);
+    }
+    for v in cases {
+        assert_eq!(ocsf::to_ocsf_owned(v.clone()), ocsf::to_ocsf(&v), "{v}");
+    }
 }
