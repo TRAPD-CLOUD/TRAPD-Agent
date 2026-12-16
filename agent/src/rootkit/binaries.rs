@@ -480,6 +480,33 @@ pub struct BinaryRecord {
     /// Whether the package database agreed the last time it was consulted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_verified: Option<bool>,
+    /// Device, inode and ctime of the file when it was hashed. Size and mtime
+    /// alone can be forged (`touch -r` on a same-size trojan); replacing a file
+    /// by rename changes the inode, and any write or `touch` bumps ctime, which
+    /// userspace cannot set back. `None` in baselines written before these were
+    /// recorded, which forces one re-hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime_nsec: Option<i64>,
+}
+
+impl BinaryRecord {
+    /// Whether `meta` still describes the file this record hashed, so the
+    /// digest need not be recomputed.
+    fn unchanged(&self, meta: &std::fs::Metadata) -> bool {
+        !self.sha256.is_empty()
+            && self.size == meta.len()
+            && self.mtime == meta.mtime()
+            && self.dev == Some(meta.dev())
+            && self.ino == Some(meta.ino())
+            && self.ctime == Some(meta.ctime())
+            && self.ctime_nsec == Some(meta.ctime_nsec())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -713,11 +740,12 @@ pub fn observe_in(dirs: &[PathBuf], state_dir: &Path, persist: bool) -> (Vec<Fin
         };
         let previous = baseline.binaries.get(&key).cloned();
 
-        // Unchanged size and mtime: nothing to re-hash and nothing to re-check.
-        // A rootkit can forge both, which is why the first sweep verifies
-        // everything against the package database rather than trusting them.
+        // Unchanged size, mtime, device, inode and ctime: nothing to re-hash
+        // and nothing to re-check. Size and mtime alone can be forged; ctime
+        // and inode cannot without root-level clock games or a raw-disk write,
+        // and the first sweep verifies everything against the package database.
         if let Some(prev) = &previous {
-            if prev.size == meta.len() && prev.mtime == meta.mtime() && !prev.sha256.is_empty() {
+            if prev.unchanged(&meta) {
                 next.insert(key, prev.clone());
                 continue;
             }
@@ -735,6 +763,10 @@ pub fn observe_in(dirs: &[PathBuf], state_dir: &Path, persist: bool) -> (Vec<Fin
             sha256,
             size: meta.len(),
             mtime: meta.mtime(),
+            dev: Some(meta.dev()),
+            ino: Some(meta.ino()),
+            ctime: Some(meta.ctime()),
+            ctime_nsec: Some(meta.ctime_nsec()),
             package_verified: match verdict {
                 PackageVerdict::Match => Some(true),
                 PackageVerdict::Mismatch => Some(false),
@@ -803,6 +835,7 @@ mod tests {
             size: 100,
             mtime: 1,
             package_verified: None,
+            ..Default::default()
         }
     }
 
@@ -1018,6 +1051,89 @@ mod tests {
             .iter()
             .any(|f| f.rule_id == "rootkit.system_binary_changed"));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn temp_root(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("trapd-rk-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        (root, bin_dir, state_dir)
+    }
+
+    #[test]
+    fn a_same_size_trojan_with_a_forged_mtime_is_still_rehashed() {
+        let (root, bin_dir, state_dir) = temp_root("forged");
+        let tool = bin_dir.join("ps");
+        std::fs::write(&tool, b"#!/bin/sh\ntrue\n").unwrap();
+        let dirs = vec![bin_dir.clone()];
+        let (_, first) = observe_in(&dirs, &state_dir, true);
+        assert_eq!(first.rehashed, 1);
+        let original_mtime = std::fs::metadata(&tool).unwrap().modified().unwrap();
+
+        // Same-size replacement via rename (new inode), then `touch -r`.
+        let staged = root.join("ps.new");
+        std::fs::write(&staged, b"#!/bin/sh\nfals\n").unwrap();
+        std::fs::rename(&staged, &tool).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tool)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        let meta = std::fs::metadata(&tool).unwrap();
+        let saved = Baseline::load(&state_dir);
+        let prev = saved.binaries.values().next().unwrap();
+        assert_eq!((prev.size, prev.mtime), (meta.len(), meta.mtime()));
+
+        let (findings, second) = observe_in(&dirs, &state_dir, true);
+        assert_eq!(
+            second.rehashed, 1,
+            "forged size+mtime must not skip hashing"
+        );
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "rootkit.system_binary_changed"));
+
+        // Nothing touched since: the skip path still works.
+        let (_, third) = observe_in(&dirs, &state_dir, true);
+        assert_eq!(third.rehashed, 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_old_format_baseline_loads_and_is_rehashed_once() {
+        let (root, bin_dir, state_dir) = temp_root("oldfmt");
+        let tool = bin_dir.join("ls");
+        std::fs::write(&tool, b"#!/bin/sh\ntrue\n").unwrap();
+        let meta = std::fs::metadata(&tool).unwrap();
+        let sha = crate::collectors::linux::exehash::sha256_file(&tool).unwrap();
+        let legacy = json!({"binaries": {tool.to_string_lossy(): {
+            "sha256": sha, "size": meta.len(), "mtime": meta.mtime()
+        }}});
+        std::fs::write(state_dir.join(BASELINE_FILE), legacy.to_string()).unwrap();
+        let loaded = Baseline::load(&state_dir);
+        assert_eq!(loaded.binaries.len(), 1);
+        assert_eq!(loaded.binaries.values().next().unwrap().ino, None);
+
+        let dirs = vec![bin_dir.clone()];
+        let (findings, first) = observe_in(&dirs, &state_dir, true);
+        assert!(first.baseline_existed);
+        assert_eq!(first.rehashed, 1);
+        assert!(!findings
+            .iter()
+            .any(|f| f.rule_id == "rootkit.system_binary_changed"));
+        let upgraded = Baseline::load(&state_dir);
+        assert_eq!(
+            upgraded.binaries.values().next().unwrap().ino,
+            Some(meta.ino())
+        );
+
+        let (_, second) = observe_in(&dirs, &state_dir, true);
+        assert_eq!(second.rehashed, 0);
         std::fs::remove_dir_all(&root).ok();
     }
 
