@@ -330,45 +330,6 @@ jobs:
           # comment at the top of deploy/trapd-update.sh.
           cp deploy/trapd-update.sh trapd-update.sh
 
-      # Debian package with the hosted service's PUBLIC trust anchors baked in,
-      # so a double-click / `apt install ./x.deb` install pairs without any
-      # configuration. Values come from repository variables (never secrets) and
-      # go through env, not into the script text. Without all five variables no
-      # package is built; the web installer remains the way to install.
-      - name: Build Debian package (hosted trust anchors)
-        id: deb
-        env:
-          TRAPD_HOSTED_BACKEND_URL: ${{ vars.TRAPD_HOSTED_BACKEND_URL }}
-          TRAPD_HOSTED_CA_PEM: ${{ vars.TRAPD_HOSTED_CA_PEM }}
-          TRAPD_HOSTED_COMMAND_PUBKEY: ${{ vars.TRAPD_HOSTED_COMMAND_PUBKEY }}
-          TRAPD_HOSTED_RELEASE_PUBKEY: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
-          TRAPD_HOSTED_MAINTENANCE_PUBKEY: ${{ vars.TRAPD_HOSTED_MAINTENANCE_PUBKEY }}
-        run: |
-          for v in TRAPD_HOSTED_BACKEND_URL TRAPD_HOSTED_CA_PEM TRAPD_HOSTED_COMMAND_PUBKEY TRAPD_HOSTED_RELEASE_PUBKEY; do
-            if [ -z "${!v}" ]; then
-              echo "::notice::Debian package skipped (repository variable ${v} not set)"
-              echo "built=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          mkdir trust
-          printf '%s\n' "${TRAPD_HOSTED_BACKEND_URL}" > trust/backend_url
-          printf '%s\n' "${TRAPD_HOSTED_CA_PEM}" > trust/ca.crt
-          printf '%s' "${TRAPD_HOSTED_COMMAND_PUBKEY}" | base64 -d > trust/command_signing.pub
-          printf '%s' "${TRAPD_HOSTED_RELEASE_PUBKEY}" | base64 -d > trust/release_signing.pub
-          # Optional: enables uninstall protection (maintenance tokens) in the package.
-          if [ -n "${TRAPD_HOSTED_MAINTENANCE_PUBKEY}" ]; then
-            printf '%s' "${TRAPD_HOSTED_MAINTENANCE_PUBKEY}" | base64 -d > trust/maintenance_signing.pub
-          else
-            echo "::warning::TRAPD_HOSTED_MAINTENANCE_PUBKEY not set: the Debian package has no uninstall protection"
-          fi
-          # build-deb.sh fails on malformed anchors (key sizes, private keys, URL).
-          deploy/deb/build-deb.sh "${GITHUB_REF_NAME#v}" trapd-agent-linux-x86_64 trapd-agent-exec trust deb-out
-          deb_files=(deb-out/*.deb)
-          [ "${#deb_files[@]}" -eq 1 ] || { echo "::error::expected exactly one .deb in deb-out"; exit 1; }
-          cp "${deb_files[0]}" trapd-agent-linux-amd64.deb
-          echo "built=true" >> "$GITHUB_OUTPUT"
-
       - name: Generate SHA256 checksums
         run: |
           # Checksums are informational; installers require signed statements.
@@ -384,11 +345,6 @@ jobs:
           for v in trapd-verify-release-linux-x86_64 trapd-verify-release-linux-aarch64 trapd-verify-release-windows-x86_64.exe; do
             sha256sum "$v" > "$v.sha256"
           done
-          extra=()
-          if [ "${{ steps.deb.outputs.built }}" = "true" ]; then
-            sha256sum trapd-agent-linux-amd64.deb > trapd-agent-linux-amd64.deb.sha256
-            extra+=(trapd-agent-linux-amd64.deb)
-          fi
           sha256sum \
             trapd-agent-linux-x86_64 \
             trapd-agent-windows-x86_64.exe \
@@ -399,7 +355,6 @@ jobs:
             trapd-verify-release-linux-x86_64 \
             trapd-verify-release-linux-aarch64 \
             trapd-verify-release-windows-x86_64.exe \
-            "${extra[@]}" \
             sbom-trapd-agent.cdx.json \
             sbom-trapd-agent-ebpf.cdx.json > SHA256SUMS
           cat SHA256SUMS
@@ -493,6 +448,55 @@ jobs:
             exit 1
           fi
           echo "${n} release statements verify against the pinned release key."
+
+      # Debian package with the hosted service's PUBLIC trust anchors baked in,
+      # built after the statements are signed and verified so it can carry the
+      # release's binary.sig (the startup integrity check then verifies the
+      # signature, not only the hash baseline). Its checksum is added here.
+      # so a double-click / `apt install ./x.deb` install pairs without any
+      # configuration. Values come from repository variables (never secrets) and
+      # go through env, not into the script text. Without all five variables no
+      # package is built; the web installer remains the way to install.
+      - name: Build Debian package (hosted trust anchors)
+        id: deb
+        env:
+          TRAPD_HOSTED_BACKEND_URL: ${{ vars.TRAPD_HOSTED_BACKEND_URL }}
+          TRAPD_HOSTED_CA_PEM: ${{ vars.TRAPD_HOSTED_CA_PEM }}
+          TRAPD_HOSTED_COMMAND_PUBKEY: ${{ vars.TRAPD_HOSTED_COMMAND_PUBKEY }}
+          TRAPD_HOSTED_RELEASE_PUBKEY: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+          TRAPD_HOSTED_MAINTENANCE_PUBKEY: ${{ vars.TRAPD_HOSTED_MAINTENANCE_PUBKEY }}
+        run: |
+          for v in TRAPD_HOSTED_BACKEND_URL TRAPD_HOSTED_CA_PEM TRAPD_HOSTED_COMMAND_PUBKEY TRAPD_HOSTED_RELEASE_PUBKEY; do
+            if [ -z "${!v}" ]; then
+              echo "::notice::Debian package skipped (repository variable ${v} not set)"
+              echo "built=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          mkdir trust
+          printf '%s\n' "${TRAPD_HOSTED_BACKEND_URL}" > trust/backend_url
+          printf '%s\n' "${TRAPD_HOSTED_CA_PEM}" > trust/ca.crt
+          printf '%s' "${TRAPD_HOSTED_COMMAND_PUBKEY}" | base64 -d > trust/command_signing.pub
+          printf '%s' "${TRAPD_HOSTED_RELEASE_PUBKEY}" | base64 -d > trust/release_signing.pub
+          # Optional: enables uninstall protection (maintenance tokens) in the package.
+          if [ -n "${TRAPD_HOSTED_MAINTENANCE_PUBKEY}" ]; then
+            printf '%s' "${TRAPD_HOSTED_MAINTENANCE_PUBKEY}" | base64 -d > trust/maintenance_signing.pub
+          else
+            echo "::warning::TRAPD_HOSTED_MAINTENANCE_PUBKEY not set: the Debian package has no uninstall protection"
+          fi
+          # The same digest signature install.sh writes: taken from the Linux
+          # statement that was just verified against the pinned release key.
+          jq -r .payload release-linux.json | jq -r '.binary_signature // empty' | base64 -d > trust/binary.sig
+          [ "$(stat -c %s trust/binary.sig)" -eq 64 ] || { echo "::error::release-linux.json carries no binary_signature"; exit 1; }
+          # build-deb.sh fails on malformed anchors (key sizes, private keys, URL)
+          # and on a binary.sig that does not verify for the binary.
+          deploy/deb/build-deb.sh "${GITHUB_REF_NAME#v}" trapd-agent-linux-x86_64 trapd-agent-exec trust deb-out
+          deb_files=(deb-out/*.deb)
+          [ "${#deb_files[@]}" -eq 1 ] || { echo "::error::expected exactly one .deb in deb-out"; exit 1; }
+          cp "${deb_files[0]}" trapd-agent-linux-amd64.deb
+          sha256sum trapd-agent-linux-amd64.deb > trapd-agent-linux-amd64.deb.sha256
+          sha256sum trapd-agent-linux-amd64.deb >> SHA256SUMS
+          echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Sign v2 release bundles (opt-in)
         # Installers treat published bundles as mandatory and need a pinned
