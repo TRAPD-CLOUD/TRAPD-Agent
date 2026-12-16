@@ -86,8 +86,10 @@ impl Engine {
                             &event.action,
                             self.exec_events_seen
                                 .load(std::sync::atomic::Ordering::Relaxed),
-                        ) =>
+                        ) && self.policy.read().has_exec_rules() =>
                     {
+                        // No exec rule: skip building the exec view (five
+                        // string clones per process start).
                         let exec = process::exec_from_create(create);
                         let _ = process::enforce_exec(&exec, &self.policy, &self.audit);
                     }

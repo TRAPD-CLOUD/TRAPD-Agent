@@ -23,8 +23,6 @@
 //!   * stored in the agent's state directory (SYSTEM/Administrators only) and
 //!     removed on uninstall.
 
-// Windows has no caller yet for the write/bootstrap/host-name feeds (`record_write`, `bootstrap`,
-// `current_hostnames` and what only they reach); the store keeps the full wire/data model.
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -488,120 +486,44 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Run `f` on the store only while learning is enabled. The flag is checked
+/// again under the lock so a concurrent `set_enabled(false)` cannot race a
+/// write back into the cleared store.
+fn with_enabled_store<R>(f: impl FnOnce(&mut ActivityStore) -> R) -> Option<R> {
+    if !enabled() {
+        return None;
+    }
+    let mut store = global().lock().ok()?;
+    enabled().then(|| f(&mut store))
+}
+
 /// Record a process start (no-op unless learning is enabled).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn record_exec(user: &str, exe: &str) {
-    if enabled() {
-        if let Ok(mut s) = global().lock() {
-            if !enabled() {
-                return;
-            }
-            s.observe_exec(user, exe, now_unix());
-        }
-    }
-}
-
-/// Record a file saved by `user` (no-op unless learning is enabled).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn record_write(user: &str, path: &Path) {
-    if enabled() {
-        if let Ok(mut s) = global().lock() {
-            if !enabled() {
-                return;
-            }
-            s.observe_write(user, path, now_unix());
-        }
-    }
+    with_enabled_store(|s| s.observe_exec(user, exe, now_unix()));
 }
 
 /// Record a resolved host name (no-op unless learning is enabled).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn record_hostname(qname: &str) {
-    if enabled() {
-        if let Ok(mut s) = global().lock() {
-            if !enabled() {
-                return;
-            }
-            s.observe_hostname(qname);
-        }
-    }
-}
-
-/// Seed a user's profile from disk metadata (first enablement).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn bootstrap(user: &str, root: &Path) {
-    if enabled() {
-        if let Ok(mut s) = global().lock() {
-            if !enabled() {
-                return;
-            }
-            let now = now_unix();
-            let previous = s
-                .users
-                .get(&user.to_lowercase())
-                .map(|u| u.last_bootstrap_unix)
-                .unwrap_or(0);
-            if now.saturating_sub(previous) >= DAY {
-                bootstrap_from_disk(&mut s, user, root, now);
-                if let Some(u) = s.users.get_mut(&user.to_lowercase()) {
-                    u.last_bootstrap_unix = now;
-                }
-            }
-        }
-    }
+    with_enabled_store(|s| s.observe_hostname(qname));
 }
 
 /// Current summaries (empty when learning is disabled).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn current_summaries() -> BTreeMap<String, UserActivitySummary> {
-    if !enabled() {
-        return BTreeMap::new();
-    }
-    global()
-        .lock()
-        .map(|s| {
-            if enabled() {
-                s.summaries(now_unix())
-            } else {
-                BTreeMap::new()
-            }
-        })
-        .unwrap_or_default()
-}
-
-/// Internal host names seen on this machine (empty when disabled).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn current_hostnames() -> BTreeSet<String> {
-    if !enabled() {
-        return BTreeSet::new();
-    }
-    global()
-        .lock()
-        .map(|s| {
-            if enabled() {
-                s.known_hostnames()
-            } else {
-                BTreeSet::new()
-            }
-        })
-        .unwrap_or_default()
+    with_enabled_store(|s| s.summaries(now_unix())).unwrap_or_default()
 }
 
 /// Prune and persist (periodic, and on shutdown).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn persist() {
-    if !enabled() {
-        return;
-    }
-    if let Ok(mut s) = global().lock() {
-        if !enabled() {
-            return;
-        }
+    with_enabled_store(|s| {
         s.prune(now_unix());
         if let Err(e) = s.save(&state_path()) {
             tracing::warn!(error = %e, "could not persist local activity profile");
         }
-    }
+    });
 }
 
 /// Bootstrap from what is already on disk: file names and write times below

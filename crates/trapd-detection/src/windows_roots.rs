@@ -80,9 +80,10 @@ pub fn under_install_roots(
     include_program_files: bool,
 ) -> bool {
     roots.windows.iter().any(|w| {
-        windows_subdirs
-            .iter()
-            .any(|d| exe.starts_with(&format!("{w}{d}")))
+        windows_subdirs.iter().any(|d| {
+            exe.strip_prefix(w.as_str())
+                .is_some_and(|rest| rest.starts_with(d))
+        })
     }) || (include_program_files && roots.program_files.iter().any(|p| exe.starts_with(p)))
 }
 

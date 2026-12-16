@@ -29,6 +29,8 @@ const SETTLE: Duration = Duration::from_secs(20);
 const OBSERVE: Duration = Duration::from_secs(5);
 /// Most reports kept in the outbox (oldest dropped first).
 const OUTBOX_MAX: usize = 16;
+/// Finish reports not yet accepted by the backend (`<state>/validation/outbox.json`).
+const OUTBOX_FILE: &str = "outbox.json";
 
 static SERVICE: OnceLock<Arc<Service>> = OnceLock::new();
 
@@ -308,7 +310,7 @@ impl Service {
     }
 
     fn outbox_path(&self) -> PathBuf {
-        journal::dir(&self.state).join("outbox.json")
+        journal::dir(&self.state).join(OUTBOX_FILE)
     }
 
     fn load_outbox(&self) -> Vec<RunFinish> {
@@ -326,24 +328,8 @@ impl Service {
                 _ => Ok(()),
             };
         }
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(journal::dir(&self.state))?;
-            let tmp = path.with_extension("json.tmp");
-            let body = serde_json::to_vec(items).map_err(std::io::Error::other)?;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            use std::io::Write;
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&body)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &path)
-        };
-        write()
+        let body = serde_json::to_vec(items).map_err(std::io::Error::other)?;
+        journal::write_private(&self.state, OUTBOX_FILE, &body)
     }
 
     fn lock_outbox(&self) -> std::sync::MutexGuard<'_, ()> {

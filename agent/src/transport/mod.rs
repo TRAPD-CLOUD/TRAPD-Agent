@@ -474,27 +474,32 @@ fn encode_event_batch(
     let mut unconvertible = Vec::new();
     let mut raw = vec![b'['];
     for entry in batch {
-        // Both forms serialize straight from the typed event.
-        let encoded = if ocsf {
-            encode_event(&entry.event).ok()
+        // Serialize straight into the batch buffer; roll back with
+        // `truncate` if the event fails or does not fit. Both forms encode
+        // straight from the typed event.
+        let start = raw.len();
+        if !selected.is_empty() {
+            raw.push(b',');
+        }
+        let ok = if ocsf {
+            encode_event(&entry.event)
+                .map(|bytes| raw.extend_from_slice(&bytes))
+                .is_ok()
         } else {
-            serde_json::to_vec(&entry.event).ok()
+            serde_json::to_writer(&mut raw, &entry.event).is_ok()
         };
-        let Some(encoded) = encoded else {
+        if !ok {
+            raw.truncate(start);
             unconvertible.push(entry.seq);
             continue;
-        };
-        let comma = usize::from(!selected.is_empty());
-        if raw.len() + comma + encoded.len() + 1 > limit {
+        }
+        if raw.len() + 1 > limit {
             if selected.is_empty() {
                 return Err(ContractError("encoded event exceeds batch limit"));
             }
+            raw.truncate(start);
             break;
         }
-        if comma != 0 {
-            raw.push(b',');
-        }
-        raw.extend_from_slice(&encoded);
         selected.push(entry.clone());
     }
     raw.push(b']');

@@ -306,64 +306,107 @@ fn severity_word(sev: Severity) -> &'static str {
     }
 }
 
-/// Escape a CEF *extension value*: backslash, equals and newlines.
+/// Append `s` to `out` as an escaped CEF *extension value*: backslash and
+/// equals are backslash-escaped, CR/LF become spaces.
+fn push_cef_ext(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '=' => out.push_str("\\="),
+            '\n' | '\r' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Append `s` to `out` as an escaped CEF *header field*: backslash and pipe.
+fn push_cef_hdr(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            c => out.push(c),
+        }
+    }
+}
+
+#[cfg(test)]
 fn cef_escape_ext(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('=', "\\=")
-        .replace(['\n', '\r'], " ")
+    let mut out = String::with_capacity(s.len());
+    push_cef_ext(&mut out, s);
+    out
 }
 
-/// Escape a CEF *header field*: backslash and pipe.
+#[cfg(test)]
 fn cef_escape_hdr(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('|', "\\|")
-}
-
-fn action_name(event: &AgentEvent) -> String {
-    format!("{:?}", event.action)
-}
-
-fn class_name(event: &AgentEvent) -> String {
-    format!("{:?}", event.class)
+    let mut out = String::with_capacity(s.len());
+    push_cef_hdr(&mut out, s);
+    out
 }
 
 /// Render an event as a CEF line (without syslog framing).
+///
+/// Built in a single pre-sized buffer: no per-field temporary strings.
 pub fn to_cef(event: &AgentEvent, version: &str) -> String {
-    let sig = cef_escape_hdr(&action_name(event));
-    let name = cef_escape_hdr(&class_name(event));
-    let sev = cef_severity(event.severity);
-
+    use std::fmt::Write as _;
+    let action = format!("{:?}", event.action);
+    let class = format!("{:?}", event.class);
     // Extension: stable, SIEM-parseable key=value pairs plus the full event as
     // a JSON blob for fidelity.
     let json = serde_json::to_string(&event.data).unwrap_or_default();
-    let ext = format!(
-        "rt={} deviceExternalId={} dvchost={} cs1Label=eventId cs1={} cs2Label=eventClass cs2={} cs3Label=payload cs3={}",
-        event.timestamp.timestamp_millis(),
-        cef_escape_ext(&event.agent_id),
-        cef_escape_ext(&event.hostname),
-        cef_escape_ext(&event.event_id.to_string()),
-        cef_escape_ext(&name),
-        cef_escape_ext(&json),
-    );
 
-    format!("CEF:0|TRAPD|trapd-agent|{version}|{sig}|{name}|{sev}|{ext}")
+    let mut out = String::with_capacity(256 + json.len() + json.len() / 8);
+    let _ = write!(out, "CEF:0|TRAPD|trapd-agent|{version}|");
+    push_cef_hdr(&mut out, &action);
+    out.push('|');
+    let name_start = out.len();
+    push_cef_hdr(&mut out, &class);
+    let name_end = out.len();
+    let _ = write!(
+        out,
+        "|{}|rt={} deviceExternalId=",
+        cef_severity(event.severity),
+        event.timestamp.timestamp_millis()
+    );
+    push_cef_ext(&mut out, &event.agent_id);
+    out.push_str(" dvchost=");
+    push_cef_ext(&mut out, &event.hostname);
+    // A UUID never contains characters that need escaping.
+    let _ = write!(out, " cs1Label=eventId cs1={}", event.event_id);
+    out.push_str(" cs2Label=eventClass cs2=");
+    // cs2 is the header-escaped class name, escaped again as an extension
+    // value (historical behaviour, kept byte-identical).
+    let name = out[name_start..name_end].to_owned();
+    push_cef_ext(&mut out, &name);
+    out.push_str(" cs3Label=payload cs3=");
+    push_cef_ext(&mut out, &json);
+    out
 }
 
 /// Render an event as a LEEF 2.0 line (tab-delimited attributes).
+///
+/// Built in a single pre-sized buffer: no per-attribute temporary strings.
 pub fn to_leef(event: &AgentEvent, version: &str) -> String {
-    let sig = action_name(event);
+    use std::fmt::Write as _;
     let json = serde_json::to_string(&event.data).unwrap_or_default();
+    let mut out = String::with_capacity(256 + json.len());
     // LEEF 2.0 with an explicit tab delimiter declaration (^|x09 = TAB).
-    let attrs = [
-        format!("devTime={}", event.timestamp.to_rfc3339()),
-        format!("severity={}", severity_word(event.severity)),
-        format!("eventId={}", event.event_id),
-        format!("cat={}", class_name(event)),
-        format!("identSrc={}", event.hostname),
-        format!("agent={}", event.agent_id),
-        format!("payload={}", json.replace(['\t', '\n'], " ")),
-    ]
-    .join("\t");
-    format!("LEEF:2.0|TRAPD|trapd-agent|{version}|{sig}|\t|{attrs}")
+    let _ = write!(
+        out,
+        "LEEF:2.0|TRAPD|trapd-agent|{version}|{:?}|\t|devTime={}\tseverity={}\teventId={}\tcat={:?}\tidentSrc={}\tagent={}\tpayload=",
+        event.action,
+        event.timestamp.to_rfc3339(),
+        severity_word(event.severity),
+        event.event_id,
+        event.class,
+        event.hostname,
+        event.agent_id,
+    );
+    out.extend(
+        json.chars()
+            .map(|c| if c == '\t' || c == '\n' { ' ' } else { c }),
+    );
+    out
 }
 
 /// Render an event in the selected SIEM line format.
@@ -534,6 +577,72 @@ mod tests {
         assert_eq!(cef_escape_ext("a=b\\c"), "a\\=b\\\\c");
         // A pipe in a header field must be escaped.
         assert_eq!(cef_escape_hdr("a|b"), "a\\|b");
+    }
+
+    /// Pre-0.8.4 formatter, kept verbatim as the byte-identity reference.
+    fn legacy_cef(event: &AgentEvent, version: &str) -> String {
+        let esc_ext = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('=', "\\=")
+                .replace(['\n', '\r'], " ")
+        };
+        let esc_hdr = |s: &str| s.replace('\\', "\\\\").replace('|', "\\|");
+        let sig = esc_hdr(&format!("{:?}", event.action));
+        let name = esc_hdr(&format!("{:?}", event.class));
+        let sev = cef_severity(event.severity);
+        let json = serde_json::to_string(&event.data).unwrap_or_default();
+        let ext = format!(
+            "rt={} deviceExternalId={} dvchost={} cs1Label=eventId cs1={} cs2Label=eventClass cs2={} cs3Label=payload cs3={}",
+            event.timestamp.timestamp_millis(),
+            esc_ext(&event.agent_id),
+            esc_ext(&event.hostname),
+            esc_ext(&event.event_id.to_string()),
+            esc_ext(&name),
+            esc_ext(&json),
+        );
+        format!("CEF:0|TRAPD|trapd-agent|{version}|{sig}|{name}|{sev}|{ext}")
+    }
+
+    /// Pre-0.8.4 formatter, kept verbatim as the byte-identity reference.
+    fn legacy_leef(event: &AgentEvent, version: &str) -> String {
+        let sig = format!("{:?}", event.action);
+        let json = serde_json::to_string(&event.data).unwrap_or_default();
+        let attrs = [
+            format!("devTime={}", event.timestamp.to_rfc3339()),
+            format!("severity={}", severity_word(event.severity)),
+            format!("eventId={}", event.event_id),
+            format!("cat={:?}", event.class),
+            format!("identSrc={}", event.hostname),
+            format!("agent={}", event.agent_id),
+            format!("payload={}", json.replace(['\t', '\n'], " ")),
+        ]
+        .join("\t");
+        format!("LEEF:2.0|TRAPD|trapd-agent|{version}|{sig}|\t|{attrs}")
+    }
+
+    #[test]
+    fn cef_and_leef_bytes_match_legacy_formatter() {
+        let plain = ev();
+        let mut nasty = AgentEvent::new(
+            "ag=\\|ent\r\n1".into(),
+            "h|o=s\\t\n\tä".into(),
+            EventClass::Process,
+            EventAction::Setuid,
+            Severity::Critical,
+            EventData::Setuid(SetuidData {
+                pid: 7,
+                old_uid: 1,
+                new_uid: 0,
+                comm: "a=b|c\\d\te\nf\rg ü".into(),
+            }),
+        );
+        nasty.severity = Severity::Info;
+        for e in [&plain, &nasty] {
+            for v in ["0.4.4", "1|=\\x"] {
+                assert_eq!(to_cef(e, v), legacy_cef(e, v));
+                assert_eq!(to_leef(e, v), legacy_leef(e, v));
+            }
+        }
     }
 
     #[test]

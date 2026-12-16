@@ -378,11 +378,7 @@ impl Installed {
                 if !self.verify_newly_installed()? {
                     return Ok(());
                 }
-                match std::fs::remove_file(&self.target) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e).context("update: remove newly installed file"),
-                }
+                remove_if_present(&self.target, "update: remove newly installed file")
             }
         }
     }
@@ -493,11 +489,7 @@ fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
 /// `remove_file` unlinks a symlink itself; `create_new` (O_EXCL) plus
 /// O_NOFOLLOW then refuses anything re-planted in between.
 fn create_fresh_temp(path: &Path, mode: u32) -> Result<std::fs::File> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("update: remove stale temporary file"),
-    }
+    remove_if_present(path, "update: remove stale temporary file")?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -561,16 +553,16 @@ fn install_file(
         file.sync_all().context("update: sync new file")?;
     }
 
+    let new_digest = hex::encode(Sha256::digest(bytes));
     let installed = if target.exists() {
         Installed {
             target: target.to_path_buf(),
             prev: Some(prev_path(target)),
             original_sha256: Some(original_digest(target)?),
-            authorized_new_sha256: Some(hex::encode(Sha256::digest(bytes))),
+            authorized_new_sha256: Some(new_digest),
             absence_evidence: None,
         }
     } else {
-        let new_digest = hex::encode(Sha256::digest(bytes));
         let evidence = ProtectedAbsence::new(
             authority,
             target,
@@ -660,24 +652,14 @@ pub(super) fn resume_completed_staging(paths: &StagingPaths) -> Result<Option<Ou
 fn clear_completed_staging(paths: &StagingPaths) -> Result<()> {
     // Remove the journal before the signed offer: a retained journal without
     // its offer would be impossible to authenticate on the next helper run.
-    match std::fs::remove_file(paths.recovery()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("update: clear completed recovery"),
-    }
+    remove_if_present(&paths.recovery(), "update: clear completed recovery")?;
     clear_staging(paths)
 }
 
 fn clear_absence_evidence(installed: &[Installed]) -> Result<()> {
     for entry in installed {
         if let Some(evidence) = &entry.absence_evidence {
-            match std::fs::remove_file(&evidence.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).context("update: clear completed absence evidence")
-                }
-            }
+            remove_if_present(&evidence.path, "update: clear completed absence evidence")?;
         }
     }
     Ok(())
@@ -802,18 +784,31 @@ fn recover_update_unmarked(
 fn clear_staging(paths: &StagingPaths) -> Result<()> {
     // Offer last: retain a retry trigger if deleting any artifact fails.
     for path in [paths.artifact(), paths.ebpf_artifact(), paths.offer()] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("update: clear completed staging"),
-        }
+        remove_if_present(&path, "update: clear completed staging")?;
     }
     Ok(())
 }
 
+/// Remove `path`; a file that is already gone counts as removed.
+fn remove_if_present(path: &Path, what: &'static str) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context(what),
+        _ => Ok(()),
+    }
+}
+
 /// Read a staged file and require it to match the signed size and digest.
 fn read_verified(path: &Path, size: u64, sha256: &[u8; 32], what: &str) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path).with_context(|| format!("update: read staged {what}"))?;
+    // Bounded by the signed size: an oversized (or non-regular) staged file is
+    // refused before it is loaded into memory.
+    let bytes = match crate::paths::bounded_regular_bytes(path, size) {
+        Ok(bytes) => bytes,
+        // Larger than signed (or not a regular file): cannot match the digest.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            bail!("update: staged {what} does not match the signed digest")
+        }
+        Err(e) => return Err(e).with_context(|| format!("update: read staged {what}")),
+    };
     if bytes.len() as u64 != size || Sha256::digest(&bytes).as_slice() != sha256 {
         bail!("update: staged {what} does not match the signed digest");
     }
@@ -870,7 +865,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
             .as_ref()
             .map_or(ctx.verify.current_version, |r| r.previous_version.as_str()),
         now: verify_now,
-        ..clone_ctx(&ctx.verify)
+        ..ctx.verify
     };
     let verified = verify_offer(&offer, &verify)
         .map_err(|r| anyhow::anyhow!("update: staged offer rejected: {r}"))?;
@@ -975,13 +970,9 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     // A previous helper may have failed to stop/restore/restart the service.
     // Authenticate its staged offer above, then resume recovery instead of
     // reinstalling the failed artifact over the known-good .prev backups.
+    let signed_directive_sha256 = hex::encode(Sha256::digest(offer.directive_bytes()));
     if let Some(mut recovery) = pending_recovery {
-        recovery.validate(
-            ctx,
-            &verified.version,
-            &intended,
-            &hex::encode(Sha256::digest(offer.directive_bytes())),
-        )?;
+        recovery.validate(ctx, &verified.version, &intended, &signed_directive_sha256)?;
         return recover_update(ctx, platform, &recovery);
     }
 
@@ -989,7 +980,7 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
         version: verified.version.clone(),
         previous_version: ctx.verify.current_version.to_string(),
         installed: Vec::new(),
-        signed_directive_sha256: hex::encode(Sha256::digest(offer.directive_bytes())),
+        signed_directive_sha256,
     };
     // The new binary's startup integrity check needs its delegated release
     // key before it runs; stage it without moving any floor or the committed
@@ -1087,21 +1078,6 @@ fn apply_staged_marked(ctx: &ApplyContext<'_>, platform: &dyn Platform) -> Resul
     }
 }
 
-fn clone_ctx<'a>(c: &VerifyContext<'a>) -> VerifyContext<'a> {
-    VerifyContext {
-        release_key: c.release_key,
-        command_key: c.command_key,
-        agent_id: c.agent_id,
-        current_version: c.current_version,
-        os: c.os,
-        arch: c.arch,
-        last_issued_at: c.last_issued_at,
-        v2: c.v2,
-        now: c.now,
-        chain: c.chain,
-    }
-}
-
 fn wait_for_healthy(paths: &StagingPaths, version: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1121,6 +1097,24 @@ fn wait_for_healthy(paths: &StagingPaths, version: &str, timeout: Duration) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_verified_rejects_oversized_staged_file_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!("trapd-read-verified-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("artifact");
+        let good = b"payload";
+        let digest: [u8; 32] = Sha256::digest(good).into();
+        std::fs::write(&path, good).unwrap();
+        assert_eq!(read_verified(&path, 7, &digest, "artifact").unwrap(), good);
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let err = read_verified(&path, 7, &digest, "artifact").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the signed digest"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2665,6 +2659,14 @@ mod tests {
             .unwrap()
         }
 
+        /// Root public key; SLH-DSA key generation is slow, so derive it once.
+        fn root_parts() -> Vec<(SigAlg, Vec<u8>)> {
+            static PARTS: std::sync::OnceLock<Vec<(SigAlg, Vec<u8>)>> = std::sync::OnceLock::new();
+            PARTS
+                .get_or_init(|| parts(&root(), Context::Delegation))
+                .clone()
+        }
+
         fn parts(s: &CompositeSigner, ctx: Context) -> Vec<(SigAlg, Vec<u8>)> {
             let k = s.trusted_key([ctx], None).unwrap();
             k.algorithms()
@@ -2682,7 +2684,25 @@ mod tests {
 
         /// Root-signed delegation at `epoch` to the release key (Ed25519 half
         /// = the fixture's v1 release key).
+        ///
+        /// SLH-DSA-SHAKE-192s signing takes seconds; the inputs are
+        /// deterministic, so each epoch is signed once per test run.
         fn delegation(epoch: u64) -> SignedEnvelope {
+            use std::collections::HashMap;
+            use std::sync::{Arc, Mutex, OnceLock};
+            type Memo = Mutex<HashMap<u64, Arc<OnceLock<SignedEnvelope>>>>;
+            static MEMO: OnceLock<Memo> = OnceLock::new();
+            let cell = Arc::clone(
+                MEMO.get_or_init(Default::default)
+                    .lock()
+                    .unwrap()
+                    .entry(epoch)
+                    .or_default(),
+            );
+            cell.get_or_init(|| sign_delegation(epoch)).clone()
+        }
+
+        fn sign_delegation(epoch: u64) -> SignedEnvelope {
             root()
                 .sign(
                     Context::Delegation,
@@ -2736,7 +2756,7 @@ mod tests {
 
         fn chain() -> ReleaseChain {
             ReleaseChain {
-                root: RootSet::from_keys(vec![parts(&root(), Context::Delegation)]).unwrap(),
+                root: RootSet::from_keys(vec![root_parts()]).unwrap(),
                 min_delegation_epoch: 0,
                 release_epoch_floor: 0,
             }

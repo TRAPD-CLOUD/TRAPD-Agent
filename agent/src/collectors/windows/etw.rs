@@ -1032,7 +1032,9 @@ pub(super) unsafe fn decode_record(record: &EVENT_RECORD) -> Option<EtwRecord> {
             continue;
         }
         let in_type = pi.Anonymous1.nonStructType.InType;
-        if let Some(value) = read_property(record, &name, in_type) {
+        // `raw[..=end]` is the NUL-terminated UTF-16 name TDH expects, so
+        // reuse it rather than re-encoding `name` for every property.
+        if let Some(value) = read_property(record, &raw[..=end], in_type) {
             props.insert(name, value);
         }
     }
@@ -1047,8 +1049,9 @@ pub(super) unsafe fn decode_record(record: &EVENT_RECORD) -> Option<EtwRecord> {
 }
 
 /// Read one named property via TDH (it does the per-event offset arithmetic).
-unsafe fn read_property(record: &EVENT_RECORD, name: &str, in_type: u16) -> Option<EtwValue> {
-    let wname = utf16(name);
+/// `wname` is the property name as NUL-terminated UTF-16.
+unsafe fn read_property(record: &EVENT_RECORD, wname: &[u16], in_type: u16) -> Option<EtwValue> {
+    debug_assert_eq!(wname.last(), Some(&0));
     let descriptor = PROPERTY_DATA_DESCRIPTOR {
         PropertyName: wname.as_ptr() as u64,
         ArrayIndex: u32::MAX,
@@ -1090,20 +1093,18 @@ fn interpret(in_type: u16, raw: Vec<u8>) -> EtwValue {
             Err(_) => EtwValue::Bytes(raw),
         },
         TDH_INTYPE_UNICODESTRING => {
-            // A step loop rather than `chunks_exact(2)`: avoids the 1.99
-            // `clippy::chunks_exact_to_as_chunks` lint without the unstable
-            // `as_chunks`, and stops at the first NUL.
-            let mut u16s = Vec::with_capacity(raw.len() / 2);
-            let mut i = 0;
-            while i + 1 < raw.len() {
-                let c = u16::from_le_bytes([raw[i], raw[i + 1]]);
-                if c == 0 {
-                    break;
-                }
-                u16s.push(c);
-                i += 2;
-            }
-            EtwValue::Str(String::from_utf16_lossy(&u16s))
+            // Decode straight from the byte pairs (no intermediate Vec<u16>),
+            // stopping at the first NUL; same output as `from_utf16_lossy`.
+            let units = raw
+                .chunks(2)
+                .take_while(|c| c.len() == 2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&c| c != 0);
+            EtwValue::Str(
+                char::decode_utf16(units)
+                    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect(),
+            )
         }
         TDH_INTYPE_ANSISTRING => {
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());

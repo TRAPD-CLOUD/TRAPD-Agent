@@ -291,7 +291,27 @@ impl InventoryReporter {
     }
 
     async fn collect_and_report(&self) {
-        if !self.inventory_enabled() {
+        // One config snapshot per run: enabled gate, compliance flags and the
+        // CVE feed are read under a single lock acquisition. A poisoned lock
+        // keeps the previous fallbacks (enabled, default flags, empty feed).
+        let (enabled, flags, cve_feed) = self
+            .config
+            .read()
+            .map(|c| {
+                if !c.inventory_enabled {
+                    return (false, Default::default(), Default::default());
+                }
+                (
+                    true,
+                    compliance::ComplianceFlags {
+                        vuln_scan: c.vuln_scan_enabled,
+                        cis: c.cis_benchmark_enabled,
+                    },
+                    compliance::bounded_feed(&c.cve_feed),
+                )
+            })
+            .unwrap_or((true, Default::default(), Default::default()));
+        if !enabled {
             return;
         }
 
@@ -300,19 +320,6 @@ impl InventoryReporter {
         let agent_id = self.agent_id.clone();
         let device_id = self.device_id.clone();
         let hostname = self.hostname.clone();
-        let (flags, cve_feed) = self
-            .config
-            .read()
-            .map(|c| {
-                (
-                    compliance::ComplianceFlags {
-                        vuln_scan: c.vuln_scan_enabled,
-                        cis: c.cis_benchmark_enabled,
-                    },
-                    compliance::bounded_feed(&c.cve_feed),
-                )
-            })
-            .unwrap_or_default();
         let snapshot = match tokio::task::spawn_blocking(move || {
             collect::gather_with_flags(agent_id, device_id, hostname, flags, &cve_feed)
         })
@@ -337,13 +344,6 @@ impl InventoryReporter {
         } else {
             self.post(&snapshot).await;
         }
-    }
-
-    fn inventory_enabled(&self) -> bool {
-        self.config
-            .read()
-            .map(|c| c.inventory_enabled)
-            .unwrap_or(true)
     }
 
     async fn post(&self, snapshot: &InventorySnapshot) {

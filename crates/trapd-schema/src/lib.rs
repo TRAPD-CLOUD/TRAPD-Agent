@@ -835,6 +835,13 @@ pub struct RegistryEventData {
     /// write was delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+    /// `Some(true)` when the event was built from the kernel registry
+    /// provider alone: the state it describes existed only between two
+    /// snapshots (set and removed, changed and changed back, an intermediate
+    /// value, or the delete of a value no snapshot ever showed). Absent on
+    /// snapshot changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_lived: Option<bool>,
 }
 
 /// Legacy pre-consolidation filesystem notification payload.
