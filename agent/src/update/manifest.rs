@@ -534,6 +534,14 @@ mod tests {
             .unwrap()
         }
 
+        /// Root public key; SLH-DSA key generation is slow, so derive it once.
+        fn root_parts() -> Vec<(SigAlg, Vec<u8>)> {
+            static PARTS: std::sync::OnceLock<Vec<(SigAlg, Vec<u8>)>> = std::sync::OnceLock::new();
+            PARTS
+                .get_or_init(|| parts(&root(), Context::Delegation))
+                .clone()
+        }
+
         fn parts(s: &CompositeSigner, ctx: Context) -> Vec<(SigAlg, Vec<u8>)> {
             let k = s.trusted_key([ctx], None).unwrap();
             k.algorithms()
@@ -543,13 +551,30 @@ mod tests {
 
         fn chain(floor: u64) -> ReleaseChain {
             ReleaseChain {
-                root: RootSet::from_keys(vec![parts(&root(), Context::Delegation)]).unwrap(),
+                root: RootSet::from_keys(vec![root_parts()]).unwrap(),
                 min_delegation_epoch: 0,
                 release_epoch_floor: floor,
             }
         }
 
+        /// SLH-DSA-SHAKE-192s signing takes seconds; every test signs the
+        /// same deterministic inputs, so sign each `expires_at` once per run.
         fn bundle(expires_at: i64) -> serde_json::Value {
+            use std::collections::HashMap;
+            use std::sync::{Arc, Mutex, OnceLock};
+            type Memo = Mutex<HashMap<i64, Arc<OnceLock<serde_json::Value>>>>;
+            static MEMO: OnceLock<Memo> = OnceLock::new();
+            let cell = Arc::clone(
+                MEMO.get_or_init(Default::default)
+                    .lock()
+                    .unwrap()
+                    .entry(expires_at)
+                    .or_default(),
+            );
+            cell.get_or_init(|| sign_bundle(expires_at)).clone()
+        }
+
+        fn sign_bundle(expires_at: i64) -> serde_json::Value {
             let rel = release_signer();
             let d = Delegation {
                 cell: None,
