@@ -61,6 +61,13 @@ configure)
     # self-update authenticates the previous binary, not the unpacked one.
     # Keep the independent release verification key untouched.
     rm -f "$ENV_DIR/binary.sig"
+    # The release signature for exactly this binary, if the package carries one
+    # (checked against release_signing.pub at build time; the agent verifies it
+    # again at every start).
+    if [ -f /usr/share/trapd-agent/binary.sig ]; then
+        install -m 0600 -o root -g root /usr/share/trapd-agent/binary.sig "$ENV_DIR/binary.sig.new.$$"
+        mv -f "$ENV_DIR/binary.sig.new.$$" "$ENV_DIR/binary.sig"
+    fi
 
     # Ubuntu's kernel.perf_event_paranoid=4 lets only CAP_SYS_ADMIN attach
     # tracepoints; the unit has CAP_PERFMON. Lowers 4 to 3 via a sysctl.d
@@ -79,7 +86,14 @@ configure)
             || warn "could not enable trapd-agent units"
         if start_allowed; then
             if [ -n "$2" ]; then
-                # Upgrade/reinstall: run the new binary.
+                # Upgrade/reinstall: run the new binary. Claim the restart as a
+                # planned upgrade first (short-lived marker; the backend accepts it
+                # only if the agent returns with a higher version). Best effort:
+                # without it the restart is reported as service_stop_requested.
+                if systemctl -q is-active trapd-agent.service; then
+                    "$BIN" stop-marker upgrade >/dev/null 2>&1 \
+                        || warn "could not record the planned restart; it will be reported as a stop"
+                fi
                 systemctl try-restart trapd-agent.service || warn "could not restart trapd-agent"
                 # The guard is PartOf the agent unit and restarts with it; this also
                 # brings it up when an older package had none.

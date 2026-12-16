@@ -173,6 +173,17 @@ async fn main() -> Result<()> {
         anyhow::bail!("perf-sysctl is Linux only");
     }
 
+    // `trapd-agent stop-marker upgrade`, run by the deb's postinst right before
+    // it restarts the service for a package upgrade (#392): the restart is then
+    // claimed as a planned upgrade, which the backend verifies against the
+    // version the agent comes back with.
+    #[cfg(unix)]
+    if subcommand == Some("stop-marker") {
+        paths::load_agent_env_file();
+        paths::init_state_dir()?;
+        return selfprotect::maintenance::run_stop_marker(&subcommand_args());
+    }
+
     // `trapd-agent uninstall-gate [--token-file <path>]`, run by the deb's
     // prerm before the service is stopped for a removal: a failure (non-zero
     // exit) aborts the removal. Same gate as the Windows MSI action.
@@ -269,8 +280,7 @@ async fn main() -> Result<()> {
     // (enrollment, ingest, heartbeat, config-pull, command-pull) are skipped.
     // Enabled explicitly with TRAPD_OFFLINE=1, or implicitly when no backend
     // URL is configured (so a bare `trapd-agent` run just works for testing).
-    let backend_configured =
-        std::env::var("TRAPD_BACKEND_URL").is_ok_and(|u| !u.trim().is_empty());
+    let backend_configured = std::env::var("TRAPD_BACKEND_URL").is_ok_and(|u| !u.trim().is_empty());
     let offline = env_truthy("TRAPD_OFFLINE") || !backend_configured;
 
     let mut backend_change = None;
