@@ -888,18 +888,51 @@ fn process_access_event(
     Some(pa::event(agent_id, hostname, data))
 }
 
+/// Name of `uid` from `/etc/passwd`, `uid:<n>` when absent. Called for every
+/// kernel event, so the parsed table is cached and only re-read when the
+/// file's identity (inode, size, mtime) changes: one `stat` per event instead
+/// of reading and splitting up to 512 KiB.
 pub(super) fn proc_username(uid: u32) -> String {
-    crate::collectors::read_text_capped("/etc/passwd", 512 * 1024)
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.splitn(7, ':');
-            let name = fields.next()?;
-            let _ = fields.next();
-            let u = fields.next()?.parse::<u32>().ok()?;
-            (u == uid).then(|| name.to_string())
-        })
-        .unwrap_or_else(|| format!("uid:{uid}"))
+    use std::sync::Mutex;
+    type Stamp = (u64, u64, i64, i64);
+    static CACHE: Mutex<Option<(Stamp, StdHashMap<u32, String>)>> = Mutex::new(None);
+    let fallback = || format!("uid:{uid}");
+    let read = || {
+        parse_passwd(
+            &crate::collectors::read_text_capped("/etc/passwd", 512 * 1024).unwrap_or_default(),
+        )
+    };
+
+    let Some(stamp) = fs::metadata("/etc/passwd")
+        .ok()
+        .map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    else {
+        // Unreadable: nothing to key a cache on, answer uncached.
+        return read().remove(&uid).unwrap_or_else(fallback);
+    };
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*guard, Some((s, _)) if *s == stamp) {
+        *guard = Some((stamp, read()));
+    }
+    guard
+        .as_ref()
+        .and_then(|(_, t)| t.get(&uid).cloned())
+        .unwrap_or_else(fallback)
+}
+
+/// uid -> first name listed for it (the first matching line wins, as before).
+fn parse_passwd(text: &str) -> StdHashMap<u32, String> {
+    let mut map = StdHashMap::new();
+    for line in text.lines() {
+        let mut fields = line.splitn(7, ':');
+        let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if let Ok(uid) = uid.parse::<u32>() {
+            map.entry(uid).or_insert_with(|| name.to_string());
+        }
+    }
+    map
 }
 
 /// Verify a setuid-to-0 candidate off the ring-buffer loop and emit
@@ -1732,32 +1765,53 @@ impl Collector for EbpfSyscallCollector {
         // single delayed poll is enough since the counters are cumulative.
         drop_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        // Envelope + send shared by every ring-buffer arm below: wraps `data`
+        // in an `AgentEvent` and emits it, returning when the pipeline closed.
+        macro_rules! emit {
+            ($class:expr, $action:expr, $sev:expr, $data:expr) => {{
+                let event = AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    $class,
+                    $action,
+                    $sev,
+                    $data,
+                );
+                if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() {
+                    return Ok(());
+                }
+            }};
+        }
+        // Drains up to 64 records of `$raw` from a readable ring buffer, runs
+        // `$body` per decoded record (`continue` skips one), and clears
+        // readiness only once the buffer is empty.
+        macro_rules! drain {
+            ($guard:ident, $raw:ty, |$item:ident, $ev:ident| $body:block) => {{
+                let rb = $guard.get_inner_mut();
+                let mut drained = false;
+                for _ in 0..64 {
+                    let Some($item) = rb.next() else { drained = true; break; };
+                    if let Some($ev) = unsafe { read_raw::<$raw>(&$item) } $body
+                }
+                if drained { $guard.clear_ready(); }
+            }};
+        }
+
         loop {
             tokio::select! {
-                           _ = tx.closed() => {
-                               return Ok(());
-                           }
+                                   _ = tx.closed() => {
+                                       return Ok(());
+                                   }
 
-                           // Periodic eBPF ring-buffer drop report (issue #52). Emits an
-                           // event only when new drops occurred since the last poll.
-                           _ = drop_ticker.tick() => {
-                               if let Some(data) = drop_monitor.as_mut().and_then(DropMonitor::poll) {
-                                   let event = AgentEvent::new(
-                                       agent_id.clone(), hostname.clone(),
-                                       EventClass::System, EventAction::EbpfDrops,
-                                       Severity::Medium,
-                                       EventData::EbpfDrops(data),
-                                   );
-                                   if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                               }
-                           }
+                                   // Periodic eBPF ring-buffer drop report (issue #52). Emits an
+                                   // event only when new drops occurred since the last poll.
+                                   _ = drop_ticker.tick() => {
+                                       if let Some(data) = drop_monitor.as_mut().and_then(DropMonitor::poll) {
+                                           emit!(EventClass::System, EventAction::EbpfDrops, Severity::Medium, EventData::EbpfDrops(data));
+                                       }
+                                   }
 
-                           Ok(mut guard) = afd_file_open.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawFileOpenEvent>(&item) } {
+                                   Ok(mut guard) = afd_file_open.readable_mut() => drain!(guard, RawFileOpenEvent, |item, ev| {
                                        // Self-exclusion: the agent's own file opens are pure
                                        // monitor noise and, for its telemetry sink
                                        // (`/var/log/trapd/events.ndjson`), a runaway feedback
@@ -1783,11 +1837,7 @@ impl Collector for EbpfSyscallCollector {
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Filesystem, EventAction::Open,
-                                           Severity::Info,
-                                           EventData::FileOpen(FileOpenData {
+                                       emit!(EventClass::Filesystem, EventAction::Open, Severity::Info, EventData::FileOpen(FileOpenData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
                                                gid: ev.gid,
@@ -1804,20 +1854,10 @@ impl Collector for EbpfSyscallCollector {
             parent_exe: None,
             sensitive_class: None,
             suppressed_repeats: None,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_net.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawNetEvent>(&item) } {
+                                   Ok(mut guard) = afd_net.readable_mut() => drain!(guard, RawNetEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion (own uploads to backend)
                                        // A bind seen at the syscall layer, below both
                                        // /proc/net and netlink: the rootkit sweep uses it
@@ -1832,11 +1872,7 @@ impl Collector for EbpfSyscallCollector {
                                            1 => (EventAction::Bind,       Severity::Info),
                                            _ => (EventAction::Accept,     Severity::Info),
                                        };
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Network, action,
-                                           severity,
-                                           EventData::NetworkSocket(NetworkSocketData {
+                                       emit!(EventClass::Network, action, severity, EventData::NetworkSocket(NetworkSocketData {
                                                pid:    ev.pid as i32,
                                                uid:    ev.uid,
                                                gid:    ev.gid,
@@ -1847,57 +1883,29 @@ impl Collector for EbpfSyscallCollector {
                                                addr:   format_addr(ev.family, &ev.addr),
                                                port:   ev.port,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawNetEvent>()),
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_fork.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawForkEvent>(&item) } {
+                                   Ok(mut guard) = afd_fork.readable_mut() => drain!(guard, RawForkEvent, |item, ev| {
                                        if ev.parent_pid == agent_pid || ev.child_pid == agent_pid { continue; } // self-exclusion
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_process(ev.child_pid as i32, cstr(&ev.child_comm));
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Process, EventAction::Fork,
-                                           Severity::Info,
-                                           EventData::Fork(ForkData {
+                                       emit!(EventClass::Process, EventAction::Fork, Severity::Info, EventData::Fork(ForkData {
                                                parent_pid:  ev.parent_pid as i32,
                                                child_pid:   ev.child_pid  as i32,
                                                parent_comm: cstr(&ev.parent_comm).to_string(),
                                                child_comm:  cstr(&ev.child_comm).to_string(),
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_unlink.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawFileUnlinkEvent>(&item) } {
+                                   Ok(mut guard) = afd_unlink.readable_mut() => drain!(guard, RawFileUnlinkEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        record_rotated_log_unlink(&ev, &item);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Filesystem, EventAction::Unlink,
-                                           Severity::Low,
-                                           EventData::FileUnlink(FileUnlinkData {
+                                       emit!(EventClass::Filesystem, EventAction::Unlink, Severity::Low, EventData::FileUnlink(FileUnlinkData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
                                                gid: ev.gid,
@@ -1906,20 +1914,10 @@ impl Collector for EbpfSyscallCollector {
                                                path: cstr(&ev.path).to_string(),
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_rename.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawFileRenameEvent>(&item) } {
+                                   Ok(mut guard) = afd_rename.readable_mut() => drain!(guard, RawFileRenameEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        let view = crate::rootkit::kernel_view::kernel_view();
                                        view.record_path(cstr(&ev.old_path), cstr(&ev.comm), "rename");
@@ -1927,11 +1925,7 @@ impl Collector for EbpfSyscallCollector {
                                        let username = proc_username(ev.uid);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Filesystem, EventAction::Rename,
-                                           Severity::Info,
-                                           EventData::FileRename(FileRenameData {
+                                       emit!(EventClass::Filesystem, EventAction::Rename, Severity::Info, EventData::FileRename(FileRenameData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,
                                                gid:      ev.gid,
@@ -1941,27 +1935,13 @@ impl Collector for EbpfSyscallCollector {
                                                new_path: cstr(&ev.new_path).to_string(),
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileRenameEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileRenameEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_chmod.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawFileChmodEvent>(&item) } {
+                                   Ok(mut guard) = afd_chmod.readable_mut() => drain!(guard, RawFileChmodEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        let username = proc_username(ev.uid);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Filesystem, EventAction::Chmod,
-                                           Severity::Info,
-                                           EventData::FileChmod(FileChmodData {
+                                       emit!(EventClass::Filesystem, EventAction::Chmod, Severity::Info, EventData::FileChmod(FileChmodData {
                                                pid:  ev.pid as i32,
                                                uid:  ev.uid,
                                                gid:  ev.gid,
@@ -1971,27 +1951,13 @@ impl Collector for EbpfSyscallCollector {
                                                mode: ev.mode,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChmodEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileChmodEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_chown.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawFileChownEvent>(&item) } {
+                                   Ok(mut guard) = afd_chown.readable_mut() => drain!(guard, RawFileChownEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        let username = proc_username(ev.uid);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Filesystem, EventAction::Chown,
-                                           Severity::Info,
-                                           EventData::FileChown(FileChownData {
+                                       emit!(EventClass::Filesystem, EventAction::Chown, Severity::Info, EventData::FileChown(FileChownData {
                                                pid:     ev.pid as i32,
                                                uid:     ev.uid,
                                                gid:     ev.gid,
@@ -2002,28 +1968,14 @@ impl Collector for EbpfSyscallCollector {
                                                new_gid: ev.new_gid,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChownEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileChownEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_mmap.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawMmapEvent>(&item) } {
+                                   Ok(mut guard) = afd_mmap.readable_mut() => drain!(guard, RawMmapEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        let username = proc_username(ev.uid);
                                        let desc = mmap_description(ev.prot, ev.flags);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Memory, EventAction::Mmap,
-                                           Severity::Medium,
-                                           EventData::Mmap(MmapData {
+                                       emit!(EventClass::Memory, EventAction::Mmap, Severity::Medium, EventData::Mmap(MmapData {
                                                pid:         ev.pid as i32,
                                                uid:         ev.uid,
                                                gid:         ev.gid,
@@ -2034,20 +1986,10 @@ impl Collector for EbpfSyscallCollector {
                                                prot:        ev.prot,
                                                flags:       ev.flags,
                                                description: desc,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_ptrace.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawPtraceEvent>(&item) } {
+                                   Ok(mut guard) = afd_ptrace.readable_mut() => drain!(guard, RawPtraceEvent, |item, ev| {
                                        // self-exclusion for the agent AS tracer; an attacker
                                        // ptracing the agent (target_pid == us) still reports.
                                        if ev.pid == agent_pid { continue; }
@@ -2064,11 +2006,7 @@ impl Collector for EbpfSyscallCollector {
                                        // reported when it targets the agent (above).
                                        if ev.request == pa::PROCESS_VM_WRITEV_REQUEST { continue; }
                                        let username = proc_username(ev.uid);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Process, EventAction::Ptrace,
-                                           Severity::High,
-                                           EventData::Ptrace(PtraceData {
+                                       emit!(EventClass::Process, EventAction::Ptrace, Severity::High, EventData::Ptrace(PtraceData {
                                                pid:        ev.pid as i32,
                                                uid:        ev.uid,
                                                gid:        ev.gid,
@@ -2076,31 +2014,17 @@ impl Collector for EbpfSyscallCollector {
                                                comm:       cstr(&ev.comm).to_string(),
                                                request:    ev.request,
                                                target_pid: ev.target_pid as i32,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_module.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawModuleLoadEvent>(&item) } {
+                                   Ok(mut guard) = afd_module.readable_mut() => drain!(guard, RawModuleLoadEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        // Recorded so a module that removes itself from
                                        // /proc/modules and /sys/module can still be named.
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_module_load(cstr(&ev.name));
                                        let username = proc_username(ev.uid);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Kernel, EventAction::ModuleLoad,
-                                           Severity::High,
-                                           EventData::ModuleLoad(ModuleLoadData {
+                                       emit!(EventClass::Kernel, EventAction::ModuleLoad, Severity::High, EventData::ModuleLoad(ModuleLoadData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,
                                                gid:      ev.gid,
@@ -2114,20 +2038,10 @@ impl Collector for EbpfSyscallCollector {
                                                hash_error: None,
                                                signature: None,
                                                image_size: None,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_shm.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawShmEvent>(&item) } {
+                                   Ok(mut guard) = afd_shm.readable_mut() => drain!(guard, RawShmEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        let username = proc_username(ev.uid);
                                        let (action, op_str) = if ev.op == 0 {
@@ -2135,11 +2049,7 @@ impl Collector for EbpfSyscallCollector {
                                        } else {
                                            (EventAction::Shmat, "shmat")
                                        };
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Ipc, action,
-                                           Severity::Low,
-                                           EventData::Shm(ShmData {
+                                       emit!(EventClass::Ipc, action, Severity::Low, EventData::Shm(ShmData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,
                                                gid:      ev.gid,
@@ -2149,29 +2059,15 @@ impl Collector for EbpfSyscallCollector {
                                                key:      ev.key,
                                                size:     ev.size,
                                                flags:    ev.flags,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_ns.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawNsChangeEvent>(&item) } {
+                                   Ok(mut guard) = afd_ns.readable_mut() => drain!(guard, RawNsChangeEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
                                        let username = proc_username(ev.uid);
                                        let op_str = if ev.op == 0 { "unshare" } else { "setns" };
                                        let namespaces = ns_flags_to_string(ev.flags);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Process, EventAction::NsChange,
-                                           Severity::Medium,
-                                           EventData::NsChange(NsChangeData {
+                                       emit!(EventClass::Process, EventAction::NsChange, Severity::Medium, EventData::NsChange(NsChangeData {
                                                pid:        ev.pid as i32,
                                                uid:        ev.uid,
                                                gid:        ev.gid,
@@ -2180,27 +2076,13 @@ impl Collector for EbpfSyscallCollector {
                                                op:         op_str.to_string(),
                                                namespaces,
                                                flags:      ev.flags,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_dns.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawDnsEvent>(&item) } {
+                                   Ok(mut guard) = afd_dns.readable_mut() => drain!(guard, RawDnsEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion (own backend lookups)
                                        let username = proc_username(ev.uid);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Network, EventAction::DnsQuery,
-                                           Severity::Info,
-                                           EventData::Dns(DnsData {
+                                       emit!(EventClass::Network, EventAction::DnsQuery, Severity::Info, EventData::Dns(DnsData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,
                                                gid:      ev.gid,
@@ -2208,27 +2090,13 @@ impl Collector for EbpfSyscallCollector {
                                                comm:     cstr(&ev.comm).to_string(),
                                                dst_addr: format_addr(ev.family, &ev.dst_addr),
                                                dst_port: ev.dst_port,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_write_rate.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawWriteRateEvent>(&item) } {
+                                   Ok(mut guard) = afd_write_rate.readable_mut() => drain!(guard, RawWriteRateEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion (own NDJSON log writes)
                                        let username = proc_username(ev.uid);
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Filesystem, EventAction::WriteRateAnomaly,
-                                           Severity::High,
-                                           EventData::WriteRateAnomaly(WriteRateAnomalyData {
+                                       emit!(EventClass::Filesystem, EventAction::WriteRateAnomaly, Severity::High, EventData::WriteRateAnomaly(WriteRateAnomalyData {
                                                pid:             ev.pid as i32,
                                                uid:             ev.uid,
                                                gid:             ev.gid,
@@ -2236,20 +2104,10 @@ impl Collector for EbpfSyscallCollector {
                                                comm:            cstr(&ev.comm).to_string(),
                                                write_count:     ev.write_count,
                                                burst_threshold: ev.burst_threshold,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_kill.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawKillSignalEvent>(&item) } {
+                                   Ok(mut guard) = afd_kill.readable_mut() => drain!(guard, RawKillSignalEvent, |item, ev| {
                                        let sender_comm = cstr(&ev.comm).to_string();
                                        let signal_name = match ev.signal {
                                            9  => "SIGKILL",
@@ -2265,11 +2123,7 @@ impl Collector for EbpfSyscallCollector {
                                            signal_name = signal_name,
                                            "KILL-SHIELD: kill signal detected targeting the agent"
                                        );
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Process, EventAction::KillAttempt,
-                                           Severity::Critical,
-                                           EventData::KillAttempt(KillAttemptData {
+                                       emit!(EventClass::Process, EventAction::KillAttempt, Severity::Critical, EventData::KillAttempt(KillAttemptData {
                                                sender_pid:  ev.sender_pid,
                                                sender_uid:  ev.sender_uid,
                                                sender_gid:  ev.sender_gid,
@@ -2277,33 +2131,17 @@ impl Collector for EbpfSyscallCollector {
                                                target_pid:  ev.target_pid,
                                                signal:      ev.signal,
                                                signal_name: signal_name.to_string(),
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                           }));
+                                   }),
 
-                           Ok(mut guard) = afd_setuid.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawSetuidEvent>(&item) } {
+                                   Ok(mut guard) = afd_setuid.readable_mut() => drain!(guard, RawSetuidEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Process, EventAction::Setuid,
-                                           Severity::Info,
-                                           EventData::Setuid(SetuidData {
+                                       emit!(EventClass::Process, EventAction::Setuid, Severity::Info, EventData::Setuid(SetuidData {
                                                pid:     ev.pid as i32,
                                                old_uid: ev.old_uid,
                                                new_uid: ev.new_uid,
                                                comm:    cstr(&ev.comm).to_string(),
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
+                                           }));
                                        if privilege_change::is_candidate(ev.old_uid, ev.new_uid) {
                                            spawn_privilege_check(
                                                &priv_tracker, tx.clone(), agent_id.clone(),
@@ -2311,35 +2149,18 @@ impl Collector for EbpfSyscallCollector {
                                                cstr(&ev.comm).to_string(),
                                            );
                                        }
-                                   }
-                               }
-                               if drained { guard.clear_ready(); }
-                           }
+                                   }),
 
-                           Ok(mut guard) = afd_memfd.readable_mut() => {
-                               let rb = guard.get_inner_mut();
-                               let mut drained = false;
-                               for _ in 0..64 {
-                                   let Some(item) = rb.next() else { drained = true; break; };
-                                   if let Some(ev) = unsafe { read_raw::<RawMemfdEvent>(&item) } {
+                                   Ok(mut guard) = afd_memfd.readable_mut() => drain!(guard, RawMemfdEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion
-                                       let event = AgentEvent::new(
-                                           agent_id.clone(), hostname.clone(),
-                                           EventClass::Memory, EventAction::MemfdCreate,
-                                           Severity::High,
-                                           EventData::MemfdCreate(MemfdCreateData {
+                                       emit!(EventClass::Memory, EventAction::MemfdCreate, Severity::High, EventData::MemfdCreate(MemfdCreateData {
                                                pid:   ev.pid as i32,
                                                comm:  cstr(&ev.comm).to_string(),
                                                name:  cstr(&ev.name).to_string(),
                                                flags: ev.flags,
-                                           }),
-                                       );
-                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
-                                   }
+                                           }));
+                                   }),
                                }
-                               if drained { guard.clear_ready(); }
-                           }
-                       }
         }
     }
 }
@@ -2376,6 +2197,15 @@ mod socket_label_tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn passwd_table_keeps_the_first_name_per_uid_and_skips_bad_lines() {
+        let t = parse_passwd("root:x:0:0::/root:/bin/sh\nbad\ntoor:x:0:0::/:/bin/sh\nbob:x:1000:1000::/h:/s\nx:x:nan:0\n");
+        assert_eq!(t.get(&0).map(String::as_str), Some("root"));
+        assert_eq!(t.get(&1000).map(String::as_str), Some("bob"));
+        assert_eq!(t.len(), 2);
+        assert_eq!(proc_username(u32::MAX - 7), format!("uid:{}", u32::MAX - 7));
+    }
 
     #[test]
     fn honeytoken_timestamp_extension_is_backward_compatible() {

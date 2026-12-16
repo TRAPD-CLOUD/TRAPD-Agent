@@ -52,7 +52,17 @@ pub fn parse(parser: &str, raw: &str) -> ParsedLog {
     if line.is_empty() {
         return ParsedLog::raw(String::new());
     }
-    match parser.trim().to_ascii_lowercase().as_str() {
+    // Config values are almost always already lowercase: only allocate a
+    // lowered copy when needed instead of once per line.
+    let name = parser.trim();
+    let lowered;
+    let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = name.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        name
+    };
+    match name {
         "raw" | "none" => ParsedLog::raw(line),
         "json" => parse_json(line),
         "syslog" => parse_syslog(line),
@@ -84,8 +94,8 @@ pub fn parse_auto(line: &str) -> ParsedLog {
     if t.starts_with("type=") && t.contains("msg=audit(") {
         return parse_auditd(line);
     }
-    if looks_like_syslog(t) {
-        return parse_syslog(line);
+    if let Some(p) = try_parse_syslog(t) {
+        return p;
     }
     if looks_like_combined_access(t) {
         return parse_nginx_access(line);
@@ -93,8 +103,20 @@ pub fn parse_auto(line: &str) -> ParsedLog {
     ParsedLog::raw(line)
 }
 
-fn looks_like_syslog(t: &str) -> bool {
-    t.starts_with('<') || rfc3164_prefix(t).is_some()
+/// `parse_syslog(t)` if `t` looks like syslog (starts with `<` or an RFC 3164
+/// stamp), else `None`. The RFC 3164 prefix is parsed once and reused instead
+/// of being parsed again inside `parse_syslog`.
+fn try_parse_syslog(t: &str) -> Option<ParsedLog> {
+    if t.starts_with('<') {
+        return Some(parse_syslog(t));
+    }
+    // No PRI: `parse_syslog` would see `t.trim_start()`, fail RFC 5424 (a
+    // month name is not `1 `) and run `parse_rfc3164` on it.
+    let prefix = rfc3164_prefix(t)?;
+    Some(
+        rfc3164_from_prefix(prefix, None, None)
+            .unwrap_or_else(|| syslog_fallback(t.trim_start(), None, None)),
+    )
 }
 
 fn looks_like_combined_access(t: &str) -> bool {
@@ -112,7 +134,6 @@ fn parse_json(line: &str) -> ParsedLog {
         category: "application".into(),
         message: first_string(&map, &["message", "msg", "log", "text", "MESSAGE"])
             .unwrap_or_else(|| line.to_string()),
-        fields: map.clone(),
         ..Default::default()
     };
     p.timestamp = first_string(&map, &["timestamp", "time", "ts", "@timestamp", "@t"])
@@ -132,7 +153,10 @@ fn parse_json(line: &str) -> ParsedLog {
     if let Some(v) = first_i64(&map, &["pid", "_PID", "pid"]) {
         p.pid = i32::try_from(v).ok();
     }
-    if let Some(v) = first_string(&map, &["stream"]) {
+    let stream = first_string(&map, &["stream"]);
+    // Every field above was read from `map`; move it instead of cloning.
+    p.fields = map;
+    if let Some(v) = stream {
         p.put("stream", v);
         p.category = "container".into();
     }
@@ -173,6 +197,10 @@ pub fn parse_syslog(line: &str) -> ParsedLog {
     if let Some(p) = parse_rfc3164(rest, facility.clone(), severity.clone()) {
         return p;
     }
+    syslog_fallback(rest, facility, severity)
+}
+
+fn syslog_fallback(rest: &str, facility: Option<String>, severity: Option<String>) -> ParsedLog {
     let mut p = ParsedLog::raw(rest);
     p.facility = facility;
     p.severity = severity;
@@ -303,7 +331,14 @@ fn parse_rfc3164(
     facility: Option<String>,
     severity: Option<String>,
 ) -> Option<ParsedLog> {
-    let (ts, after) = rfc3164_prefix(rest)?;
+    rfc3164_from_prefix(rfc3164_prefix(rest)?, facility, severity)
+}
+
+fn rfc3164_from_prefix(
+    (ts, after): (DateTime<Utc>, &str),
+    facility: Option<String>,
+    severity: Option<String>,
+) -> Option<ParsedLog> {
     let (host, tag_and_msg) = after.split_once(' ')?;
     // `sshd[123]: message` or `sshd: message`
     let (tag, pid, msg) = split_tag(tag_and_msg);
@@ -366,13 +401,10 @@ fn month_num(m: &str) -> Option<u32> {
 
 fn parse_rfc3164_ts(stamp: &str) -> Option<DateTime<Utc>> {
     let now = Utc::now();
-    let with_year = format!("{} {stamp}", now.year());
-    let parsed = DateTime::parse_from_str(&format!("{with_year} +0000"), "%Y %b %e %H:%M:%S %z")
-        .or_else(|_| {
-            DateTime::parse_from_str(&format!("{with_year} +0000"), "%Y %b %d %H:%M:%S %z")
-        })
-        .ok()?;
-    let mut ts = parsed.with_timezone(&Utc);
+    let mut ts = match rfc3164_ts_fast(stamp, now.year()) {
+        Some(ts) => ts,
+        None => rfc3164_ts_chrono(stamp, now.year())?,
+    };
     // Dec/Jan wrap: if the stamp is more than a day in the future, it's last year.
     if ts > now + chrono::Duration::days(1) {
         ts = Utc
@@ -387,6 +419,35 @@ fn parse_rfc3164_ts(stamp: &str) -> Option<DateTime<Utc>> {
             .single()?;
     }
     Some(ts)
+}
+
+/// Allocation-free parse of the canonical `Mmm dd HH:MM:SS` / `Mmm  d HH:MM:SS`
+/// shape. Returns `None` for anything else (or an invalid date), in which case
+/// the caller falls back to [`rfc3164_ts_chrono`], so results are unchanged.
+fn rfc3164_ts_fast(stamp: &str, year: i32) -> Option<DateTime<Utc>> {
+    let b = stamp.as_bytes();
+    if b.len() != 15 || b[3] != b' ' || b[6] != b' ' || b[9] != b':' || b[12] != b':' {
+        return None;
+    }
+    let digit = |i: usize| b[i].is_ascii_digit().then(|| u32::from(b[i] - b'0'));
+    let two = |i: usize| Some(digit(i)? * 10 + digit(i + 1)?);
+    let month = month_num(stamp.get(..3)?)?;
+    let day = match b[4] {
+        b' ' => digit(5)?,
+        _ => two(4)?,
+    };
+    Utc.with_ymd_and_hms(year, month, day, two(7)?, two(10)?, two(13)?)
+        .single()
+}
+
+fn rfc3164_ts_chrono(stamp: &str, year: i32) -> Option<DateTime<Utc>> {
+    let with_year = format!("{year} {stamp}");
+    DateTime::parse_from_str(&format!("{with_year} +0000"), "%Y %b %e %H:%M:%S %z")
+        .or_else(|_| {
+            DateTime::parse_from_str(&format!("{with_year} +0000"), "%Y %b %d %H:%M:%S %z")
+        })
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 fn split_tag(s: &str) -> (Option<String>, Option<i32>, &str) {
@@ -404,6 +465,16 @@ fn split_tag(s: &str) -> (Option<String>, Option<i32>, &str) {
         return (Some(tag), pid, msg);
     }
     (Some(head.to_string()), None, msg)
+}
+
+/// True when `parse_rfc3164` already overlaid the product parser for one of
+/// `procs` (it does so exactly when the tag matches; both inner parsers set the
+/// category to `authentication`, which plain syslog parsing never does).
+fn already_layered(p: &ParsedLog, procs: &[&str]) -> bool {
+    p.category == "authentication"
+        && p.proc
+            .as_deref()
+            .is_some_and(|t| procs.iter().any(|n| t.eq_ignore_ascii_case(n)))
 }
 
 fn overlay(dst: &mut ParsedLog, src: ParsedLog) {
@@ -587,31 +658,68 @@ fn split_once_space(s: &str) -> Option<(&str, &str)> {
     s.split_once(' ')
 }
 
-fn parse_two_quoted(s: &str) -> (Option<String>, Option<String>, String) {
+fn parse_two_quoted(s: &str) -> (Option<&str>, Option<&str>, &str) {
     let s = s.trim();
-    if !s.starts_with('"') {
-        return (None, None, s.to_string());
-    }
-    let s = &s[1..];
+    let Some(s) = s.strip_prefix('"') else {
+        return (None, None, s);
+    };
     let Some((a, rest)) = s.split_once('"') else {
-        return (Some(s.to_string()), None, String::new());
+        return (Some(s), None, "");
     };
     let rest = rest.trim_start();
-    if !rest.starts_with('"') {
-        return (Some(a.to_string()), None, rest.to_string());
-    }
-    let rest = &rest[1..];
+    let Some(rest) = rest.strip_prefix('"') else {
+        return (Some(a), None, rest);
+    };
     match rest.split_once('"') {
-        Some((b, extra)) => (
-            Some(a.to_string()),
-            Some(b.to_string()),
-            extra.trim().to_string(),
-        ),
-        None => (Some(a.to_string()), Some(rest.to_string()), String::new()),
+        Some((b, extra)) => (Some(a), Some(b), extra.trim()),
+        None => (Some(a), Some(rest), ""),
     }
 }
 
 fn parse_nginx_time(s: &str) -> Option<DateTime<Utc>> {
+    nginx_time_fast(s).or_else(|| nginx_time_chrono(s))
+}
+
+/// Allocation-free parse of the canonical `dd/Mon/yyyy:HH:MM:SS +zzzz` shape.
+/// Returns `None` for anything else (or an out-of-range value), in which case
+/// the caller falls back to [`nginx_time_chrono`], so results are unchanged.
+fn nginx_time_fast(s: &str) -> Option<DateTime<Utc>> {
+    let b = s.as_bytes();
+    if b.len() != 26
+        || b[2] != b'/'
+        || b[6] != b'/'
+        || b[11] != b':'
+        || b[14] != b':'
+        || b[17] != b':'
+        || b[20] != b' '
+    {
+        return None;
+    }
+    let digit = |i: usize| b[i].is_ascii_digit().then(|| u32::from(b[i] - b'0'));
+    let two = |i: usize| Some(digit(i)? * 10 + digit(i + 1)?);
+    let month = month_num(s.get(3..6)?)?;
+    let year = two(7)? * 100 + two(9)?;
+    let (h, m, sec) = (two(12)?, two(15)?, two(18)?);
+    let (oh, om) = (two(22)?, two(24)?);
+    // Leave leap seconds and odd offsets to chrono.
+    if sec > 59 || om > 59 {
+        return None;
+    }
+    let off = i32::try_from(oh * 3600 + om * 60).ok()?;
+    let off = match b[21] {
+        b'+' => off,
+        b'-' => -off,
+        _ => return None,
+    };
+    let naive = chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, two(0)?)?
+        .and_hms_opt(h, m, sec)?;
+    let local = chrono::FixedOffset::east_opt(off)?
+        .from_local_datetime(&naive)
+        .single()?;
+    Some(local.with_timezone(&Utc))
+}
+
+fn nginx_time_chrono(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_str(s, "%d/%b/%Y:%H:%M:%S %z")
         .ok()
         .map(|t| t.with_timezone(&Utc))
@@ -704,7 +812,8 @@ fn parse_postgresql(line: &str) -> ParsedLog {
         // optional `user@db LEVEL:  msg`
         let (head, msg) = rest
             .split_once(":  ")
-            .unwrap_or(rest.split_once(": ").unwrap_or(("", rest)));
+            .or_else(|| rest.split_once(": "))
+            .unwrap_or(("", rest));
         let mut bits = head.split_whitespace();
         let maybe_user = bits.next().unwrap_or("");
         let level = bits.next().unwrap_or(maybe_user);
@@ -745,13 +854,21 @@ fn parse_mysql(line: &str) -> ParsedLog {
             p.message = rest.trim().to_string();
         }
     }
-    if line.to_ascii_lowercase().contains("access denied") {
+    if contains_ignore_ascii_case(line, "access denied") {
         p.severity_hint = Some(Severity::Medium);
         p.mitre_tactic = Some("TA0006 Credential Access".into());
         p.mitre_technique = Some("T1110".into());
         p.category = "authentication".into();
     }
     p
+}
+
+/// `hay.to_ascii_lowercase().contains(needle)` for a lowercase `needle`,
+/// without allocating.
+fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
+    hay.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn parse_docker(line: &str) -> ParsedLog {
@@ -767,10 +884,13 @@ fn parse_docker(line: &str) -> ParsedLog {
 
 fn parse_sshd(line: &str) -> ParsedLog {
     // Allow a syslog-wrapped line.
-    if looks_like_syslog(line) {
-        let mut p = parse_syslog(line);
-        let inner = parse_sshd_inner(&p.message);
-        overlay(&mut p, inner);
+    if let Some(mut p) = try_parse_syslog(line) {
+        // An RFC 3164 `sshd[..]:` line was already layered by `parse_rfc3164`;
+        // `overlay` is idempotent, so re-parsing the message would be wasted work.
+        if !already_layered(&p, &["sshd", "ssh"]) {
+            let inner = parse_sshd_inner(&p.message);
+            overlay(&mut p, inner);
+        }
         return p;
     }
     parse_sshd_inner(line)
@@ -816,34 +936,52 @@ fn parse_sshd_inner(msg: &str) -> ParsedLog {
 
 /// (user, addr, port, method)
 fn parse_accepted(msg: &str) -> Option<(String, String, Option<u16>, String)> {
-    for method in ["password", "publickey"] {
-        let marker = format!("Accepted {method} for ");
-        if let Some(rest) = msg.split(&marker).nth(1) {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 5 {
-                return Some((
-                    parts[0].to_string(),
-                    parts[2].to_string(),
-                    parts[4].parse().ok(),
-                    method.to_string(),
-                ));
-            }
+    for (method, marker) in [
+        ("password", "Accepted password for "),
+        ("publickey", "Accepted publickey for "),
+    ] {
+        let Some(rest) = segment_after(msg, marker) else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        if let (Some(user), _, Some(addr), _, Some(port)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) {
+            return Some((
+                user.to_string(),
+                addr.to_string(),
+                port.parse().ok(),
+                method.to_string(),
+            ));
         }
     }
     None
 }
 
 fn parse_failed_ssh(msg: &str) -> Option<(String, String, Option<u16>, Option<String>)> {
-    for method in ["password", "publickey"] {
-        let marker = format!("Failed {method} for ");
-        if let Some(rest) = msg.split(&marker).nth(1) {
+    for (method, marker) in [
+        ("password", "Failed password for "),
+        ("publickey", "Failed publickey for "),
+    ] {
+        if let Some(rest) = segment_after(msg, marker) {
             return parse_failed_tail(rest, Some(method));
         }
     }
-    if let Some(rest) = msg.split("Invalid user ").nth(1) {
+    if let Some(rest) = segment_after(msg, "Invalid user ") {
         return parse_failed_tail(rest, None);
     }
     None
+}
+
+/// Equivalent to `msg.split(marker).nth(1)` without the iterator machinery:
+/// the text between the first and second occurrence of `marker`.
+fn segment_after<'a>(msg: &'a str, marker: &str) -> Option<&'a str> {
+    let (_, rest) = msg.split_once(marker)?;
+    Some(rest.split_once(marker).map_or(rest, |(r, _)| r))
 }
 
 fn parse_failed_tail(
@@ -859,17 +997,18 @@ fn parse_failed_tail(
     if username.is_empty() {
         return None;
     }
-    let parts: Vec<&str> = addr_rest.split_whitespace().collect();
-    let addr = parts.first()?.to_string();
-    let port = parts.get(2).and_then(|s| s.parse().ok());
+    let mut parts = addr_rest.split_whitespace();
+    let addr = parts.next()?.to_string();
+    let port = parts.nth(1).and_then(|s| s.parse().ok());
     Some((username, addr, port, method.map(|m| m.to_string())))
 }
 
 fn parse_sudo(line: &str) -> ParsedLog {
-    if looks_like_syslog(line) {
-        let mut p = parse_syslog(line);
-        let inner = parse_sudo_inner(&p.message);
-        overlay(&mut p, inner);
+    if let Some(mut p) = try_parse_syslog(line) {
+        if !already_layered(&p, &["sudo"]) {
+            let inner = parse_sudo_inner(&p.message);
+            overlay(&mut p, inner);
+        }
         return p;
     }
     parse_sudo_inner(line)
@@ -1067,6 +1206,55 @@ fn map_word_severity(s: &str) -> Severity {
 
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     let s = s.trim();
+    naive_ts_fast(s).or_else(|| parse_ts_chrono(s))
+}
+
+/// Allocation-free parse of `YYYY-MM-DD HH:MM:SS[.f{1,9}]` (no offset, read as
+/// UTC; e.g. the PostgreSQL log prefix). In [`parse_ts_chrono`] this shape is
+/// only ever matched by the naive `%Y-%m-%d %H:%M:%S%.f` format, after ~15
+/// failed attempts. `None` means "fall back", so results are unchanged.
+fn naive_ts_fast(s: &str) -> Option<DateTime<Utc>> {
+    let b = s.as_bytes();
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b' '
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let digit = |i: usize| b[i].is_ascii_digit().then(|| u32::from(b[i] - b'0'));
+    let two = |i: usize| Some(digit(i)? * 10 + digit(i + 1)?);
+    let nanos = match &b[19..] {
+        [] => 0,
+        [b'.', frac @ ..] if (1..=9).contains(&frac.len()) => {
+            let mut n = 0u32;
+            for &c in frac {
+                if !c.is_ascii_digit() {
+                    return None;
+                }
+                n = n * 10 + u32::from(c - b'0');
+            }
+            n * 10u32.pow(9 - frac.len() as u32)
+        }
+        _ => return None,
+    };
+    let sec = two(17)?;
+    if sec > 59 {
+        return None; // leap second: leave to chrono
+    }
+    let year = i32::try_from(two(0)? * 100 + two(2)?).ok()?;
+    let naive = chrono::NaiveDate::from_ymd_opt(year, two(5)?, two(8)?)?.and_hms_nano_opt(
+        two(11)?,
+        two(14)?,
+        sec,
+        nanos,
+    )?;
+    Some(naive.and_utc())
+}
+
+fn parse_ts_chrono(s: &str) -> Option<DateTime<Utc>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Some(t.with_timezone(&Utc));
     }
@@ -1271,5 +1459,598 @@ mod tests {
         let raw = parse("iis", "not json at all");
         assert_eq!(raw.message, "not json at all");
         assert!(raw.fields.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+
+    // Pre-refactor implementations, kept verbatim to prove equivalence.
+    fn legacy_two_quoted(s: &str) -> (Option<String>, Option<String>, String) {
+        let s = s.trim();
+        if !s.starts_with('"') {
+            return (None, None, s.to_string());
+        }
+        let s = &s[1..];
+        let Some((a, rest)) = s.split_once('"') else {
+            return (Some(s.to_string()), None, String::new());
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('"') {
+            return (Some(a.to_string()), None, rest.to_string());
+        }
+        let rest = &rest[1..];
+        match rest.split_once('"') {
+            Some((b, extra)) => (
+                Some(a.to_string()),
+                Some(b.to_string()),
+                extra.trim().to_string(),
+            ),
+            None => (Some(a.to_string()), Some(rest.to_string()), String::new()),
+        }
+    }
+
+    fn legacy_accepted(msg: &str) -> Option<(String, String, Option<u16>, String)> {
+        for method in ["password", "publickey"] {
+            let marker = format!("Accepted {method} for ");
+            if let Some(rest) = msg.split(&marker).nth(1) {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    return Some((
+                        parts[0].to_string(),
+                        parts[2].to_string(),
+                        parts[4].parse().ok(),
+                        method.to_string(),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn legacy_failed(msg: &str) -> Option<(String, String, Option<u16>, Option<String>)> {
+        fn tail(
+            rest: &str,
+            method: Option<&str>,
+        ) -> Option<(String, String, Option<u16>, Option<String>)> {
+            let (user_part, addr_rest) = rest.split_once(" from ")?;
+            let username = user_part
+                .strip_prefix("invalid user ")
+                .unwrap_or(user_part)
+                .trim()
+                .to_string();
+            if username.is_empty() {
+                return None;
+            }
+            let parts: Vec<&str> = addr_rest.split_whitespace().collect();
+            let addr = parts.first()?.to_string();
+            let port = parts.get(2).and_then(|s| s.parse().ok());
+            Some((username, addr, port, method.map(|m| m.to_string())))
+        }
+        for method in ["password", "publickey"] {
+            let marker = format!("Failed {method} for ");
+            if let Some(rest) = msg.split(&marker).nth(1) {
+                return tail(rest, Some(method));
+            }
+        }
+        if let Some(rest) = msg.split("Invalid user ").nth(1) {
+            return tail(rest, None);
+        }
+        None
+    }
+
+    #[test]
+    fn rfc3164_fast_path_matches_chrono() {
+        let mut stamps = vec![
+            "Oct 10 13:55:36".to_string(),
+            "Oct  5 13:55:36".to_string(),
+            "Oct 05 13:55:36".to_string(),
+            "Feb 29 00:00:00".to_string(),
+            "Feb 30 00:00:00".to_string(),
+            "Apr 31 12:00:00".to_string(),
+            "Jan 00 12:00:00".to_string(),
+            "Dec 31 23:59:59".to_string(),
+            "Dec 31 24:00:00".to_string(),
+            "Dec 31 23:60:00".to_string(),
+            "Dec 31 23:59:60".to_string(),
+            "Oct  5 1:55:36 ".to_string(),
+            "Oct 1a 13:55:36".to_string(),
+            "oct 10 13:55:36".to_string(),
+            "Oct 10 13-55-36".to_string(),
+        ];
+        for m in [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ] {
+            for d in 0..=32 {
+                stamps.push(format!("{m} {d:>2} 07:08:09"));
+            }
+        }
+        for year in [2023, 2024, 2025] {
+            for st in &stamps {
+                if let Some(fast) = rfc3164_ts_fast(st, year) {
+                    assert_eq!(Some(fast), rfc3164_ts_chrono(st, year), "{st:?} {year}");
+                }
+                let got = rfc3164_ts_fast(st, year).or_else(|| rfc3164_ts_chrono(st, year));
+                assert_eq!(got, rfc3164_ts_chrono(st, year), "{st:?} {year}");
+            }
+        }
+        assert!(rfc3164_ts_fast("Oct  5 13:55:36", 2024).is_some());
+        assert!(rfc3164_ts_fast("Oct 10 13:55:36", 2024).is_some());
+    }
+
+    #[test]
+    fn sshd_and_sudo_skip_duplicate_layering_without_changing_output() {
+        let lines = [
+            "Oct 10 13:55:36 web01 sshd[1234]: Failed password for invalid user admin from 198.51.100.7 port 52211 ssh2",
+            "Oct 10 13:55:36 web01 sshd[1]: Accepted publickey for bob from 1.2.3.4 port 4 ssh2",
+            "Oct 10 13:55:36 web01 SSH: Invalid user x from 1.2.3.4",
+            "Oct 10 13:55:36 web01 sshd-session[9]: Failed password for root from 1.2.3.4 port 5 ssh2",
+            "<38>Oct 10 13:55:36 web01 sudo: alice : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/id",
+            "<38>1 2024-10-10T13:55:36Z web01 sshd 1 - - Failed password for root from 1.2.3.4 port 5 ssh2",
+            "<38>1 2024-10-10T13:55:36Z web01 sudo 1 - - alice : USER=root ; COMMAND=/bin/id",
+            "Oct 10 13:55:36 web01 sudo: alice : TTY=pts/0 ; USER=root ; COMMAND=/bin/sh",
+            "Oct 10 13:55:36 web01 sshd[1]: Connection closed",
+            "Oct 10 13:55:36 web01 cron[1]: Failed password for root from 1.2.3.4 port 5",
+            "<13>garbage sshd",
+        ];
+        for l in lines {
+            for name in ["sshd", "sudo"] {
+                let got = parse(name, l);
+                // Legacy behaviour: always re-run the inner parser and overlay.
+                let mut want = parse_syslog(l);
+                let inner = if name == "sshd" {
+                    parse_sshd_inner(&want.message)
+                } else {
+                    parse_sudo_inner(&want.message)
+                };
+                overlay(&mut want, inner);
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{name} {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn refactored_helpers_match_legacy() {
+        let quoted = [
+            "",
+            "  ",
+            "plain tail",
+            "\"ref\"",
+            "\"ref",
+            "\"ref\" ua-unquoted",
+            "\"ref\" \"ua",
+            "\"ref\" \"ua\"",
+            "\"ref\"   \"ua\"  rt=0.1 up=\"x\" ",
+            "\"-\" \"Mozilla/5.0\"",
+            "\"é\" \"ü\" ü",
+        ];
+        for q in quoted {
+            let (a, b, c) = parse_two_quoted(q);
+            let got = (a.map(str::to_string), b.map(str::to_string), c.to_string());
+            assert_eq!(got, legacy_two_quoted(q), "{q:?}");
+        }
+        let msgs = [
+            "",
+            "Accepted password for root from 1.2.3.4 port 22 ssh2",
+            "Accepted publickey for bob from 1.2.3.4 port 40000 ssh2: RSA SHA256:x",
+            "Accepted password for root from 1.2.3.4 port",
+            "Accepted password for root from 1.2.3.4 port xx ssh2",
+            "Accepted password for a b Accepted password for c from 1.1.1.1 port 1",
+            "Accepted password for x Accepted publickey for u from 2.2.2.2 port 3 ssh2",
+            "Failed password for invalid user admin from 198.51.100.7 port 52211 ssh2",
+            "Failed publickey for root from 10.0.0.1 port 2 ssh2",
+            "Failed password for  from 1.1.1.1",
+            "Failed password for x from",
+            "Failed password for x from 9.9.9.9",
+            "Failed password for a Failed password for b from 1.1.1.1 port 2",
+            "Invalid user oracle from 203.0.113.5 port 4444",
+            "Invalid user  from 203.0.113.5",
+            "Invalid user a Invalid user b from 1.1.1.1 port 9",
+            "Connection closed by 1.2.3.4 port 22 [preauth]",
+            "pam_unix(sshd:auth): authentication failure; ü from ü",
+        ];
+        for m in msgs {
+            assert_eq!(parse_accepted(m), legacy_accepted(m), "{m:?}");
+            assert_eq!(parse_failed_ssh(m), legacy_failed(m), "{m:?}");
+        }
+        for name in ["SSHD", " Nginx_Access ", "sshd", "AUTO", "Raw"] {
+            let line = "Failed password for root from 1.1.1.1 port 2 ssh2";
+            let a = parse(name, line);
+            let b = parse(&name.trim().to_ascii_lowercase(), line);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{name:?}");
+        }
+    }
+
+    // ── verbatim pre-change code (0.8.3 / #382) for equivalence tests ──
+
+    fn legacy_looks_like_syslog(t: &str) -> bool {
+        t.starts_with('<') || rfc3164_prefix(t).is_some()
+    }
+
+    fn legacy_parse_ts(s: &str) -> Option<DateTime<Utc>> {
+        let s = s.trim();
+        if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+            return Some(t.with_timezone(&Utc));
+        }
+        const FMTS: &[&str] = &[
+            "%Y-%m-%d %H:%M:%S%.f %z",
+            "%Y-%m-%d %H:%M:%S %z",
+            "%Y-%m-%dT%H:%M:%S%.fZ",
+            "%Y-%m-%dT%H:%M:%SZ",
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y/%m-%d %H:%M:%S",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S",
+        ];
+        for f in FMTS {
+            if let Ok(t) = DateTime::parse_from_str(s, f) {
+                return Some(t.with_timezone(&Utc));
+            }
+            if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, f) {
+                return Some(t.and_utc());
+            }
+        }
+        None
+    }
+
+    fn legacy_nginx_time(s: &str) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_str(s, "%d/%b/%Y:%H:%M:%S %z")
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    }
+
+    fn legacy_json(line: &str) -> ParsedLog {
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
+            return ParsedLog::raw(line);
+        };
+        let mut p = ParsedLog {
+            category: "application".into(),
+            message: first_string(&map, &["message", "msg", "log", "text", "MESSAGE"])
+                .unwrap_or_else(|| line.to_string()),
+            fields: map.clone(),
+            ..Default::default()
+        };
+        p.timestamp = first_string(&map, &["timestamp", "time", "ts", "@timestamp", "@t"])
+            .and_then(|s| legacy_parse_ts(&s));
+        p.proc = first_string(
+            &map,
+            &[
+                "syslog.identifier",
+                "ident",
+                "comm",
+                "_COMM",
+                "SYSLOG_IDENTIFIER",
+            ],
+        );
+        p.host = first_string(&map, &["hostname", "host", "_HOSTNAME"]);
+        p.username = first_string(&map, &["user", "username", "USER"]);
+        if let Some(v) = first_i64(&map, &["pid", "_PID", "pid"]) {
+            p.pid = i32::try_from(v).ok();
+        }
+        if let Some(v) = first_string(&map, &["stream"]) {
+            p.put("stream", v);
+            p.category = "container".into();
+        }
+        p
+    }
+
+    fn legacy_docker(line: &str) -> ParsedLog {
+        let mut p = legacy_json(line);
+        p.category = "container".into();
+        if let Some(Value::String(log)) = p.fields.get("log") {
+            p.message = log.trim_end_matches('\n').to_string();
+        }
+        p
+    }
+
+    fn legacy_postgresql(line: &str) -> ParsedLog {
+        let mut p = ParsedLog {
+            message: line.to_string(),
+            category: "database".into(),
+            ..Default::default()
+        };
+        if let Some(stamp) = line.get(..23) {
+            p.timestamp = legacy_parse_ts(stamp);
+        }
+        if let Some(rest) = line.split("] ").nth(1) {
+            let (head, msg) = rest
+                .split_once(":  ")
+                .unwrap_or(rest.split_once(": ").unwrap_or(("", rest)));
+            let mut bits = head.split_whitespace();
+            let maybe_user = bits.next().unwrap_or("");
+            let level = bits.next().unwrap_or(maybe_user);
+            if maybe_user.contains('@') {
+                let (u, db) = maybe_user.split_once('@').unwrap();
+                p.username = Some(u.to_string());
+                p.put("database", db);
+                p.severity = Some(level.to_lowercase());
+            } else {
+                p.severity = Some(maybe_user.to_lowercase());
+            }
+            p.message = msg.to_string();
+            if let Some(pid_s) = line.split('[').nth(1).and_then(|s| s.split(']').next()) {
+                p.pid = pid_s.parse().ok();
+            }
+        }
+        if p.severity.as_deref() == Some("fatal") || p.severity.as_deref() == Some("panic") {
+            p.severity_hint = Some(Severity::High);
+        }
+        p
+    }
+
+    fn legacy_mysql(line: &str) -> ParsedLog {
+        let mut p = ParsedLog {
+            message: line.to_string(),
+            category: "database".into(),
+            ..Default::default()
+        };
+        if let Some(t) = line.split_whitespace().next() {
+            p.timestamp = legacy_parse_ts(t);
+        }
+        if let Some(rest) = line.find('[').map(|i| &line[i..]) {
+            if let Some((level, rest)) = rest.split_once(']') {
+                let level = level.trim_start_matches('[').to_lowercase();
+                p.severity = Some(level.clone());
+                p.severity_hint = Some(map_word_severity(&level));
+                p.message = rest.trim().to_string();
+            }
+        }
+        if line.to_ascii_lowercase().contains("access denied") {
+            p.severity_hint = Some(Severity::Medium);
+            p.mitre_tactic = Some("TA0006 Credential Access".into());
+            p.mitre_technique = Some("T1110".into());
+            p.category = "authentication".into();
+        }
+        p
+    }
+
+    fn dbg(p: &ParsedLog) -> String {
+        format!("{p:?}")
+    }
+
+    #[test]
+    fn nginx_time_fast_path_matches_chrono() {
+        let mut stamps: Vec<String> = [
+            "10/Oct/2024:13:55:36 +0000",
+            "10/Oct/2024:13:55:36 -0700",
+            "10/Oct/2024:13:55:36 +0530",
+            "10/Oct/2024:13:55:36 +2359",
+            "10/Oct/2024:13:55:36 +2400",
+            "10/Oct/2024:13:55:36 +9999",
+            "10/Oct/2024:13:55:36 +0060",
+            "10/Oct/2024:13:55:36 -0000",
+            "10/Oct/2024:13:55:36 0000",
+            "10/Oct/2024:13:55:36 +000",
+            "10/Oct/2024:13:55:36 Z",
+            "10/Oct/2024:13:55:36",
+            "1/Oct/2024:13:55:36 +0000",
+            "10/oct/2024:13:55:36 +0000",
+            "10/OCT/2024:13:55:36 +0000",
+            "10/October/2024:13:55:36 +0000",
+            "10/Oct/0000:13:55:36 +0000",
+            "10/Oct/0099:13:55:36 +0000",
+            "10/Oct/9999:23:59:59 -2359",
+            "01/Jan/0001:00:00:00 +2359",
+            "10/Oct/2024:24:00:00 +0000",
+            "10/Oct/2024:23:60:00 +0000",
+            "31/Dec/2024:23:59:60 +0000",
+            "10/Oct/2024 13:55:36 +0000",
+            "10/Oct/2024:13:55:3a +0000",
+            "10/Oct/2024:13:55:36 +0000 ",
+            " 10/Oct/2024:13:55:36 +0000",
+            "1é/Oct/2024:13:55:36 +0000",
+            "",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for m in [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ] {
+            for y in [1900, 2000, 2023, 2024, 2100] {
+                for d in 0..=32 {
+                    for tz in ["+0000", "-1200", "+1400", "+0545"] {
+                        stamps.push(format!("{d:02}/{m}/{y}:23:59:59 {tz}"));
+                    }
+                }
+            }
+        }
+        for h in 0..=25 {
+            for x in [0, 1, 30, 59, 60, 61, 99] {
+                stamps.push(format!("15/Jan/2024:{h:02}:{x:02}:{x:02} +{h:02}{x:02}"));
+                stamps.push(format!("15/Jan/2024:{h:02}:{x:02}:{x:02} -{h:02}{x:02}"));
+            }
+        }
+        for st in &stamps {
+            if let Some(fast) = nginx_time_fast(st) {
+                assert_eq!(Some(fast), legacy_nginx_time(st), "{st:?}");
+            }
+            assert_eq!(parse_nginx_time(st), legacy_nginx_time(st), "{st:?}");
+        }
+        assert!(nginx_time_fast("10/Oct/2024:13:55:36 +0000").is_some());
+        assert!(nginx_time_fast("10/Oct/2024:13:55:36 -0700").is_some());
+    }
+
+    #[test]
+    fn parse_ts_fast_path_matches_chrono() {
+        let mut stamps: Vec<String> = [
+            "2024-01-15 12:00:00.123",
+            "2024-01-15 12:00:00",
+            "2024-01-15 12:00:00.",
+            "2024-01-15 12:00:00.1",
+            "2024-01-15 12:00:00.123456789",
+            "2024-01-15 12:00:00.1234567891",
+            "2024-01-15 12:00:00.12a",
+            "2024-01-15 12:00:00 UTC",
+            "2024-01-15 12:00:00.123 +0100",
+            "2024-01-15T12:00:00.123456Z",
+            "2024-01-15T12:00:00Z",
+            "2024-01-15T12:00:00.5",
+            "2024/01/15 12:00:00",
+            "2024-02-29 00:00:00",
+            "2023-02-29 00:00:00",
+            "2024-13-01 00:00:00",
+            "2024-00-01 00:00:00",
+            "2024-01-00 00:00:00",
+            "2024-01-15 24:00:00",
+            "2024-01-15 23:60:00",
+            "2024-12-31 23:59:60",
+            "2024-12-31 23:59:60.5",
+            "0000-01-01 00:00:00",
+            "9999-12-31 23:59:59.999999999",
+            "2024-1-15 12:00:00",
+            "  2024-01-15 12:00:00.123  ",
+            "+2024-01-15 12:00:00",
+            "2024-01-15 12:00:00é",
+            "",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for mo in 0..=13 {
+            for d in 0..=32 {
+                stamps.push(format!("2024-{mo:02}-{d:02} 01:02:03"));
+                stamps.push(format!("2023-{mo:02}-{d:02} 01:02:03.4"));
+            }
+        }
+        for h in [0, 9, 23, 24, 99] {
+            for x in [0, 59, 60, 61] {
+                for frac in ["", ".0", ".05", ".999", ".000001", ".123456789"] {
+                    stamps.push(format!("2024-06-30 {h:02}:{x:02}:{x:02}{frac}"));
+                }
+            }
+        }
+        for st in &stamps {
+            if let Some(fast) = naive_ts_fast(st.trim()) {
+                assert_eq!(Some(fast), legacy_parse_ts(st), "{st:?}");
+            }
+            assert_eq!(parse_ts(st), legacy_parse_ts(st), "{st:?}");
+        }
+        assert!(naive_ts_fast("2024-01-15 12:00:00.123").is_some());
+    }
+
+    #[test]
+    fn other_parsers_match_legacy() {
+        let lines = [
+            "",
+            "plain text",
+            r#"{"log":"hello\n","stream":"stderr","time":"2024-01-15T12:00:00.123456789Z"}"#,
+            r#"{"msg":"x","ts":"2024-01-15 12:00:00.5","pid":12,"host":"h","user":"u","comm":"c"}"#,
+            r#"{"message":"m","timestamp":"2024-01-15 12:00:00","stream":"stdout","log":"l"}"#,
+            r#"{"MESSAGE":"m","@t":"bogus","_PID":"7","stream":5}"#,
+            r#"["not","object"]"#,
+            "{broken",
+            "2024-01-15 12:00:00.123 UTC [1234] alice@app FATAL:  password authentication failed",
+            "2024-01-15 12:00:00.123 UTC [1234] LOG:  checkpoint starting",
+            "2024-01-15 12:00:00.123 UTC [1234] LOG: single colon",
+            "2024-01-15 12:00:00 UTC [99] x@y PANIC: boom",
+            "2024-01-15 12:00:00.1é3 UTC [1] LOG:  x",
+            "2024-01-15T12:00:00.123456Z 0 [Note] [MY-010000] [Server] msg",
+            "2024-01-15T12:00:00.123456Z 8 [Warning] Access DENIED for user 'root'@'h'",
+            "2024-01-15 12:00:00 8 [ERROR] ACCESS denied é",
+            "Fehler: Zugriff verweigert Ä",
+        ];
+        for l in lines {
+            assert_eq!(dbg(&parse_json(l)), dbg(&legacy_json(l)), "json {l:?}");
+            assert_eq!(
+                dbg(&parse_docker(l)),
+                dbg(&legacy_docker(l)),
+                "docker {l:?}"
+            );
+            assert_eq!(
+                dbg(&parse_postgresql(l)),
+                dbg(&legacy_postgresql(l)),
+                "pg {l:?}"
+            );
+            assert_eq!(dbg(&parse_mysql(l)), dbg(&legacy_mysql(l)), "mysql {l:?}");
+        }
+    }
+
+    #[test]
+    fn single_syslog_prefix_parse_matches_legacy() {
+        let lines = [
+            "Oct 10 13:55:36 web01 sshd[1234]: Failed password for root from 1.2.3.4 port 5 ssh2",
+            "  Oct 10 13:55:36 web01 sudo: alice : TTY=pts/0 ; USER=root ; COMMAND=/bin/id",
+            "Oct 10 13:55:36 web01",
+            "Oct 10 13:55:36 web01 ",
+            "Oct 10 13:55:36  host  cron[1]: x",
+            "Oct  5 13:55:36 h kernel: oops",
+            "Feb 30 13:55:36 h kernel: invalid date",
+            "<38>Oct 10 13:55:36 web01 sudo: alice : USER=root ; COMMAND=/bin/id",
+            " <38>Oct 10 13:55:36 web01 sshd[1]: Accepted password for a from 1.1.1.1 port 2",
+            "<38>1 2024-10-10T13:55:36Z web01 sshd 1 - - Failed password for x from 1.1.1.1",
+            "<13>garbage",
+            "Failed password for root from 1.2.3.4 port 5 ssh2",
+            "alice : TTY=pts/0 ; USER=root ; COMMAND=/bin/id",
+            "1.2.3.4 - - [10/Oct/2024:13:55:36 +0000] \"GET / HTTP/1.1\" 200 1",
+            "Oct 10 13:55:36é web01 sshd: x",
+        ];
+        for l in lines {
+            // Legacy dispatch: detect with `looks_like_syslog`, then parse again.
+            let legacy_sshd = if legacy_looks_like_syslog(l) {
+                let mut p = parse_syslog(l);
+                let inner = parse_sshd_inner(&p.message);
+                overlay(&mut p, inner);
+                p
+            } else {
+                parse_sshd_inner(l)
+            };
+            let legacy_sudo = if legacy_looks_like_syslog(l) {
+                let mut p = parse_syslog(l);
+                let inner = parse_sudo_inner(&p.message);
+                overlay(&mut p, inner);
+                p
+            } else {
+                parse_sudo_inner(l)
+            };
+            let t = l.trim_start();
+            let legacy_auto = if legacy_looks_like_syslog(t) {
+                Some(parse_syslog(l))
+            } else {
+                None
+            };
+            assert_eq!(dbg(&parse_sshd(l)), dbg(&legacy_sshd), "sshd {l:?}");
+            assert_eq!(dbg(&parse_sudo(l)), dbg(&legacy_sudo), "sudo {l:?}");
+            assert_eq!(
+                try_parse_syslog(t).map(|p| dbg(&p)),
+                legacy_auto.map(|p| dbg(&p)),
+                "auto {l:?}"
+            );
+        }
+    }
+
+    /// Timing smoke test: `cargo test -p trapd-agent --release --bin trapd-agent parser_hot_path_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn parser_hot_path_timing() {
+        let nginx = r#"203.0.113.9 - alice [10/Oct/2024:13:55:36 +0000] "GET /index.html?q=1 HTTP/1.1" 200 2326 "https://example.com/" "Mozilla/5.0 (X11; Linux x86_64)""#;
+        let sshd_fail = "Oct 10 13:55:36 web01 sshd[1234]: Failed password for invalid user admin from 198.51.100.7 port 52211 ssh2";
+        let sshd_ok = "Oct 10 13:55:36 web01 sshd[1234]: Accepted publickey for bob from 198.51.100.8 port 40000 ssh2: RSA SHA256:abc";
+        let n = 100_000;
+        let best = |f: &dyn Fn(usize) -> usize| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let acc: usize = (0..n).map(f).sum();
+                    assert!(acc > 0);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let t_nginx = best(&|_| parse("nginx_access", nginx).fields.len());
+        let t_sshd = best(&|i| {
+            parse("sshd", if i % 2 == 0 { sshd_fail } else { sshd_ok })
+                .fields
+                .len()
+        });
+        let t_ts = best(&|_| usize::from(parse_nginx_time("10/Oct/2024:13:55:36 +0000").is_some()));
+        let pg = "2024-01-15 12:00:00.123 UTC [1234] alice@app FATAL:  password authentication failed for user \"alice\"";
+        let t_pg = best(&|_| parse("postgresql", pg).message.len());
+        let docker = r#"{"log":"GET /healthz 200\n","stream":"stdout","time":"2024-01-15T12:00:00.123456789Z"}"#;
+        let t_docker = best(&|_| parse("docker", docker).fields.len());
+        eprintln!("best of 5, {n} lines each: nginx_access {t_nginx:?}, sshd {t_sshd:?} (of which nginx timestamp alone {t_ts:?}), postgresql {t_pg:?}, docker {t_docker:?}");
     }
 }

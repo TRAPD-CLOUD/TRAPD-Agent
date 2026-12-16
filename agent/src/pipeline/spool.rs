@@ -935,18 +935,23 @@ impl Spool {
         // process/network events, not starve them. Slots a class cannot fill are
         // handed to the other, so a batch is only short when the queue is.
         let priority_cap = n - n / 4;
-        let mut chosen = vec![false; self.mem.len()];
+        // Indices of the selected entries, kept sorted. Bounded by `n`, so it
+        // stays small however large the backlog is.
+        let mut chosen: Vec<usize> = Vec::with_capacity(n.min(self.mem.len()));
         let mut count = 0usize;
         let mut bytes = 0usize;
 
-        let mut take = |want_priority: Option<bool>, limit: usize, chosen: &mut Vec<bool>| {
+        let mut take = |want_priority: Option<bool>, limit: usize, chosen: &mut Vec<usize>| {
             for (i, entry) in self.mem.iter().enumerate() {
                 if count >= limit {
                     break;
                 }
-                if chosen[i] || !entry.is_eligible(now) {
+                if !entry.is_eligible(now) {
                     continue;
                 }
+                let Err(slot) = chosen.binary_search(&i) else {
+                    continue;
+                };
                 if want_priority.is_some_and(|w| w != is_priority(&entry.event)) {
                     continue;
                 }
@@ -954,7 +959,7 @@ impl Spool {
                     break;
                 }
                 bytes += entry.bytes;
-                chosen[i] = true;
+                chosen.insert(slot, i);
                 count += 1;
             }
         };
@@ -962,18 +967,22 @@ impl Spool {
         take(Some(false), n, &mut chosen);
         take(Some(true), n, &mut chosen);
 
-        self.mem
-            .iter()
-            .zip(chosen)
-            .filter(|(_, c)| *c)
-            .map(|(entry, _)| entry.clone())
-            .collect()
+        chosen.iter().map(|&i| self.mem[i].clone()).collect()
     }
 
     /// Whether the entry with this sequence number is still queued, i.e. not
     /// yet acknowledged, rejected or evicted.
     pub fn contains_seq(&self, seq: u64) -> bool {
-        self.mem.iter().any(|e| e.seq == seq)
+        self.mem.binary_search_by_key(&seq, |e| e.seq).is_ok()
+    }
+
+    /// Number of leading entries whose `seq` is at most the largest of `seqs`.
+    /// `mem` is in strictly ascending `seq` order (appends take the next
+    /// sequence number; replay skips non-increasing ones), so every entry an
+    /// ack or nack names lies in this prefix and the rest need not be visited.
+    fn prefix_covering(&self, seqs: &[u64]) -> usize {
+        let max = seqs.iter().copied().max().unwrap_or(0);
+        self.mem.partition_point(|e| e.seq <= max)
     }
 
     /// Remove acknowledged entries.
@@ -1001,21 +1010,32 @@ impl Spool {
         let ackset: std::collections::HashSet<u64> = seqs.iter().copied().collect();
         let before = self.mem.len();
         let mut freed = 0u64;
-        self.mem.retain(|e| {
-            let keep = !ackset.contains(&e.seq);
-            if !keep {
-                freed += e.bytes as u64;
-                if e.event.validation.is_some() {
-                    match dropped {
-                        None => crate::validation::fate::acked(e.event.event_id),
-                        Some(reason) => {
-                            crate::validation::fate::dropped(e.event.event_id, reason.as_str())
+        // Only the prefix up to the highest named seq can match. An ack usually
+        // names the head of the queue, so a large backlog behind it is neither
+        // walked nor shifted.
+        let end = self.prefix_covering(seqs);
+        let kept: Vec<SpoolEntry> = self
+            .mem
+            .drain(..end)
+            .filter(|e| {
+                let keep = !ackset.contains(&e.seq);
+                if !keep {
+                    freed += e.bytes as u64;
+                    if e.event.validation.is_some() {
+                        match dropped {
+                            None => crate::validation::fate::acked(e.event.event_id),
+                            Some(reason) => {
+                                crate::validation::fate::dropped(e.event.event_id, reason.as_str())
+                            }
                         }
                     }
                 }
-            }
-            keep
-        });
+                keep
+            })
+            .collect();
+        for entry in kept.into_iter().rev() {
+            self.mem.push_front(entry);
+        }
         self.bytes = self.bytes.saturating_sub(freed);
         let removed = before - self.mem.len();
         if removed > 0 {
@@ -1037,7 +1057,8 @@ impl Spool {
         }
         let nackset: std::collections::HashSet<u64> = seqs.iter().copied().collect();
         let mut retried = 0u64;
-        for entry in self.mem.iter_mut() {
+        let end = self.prefix_covering(seqs);
+        for entry in self.mem.range_mut(..end) {
             if nackset.contains(&entry.seq) {
                 entry.attempts = entry.attempts.saturating_add(1);
                 entry.not_before = Some(now + backoff::jittered_delay(entry.attempts));
@@ -2178,5 +2199,52 @@ mod seal_tests {
         assert!(spool.take_integrity_finding().is_none());
         assert_eq!(spool.len(), 1);
         cleanup(&path);
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use crate::schema::{EventAction, EventData, Severity};
+
+    /// Rough throughput check for the queue's hot path: run with
+    /// `cargo test -p trapd-agent --release --bin trapd-agent spool::perf_tests -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn enqueue_select_ack_100k() {
+        const N: usize = 100_000;
+        let mut spool = Spool::in_memory(N);
+        spool.max_events = N;
+        spool.max_bytes = u64::MAX;
+        let event = AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Exec,
+            Severity::Info,
+            EventData::ProcessExec(Box::default()),
+        );
+        let start = Instant::now();
+        for _ in 0..N {
+            spool.push(event.clone()).unwrap();
+        }
+        let pushed = start.elapsed();
+        let start = Instant::now();
+        let mut acked = 0;
+        loop {
+            let batch = spool.peek_batch(500);
+            if batch.is_empty() {
+                break;
+            }
+            let seqs: Vec<u64> = batch.iter().map(|e| e.seq).collect();
+            // Fail one entry per batch so retries stay queued behind the head.
+            spool.nack(&seqs[..1]);
+            acked += spool.ack(&seqs[1..]);
+        }
+        assert_eq!(acked + spool.len(), N);
+        eprintln!(
+            "spool perf: push {N} = {pushed:?}, select+ack = {:?}",
+            start.elapsed()
+        );
     }
 }

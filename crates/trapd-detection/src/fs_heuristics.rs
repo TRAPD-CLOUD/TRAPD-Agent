@@ -7,7 +7,7 @@
 //! unit-tested on every CI host. The collectors own only the I/O: how events are
 //! obtained and how paths are normalised before they are passed in.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -158,14 +158,23 @@ fn bounded_entropy(input: impl Read, limit: u64) -> Option<f64> {
     }
 }
 
+/// ASCII case-insensitive `ends_with` for a lower-case `suffix`, without
+/// lower-casing (and allocating) the whole path on every file event.
+fn ends_with_ignore_ascii_case(path: &str, suffix: &str) -> bool {
+    let (p, s) = (path.as_bytes(), suffix.as_bytes());
+    p.len() >= s.len() && p[p.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
 pub fn is_compressed_by_nature(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    COMPRESSED_BY_NATURE.iter().any(|ext| lower.ends_with(ext))
+    COMPRESSED_BY_NATURE
+        .iter()
+        .any(|ext| ends_with_ignore_ascii_case(path, ext))
 }
 
 pub fn has_ransom_extension(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    RANSOM_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+    RANSOM_EXTENSIONS
+        .iter()
+        .any(|ext| ends_with_ignore_ascii_case(path, ext))
 }
 
 /// Sliding window of *distinct* modified paths. Editors and sync clients touch
@@ -287,7 +296,9 @@ type CoalescingKey = (Arc<str>, &'static str);
 /// change is never swallowed.
 #[derive(Default)]
 pub struct Coalescer {
-    recent: HashSet<CoalescingKey>,
+    /// path -> actions seen in the window; keyed by path so a lookup borrows
+    /// `&str` instead of allocating an `Arc<str>` for every event.
+    recent: HashMap<Arc<str>, Vec<&'static str>>,
     order: VecDeque<(Instant, CoalescingKey)>,
     path_bytes: usize,
 }
@@ -321,12 +332,15 @@ impl Coalescer {
             trapd_schema::runtime::runtime().state_capacity_dropped(1);
             return false;
         }
-        let key = (Arc::<str>::from(path), action);
-        if self.recent.contains(&key) {
+        if self
+            .recent
+            .get(path)
+            .is_some_and(|actions| actions.contains(&action))
+        {
             return true;
         }
         let mut evicted = 0;
-        while self.recent.len() == MAX_KEYS || self.path_bytes > MAX_PATH_BYTES - path.len() {
+        while self.order.len() == MAX_KEYS || self.path_bytes > MAX_PATH_BYTES - path.len() {
             self.remove_oldest();
             evicted += 1;
         }
@@ -334,15 +348,26 @@ impl Coalescer {
             trapd_schema::runtime::runtime().state_capacity_dropped(evicted);
         }
         self.path_bytes += path.len();
-        self.recent.insert(key.clone());
-        self.order.push_back((now, key));
+        let path: Arc<str> = match self.recent.get_key_value(path) {
+            Some((existing, _)) => existing.clone(),
+            None => Arc::from(path),
+        };
+        self.recent.entry(path.clone()).or_default().push(action);
+        self.order.push_back((now, (path, action)));
         false
     }
 
     fn remove_oldest(&mut self) {
         if let Some((_, key)) = self.order.pop_front() {
             self.path_bytes -= key.0.len();
-            self.recent.remove(&key);
+            if let Some(actions) = self.recent.get_mut(&key.0) {
+                if let Some(i) = actions.iter().position(|a| *a == key.1) {
+                    actions.swap_remove(i);
+                }
+                if actions.is_empty() {
+                    self.recent.remove(&key.0);
+                }
+            }
         }
     }
 }
@@ -528,6 +553,80 @@ pub fn backup_deletion_event(agent_id: &str, hostname: &str, path: &str) -> Agen
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extension_checks_match_lowercased_reference() {
+        let reference = |list: &[&str], p: &str| {
+            let lower = p.to_ascii_lowercase();
+            list.iter().any(|e| lower.ends_with(e))
+        };
+        for p in [
+            "",
+            ".",
+            "a.LOCKED",
+            "x.Docx",
+            "/tmp/f.zip.enc",
+            "f.jpgx",
+            "ÄÖ.ZIP",
+            "日本.Pdf",
+            "enc",
+            ".enc",
+            "plain.txt",
+            "C:\\Users\\a\\b.WannaCry",
+            "z.é",
+        ] {
+            assert_eq!(
+                has_ransom_extension(p),
+                reference(RANSOM_EXTENSIONS, p),
+                "{p}"
+            );
+            assert_eq!(
+                is_compressed_by_nature(p),
+                reference(COMPRESSED_BY_NATURE, p),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_tracks_actions_per_path_independently() {
+        let t0 = Instant::now();
+        let mut c = Coalescer::default();
+        assert!(!c.suppress("/a", "write", false, false, t0));
+        assert!(!c.suppress("/a", "unlink", false, false, t0));
+        assert!(c.suppress("/a", "write", false, false, t0));
+        assert!(c.suppress("/a", "unlink", false, false, t0));
+        assert!(!c.suppress("/b", "write", false, false, t0));
+        let later = t0 + GENERIC_COALESCE_WINDOW;
+        assert!(!c.suppress("/a", "unlink", false, false, later));
+        assert!(c.suppress("/a", "unlink", false, false, later));
+        assert!(!c.suppress("/a", "write", false, false, later));
+        assert_eq!(c.recent.len(), 1);
+        assert_eq!(c.order.len(), 2);
+        assert_eq!(c.path_bytes, 4);
+    }
+
+    /// `cargo test -p trapd-detection --release -- --ignored per_event_cost --nocapture`
+    #[test]
+    #[ignore]
+    fn per_event_cost() {
+        let paths: Vec<String> = (0..64)
+            .map(|i| format!("/home/user/Documents/project-{i}/Report Final {i}.DOCX"))
+            .collect();
+        let now = Instant::now();
+        let mut c = Coalescer::default();
+        let n = 2_000_000usize;
+        let t = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..n {
+            let p = &paths[i % paths.len()];
+            hits += usize::from(has_ransom_extension(p));
+            hits += usize::from(is_compressed_by_nature(p));
+            hits += usize::from(c.suppress(p, "write", false, false, now));
+        }
+        let ns = t.elapsed().as_nanos() as f64 / n as f64;
+        println!("fs_heuristics per event: {ns:.1} ns ({hits})");
+    }
+
     use super::*;
 
     #[test]

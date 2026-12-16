@@ -106,15 +106,6 @@ pub struct ProcessKey {
 }
 
 impl ProcessKey {
-    /// Resolve the key for `pid` by reading its start time from `/proc`.
-    pub fn resolve(pid: i32) -> Self {
-        Self {
-            boot_id: boot_id().to_string(),
-            pid,
-            start_time: process_start_time(pid),
-        }
-    }
-
     /// Build a key from an already-known start time (no `/proc` read).
     pub fn new(pid: i32, start_time: Option<u64>) -> Self {
         Self {

@@ -457,15 +457,13 @@ fn resolve_inode(
     inode: u64,
     map: &std::collections::HashMap<u64, i32>,
 ) -> (Option<i32>, Option<String>) {
-    match map.get(&inode) {
-        Some(&pid) => {
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .ok()
-                .map(|s| s.trim().to_string());
-            (Some(pid), comm)
-        }
-        None => (None, None),
-    }
+    let Some(&pid) = map.get(&inode) else {
+        return (None, None);
+    };
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    (Some(pid), comm)
 }
 
 /// Loaded kernel modules from `/proc/modules`, annotated with a best-effort
@@ -474,9 +472,8 @@ fn resolve_inode(
 /// flag, `unsigned` when it carries it, and fall back to the global
 /// `module.sig_enforce` / taint state otherwise.
 fn gather_kernel_modules() -> Vec<KernelModule> {
-    let content = match std::fs::read_to_string("/proc/modules") {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
+    let Ok(content) = std::fs::read_to_string("/proc/modules") else {
+        return Vec::new();
     };
 
     let mut out = Vec::new();
@@ -690,8 +687,7 @@ fn gather_network() -> Vec<NetInterface> {
         let mac = read_trim(&format!("/sys/class/net/{name}/address"))
             .filter(|m| m != "00:00:00:00:00:00");
         let up = read_trim(&format!("/sys/class/net/{name}/operstate"))
-            .map(|s| s == "up")
-            .unwrap_or(false);
+            .is_some_and(|s| s == "up");
         let (ipv4, ipv6) = ip_map.get(&name).cloned().unwrap_or_default();
         out.push(NetInterface {
             name,
@@ -829,9 +825,8 @@ fn rpm_packages() -> Option<Vec<SoftwarePackage>> {
 // ── Users ───────────────────────────────────────────────────────────────────
 
 fn gather_users() -> Vec<UserAccount> {
-    let content = match std::fs::read_to_string("/etc/passwd") {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
+    let Ok(content) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
     };
     content
         .lines()

@@ -10,6 +10,14 @@ resolver = "2"
 # (PDBs) the slowest compile step of every CI run; line tables keep panic
 # backtraces and file:line output in tests. Does not touch [profile.release],
 # so the shipped binary is unchanged.
+# Release: drop the symbol table (debuginfo is already stripped by default).
+# Linux agent 29.1 MB -> 21.8 MB. Panic messages keep file:line; nothing
+# uploads symbols, and release signing hashes the binary after the build.
+# panic stays "unwind" (catch_unwind in trapd-command). Thin LTO was measured
+# and made the binary larger, so it is not enabled.
+[profile.release]
+strip = "symbols"
+
 [profile.dev]
 debug = "line-tables-only"
 

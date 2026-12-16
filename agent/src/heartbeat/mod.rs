@@ -204,13 +204,6 @@ struct Metrics {
     last_guard_capacity_sample: Option<crate::telemetry::snapshot::GuardCapacitySample>,
 }
 
-/// Read a response body of at most `limit` bytes, chunk by chunk. A larger body (also a chunked
-/// one without a `Content-Length`) is abandoned as soon as it exceeds the limit instead of being
-/// buffered whole; `None` then, and on a transport error.
-async fn read_capped(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
-    crate::http::bounded_body(resp, limit).await.ok()
-}
-
 /// Serializes beats of all `Heartbeat` instances (regular loop, suspend announcement, stop
 /// announcement); see [`Heartbeat::send_beat`].
 static BEAT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -274,7 +267,7 @@ impl Heartbeat {
         // Beat immediately on startup, then on the configured cadence (floored
         // at 5s so a bad config cannot flood the backend).
         loop {
-            self.send().await;
+            self.send_beat(false).await;
             let secs = self
                 .config
                 .read()
@@ -291,10 +284,6 @@ impl Heartbeat {
         // Hold regular beats first, so none can follow the announcement and become the last word.
         suspend::hold();
         self.send_beat(true).await
-    }
-
-    async fn send(&self) {
-        self.send_beat(false).await;
     }
 
     async fn send_beat(&self, host_shutdown: bool) -> bool {
@@ -356,7 +345,10 @@ impl Heartbeat {
                 debug!("Heartbeat sent successfully");
                 crate::update::confirm_healthy();
                 if let Some(echo) = &self.echo {
-                    if let Some(body) = read_capped(resp, echo::MAX_RESPONSE_BYTES).await {
+                    // Bounded read: an oversized (or chunked) body is abandoned, not buffered.
+                    if let Ok(body) =
+                        crate::http::bounded_body(resp, echo::MAX_RESPONSE_BYTES).await
+                    {
                         echo.handle(&body);
                     }
                 }
@@ -367,20 +359,16 @@ impl Heartbeat {
                     self.tokens.report_unauthorized(&bearer).await;
                 }
                 warn!("Heartbeat rejected by backend: HTTP {}", resp.status());
-                crate::telemetry::coverage::restore_shadow_hits(payload.shadow_hits);
             }
-            Err(e) => {
-                warn!("Heartbeat request failed: {e}");
-                crate::telemetry::coverage::restore_shadow_hits(payload.shadow_hits);
-            }
+            Err(e) => warn!("Heartbeat request failed: {e}"),
         }
+        crate::telemetry::coverage::restore_shadow_hits(payload.shadow_hits);
         false
     }
 
     fn sample_metrics(sys: &Mutex<System>) -> Metrics {
-        let mut sys = match sys.lock() {
-            Ok(s) => s,
-            Err(_) => return Metrics::default(),
+        let Ok(mut sys) = sys.lock() else {
+            return Metrics::default();
         };
 
         sys.refresh_cpu();
@@ -432,7 +420,19 @@ fn root_disk_bytes() -> (u64, u64) {
     #[cfg(not(windows))]
     let root = "/".to_string();
 
-    let disks = Disks::new_with_refreshed_list();
+    // Re-enumerating mounts every beat is wasteful: keep the disk list and
+    // re-enumerate it every `DISK_LIST_TTL`, refreshing only the space
+    // figures in between so reported usage stays current each beat.
+    const DISK_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    static CACHE: Mutex<Option<(std::time::Instant, Disks)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.as_mut() {
+        Some((listed, disks)) if listed.elapsed() < DISK_LIST_TTL => disks.refresh(),
+        _ => *cache = Some((std::time::Instant::now(), Disks::new_with_refreshed_list())),
+    }
+    let Some((_, disks)) = cache.as_ref() else {
+        return (0, 0);
+    };
     disks
         .iter()
         .find(|d| d.mount_point().to_string_lossy() == root)
@@ -452,18 +452,15 @@ fn pct(used: u64, total: u64) -> f32 {
 /// Cheap and avoids a full sysinfo process refresh on every beat.
 #[cfg(target_os = "linux")]
 fn count_processes() -> usize {
-    match std::fs::read_dir("/proc") {
-        Ok(rd) => rd
-            .flatten()
+    std::fs::read_dir("/proc").map_or(0, |rd| {
+        rd.flatten()
             .filter(|e| {
                 e.file_name()
                     .to_str()
-                    .map(|n| n.bytes().all(|b| b.is_ascii_digit()))
-                    .unwrap_or(false)
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
             })
-            .count(),
-        Err(_) => 0,
-    }
+            .count()
+    })
 }
 
 /// No `/proc` here — take a one-shot sysinfo process refresh instead.
@@ -512,10 +509,10 @@ mod tests {
     #[tokio::test]
     async fn a_chunked_body_is_cut_off_at_the_limit_not_buffered_whole() {
         let big = chunked_response(vec![vec![b'x'; 3000], vec![b'y'; 3000]]).await;
-        assert_eq!(read_capped(big, 4096).await, None);
+        assert_eq!(crate::http::bounded_body(big, 4096).await.ok(), None);
         let small = chunked_response(vec![b"{\"ok\":".to_vec(), b"true}".to_vec()]).await;
         assert_eq!(
-            read_capped(small, 4096).await.as_deref(),
+            crate::http::bounded_body(small, 4096).await.ok().as_deref(),
             Some(&b"{\"ok\":true}"[..])
         );
     }

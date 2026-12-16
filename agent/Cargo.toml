@@ -33,8 +33,8 @@ sysinfo            = "0.30"
 # reqwest still enables rustls' `tls12` feature; TLS 1.3-only is enforced in
 # crate::http when the signed config requires the post-quantum key exchange.
 reqwest            = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
-sha2               = "0.10"
-md-5               = "0.10"
+sha2               = "0.11"
+md-5               = "0.11"
 hex                = "0.4"
 walkdir            = "2"
 ed25519-dalek      = { version = "3", features = ["pkcs8", "pem"] }
@@ -43,7 +43,7 @@ base64             = "0.22"
 # for the Windows cross build, unlike zstd bindings.
 flate2             = "1"
 globset            = "0.4"
-getrandom          = "0.3"
+getrandom          = "0.4"
 zeroize            = { version = "1", features = ["derive"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 # Custom ServerCertVerifier for SPKI pinning (selfprotect::network_guard::tls_pin).

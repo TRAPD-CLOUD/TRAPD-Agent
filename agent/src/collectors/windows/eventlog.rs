@@ -83,6 +83,9 @@ fn skipped_record_id(event: EVT_HANDLE) -> Option<u64> {
     bookmark_record_id(&xml)
 }
 
+/// How long a read of the audit policy stays current for coverage reporting.
+const AUDIT_POLICY_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn warn_bad_record(channel: &str, operation: &str) {
     use std::time::{Duration, Instant};
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -587,6 +590,7 @@ impl Collector for EventLogCollector {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // A channel hit the per-tick cap: read again without waiting.
         let mut backlog = false;
+        let mut policy_read_at: Option<std::time::Instant> = None;
         crate::telemetry::liveness::expect(self.name(), std::time::Duration::from_secs(120));
         loop {
             crate::telemetry::liveness::beat("WindowsEventLogCollector");
@@ -605,35 +609,40 @@ impl Collector for EventLogCollector {
                 .read()
                 .map(|c| c.script_block_capture_enabled)
                 .unwrap_or(false);
-            let policy = tokio::task::spawn_blocking(|| {
-                let command_line = super::registry::values_checked(
-                    super::registry::Hive::LocalMachine,
-                    r"Software\Microsoft\Windows\CurrentVersion\Policies\System\Audit",
-                    0,
-                )
-                .ok()
-                .map(|values| {
-                    values.iter().any(|(name, value)| {
-                        name.eq_ignore_ascii_case("ProcessCreationIncludeCmdLine_Enabled")
-                            && value == "1"
-                    })
+            // The audit policy changes rarely; re-reading it every
+            // tick (and on every backlog pass) is waste.
+            if policy_read_at.is_none_or(|at| at.elapsed() >= AUDIT_POLICY_REFRESH) {
+                policy_read_at = Some(std::time::Instant::now());
+                let policy = tokio::task::spawn_blocking(|| {
+                    let command_line = super::registry::values_checked(
+                        super::registry::Hive::LocalMachine,
+                        r"Software\Microsoft\Windows\CurrentVersion\Policies\System\Audit",
+                        0,
+                    )
+                    .ok()
+                    .map(|values| {
+                        values.iter().any(|(name, value)| {
+                            name.eq_ignore_ascii_case("ProcessCreationIncludeCmdLine_Enabled")
+                                && value == "1"
+                        })
+                    });
+                    (
+                        super::decoy_audit::process_audit_enabled(),
+                        command_line,
+                        super::decoy_audit::registry_audit_enabled(),
+                        super::decoy_audit::user_account_audit_enabled(),
+                        super::decoy_audit::security_group_audit_enabled(),
+                    )
+                })
+                .await?;
+                crate::telemetry::coverage::update(|c| {
+                    c.audit_process_creation = policy.0;
+                    c.audit_command_line = policy.1;
+                    c.audit_registry = policy.2;
+                    c.audit_user_account_management = policy.3;
+                    c.audit_security_group_management = policy.4;
                 });
-                (
-                    super::decoy_audit::process_audit_enabled(),
-                    command_line,
-                    super::decoy_audit::registry_audit_enabled(),
-                    super::decoy_audit::user_account_audit_enabled(),
-                    super::decoy_audit::security_group_audit_enabled(),
-                )
-            })
-            .await?;
-            crate::telemetry::coverage::update(|c| {
-                c.audit_process_creation = policy.0;
-                c.audit_command_line = policy.1;
-                c.audit_registry = policy.2;
-                c.audit_user_account_management = policy.3;
-                c.audit_security_group_management = policy.4;
-            });
+            }
             for channel in CHANNELS {
                 let previous_cursor = cursors.get(channel).copied();
                 let mut drained = 0usize;
