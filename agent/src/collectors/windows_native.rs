@@ -264,6 +264,7 @@ pub fn normalize(log: &LogEventData, agent: &str, host: &str) -> Option<AgentEve
             suppressed: None,
             pid: None,
             process_start_time: None,
+            short_lived: None,
         }),
     )
 }

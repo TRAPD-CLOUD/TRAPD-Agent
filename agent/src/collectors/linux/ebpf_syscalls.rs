@@ -888,18 +888,51 @@ fn process_access_event(
     Some(pa::event(agent_id, hostname, data))
 }
 
+/// Name of `uid` from `/etc/passwd`, `uid:<n>` when absent. Called for every
+/// kernel event, so the parsed table is cached and only re-read when the
+/// file's identity (inode, size, mtime) changes: one `stat` per event instead
+/// of reading and splitting up to 512 KiB.
 pub(super) fn proc_username(uid: u32) -> String {
-    crate::collectors::read_text_capped("/etc/passwd", 512 * 1024)
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.splitn(7, ':');
-            let name = fields.next()?;
-            let _ = fields.next();
-            let u = fields.next()?.parse::<u32>().ok()?;
-            (u == uid).then(|| name.to_string())
-        })
-        .unwrap_or_else(|| format!("uid:{uid}"))
+    use std::sync::Mutex;
+    type Stamp = (u64, u64, i64, i64);
+    static CACHE: Mutex<Option<(Stamp, StdHashMap<u32, String>)>> = Mutex::new(None);
+    let fallback = || format!("uid:{uid}");
+    let read = || {
+        parse_passwd(
+            &crate::collectors::read_text_capped("/etc/passwd", 512 * 1024).unwrap_or_default(),
+        )
+    };
+
+    let Some(stamp) = fs::metadata("/etc/passwd")
+        .ok()
+        .map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    else {
+        // Unreadable: nothing to key a cache on, answer uncached.
+        return read().remove(&uid).unwrap_or_else(fallback);
+    };
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*guard, Some((s, _)) if *s == stamp) {
+        *guard = Some((stamp, read()));
+    }
+    guard
+        .as_ref()
+        .and_then(|(_, t)| t.get(&uid).cloned())
+        .unwrap_or_else(fallback)
+}
+
+/// uid -> first name listed for it (the first matching line wins, as before).
+fn parse_passwd(text: &str) -> StdHashMap<u32, String> {
+    let mut map = StdHashMap::new();
+    for line in text.lines() {
+        let mut fields = line.splitn(7, ':');
+        let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if let Ok(uid) = uid.parse::<u32>() {
+            map.entry(uid).or_insert_with(|| name.to_string());
+        }
+    }
+    map
 }
 
 /// Verify a setuid-to-0 candidate off the ring-buffer loop and emit
@@ -2376,6 +2409,15 @@ mod socket_label_tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn passwd_table_keeps_the_first_name_per_uid_and_skips_bad_lines() {
+        let t = parse_passwd("root:x:0:0::/root:/bin/sh\nbad\ntoor:x:0:0::/:/bin/sh\nbob:x:1000:1000::/h:/s\nx:x:nan:0\n");
+        assert_eq!(t.get(&0).map(String::as_str), Some("root"));
+        assert_eq!(t.get(&1000).map(String::as_str), Some("bob"));
+        assert_eq!(t.len(), 2);
+        assert_eq!(proc_username(u32::MAX - 7), format!("uid:{}", u32::MAX - 7));
+    }
 
     #[test]
     fn honeytoken_timestamp_extension_is_backward_compatible() {

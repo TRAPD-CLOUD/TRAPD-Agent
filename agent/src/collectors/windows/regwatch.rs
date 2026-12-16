@@ -23,9 +23,13 @@ use super::registry::{self, Hive};
 use crate::collectors::registry_notify::WakeScheduler;
 use crate::collectors::registry_watch::{
     encode_baseline, load_baseline, retain_unavailable, snapshot_with_preferred_users,
-    stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader, Snapshot, StormGate, SPECS,
+    stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader, Snapshot, StormGate, Unread,
+    SPECS,
 };
-use crate::collectors::registry_writer::{self, plan_with_writers, writer_event_id, Shadow};
+use crate::collectors::registry_writer::{
+    self, plan_with_writers, reverted_event_id, writer_event_id, Attempt, AttributionRetry, Commit,
+    Counters, Shadow, ATTRIBUTION_RETRY_AFTER,
+};
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventClass, EventData, Severity};
 
@@ -132,11 +136,19 @@ impl Collector for RegistryWatchCollector {
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
         let _notify = super::regnotify::spawn(wake_tx);
         let mut scheduler = WakeScheduler::default();
+        // A poll whose snapshot changes still lack their writer is planned
+        // again from the same committed state at `retry_at`.
+        let mut attribution = AttributionRetry::default();
+        let mut retry_at: Option<TokioInstant> = None;
         loop {
             loop {
-                let due = scheduler.due_at().map(|at| {
+                let woken = scheduler.due_at().map(|at| {
                     TokioInstant::now() + at.saturating_duration_since(std::time::Instant::now())
                 });
+                let due = match (woken, retry_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 tokio::select! {
                     _ = tx.closed() => return Ok(()),
                     _ = ticker.tick() => break,
@@ -150,6 +162,7 @@ impl Collector for RegistryWatchCollector {
                 }
             }
             scheduler.mark_run(std::time::Instant::now());
+            retry_at = None;
             if pending.is_none() {
                 if writers.is_active() {
                     super::regwriter::flush();
@@ -199,6 +212,7 @@ impl Collector for RegistryWatchCollector {
                         "registry reads incomplete; retaining last known values for unavailable scopes"
                     );
                 }
+                let unread = Unread::of(&current);
                 let next = match previous.as_ref() {
                     Some(prev) => match retain_unavailable(prev, current) {
                         Ok(next) => next,
@@ -223,17 +237,22 @@ impl Collector for RegistryWatchCollector {
                 };
                 scan_status.set_failed(partial);
                 let mut next_gate = gate.clone();
+                // Counted only once the plan is final: a discarded plan is
+                // made again from the same writes.
+                let scratch = Counters::default();
+                let drained = writers.drain_until(cutoff);
+                let requeue = drained.clone();
                 let seen = match previous.as_ref() {
                     Some(prev) => registry_writer::drop_represented(
-                        writers.drain_until(cutoff),
+                        drained,
                         prev,
                         &reported,
                         represented_until,
-                        &writers.counters,
+                        &scratch,
                     ),
-                    None => writers.drain_until(cutoff),
+                    None => drained,
                 };
-                let (planned, next_shadow) = match previous.as_ref() {
+                let (mut planned, next_shadow) = match previous.as_ref() {
                     Some(prev) => plan_with_writers(
                         prev,
                         &next,
@@ -241,11 +260,30 @@ impl Collector for RegistryWatchCollector {
                         std::time::Instant::now(),
                         seen,
                         &shadow,
-                        &writers.counters,
+                        &scratch,
                     ),
                     // The first snapshot is the silent baseline.
                     None => (Vec::new(), Shadow::new()),
                 };
+                if attribution.decide(
+                    &mut planned,
+                    cutoff,
+                    Commit {
+                        gate: &mut next_gate,
+                        now: std::time::Instant::now(),
+                        unread: &unread,
+                    },
+                    writers.is_active(),
+                    &scratch,
+                ) == Attempt::Retry
+                {
+                    // Nothing of this plan is emitted or committed; its
+                    // writes wait for the next attempt with the late ones.
+                    writers.requeue(requeue);
+                    retry_at = Some(TokioInstant::now() + ATTRIBUTION_RETRY_AFTER);
+                    continue;
+                }
+                writers.counters.add(&scratch);
                 let epoch = last_saved.clone().unwrap_or_default();
                 let events = planned
                     .into_iter()
@@ -255,9 +293,10 @@ impl Collector for RegistryWatchCollector {
                         // snapshot change keeps the id it has without the
                         // sensor, also when a crash regenerates it.
                         let observed = planned.observed_at.zip(planned.writer);
-                        let event_id = match observed {
-                            Some((at, writer)) => writer_event_id(at, writer, &action, &data),
-                            None => stable_event_id(&epoch, action.clone(), &data),
+                        let event_id = match (observed, planned.reverted_at) {
+                            (Some((at, writer)), _) => writer_event_id(at, writer, &action, &data),
+                            (None, Some(at)) => reverted_event_id(at, &action, &data),
+                            (None, None) => stable_event_id(&epoch, action.clone(), &data),
                         };
                         if let Some(writer) = planned.writer.filter(|writer| writer.pid > 0) {
                             data.pid = Some(writer.pid);

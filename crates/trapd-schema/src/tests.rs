@@ -859,6 +859,7 @@ fn test_registry_event_roundtrip() {
             suppressed: None,
             pid: None,
             process_start_time: None,
+            short_lived: None,
         }),
     );
     let json = serde_json::to_string(&event).unwrap();
@@ -886,6 +887,7 @@ fn registry_writer_fields_are_optional_and_keep_the_registry_variant() {
         suppressed: None,
         pid: None,
         process_start_time: None,
+        short_lived: None,
     };
     let event = |data: RegistryEventData| {
         AgentEvent::new(
@@ -950,6 +952,7 @@ fn registry_rename_destination_and_source_round_trip_without_fabricated_value_da
             suppressed: None,
             pid: None,
             process_start_time: None,
+            short_lived: None,
         };
         let event = AgentEvent::new(
             "a".into(),
