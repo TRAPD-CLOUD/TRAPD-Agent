@@ -92,6 +92,27 @@ pub(crate) fn measure(journal: &Path) -> std::io::Result<Option<Observed>> {
     }))
 }
 
+/// Length and SHA-256 of a single-file legacy `queue.journal`, as agents
+/// before segmented storage sealed it; `None` when it does not exist.
+pub(crate) fn measure_legacy(journal: &Path) -> std::io::Result<Option<Observed>> {
+    let file = match crate::paths::open_bounded_regular(journal, MAX_JOURNAL_BYTES) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let (bytes, sha256) = hash_reader(file)?;
+    Ok(Some(Observed { bytes, sha256 }))
+}
+
+/// What a seal found at start-up covers: the segments when any exist,
+/// otherwise a legacy journal awaiting migration (sealed by an older agent).
+pub(crate) fn measure_any(journal: &Path) -> std::io::Result<Option<Observed>> {
+    match measure(journal)? {
+        Some(o) => Ok(Some(o)),
+        None => measure_legacy(journal),
+    }
+}
+
 fn hash_reader(mut r: impl std::io::Read) -> std::io::Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];

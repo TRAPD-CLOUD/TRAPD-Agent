@@ -539,17 +539,28 @@ impl Spool {
         // Measure before recovery truncates a torn tail. Only a seal left by
         // a clean shutdown makes a difference meaningful.
         let seal = spool_seal::take(&path);
-        let observed = seal.as_ref().map(|_| spool_seal::measure(&path));
-        let Some(recovered) = spool.load_segments(&dir) else {
+        let observed = seal.as_ref().map(|_| spool_seal::measure_any(&path));
+        if spool.load_segments(&dir).is_none() {
             // A partial read cannot establish which records are safe to touch.
             spool.degraded = true;
             spool.publish();
             return spool;
+        }
+        // A journal written by an agent before segments existed.
+        let legacy = match spool.load_legacy(&path) {
+            Ok(legacy) => legacy,
+            Err(()) => {
+                spool.degraded = true;
+                spool.publish();
+                return spool;
+            }
         };
+        // Verify only now, so records a legacy journal contributed count as
+        // recovered: an upgrade from a sealed single-file journal is clean.
+        let recovered = spool.index.len() as u64;
         match (seal, observed) {
             (Some(seal), Some(Ok(observed))) => {
-                spool.integrity_finding =
-                    spool_seal::verify(&seal, observed.as_ref(), recovered as u64);
+                spool.integrity_finding = spool_seal::verify(&seal, observed.as_ref(), recovered);
                 if spool.integrity_finding.is_some() {
                     warn!(
                         expected_bytes = seal.bytes,
@@ -566,15 +577,6 @@ impl Spool {
             _ => {}
         }
 
-        // A journal written by an agent before segments existed.
-        let legacy = match spool.load_legacy(&path) {
-            Ok(legacy) => legacy,
-            Err(()) => {
-                spool.degraded = true;
-                spool.publish();
-                return spool;
-            }
-        };
         spool.enforce_caps();
         if let Some(legacy_layout) = legacy {
             if spool.dropped_total > 0 && legacy_layout {
@@ -2945,6 +2947,57 @@ mod seal_tests {
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A single-file journal plus seal exactly as agents up to 0.8.4 left
+    /// them on a clean shutdown (seal = length and SHA-256 of the file).
+    fn legacy_clean_run(path: &Path, n: u64) {
+        use sha2::{Digest as _, Sha256};
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut body = format!("{}\n", journal::JOURNAL_HEADER).into_bytes();
+        for seq in 1..=n {
+            body.extend_from_slice(&journal::encode(&JournalRecord::new(seq, event())).unwrap());
+        }
+        std::fs::write(path, &body).unwrap();
+        let seal = serde_json::json!({
+            "v": 1,
+            "bytes": body.len() as u64,
+            "records": n,
+            "sha256": hex::encode(Sha256::digest(&body)),
+        });
+        std::fs::write(spool_seal::seal_path(path), seal.to_string()).unwrap();
+    }
+
+    #[test]
+    fn clean_upgrade_from_a_sealed_legacy_journal_is_not_a_finding() {
+        let path = journal();
+        legacy_clean_run(&path, 216);
+        let mut spool = Spool::durable_at(path.clone(), 1000);
+        assert_eq!(spool.len(), 216, "events recovered");
+        assert!(spool.take_integrity_finding().is_none());
+        assert!(!path.exists(), "legacy journal migrated");
+        assert!(!spool_seal::seal_path(&path).exists(), "seal consumed");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn tampered_legacy_journal_is_still_reported_on_upgrade() {
+        let path = journal();
+        legacy_clean_run(&path, 6);
+        let len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len / 2)
+            .unwrap();
+        let mut spool = Spool::durable_at(path.clone(), 1000);
+        let f = spool.take_integrity_finding().expect("tamper finding");
+        assert_eq!(f.evidence["state"], "truncated");
+        assert_eq!(f.evidence["expected_records"], 6);
+        assert_eq!(f.evidence["recovered_records"], spool.len() as u64);
+        assert!(spool.len() < 6);
+        cleanup(&path);
     }
 
     #[test]
