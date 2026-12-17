@@ -25,6 +25,7 @@ pub mod logical_parent;
 pub mod process_merge;
 #[cfg(any(windows, test))]
 pub mod receipt;
+mod segments;
 pub mod spool;
 mod spool_seal;
 
