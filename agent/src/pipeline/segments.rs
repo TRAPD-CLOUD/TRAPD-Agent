@@ -107,6 +107,11 @@ pub(super) struct ScanStats {
     pub legacy_layout: bool,
     /// Reading stopped early on an I/O error.
     pub read_error: bool,
+    /// Offset of a final record that decoded completely but lacks its
+    /// newline (an append interrupted after the payload). It is reported
+    /// with the length it has once the terminator is restored; the caller
+    /// must append the newline or cut the record off.
+    pub unterminated_from: Option<u64>,
 }
 
 /// Counts consumed bytes so the scanner knows each line's offset.
@@ -192,9 +197,16 @@ pub(super) fn scan(
                     continue;
                 }
                 max_seq = rec.seq;
+                // Like the legacy journal, a complete record survives a lost
+                // terminator; its length includes the newline to be restored.
+                let mut len = end - start;
+                if !terminated {
+                    stats.unterminated_from = Some(start);
+                    len += 1;
+                }
                 on_record(ScanItem {
                     offset: start,
-                    len: (end - start) as u32,
+                    len: len as u32,
                     record: rec,
                 });
             }

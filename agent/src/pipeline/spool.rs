@@ -109,6 +109,17 @@ const DISK_FLOOR_MAX: u64 = 1024 * 1024 * 1024;
 /// Payloads of recently pushed events kept in RAM, so the common case (the
 /// backend keeps up) never reads a segment back.
 const CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// A decoded `AgentEvent` occupies several times its serialized size on the
+/// heap (measured ~3.6x by `alloc_tests`); the cache budget is charged with
+/// this factor so [`CACHE_MAX_BYTES`] bounds real memory.
+const CACHE_HEAP_FACTOR: u64 = 4;
+
+fn cache_cost(serialized: u64) -> u64 {
+    serialized.saturating_mul(CACHE_HEAP_FACTOR)
+}
+
+/// Collections below this capacity are not worth shrinking.
+const SHRINK_MIN_CAPACITY: usize = 1024;
 
 /// Run maintenance (flush tombstones, unlink and rewrite segments) after this
 /// many appends or removals.
@@ -294,6 +305,7 @@ pub struct Spool {
     index: VecDeque<IndexEntry>,
     /// Hot payloads of disk-backed entries, at most [`CACHE_MAX_BYTES`].
     cache: HashMap<u64, AgentEvent>,
+    /// Estimated heap of `cache` (see [`cache_cost`]).
     cache_bytes: u64,
     /// Payloads of entries that exist only in memory. They always form a
     /// suffix of `index`: nothing is appended to disk while any exist.
@@ -735,7 +747,9 @@ impl Spool {
                 recovered += 1;
             }
             self.segments.insert(id, seg);
-            if is_last && stats.torn > 0 {
+            if let Some(start) = stats.unterminated_from {
+                self.repair_terminator(&path, id, start);
+            } else if is_last && stats.torn > 0 {
                 self.truncate_torn_tail(&path, id, stats.good_end);
             }
         }
@@ -744,6 +758,35 @@ impl Spool {
         self.next_seq = max_seq + 1;
         self.count_recovery(corrupt, torn, unsupported, recovered);
         Some(recovered)
+    }
+
+    /// Restore the newline of a complete final record whose append was cut
+    /// short after the payload, so positional reads and later appends see a
+    /// well-formed line. If that fails the record is cut off instead.
+    fn repair_terminator(&mut self, path: &Path, id: u32, start: u64) {
+        let repaired = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut h| h.write_all(b"\n").and_then(|()| h.sync_all()));
+        match repaired {
+            Ok(()) => {
+                if let Some(seg) = self.segments.get_mut(&id) {
+                    seg.file_bytes += 1;
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "spool: cannot terminate the last record of a segment — dropping it");
+                if let Some(pos) = self
+                    .index
+                    .iter()
+                    .rposition(|e| e.seg == id && u64::from(e.offset) == start)
+                {
+                    let entry = self.index.remove(pos).expect("position in range");
+                    self.release(entry, Exit::Corrupt);
+                }
+                self.truncate_torn_tail(path, id, start);
+            }
+        }
     }
 
     /// Cut a torn record off the last segment so appends continue cleanly.
@@ -1067,8 +1110,8 @@ impl Spool {
             seg.live += 1;
             seg.live_bytes += len;
         }
-        if self.cache_bytes + len <= CACHE_MAX_BYTES {
-            self.cache_bytes += len;
+        if self.cache_bytes + cache_cost(len) <= CACHE_MAX_BYTES {
+            self.cache_bytes += cache_cost(len);
             self.cache.insert(entry.seq, event);
         }
     }
@@ -1205,7 +1248,7 @@ impl Spool {
             return;
         }
         if self.cache.remove(&e.seq).is_some() {
-            self.cache_bytes = self.cache_bytes.saturating_sub(len);
+            self.cache_bytes = self.cache_bytes.saturating_sub(cache_cost(len));
         }
         if let Some(seg) = self.segments.get_mut(&e.seg) {
             seg.live = seg.live.saturating_sub(1);
@@ -1220,6 +1263,36 @@ impl Spool {
         self.reap_dead_segments();
         if self.pending_tombstones >= TOMBSTONE_FLUSH_EVERY {
             self.flush_tombstones();
+        }
+        self.shrink_after_drain();
+    }
+
+    /// Hand memory back once a backlog has drained: `VecDeque` and `HashMap`
+    /// keep their peak capacity otherwise, which after an outage is the
+    /// index of a full disk budget held for the rest of the process.
+    fn shrink_after_drain(&mut self) {
+        fn wasteful(len: usize, cap: usize) -> bool {
+            cap > SHRINK_MIN_CAPACITY && cap > len.saturating_mul(4)
+        }
+        let len = self.index.len();
+        if wasteful(len, self.index.capacity()) {
+            self.index.shrink_to(len * 2);
+        }
+        macro_rules! shrink_map {
+            ($m:expr) => {
+                if wasteful($m.len(), $m.capacity()) {
+                    let target = $m.len() * 2;
+                    $m.shrink_to(target);
+                }
+            };
+        }
+        shrink_map!(self.cache);
+        shrink_map!(self.volatile);
+        shrink_map!(self.validation);
+        #[cfg(any(windows, test))]
+        {
+            shrink_map!(self.receipt_ids);
+            shrink_map!(self.receipt_by_seq);
         }
     }
 
@@ -1429,8 +1502,8 @@ impl Spool {
         }
         for e in self.index.range(start..) {
             if let Some(event) = volatile.get(&e.seq) {
-                if self.cache_bytes + u64::from(e.len) <= CACHE_MAX_BYTES {
-                    self.cache_bytes += u64::from(e.len);
+                if self.cache_bytes + cache_cost(u64::from(e.len)) <= CACHE_MAX_BYTES {
+                    self.cache_bytes += cache_cost(u64::from(e.len));
                     self.cache.insert(e.seq, event.clone());
                 }
             }
@@ -3539,6 +3612,38 @@ mod segment_tests {
     }
 
     #[test]
+    fn a_complete_record_missing_its_newline_is_repaired_not_glued() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        for _ in 0..3 {
+            s.push(event()).unwrap();
+        }
+        drop(s);
+        let seg = first_segment(&dir.journal());
+        let len = std::fs::metadata(&seg).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 3, "the complete record is kept");
+        assert_eq!(
+            std::fs::metadata(&seg).unwrap().len(),
+            len,
+            "newline restored"
+        );
+        let batch = s.peek_batch(10);
+        assert_eq!(batch.len(), 3, "every record readable at its offset");
+        s.push(event()).unwrap();
+        drop(s);
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 4, "the next append is not glued onto it");
+        assert_eq!(s.corrupt_records(), 0);
+    }
+
+    #[test]
     fn a_legacy_journal_is_migrated_and_removed() {
         let dir = Dir::new();
         let mut body = format!("{}\n", journal::JOURNAL_HEADER).into_bytes();
@@ -3597,5 +3702,108 @@ mod segment_tests {
         let batch = s.peek_batch(4);
         assert_eq!(batch.len(), 4);
         assert!(batch.iter().any(|e| e.seq == p));
+    }
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    //! Heap cost of queued entries, measured with a per-thread counting
+    //! allocator so parallel tests do not disturb the numbers.
+    use super::*;
+    use crate::schema::{EventAction, EventData, Severity};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct Counting;
+
+    thread_local! {
+        static LIVE: Cell<i64> = const { Cell::new(0) };
+    }
+
+    fn add(delta: i64) {
+        let _ = LIVE.try_with(|c| c.set(c.get() + delta));
+    }
+
+    // SAFETY: forwards to the system allocator unchanged; only counts.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            add(l.size() as i64);
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            add(-(l.size() as i64));
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            add(l.size() as i64);
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            add(n as i64 - l.size() as i64);
+            unsafe { System.realloc(p, l, n) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: Counting = Counting;
+
+    fn live() -> i64 {
+        LIVE.with(|c| c.get())
+    }
+
+    fn event() -> AgentEvent {
+        AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Exec,
+            Severity::Info,
+            EventData::ProcessExec(Box::default()),
+        )
+    }
+
+    #[test]
+    fn queued_entries_heap_stays_bounded_and_is_returned_after_drain() {
+        const N: usize = 50_000;
+        let dir = std::env::temp_dir().join(format!("trapd_spool_alloc_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("queue.journal");
+        let mut spool = Spool::durable_at(path, N * 2);
+        spool.max_bytes = u64::MAX;
+        spool.disk_cap = u64::MAX;
+        let base = live();
+        for _ in 0..N {
+            spool.push(event()).unwrap();
+        }
+        assert_eq!(spool.len(), N);
+        let full = live() - base;
+        eprintln!(
+            "index cap {} ({} B), cache {} entries / {} B est. heap, segments {}, receipt {} validation {}",
+            spool.index.capacity(),
+            spool.index.capacity() * std::mem::size_of::<IndexEntry>(),
+            spool.cache.len(),
+            spool.cache_bytes,
+            spool.segments.len(),
+            spool.receipt_ids.capacity(),
+            spool.validation.capacity(),
+        );
+        let per_entry = full / N as i64;
+        eprintln!("spool heap: {full} B for {N} entries, {per_entry} B/entry");
+        // Index (48 B, VecDeque doubling) plus a cache bounded in heap terms.
+        assert!(
+            full <= (CACHE_MAX_BYTES as i64 * 3 / 2) + N as i64 * 96,
+            "spool heap {full} B for {N} entries ({per_entry} B/entry)"
+        );
+        while spool.len() > 0 {
+            let seqs: Vec<u64> = spool.peek_batch(500).iter().map(|e| e.seq).collect();
+            spool.ack(&seqs);
+        }
+        let after = live() - base;
+        eprintln!("spool heap after drain: {after} B");
+        assert!(
+            after < 1024 * 1024,
+            "drained spool still holds {after} B of heap"
+        );
+        drop(spool);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
