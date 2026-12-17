@@ -114,6 +114,19 @@ const CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// this factor so [`CACHE_MAX_BYTES`] bounds real memory.
 const CACHE_HEAP_FACTOR: u64 = 4;
 
+/// Return freed heap to the OS after a backlog drained. glibc keeps memory
+/// freed on tokio worker threads in their per-thread arenas, so a drained
+/// spool otherwise leaves the process at its outage peak (field test: ~100
+/// MB retained while live heap was < 1 MB). Runs only when the index
+/// capacity shrank, i.e. a few times per drain at most.
+fn release_freed_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases free memory; no pointers are touched.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn cache_cost(serialized: u64) -> u64 {
     serialized.saturating_mul(CACHE_HEAP_FACTOR)
 }
@@ -1275,7 +1288,8 @@ impl Spool {
             cap > SHRINK_MIN_CAPACITY && cap > len.saturating_mul(4)
         }
         let len = self.index.len();
-        if wasteful(len, self.index.capacity()) {
+        let large_drain = wasteful(len, self.index.capacity());
+        if large_drain {
             self.index.shrink_to(len * 2);
         }
         macro_rules! shrink_map {
@@ -1293,6 +1307,9 @@ impl Spool {
         {
             shrink_map!(self.receipt_ids);
             shrink_map!(self.receipt_by_seq);
+        }
+        if large_drain {
+            release_freed_heap();
         }
     }
 
@@ -3793,10 +3810,32 @@ mod alloc_tests {
             full <= (CACHE_MAX_BYTES as i64 * 3 / 2) + N as i64 * 96,
             "spool heap {full} B for {N} entries ({per_entry} B/entry)"
         );
+        let mut peak = 0i64;
+        let mut rounds = 0u32;
         while spool.len() > 0 {
-            let seqs: Vec<u64> = spool.peek_batch(500).iter().map(|e| e.seq).collect();
-            spool.ack(&seqs);
+            let later = Instant::now() + Duration::from_secs(30 * 24 * 3600);
+            let batch = spool.peek_batch_at(500, later);
+            let seqs: Vec<u64> = batch.iter().map(|e| e.seq).collect();
+            peak = peak.max(live() - base);
+            drop(batch);
+            // Fail one per batch so drained segments keep stragglers and the
+            // compaction path runs, as under a flaky backend.
+            spool.nack(&seqs[..1]);
+            spool.ack(&seqs[1..]);
+            rounds += 1;
+            if rounds.is_multiple_of(20) {
+                spool.compact();
+            }
+            peak = peak.max(live() - base);
+            if seqs.len() == 1 {
+                spool.ack(&seqs);
+            }
         }
+        eprintln!("spool heap peak during drain: {peak} B");
+        assert!(
+            peak <= full + 4 * 1024 * 1024,
+            "drain peak {peak} B exceeds the backlog footprint {full} B"
+        );
         let after = live() - base;
         eprintln!("spool heap after drain: {after} B");
         assert!(
