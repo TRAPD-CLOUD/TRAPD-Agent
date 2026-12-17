@@ -13,12 +13,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use super::drops::DropReason;
 use super::histogram::{LatencyHistogram, LatencySnapshot};
 use crate::schema::EventClass;
+
+type FsFilteredKey = (&'static str, &'static str, &'static str);
 
 /// Which telemetry source the process pipeline is actually running on.
 ///
@@ -105,6 +108,9 @@ pub struct Metrics {
     local_mirror_misses: AtomicU64,
     siem_delivery_misses: AtomicU64,
     state_capacity_drops: AtomicU64,
+    /// Generic file events withheld by the coalescer, keyed by
+    /// (reason, class, action); all static, so the key space is bounded.
+    fs_filtered: Mutex<BTreeMap<FsFilteredKey, u64>>,
     enrichment_duration: LatencyHistogram,
 
     // ── Detection ────────────────────────────────────────────────────────────
@@ -171,6 +177,7 @@ impl Metrics {
             local_mirror_misses: AtomicU64::new(0),
             siem_delivery_misses: AtomicU64::new(0),
             state_capacity_drops: AtomicU64::new(0),
+            fs_filtered: Mutex::new(BTreeMap::new()),
             enrichment_duration: LatencyHistogram::new(),
             detection_queue_depth: AtomicU64::new(0),
             detections_suppressed: AtomicU64::new(0),
@@ -336,6 +343,24 @@ impl Metrics {
         self.state_capacity_drops.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// A generic file event the coalescer withheld (noise class or repeat).
+    /// Deliberate filtering, not loss: kept apart from the drop counters so
+    /// it never degrades agent health.
+    pub fn fs_event_filtered(&self, f: trapd_detection::fs_heuristics::FsFiltered) {
+        let mut map = self.fs_filtered.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry((f.reason, f.class, f.action)).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+
+    fn fs_filtered_snapshot(&self) -> BTreeMap<String, u64> {
+        self.fs_filtered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|((r, c, a), n)| (format!("{r}:{c}:{a}"), *n))
+            .collect()
+    }
+
     // ── Detection ────────────────────────────────────────────────────────────
 
     pub fn set_detection_queue_depth(&self, depth: u64) {
@@ -406,7 +431,6 @@ impl Metrics {
     pub fn spool_priority_evicted(&self, n: u64) {
         self.spool_evicted_priority.fetch_add(n, Ordering::Relaxed);
     }
-
 
     // ── Transport ────────────────────────────────────────────────────────────
 
@@ -529,6 +553,7 @@ impl Metrics {
             local_mirror_misses_total: self.local_mirror_misses.load(Ordering::Relaxed),
             siem_delivery_misses_total: self.siem_delivery_misses.load(Ordering::Relaxed),
             state_capacity_drops_total: self.state_capacity_drops.load(Ordering::Relaxed),
+            fs_events_filtered_by_reason: self.fs_filtered_snapshot(),
             enrichment_duration: self.enrichment_duration.snapshot(),
             detection_queue_depth: self.detection_queue_depth.load(Ordering::Relaxed),
             detections_suppressed_total: self.detections_suppressed.load(Ordering::Relaxed),
@@ -597,6 +622,10 @@ impl Metrics {
         self.local_mirror_misses.store(0, Ordering::Relaxed);
         self.siem_delivery_misses.store(0, Ordering::Relaxed);
         self.state_capacity_drops.store(0, Ordering::Relaxed);
+        self.fs_filtered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.detection_queue_depth.store(0, Ordering::Relaxed);
         self.detections_suppressed.store(0, Ordering::Relaxed);
         self.detections_uncatalogued.store(0, Ordering::Relaxed);
@@ -718,6 +747,11 @@ pub struct MetricsSnapshot {
     pub siem_delivery_misses_total: u64,
     #[serde(default)]
     pub state_capacity_drops_total: u64,
+    /// Generic file events withheld by the coalescer, keyed
+    /// `reason:class:action` (`noisy:tmp:create`, `coalesced:generic:modify`).
+    /// Deliberate filtering, not loss (TRAPD-Agent#399).
+    #[serde(default)]
+    pub fs_events_filtered_by_reason: BTreeMap<String, u64>,
     #[serde(default)]
     pub enrichment_duration: LatencySnapshot,
     pub detection_queue_depth: u64,
@@ -967,6 +1001,35 @@ mod tests {
         // Idempotent.
         m.add_collector_mode(CollectorMode::ProcPolling);
         assert_eq!(m.collector_mode(), CollectorMode::Hybrid);
+    }
+
+    #[test]
+    fn fs_filtered_events_are_counted_apart_from_drops() {
+        use trapd_detection::fs_heuristics::FsFiltered;
+        let m = fresh();
+        let noisy = FsFiltered {
+            reason: "noisy",
+            class: "tmp",
+            action: "create",
+        };
+        m.fs_event_filtered(noisy);
+        m.fs_event_filtered(noisy);
+        m.fs_event_filtered(FsFiltered {
+            reason: "coalesced",
+            class: "generic",
+            action: "modify",
+        });
+        let snap = m.snapshot();
+        assert_eq!(snap.fs_events_filtered_by_reason["noisy:tmp:create"], 2);
+        assert_eq!(
+            snap.fs_events_filtered_by_reason["coalesced:generic:modify"],
+            1
+        );
+        // Filtering is not loss: drop counters and health inputs stay zero.
+        assert_eq!(snap.collector_events_dropped_total, 0);
+        assert!(snap.collector_events_dropped_by_reason.is_empty());
+        m.reset();
+        assert!(m.snapshot().fs_events_filtered_by_reason.is_empty());
     }
 
     #[test]

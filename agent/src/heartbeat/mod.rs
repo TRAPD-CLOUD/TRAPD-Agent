@@ -100,6 +100,9 @@ struct PipelineCounters {
     /// Events discarded, all reasons.
     dropped_total: u64,
     dropped_by_reason: BTreeMap<String, u64>,
+    /// Generic file events withheld on purpose (noise class or repeat inside
+    /// the coalescing window), keyed `reason:class:action`. Not loss.
+    filtered_by_reason: BTreeMap<String, u64>,
     /// Detection/prevention events lost to queue overflow (subset of dropped).
     priority_evicted: u64,
     /// Cache entries evicted or refused when a tracker reached capacity.
@@ -134,6 +137,7 @@ impl PipelineCounters {
             acked: s.transport_events_acknowledged_total,
             dropped_total: s.collector_events_dropped_total,
             dropped_by_reason: s.collector_events_dropped_by_reason.clone(),
+            filtered_by_reason: s.fs_events_filtered_by_reason.clone(),
             priority_evicted: s.spool_priority_evicted_total,
             local_mirror_misses_total: s.local_mirror_misses_total,
             siem_delivery_misses_total: s.siem_delivery_misses_total,

@@ -291,6 +291,18 @@ impl RenameBurst {
 
 type CoalescingKey = (Arc<str>, &'static str);
 
+/// Why the coalescer withheld a generic file event. Every withheld event is
+/// reported so the loss is measurable (TRAPD-Agent#399); all fields are
+/// static, so the counter key space stays bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FsFiltered {
+    /// `noisy` (path class filter) or `coalesced` (repeat inside the window).
+    pub reason: &'static str,
+    /// Noisy path class, or `generic` for a coalesced repeat.
+    pub class: &'static str,
+    pub action: &'static str,
+}
+
 /// Collapses repeated identical notifications. Security-critical paths bypass
 /// both the noise filter and the coalescing, so a persistence or credential
 /// change is never swallowed.
@@ -304,20 +316,25 @@ pub struct Coalescer {
 }
 
 impl Coalescer {
-    /// `true` when this event should be dropped.
+    /// `Some` when this event should be dropped; the caller counts it.
+    /// `noisy` is the path's noise class, if any.
     pub fn suppress(
         &mut self,
         path: &str,
         action: &'static str,
         critical: bool,
-        noisy: bool,
+        noisy: Option<&'static str>,
         now: Instant,
-    ) -> bool {
+    ) -> Option<FsFiltered> {
         if critical {
-            return false;
+            return None;
         }
-        if noisy {
-            return true;
+        if let Some(class) = noisy {
+            return Some(FsFiltered {
+                reason: "noisy",
+                class,
+                action,
+            });
         }
         const MAX_KEYS: usize = 4096;
         const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
@@ -330,14 +347,18 @@ impl Coalescer {
         }
         if path.len() > MAX_PATH_BYTES {
             trapd_schema::runtime::runtime().state_capacity_dropped(1);
-            return false;
+            return None;
         }
         if self
             .recent
             .get(path)
             .is_some_and(|actions| actions.contains(&action))
         {
-            return true;
+            return Some(FsFiltered {
+                reason: "coalesced",
+                class: "generic",
+                action,
+            });
         }
         let mut evicted = 0;
         while self.order.len() == MAX_KEYS || self.path_bytes > MAX_PATH_BYTES - path.len() {
@@ -354,7 +375,7 @@ impl Coalescer {
         };
         self.recent.entry(path.clone()).or_default().push(action);
         self.order.push_back((now, (path, action)));
-        false
+        None
     }
 
     fn remove_oldest(&mut self) {
@@ -591,15 +612,15 @@ mod tests {
     fn coalescer_tracks_actions_per_path_independently() {
         let t0 = Instant::now();
         let mut c = Coalescer::default();
-        assert!(!c.suppress("/a", "write", false, false, t0));
-        assert!(!c.suppress("/a", "unlink", false, false, t0));
-        assert!(c.suppress("/a", "write", false, false, t0));
-        assert!(c.suppress("/a", "unlink", false, false, t0));
-        assert!(!c.suppress("/b", "write", false, false, t0));
+        assert!(c.suppress("/a", "write", false, None, t0).is_none());
+        assert!(c.suppress("/a", "unlink", false, None, t0).is_none());
+        assert!(c.suppress("/a", "write", false, None, t0).is_some());
+        assert!(c.suppress("/a", "unlink", false, None, t0).is_some());
+        assert!(c.suppress("/b", "write", false, None, t0).is_none());
         let later = t0 + GENERIC_COALESCE_WINDOW;
-        assert!(!c.suppress("/a", "unlink", false, false, later));
-        assert!(c.suppress("/a", "unlink", false, false, later));
-        assert!(!c.suppress("/a", "write", false, false, later));
+        assert!(c.suppress("/a", "unlink", false, None, later).is_none());
+        assert!(c.suppress("/a", "unlink", false, None, later).is_some());
+        assert!(c.suppress("/a", "write", false, None, later).is_none());
         assert_eq!(c.recent.len(), 1);
         assert_eq!(c.order.len(), 2);
         assert_eq!(c.path_bytes, 4);
@@ -621,7 +642,7 @@ mod tests {
             let p = &paths[i % paths.len()];
             hits += usize::from(has_ransom_extension(p));
             hits += usize::from(is_compressed_by_nature(p));
-            hits += usize::from(c.suppress(p, "write", false, false, now));
+            hits += usize::from(c.suppress(p, "write", false, None, now).is_some());
         }
         let ns = t.elapsed().as_nanos() as f64 / n as f64;
         println!("fs_heuristics per event: {ns:.1} ns ({hits})");
@@ -645,14 +666,18 @@ mod tests {
         let mut renames = RenameBurst::default();
         for i in 0..4100 {
             let path = i.to_string();
-            assert!(!coalescer.suppress(&path, "write", false, false, now));
+            assert!(coalescer
+                .suppress(&path, "write", false, None, now)
+                .is_none());
             renames.record(&path, now);
         }
         assert_eq!(renames.seen.len(), RENAME_BURST_CRITICAL);
         assert_eq!(coalescer.recent.len(), 4096);
         assert_eq!(coalescer.order.len(), 4096);
-        assert!(coalescer.suppress("4099", "write", false, false, now));
-        assert!(!coalescer.suppress("0", "write", false, false, now));
+        assert!(coalescer
+            .suppress("4099", "write", false, None, now)
+            .is_some());
+        assert!(coalescer.suppress("0", "write", false, None, now).is_none());
     }
 
     #[test]
@@ -661,18 +686,20 @@ mod tests {
         let mut recent = Coalescer::default();
         let suffix = "x".repeat(64 * 1024);
         for n in 0..70 {
-            assert!(!recent.suppress(&format!("{n}{suffix}"), "write", false, false, now));
+            assert!(recent
+                .suppress(&format!("{n}{suffix}"), "write", false, None, now)
+                .is_none());
         }
         assert!(recent.path_bytes <= 4 * 1024 * 1024);
-        assert!(recent.suppress(&format!("69{suffix}"), "write", false, false, now));
-        assert!(!recent.suppress(&format!("0{suffix}"), "write", false, false, now));
-        assert!(!recent.suppress(
-            "fresh",
-            "write",
-            false,
-            false,
-            now + GENERIC_COALESCE_WINDOW
-        ));
+        assert!(recent
+            .suppress(&format!("69{suffix}"), "write", false, None, now)
+            .is_some());
+        assert!(recent
+            .suppress(&format!("0{suffix}"), "write", false, None, now)
+            .is_none());
+        assert!(recent
+            .suppress("fresh", "write", false, None, now + GENERIC_COALESCE_WINDOW)
+            .is_none());
         assert_eq!(recent.path_bytes, "fresh".len());
     }
 
@@ -830,32 +857,47 @@ mod tests {
     fn coalescer_drops_repeats_but_never_critical_paths() {
         let now = Instant::now();
         let mut c = Coalescer::default();
-        assert!(!c.suppress("/tmp/x", "modify", false, false, now));
-        assert!(c.suppress(
-            "/tmp/x",
-            "modify",
-            false,
-            false,
-            now + Duration::from_millis(10)
-        ));
+        assert!(c.suppress("/tmp/x", "modify", false, None, now).is_none());
+        assert_eq!(
+            c.suppress(
+                "/tmp/x",
+                "modify",
+                false,
+                None,
+                now + Duration::from_millis(10)
+            ),
+            Some(FsFiltered {
+                reason: "coalesced",
+                class: "generic",
+                action: "modify"
+            })
+        );
         assert!(
-            !c.suppress("/tmp/x", "create", false, false, now),
+            c.suppress("/tmp/x", "create", false, None, now).is_none(),
             "other action"
         );
-        assert!(!c.suppress(
-            "/tmp/x",
-            "modify",
-            false,
-            false,
-            now + GENERIC_COALESCE_WINDOW
-        ));
-        assert!(
-            c.suppress("/tmp/a.swp", "modify", false, true, now),
+        assert!(c
+            .suppress(
+                "/tmp/x",
+                "modify",
+                false,
+                None,
+                now + GENERIC_COALESCE_WINDOW
+            )
+            .is_none());
+        assert_eq!(
+            c.suppress("/tmp/a.swp", "modify", false, Some("swap"), now),
+            Some(FsFiltered {
+                reason: "noisy",
+                class: "swap",
+                action: "modify"
+            }),
             "noise"
         );
         for _ in 0..3 {
             assert!(
-                !c.suppress("/etc/shadow", "modify", true, true, now),
+                c.suppress("/etc/shadow", "modify", true, Some("tmp"), now)
+                    .is_none(),
                 "critical"
             );
         }
