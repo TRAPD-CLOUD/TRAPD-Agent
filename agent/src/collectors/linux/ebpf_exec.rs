@@ -371,8 +371,11 @@ fn join_args(
             Err(_) => None,
         })
         .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect::<Vec<_>>();
+    // Credentials are replaced here, before the line exists anywhere else:
+    // every Linux exec, process and file-access command line is built by
+    // this join, so none reaches the spool, the log or the backend unredacted.
+    let joined = trapd_schema::redact_unix::args(&joined).join(" ");
     let (text, truncation) = truncate_str(&joined, MAX_CMDLINE_BYTES);
     if overflowed {
         let original = joined.len().max(bytes.len()).saturating_add(1);
@@ -876,6 +879,22 @@ mod cmdline_tests {
         let (short, none) = super::join_cmdline(b"ls\0-l\0", false);
         assert_eq!(short, "ls -l");
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn joined_command_lines_carry_no_credentials() {
+        // Synthetic placeholder values only (TRAPD-Agent#401).
+        let (text, _) = super::join_cmdline(b"/usr/bin/mysql\0-uroot\0-pSyn7hetic\0db\0", false);
+        assert_eq!(text, "/usr/bin/mysql -uroot -p***redacted*** db");
+        let raw = raw_with_args(
+            b"sh\0-c\0curl -u admin:Syn7hetic https://h/\0",
+            super::ARGS_PRESENT | super::ARGS_FROM_IMAGE,
+        );
+        let argv = super::kernel_argv(&raw).expect("argv captured");
+        assert_eq!(
+            argv.cmdline.0,
+            "sh -c curl -u admin:***redacted*** https://h/"
+        );
     }
 
     #[test]

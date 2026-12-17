@@ -1,0 +1,565 @@
+//! Credentials inside a Unix argument vector.
+//!
+//! The Linux collectors ship a command line as evidence. A credential that a
+//! program takes as an argument is replaced by [`MARKER`]; the program, the
+//! flag and every other argument stay, so a rule still matches what was run.
+//! Only the value is replaced, never the name that announced it.
+//!
+//! Recognised, in an argument vector and inside the script of `sh -c`:
+//! - a credential option with its value: `--password=<v>`, `--password <v>`,
+//!   also single-dash (`-pass <v>`) and any name ending in `password`,
+//!   `passwd`, `passphrase`, `secret`, `token`, `apikey` or `api-key`/`_key`
+//!   of those (`--db-password`, `--client-secret`, `--github-token`);
+//! - the attached password of the MySQL/MariaDB clients (`-p<v>`) and of
+//!   `sshpass -p <v>`;
+//! - `user:password` after `curl -u`/`--user` and in URL userinfo
+//!   (`scheme://user:password@host`);
+//! - an assignment whose name names a secret (`PGPASSWORD=<v>`,
+//!   `API_TOKEN=<v>`);
+//! - an `Authorization:` header value after its scheme.
+//!
+//! Not a general secret scanner: a positional password that no flag
+//! announces (`htpasswd -b file user <v>`) is not recognised. A flag that
+//! only asks for a prompt (`psql --password db`) is read as taking a value,
+//! so the next argument is replaced too: losing a database name is the
+//! cheaper error. Pure; allocation-free when nothing matches.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+pub use crate::redact::MARKER;
+
+/// Name suffixes (lower case, `_` read as `-`) of options and variables
+/// whose value is a credential.
+const SECRET_SUFFIXES: [&str; 9] = [
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+    "api-key",
+    "secret-key",
+    "secret-access-key",
+];
+
+/// Short options that carry a password in their next argument (OpenSSL,
+/// several CLIs).
+const SECRET_SHORT: [&str; 4] = ["pass", "passin", "passout", "pw"];
+
+/// MySQL-family clients take the password attached to `-p`.
+const MYSQL_FAMILY: [&str; 9] = [
+    "mysql",
+    "mysqldump",
+    "mysqladmin",
+    "mysqlimport",
+    "mysqlshow",
+    "mysqlcheck",
+    "mariadb",
+    "mariadb-dump",
+    "mariadb-admin",
+];
+
+const SHELLS: [&str; 7] = ["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox"];
+
+/// Cheap prefilter: every rule needs one of these (ASCII, case-insensitive).
+const HINTS: [&[u8]; 8] = [
+    b"pass", b"pw", b"secret", b"token", b"key", b"auth", b"://", b"-p",
+];
+
+fn basename(arg: &str) -> &str {
+    arg.rsplit('/').next().unwrap_or(arg)
+}
+
+fn normalised(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let name = normalised(name);
+    !name.starts_with("no-") && SECRET_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// The option name of `--name`, `--name=v`, `-name`; `None` for a plain
+/// argument or a lone `-`/`--`.
+fn option_name(arg: &str) -> Option<(&str, Option<usize>)> {
+    let body = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    let (name, value_at) = match body.find('=') {
+        Some(eq) => (&body[..eq], Some(arg.len() - body.len() + eq + 1)),
+        None => (body, None),
+    };
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some((name, value_at))
+}
+
+fn is_credential_option(name: &str, double_dash: bool) -> bool {
+    is_secret_name(name)
+        || (!double_dash && SECRET_SHORT.iter().any(|s| name.eq_ignore_ascii_case(s)))
+}
+
+/// The part after `user:` in `user:password`, if there is a colon.
+fn after_colon(value: &str) -> Option<usize> {
+    value
+        .find(':')
+        .map(|c| c + 1)
+        .filter(|&at| at < value.len())
+}
+
+/// The password of URL userinfo: `scheme://user:password@...`.
+fn url_password(arg: &str) -> Option<Range<usize>> {
+    let start = arg.find("://")? + 3;
+    let rest = &arg[start..];
+    let authority_end = rest.find(['/', '?', '#', ' ']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let at = authority.rfind('@')?;
+    let colon = authority[..at].find(':')?;
+    (colon + 1 < at).then(|| start + colon + 1..start + at)
+}
+
+/// `NAME=value` with a name that names a secret.
+fn assignment_value(arg: &str) -> Option<usize> {
+    let eq = arg.find('=')?;
+    let name = &arg[..eq];
+    let valid = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (valid && is_secret_name(name) && eq + 1 < arg.len()).then_some(eq + 1)
+}
+
+/// `Authorization: <scheme> <credential>`: the credential.
+fn authorization_value(arg: &str) -> Option<usize> {
+    let colon = arg.find(':')?;
+    let name = arg[..colon].trim();
+    if !(name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || is_secret_name(name))
+    {
+        return None;
+    }
+    let value = arg[colon + 1..].trim_start();
+    let value_at = arg.len() - value.len();
+    // Keep a scheme word (`Bearer`, `Basic`) when one precedes the credential.
+    let skip = match value.find(' ') {
+        Some(sp) if value[..sp].bytes().all(|b| b.is_ascii_alphabetic()) => sp + 1,
+        _ => 0,
+    };
+    (value_at + skip < arg.len()).then_some(value_at + skip)
+}
+
+/// One finding: argument index and the byte range inside it to replace.
+type Finding = (usize, Range<usize>);
+
+/// Ranges to redact in a list of arguments that form one or more commands.
+/// `quoted` arguments may still carry their shell quotes; a closing quote is
+/// kept out of a range that runs to the end.
+fn scan(args: &[&str], findings: &mut Vec<Finding>) {
+    let mut program = "";
+    let mut command_start = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let bare = unquote(arg);
+        if matches!(bare, ";" | "|" | "||" | "&" | "&&") {
+            command_start = true;
+            i += 1;
+            continue;
+        }
+        if command_start && assignment_value(bare).is_none() {
+            program = basename(bare);
+            command_start = false;
+        }
+        let whole = |at: usize| (i, at..arg.len());
+        if let Some(r) = url_password(arg) {
+            findings.push((i, r));
+        }
+        if let Some(at) = assignment_value(arg) {
+            findings.push(whole(at));
+        } else if let Some(at) = authorization_value(bare) {
+            findings.push(whole(at + (arg.len() - bare.len()).min(1)));
+        }
+        let mysql = MYSQL_FAMILY.contains(&program);
+        if (mysql || program == "sshpass") && arg.starts_with("-p") && arg.len() > 2 {
+            findings.push(whole(2));
+        } else if program == "sshpass" && arg == "-p" {
+            if let Some(next) = args.get(i + 1) {
+                findings.push((i + 1, 0..next.len()));
+                i += 2;
+                continue;
+            }
+        } else if program == "curl" && matches!(arg, "-u" | "--user" | "-U" | "--proxy-user") {
+            if let Some(at) = args.get(i + 1).and_then(|n| after_colon(n)) {
+                findings.push((i + 1, at..args[i + 1].len()));
+                i += 2;
+                continue;
+            }
+        } else if let Some((name, value_at)) = option_name(arg) {
+            // `--from-literal=password=<v>`: an assignment as the value.
+            if let Some(v) = value_at.and_then(|at| assignment_value(&arg[at..]).map(|v| at + v)) {
+                findings.push(whole(v));
+            } else if is_credential_option(name, arg.starts_with("--")) {
+                match value_at {
+                    Some(at) if at < arg.len() => findings.push(whole(at)),
+                    Some(_) => {}
+                    None => {
+                        if let Some(next) = args.get(i + 1).filter(|n| !n.starts_with('-')) {
+                            findings.push((i + 1, 0..next.len()));
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn unquote(arg: &str) -> &str {
+    for q in ['\'', '"'] {
+        if let Some(inner) = arg.strip_prefix(q).and_then(|a| a.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    arg
+}
+
+/// Split a shell script into words; quotes keep whitespace inside a word and
+/// stay part of it. `;`, `|` and `&` outside quotes are words of their own.
+fn shell_words(script: &str) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = script.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                start.get_or_insert(at);
+            }
+            ';' | '|' | '&' => {
+                if let Some(s) = start.take() {
+                    words.push(s..at);
+                }
+                let end = match chars.peek() {
+                    Some(&(n, next)) if next == c && c != ';' => {
+                        chars.next();
+                        n + 1
+                    }
+                    _ => at + 1,
+                };
+                words.push(at..end);
+            }
+            c if c.is_whitespace() => {
+                if let Some(s) = start.take() {
+                    words.push(s..at);
+                }
+            }
+            _ => {
+                start.get_or_insert(at);
+            }
+        }
+    }
+    if let Some(s) = start {
+        words.push(s..script.len());
+    }
+    words
+}
+
+/// Ranges to redact in a shell script (the argument of `sh -c`).
+fn scan_script(script: &str) -> Vec<Range<usize>> {
+    let words = shell_words(script);
+    let texts: Vec<&str> = words.iter().map(|r| &script[r.clone()]).collect();
+    let mut findings = Vec::new();
+    scan(&texts, &mut findings);
+    findings
+        .into_iter()
+        .map(|(i, r)| {
+            let word = texts[i];
+            let (mut start, mut end) = (r.start, r.end);
+            // Keep the quotes around a quoted value: `'v'` becomes `'MARKER'`.
+            if end == word.len() && end > start + 1 {
+                let last = word.as_bytes()[end - 1];
+                if last == b'\'' || last == b'"' {
+                    let opened = word[..end - 1].bytes().filter(|&b| b == last).count() % 2 == 1;
+                    if opened {
+                        end -= 1;
+                        if word.as_bytes()[start] == last && end > start + 1 {
+                            start += 1;
+                        }
+                    }
+                }
+            }
+            words[i].start + start..words[i].start + end
+        })
+        .collect()
+}
+
+fn replace(text: &str, mut ranges: Vec<Range<usize>>) -> Cow<'_, str> {
+    if ranges.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for r in ranges {
+        if r.start < copied || r.start >= r.end {
+            continue;
+        }
+        out.push_str(&text[copied..r.start]);
+        out.push_str(MARKER);
+        copied = r.end;
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+fn may_hold_secret(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    HINTS
+        .iter()
+        .any(|h| bytes.windows(h.len()).any(|w| w.eq_ignore_ascii_case(h)))
+}
+
+/// `args` with credential values replaced by [`MARKER`]; each element is
+/// borrowed when nothing in it matched. The vector keeps its length, so the
+/// argument boundaries stay as the program received them.
+pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
+    let mut out: Vec<Cow<'a, str>> = args.iter().map(|a| Cow::Borrowed(*a)).collect();
+    if !args.iter().any(|a| may_hold_secret(a)) {
+        return out;
+    }
+    let mut findings = Vec::new();
+    scan(args, &mut findings);
+    let mut per_arg: Vec<Vec<Range<usize>>> = vec![Vec::new(); args.len()];
+    for (i, r) in findings {
+        per_arg[i].push(r);
+    }
+    // `sh -c '<script>'`: the script is one argument holding commands.
+    let shell = args.first().is_some_and(|a| SHELLS.contains(&basename(a)));
+    if shell {
+        if let Some(c) = args.iter().position(|a| {
+            *a == "-c"
+                || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c') && a.len() <= 4)
+        }) {
+            if let Some(script) = args.get(c + 1) {
+                // Read as a script, not as one word: a leading assignment
+                // would otherwise swallow every command after it.
+                per_arg[c + 1] = scan_script(script);
+            }
+        }
+    }
+    for (i, ranges) in per_arg.into_iter().enumerate() {
+        if let Cow::Owned(clean) = replace(args[i], ranges) {
+            out[i] = Cow::Owned(clean);
+        }
+    }
+    out
+}
+
+/// A command line already joined with single spaces (no argument boundaries
+/// known), redacted as if each space separated an argument.
+pub fn joined(cmdline: &str) -> Cow<'_, str> {
+    if !may_hold_secret(cmdline) {
+        return Cow::Borrowed(cmdline);
+    }
+    let parts: Vec<&str> = cmdline.split(' ').collect();
+    let clean = args(&parts);
+    if clean.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
+        return Cow::Borrowed(cmdline);
+    }
+    Cow::Owned(clean.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic placeholder values only.
+    const S: &str = "Syn7hetic-Value";
+
+    fn red(argv: &[&str]) -> Vec<String> {
+        args(argv).into_iter().map(Cow::into_owned).collect()
+    }
+
+    fn line(argv: &[&str]) -> String {
+        red(argv).join(" ")
+    }
+
+    #[test]
+    fn credential_options_lose_only_their_value() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["app", "--password", S, "-v"],
+                "app --password ***redacted*** -v",
+            ),
+            (
+                &["app", &format!("--password={S}")],
+                "app --password=***redacted***",
+            ),
+            (
+                &["app", "--db-password", S],
+                "app --db-password ***redacted***",
+            ),
+            (
+                &["app", "--client_secret", S],
+                "app --client_secret ***redacted***",
+            ),
+            (
+                &["gh", "--github-token", S],
+                "gh --github-token ***redacted***",
+            ),
+            (&["app", "--api-key", S], "app --api-key ***redacted***"),
+            (
+                &[
+                    "kubectl",
+                    "create",
+                    "secret",
+                    "generic",
+                    "x",
+                    &format!("--from-literal=password={S}"),
+                ],
+                "kubectl create secret generic x --from-literal=password=***redacted***",
+            ),
+            (
+                &["env", &format!("AWS_SECRET_ACCESS_KEY={S}"), "aws"],
+                "env AWS_SECRET_ACCESS_KEY=***redacted*** aws",
+            ),
+            (
+                &["openssl", "enc", "-pass", &format!("pass:{S}")],
+                "openssl enc -pass ***redacted***",
+            ),
+            (
+                &["wget", &format!("--http-password={S}"), "u"],
+                "wget --http-password=***redacted*** u",
+            ),
+        ];
+        for (argv, expected) in cases {
+            assert_eq!(line(argv), *expected, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn flags_without_a_value_and_lookalikes_are_kept() {
+        for argv in [
+            &["psql", "--no-password", "-h", "db"][..],
+            &["app", "--token-file", "/etc/app/token"],
+            &["app", "--password", "-v"],
+            &["app", "--password="],
+            &[
+                "aws",
+                "secretsmanager",
+                "get-secret-value",
+                "--secret-id",
+                "prod/db",
+            ],
+            &["ls", "-la", "/etc/passwd"],
+            &["grep", "-r", "password", "."],
+            &["cat", "/proc/self/environ"],
+            &["mysql", "-p", "db"],
+            &["ssh", "-p", "2222", "host"],
+            &["git", "clone", "https://github.com/org/repo.git"],
+        ] {
+            assert_eq!(red(argv), argv, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn mysql_and_sshpass_passwords_are_replaced() {
+        assert_eq!(
+            line(&["/usr/bin/mysql", "-u", "root", &format!("-p{S}"), "db"]),
+            "/usr/bin/mysql -u root -p***redacted*** db"
+        );
+        assert_eq!(
+            line(&["mysqldump", &format!("-p{S}"), "db"]),
+            "mysqldump -p***redacted*** db"
+        );
+        assert_eq!(
+            line(&["sshpass", "-p", S, "ssh", "host"]),
+            "sshpass -p ***redacted*** ssh host"
+        );
+        // Other programs keep `-p<value>` (a port, a path, a pid).
+        assert_eq!(line(&["ps", "-p1234"]), "ps -p1234");
+    }
+
+    #[test]
+    fn userinfo_curl_user_assignments_and_headers() {
+        assert_eq!(
+            line(&["curl", "-u", &format!("admin:{S}"), "https://h/"]),
+            "curl -u admin:***redacted*** https://h/"
+        );
+        assert_eq!(
+            line(&[
+                "git",
+                "clone",
+                &format!("https://deploy:{S}@git.example/r.git")
+            ]),
+            "git clone https://deploy:***redacted***@git.example/r.git"
+        );
+        assert_eq!(
+            line(&["env", &format!("PGPASSWORD={S}"), "psql"]),
+            "env PGPASSWORD=***redacted*** psql"
+        );
+        assert_eq!(
+            line(&[
+                "curl",
+                "-H",
+                &format!("Authorization: Bearer {S}"),
+                "https://h/"
+            ]),
+            "curl -H Authorization: Bearer ***redacted*** https://h/"
+        );
+        assert_eq!(
+            line(&["curl", "-H", &format!("X-Api-Key: {S}"), "https://h/"]),
+            "curl -H X-Api-Key: ***redacted*** https://h/"
+        );
+        // A user name alone has nothing to hide.
+        assert_eq!(
+            line(&["curl", "-u", "admin", "https://h/"]),
+            "curl -u admin https://h/"
+        );
+        assert_eq!(line(&["export", "PATH=/usr/bin"]), "export PATH=/usr/bin");
+    }
+
+    #[test]
+    fn shell_scripts_are_scanned_inside_their_argument() {
+        let script = format!("mysql -uroot -p{S} db < x.sql && curl -u a:{S} https://h/");
+        assert_eq!(
+            red(&["/bin/sh", "-c", &script])[2],
+            "mysql -uroot -p***redacted*** db < x.sql && curl -u a:***redacted*** https://h/"
+        );
+        let script = format!("PGPASSWORD='{S}' psql -h db; echo done");
+        assert_eq!(
+            red(&["bash", "-lc", &script])[2],
+            "PGPASSWORD='***redacted***' psql -h db; echo done"
+        );
+        // A plain script keeps every byte.
+        let plain = "for f in *.log; do gzip \"$f\"; done";
+        assert_eq!(red(&["sh", "-c", plain])[2], plain);
+    }
+
+    #[test]
+    fn joined_lines_are_redacted_word_by_word() {
+        let input = format!("mysql -uroot -p{S} db");
+        assert_eq!(joined(&input), "mysql -uroot -p***redacted*** db");
+        assert!(matches!(joined("ls -la /tmp"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn untouched_arguments_stay_borrowed() {
+        let out = args(&["curl", "-u", "a:b", "https://h/"]);
+        assert!(matches!(out[0], Cow::Borrowed(_)));
+        assert!(matches!(out[2], Cow::Owned(_)));
+        assert!(args(&["ls", "-l"])
+            .iter()
+            .all(|c| matches!(c, Cow::Borrowed(_))));
+    }
+}
