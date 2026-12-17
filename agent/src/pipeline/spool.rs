@@ -2248,3 +2248,97 @@ mod perf_tests {
         );
     }
 }
+
+/// Reproducible durable-spool measurement (AP-0.11). Ignored by default; run:
+/// `AP011_DIR=/some/empty/dir cargo test -p trapd-agent --release --bin trapd-agent
+/// spool::ap011_bench -- --ignored --nocapture`.
+/// Reports throughput (wall time, not CPU utilisation) and bytes written to disk
+/// (`/proc/self/io`, Linux only) for an outage (no acks) and a steady state.
+#[cfg(test)]
+mod ap011_bench {
+    use super::*;
+    use crate::schema::{EventAction, EventData, ProcessCreateData, Severity};
+
+    fn io_write_bytes() -> u64 {
+        std::fs::read_to_string("/proc/self/io")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("write_bytes:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    /// A process record of about 876 B in the journal.
+    fn event(i: usize) -> AgentEvent {
+        let data = ProcessCreateData {
+            pid: i32::try_from(i).unwrap_or(i32::MAX),
+            ppid: 1,
+            name: "cc".into(),
+            exe: "/usr/bin/cc".into(),
+            cmdline: format!(
+                "/usr/bin/cc -O2 -c src/file_{i}.c -o build/obj/file_{i}.o -Iinclude {}",
+                "x".repeat(300)
+            ),
+            uid: 1000,
+            username: "build".into(),
+            ..Default::default()
+        };
+        AgentEvent::new(
+            "bench".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Create,
+            Severity::Info,
+            EventData::ProcessCreate(data),
+        )
+    }
+
+    fn fresh(path: &Path) -> Spool {
+        let _ = std::fs::remove_file(path);
+        Spool::open_at(path.to_path_buf(), SPOOL_MAX_DURABLE, SPOOL_MAX_BYTES)
+    }
+
+    #[test]
+    #[ignore]
+    fn ap011_durable() {
+        let dir = std::env::var("AP011_DIR").expect("set AP011_DIR to an empty directory");
+        let path = PathBuf::from(dir).join("queue.journal");
+        const N: usize = 50_000;
+
+        let mut spool = fresh(&path);
+        let written = io_write_bytes();
+        let start = Instant::now();
+        for i in 0..N {
+            let _ = spool.push(event(i));
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "AP011 outage push {N}: {elapsed:?} ({:.0} ev/s), retained {}, bytes {}, evicted {}, disk {} MiB",
+            N as f64 / elapsed.as_secs_f64(),
+            spool.len(),
+            spool.bytes(),
+            N - spool.len(),
+            (io_write_bytes() - written) >> 20
+        );
+
+        let mut spool = fresh(&path);
+        let written = io_write_bytes();
+        let start = Instant::now();
+        for round in 0..N / 100 {
+            for i in 0..100 {
+                let _ = spool.push(event(round * 100 + i));
+            }
+            let seqs: Vec<u64> = spool.peek_batch(100).iter().map(|e| e.seq).collect();
+            spool.ack(&seqs);
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "AP011 steady push+ack {N}: {elapsed:?} ({:.0} ev/s), disk {} MiB",
+            N as f64 / elapsed.as_secs_f64(),
+            (io_write_bytes() - written) >> 20
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}
