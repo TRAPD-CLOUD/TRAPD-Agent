@@ -349,14 +349,16 @@ pub(super) fn read_sidecar(path: &Path) -> Sidecar {
 }
 
 /// Append records to a sidecar and fsync it.
-pub(super) fn append_sidecar(path: &Path, records: &[SidecarRecord]) -> io::Result<()> {
+/// Returns the number of bytes appended.
+pub(super) fn append_sidecar(path: &Path, records: &[SidecarRecord]) -> io::Result<u64> {
     let mut buf = Vec::new();
     for r in records {
         buf.extend(journal::encode_frame(&serde_json::to_vec(r)?));
     }
     let mut f = super::spool::open_private_append(path)?;
     f.write_all(&buf)?;
-    f.sync_all()
+    f.sync_all()?;
+    Ok(buf.len() as u64)
 }
 
 #[cfg(test)]

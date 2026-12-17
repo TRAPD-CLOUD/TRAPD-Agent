@@ -127,6 +127,15 @@ fn release_freed_heap() {
     }
 }
 
+/// Sidecars above this are folded into their segment by a rewrite.
+const SIDECAR_REWRITE_MIN: u64 = 64 * 1024;
+
+/// A sidecar that has outgrown its use: rewriting the segment stores the
+/// current attempt counts in the records and drops it.
+fn sidecar_oversized(s: &Segment) -> bool {
+    s.sidecar_bytes > SIDECAR_REWRITE_MIN.max(s.file_bytes / 8)
+}
+
 fn cache_cost(serialized: u64) -> u64 {
     serialized.saturating_mul(CACHE_HEAP_FACTOR)
 }
@@ -266,6 +275,8 @@ struct Segment {
     live: u32,
     live_bytes: u64,
     file_bytes: u64,
+    /// Size of the `.acks` sidecar; counted against the byte budget.
+    sidecar_bytes: u64,
     pending_removed: Vec<u64>,
     pending_attempts: Vec<(u64, u32)>,
 }
@@ -277,6 +288,7 @@ impl Segment {
             live: 0,
             live_bytes: 0,
             file_bytes,
+            sidecar_bytes: 0,
             pending_removed: Vec::new(),
             pending_attempts: Vec::new(),
         }
@@ -744,6 +756,8 @@ impl Spool {
             }
             let file_bytes = std::fs::metadata(&path).map_or(stats.good_end, |m| m.len());
             let mut seg = Segment::new(segments::open_segment(&path).ok(), file_bytes);
+            seg.sidecar_bytes =
+                std::fs::metadata(segments::sidecar_path(dir, id)).map_or(0, |m| m.len());
             for (mut entry, event) in found {
                 if entry.attempts > 0 {
                     // Records that already failed resume their backoff at the
@@ -1629,7 +1643,10 @@ impl Spool {
 
     /// Bytes the segment files occupy.
     fn disk_bytes(&self) -> u64 {
-        self.segments.values().map(|s| s.file_bytes).sum()
+        self.segments
+            .values()
+            .map(|s| s.file_bytes + s.sidecar_bytes)
+            .sum()
     }
 
     /// Recompute the byte budget the free-space floor allows: the queue may
@@ -2044,14 +2061,16 @@ impl Spool {
             return;
         };
         self.unseal();
+        let active = self.file.as_ref().map(|f| f.id);
         for (&id, seg) in self.segments.iter_mut() {
             if seg.pending_removed.is_empty() && seg.pending_attempts.is_empty() {
                 continue;
             }
             let removed = std::mem::take(&mut seg.pending_removed);
             let attempts = std::mem::take(&mut seg.pending_attempts);
-            if seg.live == 0 {
-                // About to be unlinked; nothing to record.
+            if seg.live == 0 && Some(id) != active {
+                // About to be unlinked; nothing to record. The active segment
+                // is never reaped, so its removals must be persisted.
                 continue;
             }
             let mut records = Vec::with_capacity(2);
@@ -2061,11 +2080,20 @@ impl Spool {
             if !attempts.is_empty() {
                 records.push(segments::SidecarRecord::Attempts(attempts));
             }
-            if let Err(e) = segments::append_sidecar(&segments::sidecar_path(&dir, id), &records) {
-                // Costs duplicates after a restart, never an event.
-                warn!(error = %e, segment = id, "spool: cannot record removals — entries may be redelivered after a restart");
+            match segments::append_sidecar(&segments::sidecar_path(&dir, id), &records) {
+                Ok(n) => seg.sidecar_bytes += n,
+                Err(e) => {
+                    // Costs duplicates after a restart, never an event.
+                    warn!(error = %e, segment = id, "spool: cannot record removals — entries may be redelivered after a restart");
+                }
             }
         }
+    }
+
+    #[cfg(test)]
+    fn flush_tombstones_now(&mut self) {
+        self.pending_tombstones = self.pending_tombstones.max(1);
+        self.flush_tombstones();
     }
 
     /// Unlink closed segments that hold no live entry.
@@ -2111,7 +2139,9 @@ impl Spool {
         self.segments
             .iter()
             .filter(|(&id, s)| Some(id) != active && s.live > 0)
-            .filter(|(_, s)| over_budget || s.live_bytes.saturating_mul(4) < s.file_bytes)
+            .filter(|(_, s)| {
+                over_budget || s.live_bytes.saturating_mul(4) < s.file_bytes || sidecar_oversized(s)
+            })
             .min_by_key(|(_, s)| s.live_bytes.saturating_mul(1000) / s.file_bytes.max(1))
             .map(|(&id, _)| id)
     }
@@ -2189,6 +2219,7 @@ impl Spool {
             seg.pending_attempts.clear();
             seg.reader = reader;
             seg.file_bytes = total;
+            seg.sidecar_bytes = 0;
             seg.live_bytes = live_bytes;
         }
         Ok(())
@@ -2197,6 +2228,18 @@ impl Spool {
     /// Bounded maintenance: unlink drained segments and rewrite at most one.
     fn maintain(&mut self) {
         self.reap_dead_segments();
+        // Retry counters of a long outage accumulate in the active segment's
+        // sidecar; close it so the rewrite below can fold them in.
+        let active_sidecar_oversized = self
+            .file
+            .as_ref()
+            .and_then(|f| self.segments.get(&f.id))
+            .is_some_and(|s| s.live > 0 && sidecar_oversized(s));
+        if active_sidecar_oversized {
+            if let Err(e) = self.roll_segment() {
+                warn!(error = %e, "spool: cannot close a segment with a large retry log");
+            }
+        }
         if let Some(id) = self.rewrite_candidate() {
             if let Err(e) = self.rewrite_segment(id) {
                 self.last_storage_retry = Some(Instant::now());
@@ -3658,6 +3701,61 @@ mod segment_tests {
         let s = Spool::durable_at(dir.journal(), 1000);
         assert_eq!(s.len(), 4, "the next append is not glued onto it");
         assert_eq!(s.corrupt_records(), 0);
+    }
+
+    #[test]
+    fn a_fully_acked_active_segment_stays_acked_after_restart() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        let seqs: Vec<u64> = (0..3).map(|_| s.push(event()).unwrap()).collect();
+        assert_eq!(s.ack(&seqs), 3);
+        s.checkpoint();
+        drop(s);
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(
+            s.len(),
+            0,
+            "acked events of the active segment are not redelivered"
+        );
+    }
+
+    #[test]
+    fn retry_counters_are_counted_and_folded_back_into_the_segment() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        let seqs: Vec<u64> = (0..20).map(|_| s.push(event()).unwrap()).collect();
+        let seg_id = *s.segments.keys().next().unwrap();
+        let sidecar = segments::sidecar_path(&dir.seg_dir(), seg_id);
+        // A long outage: every flush nacks the whole backlog.
+        let mut peak = 0;
+        for _ in 0..400 {
+            s.nack(&seqs);
+            s.flush_tombstones_now();
+            let on_disk = std::fs::metadata(&sidecar).map_or(0, |m| m.len());
+            assert_eq!(
+                s.disk_bytes(),
+                s.segments
+                    .values()
+                    .map(|g| g.file_bytes + g.sidecar_bytes)
+                    .sum::<u64>()
+            );
+            assert!(
+                s.disk_bytes() >= on_disk,
+                "sidecar counted in the byte budget"
+            );
+            peak = peak.max(on_disk);
+            s.compact();
+        }
+        let final_sidecars: u64 = s.segments.values().map(|g| g.sidecar_bytes).sum();
+        assert!(
+            final_sidecars <= SIDECAR_REWRITE_MIN + 64 * 1024,
+            "retry log reclaimed (peak {peak} B, now {final_sidecars} B)"
+        );
+        let attempts = s.index.iter().map(|e| e.attempts).max().unwrap();
+        drop(s);
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 20);
+        assert_eq!(s.index.iter().map(|e| e.attempts).max().unwrap(), attempts);
     }
 
     #[test]
