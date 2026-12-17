@@ -63,8 +63,8 @@ const MYSQL_FAMILY: [&str; 9] = [
 const SHELLS: [&str; 7] = ["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox"];
 
 /// Cheap prefilter: every rule needs one of these (ASCII, case-insensitive).
-const HINTS: [&[u8]; 8] = [
-    b"pass", b"pw", b"secret", b"token", b"key", b"auth", b"://", b"-p",
+const HINTS: [&[u8]; 9] = [
+    b"pass", b"pw", b"secret", b"token", b"key", b"auth", b"://", b"-p", b"-u",
 ];
 
 fn basename(arg: &str) -> &str {
@@ -129,6 +129,16 @@ fn assignment_value(arg: &str) -> Option<usize> {
     (valid && is_secret_name(name) && eq + 1 < arg.len()).then_some(eq + 1)
 }
 
+/// `NAME=value` in front of a command: a shell variable assignment.
+fn is_env_assignment(arg: &str) -> bool {
+    arg.find('=').is_some_and(|eq| {
+        let name = &arg[..eq];
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
 /// `Authorization: <scheme> <credential>`: the credential.
 fn authorization_value(arg: &str) -> Option<usize> {
     let colon = arg.find(':')?;
@@ -162,12 +172,12 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
     while i < args.len() {
         let arg = args[i];
         let bare = unquote(arg);
-        if matches!(bare, ";" | "|" | "||" | "&" | "&&") {
+        if matches!(bare, ";" | "\n" | "|" | "||" | "&" | "&&") {
             command_start = true;
             i += 1;
             continue;
         }
-        if command_start && assignment_value(bare).is_none() {
+        if command_start && !is_env_assignment(bare) {
             program = basename(bare);
             command_start = false;
         }
@@ -227,7 +237,8 @@ fn unquote(arg: &str) -> &str {
 }
 
 /// Split a shell script into words; quotes keep whitespace inside a word and
-/// stay part of it. `;`, `|` and `&` outside quotes are words of their own.
+/// stay part of it. `;`, newline, `|` and `&` outside quotes are words of
+/// their own.
 fn shell_words(script: &str) -> Vec<Range<usize>> {
     let mut words = Vec::new();
     let mut start: Option<usize> = None;
@@ -245,12 +256,12 @@ fn shell_words(script: &str) -> Vec<Range<usize>> {
                 quote = Some(c);
                 start.get_or_insert(at);
             }
-            ';' | '|' | '&' => {
+            ';' | '\n' | '|' | '&' => {
                 if let Some(s) = start.take() {
                     words.push(s..at);
                 }
                 let end = match chars.peek() {
-                    Some(&(n, next)) if next == c && c != ';' => {
+                    Some(&(n, next)) if next == c && matches!(c, '|' | '&') => {
                         chars.next();
                         n + 1
                     }
@@ -580,5 +591,26 @@ mod tests {
         assert!(args(&["ls", "-l"])
             .iter()
             .all(|c| matches!(c, Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn curl_user_without_other_hints_is_redacted() {
+        let out = args(&["curl", "-u", "admin:Syn7hetic", "localhost"]);
+        assert!(!out[2].contains("Syn7hetic"), "{out:?}");
+        assert!(out[2].starts_with("admin:"));
+    }
+
+    #[test]
+    fn newlines_separate_script_commands() {
+        let out = script("echo ready\nmysql -pSyn7hetic db");
+        assert!(!out.contains("Syn7hetic"), "{out}");
+        assert!(out.starts_with("echo ready\nmysql -p"));
+    }
+
+    #[test]
+    fn leading_plain_assignments_do_not_hide_the_program() {
+        let out = script("MYSQL_HOST=db mysql -pSyn7hetic db");
+        assert!(!out.contains("Syn7hetic"), "{out}");
+        assert!(out.contains("MYSQL_HOST=db"));
     }
 }
