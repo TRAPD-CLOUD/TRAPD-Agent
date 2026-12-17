@@ -695,9 +695,9 @@ fn a_torn_final_record_is_recovered_around_not_flagged_as_corruption() {
     }
 
     // Simulate a crash mid-append: chop the file's last few bytes.
-    let mut bytes = std::fs::read(dir.journal()).unwrap();
+    let mut bytes = std::fs::read(super::spool::first_segment(&dir.journal())).unwrap();
     bytes.truncate(bytes.len() - 12);
-    std::fs::write(dir.journal(), &bytes).unwrap();
+    std::fs::write(super::spool::first_segment(&dir.journal()), &bytes).unwrap();
 
     let s2 = Spool::durable_at(dir.journal(), 100);
     assert_eq!(s2.len(), 1, "the intact record must still be recovered");
@@ -720,13 +720,17 @@ fn a_corrupt_record_is_counted_and_the_rest_still_recover() {
     }
 
     // Corrupt the payload of the middle record, leaving its framing intact.
-    let text = std::fs::read_to_string(dir.journal()).unwrap();
+    let text = std::fs::read_to_string(super::spool::first_segment(&dir.journal())).unwrap();
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     let target = lines.len() / 2;
     let line = &mut lines[target];
     let mid = line.len() / 2 + 20;
     line.replace_range(mid..mid + 1, "X");
-    std::fs::write(dir.journal(), lines.join("\n") + "\n").unwrap();
+    std::fs::write(
+        super::spool::first_segment(&dir.journal()),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
 
     let s2 = Spool::durable_at(dir.journal(), 100);
     assert_eq!(
@@ -834,7 +838,7 @@ fn journal_files_are_not_world_readable() {
         s.push(dummy_event()).unwrap();
         s.checkpoint();
 
-        let mode = std::fs::metadata(dir.journal())
+        let mode = std::fs::metadata(super::spool::first_segment(&dir.journal()))
             .unwrap()
             .permissions()
             .mode()
@@ -850,6 +854,15 @@ fn journal_files_are_not_world_readable() {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700, "the spool directory must be owner-only");
+        let seg_dir_mode = std::fs::metadata(dir.journal().with_extension("d"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            seg_dir_mode, 0o700,
+            "the segment directory must be owner-only"
+        );
     }
 }
 
@@ -862,6 +875,7 @@ fn compaction_leaves_no_temporary_file_behind() {
 
     let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
         .unwrap()
+        .chain(std::fs::read_dir(dir.journal().with_extension("d")).unwrap())
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains("tmp"))
