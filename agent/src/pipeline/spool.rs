@@ -2,42 +2,55 @@
 //!
 //! Every event the pipeline accepts lands here and stays until the backend
 //! acknowledges it. The queue is the reason an agent can answer "what happened
-//! to event X" after a crash: it is an append-only, checksummed journal that is
-//! replayed on startup, so an unacknowledged event survives an agent restart, a
-//! backend outage and an unclean shutdown.
+//! to event X" after a crash: it is a set of append-only, checksummed journal
+//! segments that are replayed on startup, so an unacknowledged event survives an
+//! agent restart, a backend outage and an unclean shutdown.
+//!
+//! ## Layout and memory
+//!
+//! Records live in `queue.d/seg-<id>.journal` (see [`super::segments`]), about
+//! [`SEGMENT_TARGET_BYTES`] each, written with the framing of
+//! [`super::journal`]. Memory holds only a compact index (one fixed-size
+//! [`IndexEntry`] per queued event) plus a hot cache of recently pushed
+//! payloads bounded by [`CACHE_MAX_BYTES`]; everything else is read back from
+//! its segment when a batch is selected. The on-disk budget defaults to
+//! [`SPOOL_MAX_BYTES`] (256 MiB, `TRAPD_SPOOL_MAX_BYTES`, at most 1 GiB) and is
+//! further limited so the filesystem keeps a free floor of
+//! `min(10 % of its size, 1 GiB)`; the queue evicts rather than eat into it.
 //!
 //! ## Delivery semantics
 //!
-//! **At-least-once.** The journal is compacted lazily, so a crash between
-//! "shipped" and "compacted" replays a few already-delivered events. That is
-//! the deliberate trade: the alternative (compact synchronously on every ack)
-//! costs an fsync per batch, and duplicates are cheap for the backend to
-//! discard because `event_id` is stable across retries and restarts. Exactly-once
-//! would require distributed consensus for no operational gain.
+//! **At-least-once.** Removals are recorded lazily in per-segment sidecars, so
+//! a crash before the next tombstone flush replays a few already-delivered
+//! events. That is the deliberate trade: duplicates are cheap for the backend
+//! to discard because `event_id` is stable across retries and restarts.
+//! Exactly-once would require distributed consensus for no operational gain.
 //!
-//! **Durability window.** Compaction rewrites and fsyncs the whole journal
-//! every [`COMPACT_EVERY`] appends (5,000) — a `write()` alone only lands in
-//! the kernel page cache, so an unclean shutdown (power loss, kernel panic,
-//! `SIGKILL`) between two compactions could otherwise lose up to that many
-//! already-accepted events. A separate, much shorter [`FSYNC_EVERY`] cadence
-//! fsyncs just the open journal file (no rewrite) far more often than
-//! compaction runs, bounding that window without paying compaction's cost on
-//! every batch.
+//! **Durability window.** A `write()` alone only lands in the kernel page
+//! cache, so the open segment is fsynced every [`FSYNC_EVERY`] appends; an
+//! unclean shutdown (power loss, kernel panic, `SIGKILL`) loses at most that
+//! many accepted events. Segments are fsynced when they are closed.
+//!
+//! **Space reclamation.** A segment whose events are all gone is unlinked. A
+//! closed segment that is mostly dead is rewritten (temp file, fsync, rename)
+//! one at a time, so reclaiming space costs at most one segment of I/O.
 //!
 //! ## Overflow policy
 //!
-//! When the queue is full the **oldest** event is evicted, counted as
-//! [`DropReason::PersistentQueueFull`] and logged. Newest-wins is the right
-//! direction for security telemetry during an outage: an operator investigating
-//! a live incident needs the last few minutes, and the alternative (refusing new
-//! events) would blind the agent for the entire remainder of the outage.
+//! When the queue is full the **oldest** event is evicted (bulk telemetry
+//! first), counted as [`DropReason::PersistentQueueFull`] and logged.
+//! Newest-wins is the right direction for security telemetry during an
+//! outage: an operator investigating a live incident needs the last few
+//! minutes, and the alternative (refusing new events) would blind the agent for
+//! the entire remainder of the outage.
 //!
 //! ## Failure handling
 //!
-//! A full disk or a read-only filesystem does not stop the agent. The journal is
-//! marked *degraded*, the queue continues in memory, and the condition is
-//! counted and logged — losing durability is bad, but stopping collection is
-//! worse, and a silent switch to in-memory would be worst of all.
+//! A full disk or a read-only filesystem does not stop the agent. The spool is
+//! marked *degraded*, new events are kept in memory (bounded), and the
+//! condition is counted and logged — losing durability is bad, but stopping
+//! collection is worse, and a silent switch to in-memory would be worst of
+//! all. Events already on disk stay readable.
 //!
 //! ## Emergency disk reserve
 //!
@@ -46,16 +59,16 @@
 //! default, `TRAPD_SPOOL_RESERVE_MB`) next to the journal. The bytes are really
 //! written, not a sparse `set_len`, because a sparse file frees nothing when it
 //! is deleted. On a disk-full error the reserve is deleted and the failed write
-//! is retried once; only if that also fails does the journal degrade as
+//! is retried once; only if that also fails does the spool degrade as
 //! described above. The reserve is re-created after a compaction (or every few
 //! minutes) once free space allows it with headroom, and never at the cost of
 //! filling the disk itself.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Write as _};
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -64,31 +77,52 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use super::backoff;
-use super::journal::{self, JournalRecord, LineRead, RecordOutcome};
+use super::journal::{self, JournalRecord};
+use super::segments::{self, SEGMENT_TARGET_BYTES};
 use super::spool_seal;
 use crate::schema::{AgentEvent, EventClass};
-use crate::telemetry::limits::{MAX_BATCH_BYTES, MAX_EVENT_BYTES, MAX_RECORD_BYTES};
+use crate::telemetry::limits::{MAX_BATCH_BYTES, MAX_EVENT_BYTES};
 use crate::telemetry::metrics::ReserveState;
 use crate::telemetry::{metrics::metrics, DropReason};
 
 /// Default in-memory capacity (offline, or when the journal is unavailable).
 pub const SPOOL_MAX_MEMORY: usize = 10_000;
 
-/// Hard entry ceiling for the resident queue on both platforms.
-pub const SPOOL_MAX_DURABLE: usize = 16_384;
+/// Hard entry ceiling of a durable spool. Each queued event costs one
+/// [`IndexEntry`] of RAM, so this bounds the index at about 19 MiB.
+pub const SPOOL_MAX_DURABLE: usize = 400_000;
 
-/// Default byte ceiling for the queue. Enforced alongside the event count
-/// to bound resident payloads during outages.
-/// Deserialized envelopes and short-lived wire buffers add overhead.
-pub const SPOOL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Entry and byte ceilings for payloads held in RAM: an in-memory spool, or
+/// the events a degraded durable spool cannot write to disk.
+const SPOOL_MEMORY_MAX_EVENTS: usize = 16_384;
+const SPOOL_MEMORY_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Compact the journal after this many appends.
+/// Default on-disk byte budget of the durable queue.
+pub const SPOOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Upper bound for `TRAPD_SPOOL_MAX_BYTES`.
+const SPOOL_MAX_BYTES_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// Upper bound for the free-space floor the queue leaves on its filesystem.
+const DISK_FLOOR_MAX: u64 = 1024 * 1024 * 1024;
+
+/// Payloads of recently pushed events kept in RAM, so the common case (the
+/// backend keeps up) never reads a segment back.
+const CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Run maintenance (flush tombstones, unlink and rewrite segments) after this
+/// many appends or removals.
 const COMPACT_EVERY: usize = 5_000;
 
-/// Fsync the open journal file after this many appends, independent of (and
-/// far more often than) [`COMPACT_EVERY`] — see the module-level durability
-/// note above.
+/// Fsync the open segment after this many appends — see the module-level
+/// durability note above.
 const FSYNC_EVERY: usize = 50;
+
+/// Persist buffered removals and retry counters once this many are pending.
+const TOMBSTONE_FLUSH_EVERY: usize = 1024;
+
+/// Re-read free disk space after this many appends.
+const DISK_CHECK_EVERY: usize = 256;
 
 /// Default size of the emergency disk reserve.
 pub const SPOOL_RESERVE_DEFAULT_MB: u64 = 64;
@@ -125,10 +159,13 @@ pub struct SpoolEntry {
     pub seq: u64,
     pub event: AgentEvent,
     /// Delivery attempts so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub attempts: u32,
     /// Serialized size, tracked so the byte cap does not require re-encoding.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub bytes: usize,
     /// Earliest time this entry may be retried; `None` means immediately.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub not_before: Option<Instant>,
 }
 
@@ -138,26 +175,108 @@ fn is_priority(event: &AgentEvent) -> bool {
     matches!(event.class, EventClass::Detection | EventClass::Prevention)
 }
 
-impl SpoolEntry {
-    fn is_eligible(&self, now: Instant) -> bool {
-        self.not_before.is_none_or(|t| now >= t)
+/// Sources whose re-sent events refer to an already queued one (checkpoint
+/// retries), so a second push returns the first handle.
+#[cfg(any(windows, test))]
+fn dedups_by_event_id(event: &AgentEvent) -> bool {
+    event
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.source.as_deref())
+        .is_some_and(|source| {
+            (matches!(event.class, EventClass::Log) && source.starts_with("windows_eventlog:"))
+                || (matches!(event.class, EventClass::Registry)
+                    && source == "windows_registry_snapshot")
+        })
+}
+
+const F_PRIORITY: u8 = 1;
+const F_BULK: u8 = 2;
+const F_VALIDATION: u8 = 4;
+#[cfg(any(windows, test))]
+const F_RECEIPT: u8 = 8;
+
+/// `IndexEntry::seg` of an entry whose payload exists only in memory.
+const VOLATILE: u32 = u32::MAX;
+
+/// Everything the queue keeps in RAM per event whose payload is on disk.
+#[derive(Debug, Clone, Copy)]
+struct IndexEntry {
+    seq: u64,
+    /// Earliest retry as nanoseconds after `Spool::epoch`; `0` means now.
+    not_before: u64,
+    /// Event timestamp (ms since the epoch), for the oldest-age gauge.
+    ts_ms: i64,
+    seg: u32,
+    offset: u32,
+    /// Encoded record length including its newline.
+    len: u32,
+    attempts: u32,
+    flags: u8,
+}
+
+impl IndexEntry {
+    fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
     }
 }
 
+fn flags_for(event: &AgentEvent) -> u8 {
+    let mut flags = 0;
+    if is_priority(event) {
+        flags |= F_PRIORITY;
+    }
+    if super::is_bulk(event) {
+        flags |= F_BULK;
+    }
+    if event.validation.is_some() {
+        flags |= F_VALIDATION;
+    }
+    flags
+}
+
+/// One segment file and what is still alive in it.
+struct Segment {
+    /// Read handle for positional reads; `None` if it could not be opened.
+    reader: Option<File>,
+    live: u32,
+    live_bytes: u64,
+    file_bytes: u64,
+    pending_removed: Vec<u64>,
+    pending_attempts: Vec<(u64, u32)>,
+}
+
+impl Segment {
+    fn new(reader: Option<File>, file_bytes: u64) -> Self {
+        Self {
+            reader,
+            live: 0,
+            live_bytes: 0,
+            file_bytes,
+            pending_removed: Vec::new(),
+            pending_attempts: Vec::new(),
+        }
+    }
+}
+
+/// The segment currently appended to.
 struct JournalFile {
     path: PathBuf,
+    id: u32,
     handle: File,
-    /// Length of the journal after the last fully written record, or `None`
+    /// Length of the segment after the last fully written record, or `None`
     /// if it could not be determined. Used to cut a half-written record off
     /// the tail before a retry (see [`Spool::write_journal`]).
     len: Option<u64>,
 }
 
-impl JournalFile {
-    fn new(path: PathBuf, handle: File) -> Self {
-        let len = handle.metadata().ok().map(|m| m.len());
-        Self { path, handle, len }
-    }
+/// Why an entry leaves the queue.
+#[derive(Clone, Copy)]
+enum Exit {
+    Acked,
+    Rejected(DropReason),
+    Evicted,
+    Corrupt,
 }
 
 /// The emergency reserve of a durable spool.
@@ -172,11 +291,41 @@ struct Reserve {
 
 /// A bounded, durable FIFO of events awaiting delivery.
 pub struct Spool {
-    mem: VecDeque<SpoolEntry>,
+    index: VecDeque<IndexEntry>,
+    /// Hot payloads of disk-backed entries, at most [`CACHE_MAX_BYTES`].
+    cache: HashMap<u64, AgentEvent>,
+    cache_bytes: u64,
+    /// Payloads of entries that exist only in memory. They always form a
+    /// suffix of `index`: nothing is appended to disk while any exist.
+    volatile: HashMap<u64, AgentEvent>,
+    volatile_bytes: u64,
+    /// Event ids of validation-marked entries.
+    validation: HashMap<u64, uuid::Uuid>,
+    #[cfg(any(windows, test))]
+    receipt_ids: HashMap<uuid::Uuid, u64>,
+    #[cfg(any(windows, test))]
+    receipt_by_seq: HashMap<u64, uuid::Uuid>,
+    segments: BTreeMap<u32, Segment>,
+    /// `queue.d` of a durable spool.
+    seg_dir: Option<PathBuf>,
+    pending_tombstones: usize,
+    /// Entries a `&self` read found unreadable; dropped as corrupt by the
+    /// next mutating call.
+    unreadable: Mutex<Vec<u64>>,
+    epoch: Instant,
     max_events: usize,
+    /// RAM ceilings for volatile payloads of a durable spool.
+    volatile_cap: Option<(usize, u64)>,
+    /// Legacy journal path; `None` for in-memory spools and for spools that
+    /// must never touch their storage again this run.
     recovery_path: Option<PathBuf>,
     last_storage_retry: Option<Instant>,
     max_bytes: u64,
+    /// Size at which the active segment is closed; [`SEGMENT_TARGET_BYTES`]
+    /// outside tests.
+    segment_target: u64,
+    /// Byte budget the free-space floor currently allows.
+    disk_cap: u64,
     bytes: u64,
     next_seq: u64,
     file: Option<JournalFile>,
@@ -186,17 +335,19 @@ pub struct Spool {
     degraded: bool,
     reserve: Option<Reserve>,
     dropped_total: u64,
+    floor_evictions: u64,
     corrupt_records: u64,
     appends_since_compact: usize,
     appends_since_fsync: usize,
+    appends_since_disk_check: usize,
     fsyncs_total: u64,
     /// Signalled when a priority event is enqueued, so the transport flushes
     /// within milliseconds instead of waiting for its next tick.
     priority_wake: Arc<Notify>,
-    /// A clean-shutdown seal describes the journal as it is on disk; the next
-    /// append or rewrite must drop it first (see `spool_seal`).
+    /// A clean-shutdown seal describes the segments as they are on disk; the
+    /// next change must drop it first (see `spool_seal`).
     sealed: bool,
-    /// Set at start-up when the journal no longer matched its seal.
+    /// Set at start-up when the segments no longer matched their seal.
     integrity_finding: Option<trapd_schema::DetectionData>,
     /// Test-only instrumentation: records which OS thread `push()` executed
     /// on, so a test can assert the blocking journal write happened off the
@@ -213,6 +364,9 @@ pub struct Spool {
     /// Test-only: pretend this many bytes are free instead of asking the OS.
     #[cfg(test)]
     free_space_override: Option<u64>,
+    /// Test-only: pretend the filesystem has this size.
+    #[cfg(test)]
+    total_space_override: Option<u64>,
 }
 
 impl Spool {
@@ -220,20 +374,39 @@ impl Spool {
     /// of record and durability is not this queue's job.
     pub fn in_memory(max_events: usize) -> Self {
         let spool = Self {
-            mem: VecDeque::with_capacity(max_events.min(1024)),
-            max_events: max_events.min(SPOOL_MAX_DURABLE),
+            index: VecDeque::with_capacity(max_events.min(1024)),
+            cache: HashMap::new(),
+            cache_bytes: 0,
+            volatile: HashMap::new(),
+            volatile_bytes: 0,
+            validation: HashMap::new(),
+            #[cfg(any(windows, test))]
+            receipt_ids: HashMap::new(),
+            #[cfg(any(windows, test))]
+            receipt_by_seq: HashMap::new(),
+            segments: BTreeMap::new(),
+            seg_dir: None,
+            pending_tombstones: 0,
+            unreadable: Mutex::new(Vec::new()),
+            epoch: Instant::now(),
+            max_events: max_events.min(SPOOL_MEMORY_MAX_EVENTS),
+            volatile_cap: None,
             recovery_path: None,
             last_storage_retry: None,
-            max_bytes: SPOOL_MAX_BYTES,
+            max_bytes: SPOOL_MEMORY_MAX_BYTES,
+            segment_target: SEGMENT_TARGET_BYTES,
+            disk_cap: u64::MAX,
             bytes: 0,
             next_seq: 1,
             file: None,
             degraded: false,
             reserve: None,
             dropped_total: 0,
+            floor_evictions: 0,
             corrupt_records: 0,
             appends_since_compact: 0,
             appends_since_fsync: 0,
+            appends_since_disk_check: 0,
             fsyncs_total: 0,
             priority_wake: Arc::new(Notify::new()),
             sealed: false,
@@ -246,6 +419,8 @@ impl Spool {
             inject_sync_disk_full: 0,
             #[cfg(test)]
             free_space_override: None,
+            #[cfg(test)]
+            total_space_override: None,
         };
         // Publish immediately: a capacity of zero in the diagnostics report
         // would make every utilization reading meaningless.
@@ -254,8 +429,8 @@ impl Spool {
         spool
     }
 
-    /// Disk-backed queue at `<state>/spool/queue.journal`, replaying whatever a
-    /// previous run left behind.
+    /// Disk-backed queue under `<state>/spool/`, replaying whatever a previous
+    /// run left behind.
     pub fn durable(max_events: usize) -> Self {
         let path = crate::paths::state_dir()
             .join("spool")
@@ -264,10 +439,13 @@ impl Spool {
             .with_reserve_bytes(spool_reserve_bytes_from_env())
     }
 
-    /// Byte ceiling override, for tests and for `TRAPD_SPOOL_MAX_BYTES`.
+    /// Byte ceiling override, for tests.
     #[cfg(test)]
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = max_bytes.min(SPOOL_MAX_BYTES);
+        self.max_bytes = max_bytes.min(SPOOL_MAX_BYTES_LIMIT);
+        if let Some((_, b)) = self.volatile_cap.as_mut() {
+            *b = (*b).min(self.max_bytes);
+        }
         self.enforce_caps();
         self.publish_capacity();
         self
@@ -278,7 +456,10 @@ impl Spool {
     /// logged and surfaced as `unavailable`, never an error: the spool then
     /// behaves exactly as it did before the reserve existed.
     pub(crate) fn with_reserve_bytes(mut self, bytes: u64) -> Self {
-        let Some(journal_path) = self.file.as_ref().map(|f| f.path.clone()) else {
+        if self.file.is_none() {
+            return self;
+        }
+        let Some(journal_path) = self.recovery_path.clone() else {
             return self;
         };
         let path = journal_path.with_file_name(RESERVE_FILE_NAME);
@@ -329,37 +510,52 @@ impl Spool {
 
     pub(super) fn open_at(path: PathBuf, max_events: usize, max_bytes: u64) -> Self {
         let mut spool = Self::in_memory(max_events);
-        spool.max_bytes = max_bytes.min(SPOOL_MAX_BYTES);
+        spool.max_events = max_events.min(SPOOL_MAX_DURABLE);
+        spool.max_bytes = max_bytes.min(SPOOL_MAX_BYTES_LIMIT);
+        spool.volatile_cap = Some((
+            spool.max_events.min(SPOOL_MEMORY_MAX_EVENTS),
+            spool.max_bytes.min(SPOOL_MEMORY_MAX_BYTES),
+        ));
         spool.publish_capacity();
 
-        if let Some(parent) = path.parent() {
-            if let Err(e) = create_private_dir(parent) {
-                warn!(
-                    error = %e,
-                    path = %parent.display(),
-                    "spool: cannot create journal directory — continuing in memory only"
-                );
-                spool.degraded = true;
-                spool.publish();
-                return spool;
-            }
+        let dir = segments::segment_dir(&path);
+        let dirs = match path.parent() {
+            Some(parent) => create_private_dir(parent),
+            None => Ok(()),
         }
+        .and_then(|()| create_private_dir(&dir));
+        if let Err(e) = dirs {
+            warn!(
+                error = %e,
+                path = %dir.display(),
+                "spool: cannot create journal directory — continuing in memory only"
+            );
+            spool.degraded = true;
+            spool.publish();
+            return spool;
+        }
+        spool.seg_dir = Some(dir.clone());
 
-        // Measure before replay/compaction rewrites the file. Only a seal left
-        // by a clean shutdown makes a difference meaningful.
+        // Measure before recovery truncates a torn tail. Only a seal left by
+        // a clean shutdown makes a difference meaningful.
         let seal = spool_seal::take(&path);
         let observed = seal.as_ref().map(|_| spool_seal::measure(&path));
-        let (replayed, legacy_layout) = spool.replay(&path);
+        let Some(recovered) = spool.load_segments(&dir) else {
+            // A partial read cannot establish which records are safe to touch.
+            spool.degraded = true;
+            spool.publish();
+            return spool;
+        };
         match (seal, observed) {
             (Some(seal), Some(Ok(observed))) => {
                 spool.integrity_finding =
-                    spool_seal::verify(&seal, observed.as_ref(), replayed as u64);
+                    spool_seal::verify(&seal, observed.as_ref(), recovered as u64);
                 if spool.integrity_finding.is_some() {
                     warn!(
                         expected_bytes = seal.bytes,
                         found_bytes = observed.as_ref().map(|o| o.bytes),
                         expected_records = seal.records,
-                        recovered = replayed,
+                        recovered,
                         "spool: journal changed while the agent was stopped — reporting tamper"
                     );
                 }
@@ -369,61 +565,327 @@ impl Spool {
             }
             _ => {}
         }
-        if spool.degraded {
-            // A partial read cannot establish which records are safe to replace.
-            spool.publish();
-            return spool;
-        }
-        let preserve_legacy = spool.dropped_total > 0 && legacy_layout;
-        if preserve_legacy {
-            // Preserve the original when upgrading a larger historical journal.
-            // A fixed archive name bounds disk use across repeated restarts.
-            let archive = path.with_extension("journal.pre-budget");
-            match std::fs::hard_link(&path, &archive) {
-                Ok(()) => {
-                    warn!(path = %archive.display(), "preserved pre-budget journal for operator recovery")
-                }
-                Err(e) => {
-                    warn!(error = %e, "could not preserve pre-budget journal; leaving original intact");
-                    spool.degraded = true;
-                    spool.publish();
-                    return spool;
+
+        // A journal written by an agent before segments existed.
+        let legacy = match spool.load_legacy(&path) {
+            Ok(legacy) => legacy,
+            Err(()) => {
+                spool.degraded = true;
+                spool.publish();
+                return spool;
+            }
+        };
+        spool.enforce_caps();
+        if let Some(legacy_layout) = legacy {
+            if spool.dropped_total > 0 && legacy_layout {
+                // Preserve the original when upgrading a larger historical
+                // journal. A fixed name bounds disk use across restarts.
+                let archive = path.with_extension("journal.pre-budget");
+                match std::fs::hard_link(&path, &archive) {
+                    Ok(()) => {
+                        warn!(path = %archive.display(), "preserved pre-budget journal for operator recovery")
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "could not preserve pre-budget journal; leaving original intact");
+                        spool.degraded = true;
+                        spool.publish();
+                        return spool;
+                    }
                 }
             }
         }
         spool.recovery_path = Some(path.clone());
 
-        match open_private_append(&path) {
-            Ok(handle) => {
-                spool.file = Some(JournalFile::new(path.clone(), handle));
-                // Rewrite from the recovered set so the file starts clean:
-                // corrupt lines and over-cap records are not carried forward.
-                if !spool.compact() && preserve_legacy {
-                    // The archive still shares the active inode. No subsequent
-                    // write may alter the preserved historical journal.
-                    spool.file = None;
-                    spool.recovery_path = None;
-                    spool.degraded = true;
-                }
-                if replayed > 0 {
-                    info!(
-                        events = replayed,
-                        corrupt = spool.corrupt_records,
-                        "spool: recovered persisted events from a previous run"
-                    );
+        let opened = if spool.volatile.is_empty() {
+            spool.open_active()
+        } else {
+            spool.persist_volatile()
+        };
+        match opened {
+            Ok(()) => {
+                if legacy.is_some() {
+                    // Only now are its records durable in segments.
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            if let Some(parent) = path.parent() {
+                                segments::sync_dir(parent);
+                            }
+                            info!("spool: migrated the legacy journal into segments");
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "spool: cannot remove the migrated legacy journal")
+                        }
+                    }
                 }
             }
             Err(e) => {
                 warn!(
                     error = %e,
-                    path = %path.display(),
-                    "spool: cannot open journal — continuing in memory only"
+                    path = %dir.display(),
+                    "spool: cannot open a journal segment — continuing in memory only"
                 );
                 spool.degraded = true;
+                spool.last_storage_retry = Some(Instant::now());
+                if legacy.is_some() {
+                    // The legacy file stays the only durable copy.
+                    spool.recovery_path = None;
+                }
             }
         }
+        if !spool.index.is_empty() {
+            info!(
+                events = spool.index.len(),
+                corrupt = spool.corrupt_records,
+                "spool: recovered persisted events from a previous run"
+            );
+        }
+        spool.refresh_disk_cap();
+        spool.enforce_caps();
         spool.publish();
         spool
+    }
+
+    // ── Recovery ─────────────────────────────────────────────────────────────
+
+    /// Index every live record of every segment. Returns the number of
+    /// records recovered, or `None` if a segment could not be read fully.
+    fn load_segments(&mut self, dir: &Path) -> Option<usize> {
+        let ids = match segments::list_segments(dir) {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!(error = %e, path = %dir.display(), "spool: cannot list journal segments");
+                return None;
+            }
+        };
+        let now = Instant::now();
+        let mut max_seq = 0u64;
+        let (mut corrupt, mut torn, mut unsupported) = (0u64, 0u64, 0u64);
+        let mut recovered = 0usize;
+        for (pos, &id) in ids.iter().enumerate() {
+            let is_last = pos + 1 == ids.len();
+            let path = segments::segment_path(dir, id);
+            let sidecar = segments::read_sidecar(&segments::sidecar_path(dir, id));
+            let mut found: Vec<(IndexEntry, AgentEvent)> = Vec::new();
+            let mut out_of_order = 0u64;
+            let stats = segments::scan(&path, true, |item| {
+                let rec = item.record;
+                if rec.seq <= max_seq {
+                    out_of_order += 1;
+                    return;
+                }
+                max_seq = rec.seq;
+                if sidecar.removed.contains(&rec.seq) {
+                    return;
+                }
+                let attempts = sidecar
+                    .attempts
+                    .get(&rec.seq)
+                    .copied()
+                    .unwrap_or(rec.attempts);
+                found.push((
+                    IndexEntry {
+                        seq: rec.seq,
+                        not_before: 0,
+                        ts_ms: rec.event.timestamp.timestamp_millis(),
+                        seg: id,
+                        offset: item.offset as u32,
+                        len: item.len,
+                        attempts,
+                        flags: flags_for(&rec.event),
+                    },
+                    rec.event,
+                ));
+            });
+            let stats = match stats {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    warn!(error = %e, path = %path.display(), "spool: cannot read journal segment");
+                    return None;
+                }
+            };
+            if stats.read_error {
+                return None;
+            }
+            corrupt += stats.corrupt + out_of_order;
+            unsupported += stats.unsupported;
+            if is_last {
+                torn += stats.torn;
+            } else {
+                // Only the segment being appended to can end mid-record.
+                corrupt += stats.torn;
+            }
+            let file_bytes = std::fs::metadata(&path).map_or(stats.good_end, |m| m.len());
+            let mut seg = Segment::new(segments::open_segment(&path).ok(), file_bytes);
+            for (mut entry, event) in found {
+                if entry.attempts > 0 {
+                    // Records that already failed resume their backoff at the
+                    // level they left off at, rather than stampeding the
+                    // backend on every restart.
+                    entry.not_before =
+                        self.encode_instant(now + backoff::jittered_delay(entry.attempts));
+                }
+                seg.live += 1;
+                seg.live_bytes += u64::from(entry.len);
+                self.index_event(&mut entry, &event, false);
+                self.bytes += u64::from(entry.len);
+                self.index.push_back(entry);
+                recovered += 1;
+            }
+            self.segments.insert(id, seg);
+            if is_last && stats.torn > 0 {
+                self.truncate_torn_tail(&path, id, stats.good_end);
+            }
+        }
+        // Continue the sequence past anything recovered so a restart cannot
+        // reissue a handle that is still in flight.
+        self.next_seq = max_seq + 1;
+        self.count_recovery(corrupt, torn, unsupported, recovered);
+        Some(recovered)
+    }
+
+    /// Cut a torn record off the last segment so appends continue cleanly.
+    /// Failure only means the segment is not reused for appends.
+    fn truncate_torn_tail(&mut self, path: &Path, id: u32, good_end: u64) {
+        let cut = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|h| h.set_len(good_end).and_then(|()| h.sync_all()));
+        match cut {
+            Ok(()) => {
+                if let Some(seg) = self.segments.get_mut(&id) {
+                    seg.file_bytes = good_end;
+                }
+            }
+            Err(e) => warn!(error = %e, "spool: cannot trim a torn segment tail"),
+        }
+    }
+
+    /// Read a journal left by an agent before segments into memory.
+    /// `Ok(None)`: none exists. `Ok(Some(legacy_layout))`: its records are now
+    /// volatile entries. `Err`: it exists but cannot be read, so it must stay
+    /// untouched.
+    fn load_legacy(&mut self, path: &Path) -> Result<Option<bool>, ()> {
+        let disk_max = self.next_seq - 1;
+        let mut max_seq = disk_max;
+        let mut found: Vec<(IndexEntry, AgentEvent)> = Vec::new();
+        let now = Instant::now();
+        let stats = segments::scan(path, true, |item| {
+            let rec = item.record;
+            // Already migrated by a run that crashed before removing the file.
+            if rec.seq <= max_seq {
+                return;
+            }
+            max_seq = rec.seq;
+            found.push((
+                IndexEntry {
+                    seq: rec.seq,
+                    not_before: 0,
+                    ts_ms: rec.event.timestamp.timestamp_millis(),
+                    seg: VOLATILE,
+                    offset: 0,
+                    len: item.len,
+                    attempts: rec.attempts,
+                    flags: flags_for(&rec.event),
+                },
+                rec.event,
+            ));
+        });
+        let stats = match stats {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                warn!(error = %e, path = %path.display(), "spool: cannot read journal");
+                return Err(());
+            }
+        };
+        if stats.read_error {
+            return Err(());
+        }
+        let recovered = found.len();
+        for (mut entry, event) in found {
+            if entry.attempts > 0 {
+                entry.not_before =
+                    self.encode_instant(now + backoff::jittered_delay(entry.attempts));
+            }
+            self.index_event(&mut entry, &event, false);
+            self.bytes += u64::from(entry.len);
+            self.volatile_bytes += u64::from(entry.len);
+            self.volatile.insert(entry.seq, event);
+            self.index.push_back(entry);
+        }
+        self.next_seq = max_seq + 1;
+        self.count_recovery(stats.corrupt, stats.torn, stats.unsupported, recovered);
+        Ok(Some(stats.legacy_layout))
+    }
+
+    fn count_recovery(&mut self, corrupt: u64, torn: u64, unsupported: u64, recovered: usize) {
+        self.corrupt_records += corrupt;
+        if corrupt > 0 {
+            metrics().spool_corrupt_record(corrupt);
+            metrics().events_dropped(DropReason::PersistentQueueCorrupt, corrupt);
+            warn!(
+                corrupt,
+                "spool: journal records failed checksum validation — telemetry was lost to \
+                 corruption; agent health is now recovery_required"
+            );
+        }
+        if unsupported > 0 {
+            metrics().events_dropped(DropReason::UnsupportedEventVersion, unsupported);
+        }
+        if torn > 0 {
+            // Expected after an unclean stop: the last append never completed.
+            metrics().spool_truncated_tail_record(torn);
+            info!(
+                records = torn,
+                "spool: discarded torn tail record(s) from an interrupted append"
+            );
+        }
+        if recovered > 0 {
+            metrics().spool_recovered_records(recovered as u64);
+        }
+    }
+
+    /// Record the side information of a new index entry.
+    #[allow(unused_variables)]
+    fn index_event(&mut self, entry: &mut IndexEntry, event: &AgentEvent, receipt: bool) {
+        if entry.has(F_VALIDATION) {
+            self.validation.insert(entry.seq, event.event_id);
+        }
+        #[cfg(any(windows, test))]
+        if receipt || dedups_by_event_id(event) {
+            entry.flags |= F_RECEIPT;
+            self.receipt_ids.insert(event.event_id, entry.seq);
+            self.receipt_by_seq.insert(entry.seq, event.event_id);
+        }
+    }
+
+    /// Reuse the last segment for appends if it is small and intact,
+    /// otherwise start a new one.
+    fn open_active(&mut self) -> std::io::Result<()> {
+        let dir = self.seg_dir.clone().ok_or_else(no_dir)?;
+        if let Some((&id, seg)) = self.segments.iter().next_back() {
+            let header = segment_header().len() as u64;
+            if seg.reader.is_some()
+                && seg.file_bytes >= header
+                && seg.file_bytes < self.segment_target
+            {
+                let path = segments::segment_path(&dir, id);
+                let len = seg.file_bytes;
+                if let Ok(handle) = open_private_append(&path) {
+                    if handle.metadata().is_ok_and(|m| m.len() == len) {
+                        self.file = Some(JournalFile {
+                            path,
+                            id,
+                            handle,
+                            len: Some(len),
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.roll_segment()
     }
 
     // ── Producer side ────────────────────────────────────────────────────────
@@ -451,6 +913,7 @@ impl Spool {
     }
 
     fn push_unmarked(&mut self, event: AgentEvent) -> Result<u64, DropReason> {
+        self.drop_unreadable();
         #[cfg(any(windows, test))]
         let receipt_id = event.event_id;
         #[cfg(any(windows, test))]
@@ -458,24 +921,21 @@ impl Spool {
         // A checkpoint retry refers to the same accepted event. Keep its
         // delivery state and capacity slot rather than evicting other evidence.
         #[cfg(any(windows, test))]
-        if wants_receipt
-            || event
-                .origin
-                .as_ref()
-                .and_then(|origin| origin.source.as_deref())
-                .is_some_and(|source| {
-                    (matches!(event.class, EventClass::Log)
-                        && source.starts_with("windows_eventlog:"))
-                        || (matches!(event.class, EventClass::Registry)
-                            && source == "windows_registry_snapshot")
-                })
-        {
-            if let Some(seq) = self
-                .mem
-                .iter()
-                .find(|entry| entry.event.event_id == receipt_id)
-                .map(|entry| entry.seq)
-            {
+        if wants_receipt || dedups_by_event_id(&event) {
+            // An event first queued without a receipt is only found while its
+            // payload is still in memory (hot cache or volatile), which is
+            // where a prompt retry finds it.
+            let known = self.receipt_ids.get(&receipt_id).copied().or_else(|| {
+                if !wants_receipt {
+                    return None;
+                }
+                self.cache
+                    .iter()
+                    .chain(self.volatile.iter())
+                    .find(|(_, e)| e.event_id == receipt_id)
+                    .map(|(&seq, _)| seq)
+            });
+            if let Some(seq) = known {
                 if wants_receipt {
                     self.sync_for_checkpoint();
                     self.publish();
@@ -537,7 +997,7 @@ impl Spool {
         };
         self.next_seq = next;
         self.retry_storage();
-        self.append_to_journal(&encoded);
+        let location = self.append_to_journal(&encoded);
         // Tamper journal: every event, from the consumer and from the direct
         // stop/tamper alerts alike, passes here. Self-protection findings are
         // chained and signed (no-op until the journal is installed).
@@ -550,16 +1010,26 @@ impl Spool {
             self.sync_for_checkpoint();
         }
 
-        let entry = SpoolEntry {
+        let len = encoded.len() as u32;
+        let (seg, offset) = location.unwrap_or((VOLATILE, 0));
+        let mut entry = IndexEntry {
             seq,
-            event: record.event,
+            not_before: 0,
+            ts_ms: record.event.timestamp.timestamp_millis(),
+            seg,
+            offset,
+            len,
             attempts: 0,
-            bytes: encoded.len(),
-            not_before: None,
+            flags: flags_for(&record.event),
         };
-        self.bytes += entry.bytes as u64;
-        let priority = is_priority(&entry.event);
-        self.mem.push_back(entry);
+        #[cfg(any(windows, test))]
+        self.index_event(&mut entry, &record.event, wants_receipt);
+        #[cfg(not(any(windows, test)))]
+        self.index_event(&mut entry, &record.event, false);
+        self.store_payload(&entry, record.event);
+        self.bytes += u64::from(len);
+        let priority = entry.has(F_PRIORITY);
+        self.index.push_back(entry);
         metrics().spool_event_accepted();
 
         self.enforce_caps();
@@ -571,7 +1041,7 @@ impl Spool {
         self.publish();
         #[cfg(any(windows, test))]
         if wants_receipt {
-            let retained = self.mem.back().is_some_and(|entry| entry.seq == seq);
+            let retained = self.index.back().is_some_and(|entry| entry.seq == seq);
             super::receipt::complete(receipt_id, retained && self.is_durable());
         }
         if priority {
@@ -580,6 +1050,25 @@ impl Spool {
             self.priority_wake.notify_one();
         }
         Ok(seq)
+    }
+
+    /// Keep the payload of a new entry: volatile ones in memory, disk-backed
+    /// ones in the hot cache while it has room.
+    fn store_payload(&mut self, entry: &IndexEntry, event: AgentEvent) {
+        let len = u64::from(entry.len);
+        if entry.seg == VOLATILE {
+            self.volatile_bytes += len;
+            self.volatile.insert(entry.seq, event);
+            return;
+        }
+        if let Some(seg) = self.segments.get_mut(&entry.seg) {
+            seg.live += 1;
+            seg.live_bytes += len;
+        }
+        if self.cache_bytes + len <= CACHE_MAX_BYTES {
+            self.cache_bytes += len;
+            self.cache.insert(entry.seq, event);
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -595,8 +1084,7 @@ impl Spool {
                 }
                 Err(error) => {
                     warn!(%error, "spool: checkpoint handoff sync failed — durability lost, continuing in memory");
-                    self.file = None;
-                    self.degraded = true;
+                    self.lose_durability();
                 }
             }
         }
@@ -607,35 +1095,55 @@ impl Spool {
         Arc::clone(&self.priority_wake)
     }
 
-    /// Evict from the front until both caps are satisfied.
+    fn effective_max_bytes(&self) -> u64 {
+        self.max_bytes.min(self.disk_cap)
+    }
+
+    fn over_volatile_cap(&self) -> bool {
+        self.volatile_cap.is_some_and(|(events, bytes)| {
+            self.volatile.len() > events || self.volatile_bytes > bytes
+        })
+    }
+
+    /// Evict until every cap is satisfied.
     fn enforce_caps(&mut self) {
         let mut evicted = 0u64;
         let mut priority_evicted = 0u64;
-        while self.mem.len() > self.max_events || self.bytes > self.max_bytes {
+        let mut floor_evicted = 0u64;
+        loop {
+            let byte_cap = self.effective_max_bytes();
+            let over_total = self.index.len() > self.max_events || self.bytes > byte_cap;
+            let over_volatile = !over_total && self.over_volatile_cap();
+            if !over_total && !over_volatile {
+                break;
+            }
+            if over_total && self.index.len() <= self.max_events && byte_cap < self.max_bytes {
+                floor_evicted += 1;
+            }
+            // Volatile entries are a suffix of the index.
+            let start = if over_total {
+                0
+            } else {
+                self.index.len() - self.volatile.len()
+            };
             // Shed the oldest bulk entry first (see `pipeline::is_bulk`), so a
             // local noise flood evicts its own file/fork telemetry rather
             // than the exec and persistence events hidden inside it. The scan
             // is bounded so a queue without bulk entries costs O(window) per
             // eviction, not O(len); beyond the window the oldest entry goes.
             let victim = self
-                .mem
-                .iter()
+                .index
+                .range(start..)
                 .take(BULK_EVICTION_SCAN)
-                .position(|e| super::is_bulk(&e.event))
-                .unwrap_or(0);
-            let Some(old) = self.mem.remove(victim) else {
+                .position(|e| e.has(F_BULK))
+                .map_or(start, |p| start + p);
+            let Some(old) = self.index.remove(victim) else {
                 break;
             };
-            if old.event.validation.is_some() {
-                crate::validation::fate::dropped(
-                    old.event.event_id,
-                    DropReason::PersistentQueueFull.as_str(),
-                );
-            }
-            if is_priority(&old.event) {
+            if old.has(F_PRIORITY) {
                 priority_evicted += 1;
             }
-            self.bytes = self.bytes.saturating_sub(old.bytes as u64);
+            self.release(old, Exit::Evicted);
             evicted += 1;
         }
         if priority_evicted > 0 {
@@ -643,6 +1151,7 @@ impl Spool {
         }
         if evicted > 0 {
             self.dropped_total += evicted;
+            self.floor_evictions += floor_evicted;
             metrics().events_dropped(DropReason::PersistentQueueFull, evicted);
             // Log the first overflow and then every thousandth, so a sustained
             // outage does not itself become a log flood.
@@ -650,11 +1159,65 @@ impl Spool {
                 warn!(
                     dropped_total = self.dropped_total,
                     priority_evicted,
+                    floor_evictions = self.floor_evictions,
                     max_events = self.max_events,
                     max_bytes = self.max_bytes,
-                    "spool at capacity — evicting oldest bulk events first (backend unreachable or sender not keeping up with the event rate)"
+                    disk_cap = self.disk_cap,
+                    "spool at capacity — evicting oldest bulk events first (backend unreachable, sender not keeping up, or disk nearly full)"
                 );
             }
+            self.after_removals();
+        }
+    }
+
+    /// Forget an entry that already left `index`.
+    fn release(&mut self, e: IndexEntry, exit: Exit) {
+        if e.has(F_VALIDATION) {
+            if let Some(id) = self.validation.remove(&e.seq) {
+                match exit {
+                    Exit::Acked => crate::validation::fate::acked(id),
+                    Exit::Rejected(reason) => crate::validation::fate::dropped(id, reason.as_str()),
+                    Exit::Evicted => crate::validation::fate::dropped(
+                        id,
+                        DropReason::PersistentQueueFull.as_str(),
+                    ),
+                    Exit::Corrupt => crate::validation::fate::dropped(
+                        id,
+                        DropReason::PersistentQueueCorrupt.as_str(),
+                    ),
+                }
+            }
+        }
+        #[cfg(any(windows, test))]
+        if e.has(F_RECEIPT) {
+            if let Some(id) = self.receipt_by_seq.remove(&e.seq) {
+                self.receipt_ids.remove(&id);
+            }
+        }
+        let len = u64::from(e.len);
+        self.bytes = self.bytes.saturating_sub(len);
+        if e.seg == VOLATILE {
+            if self.volatile.remove(&e.seq).is_some() {
+                self.volatile_bytes = self.volatile_bytes.saturating_sub(len);
+            }
+            return;
+        }
+        if self.cache.remove(&e.seq).is_some() {
+            self.cache_bytes = self.cache_bytes.saturating_sub(len);
+        }
+        if let Some(seg) = self.segments.get_mut(&e.seg) {
+            seg.live = seg.live.saturating_sub(1);
+            seg.live_bytes = seg.live_bytes.saturating_sub(len);
+            seg.pending_removed.push(e.seq);
+            self.pending_tombstones += 1;
+        }
+    }
+
+    /// Unlink dead segments and persist tombstones once enough are pending.
+    fn after_removals(&mut self) {
+        self.reap_dead_segments();
+        if self.pending_tombstones >= TOMBSTONE_FLUSH_EVERY {
+            self.flush_tombstones();
         }
     }
 
@@ -663,48 +1226,56 @@ impl Spool {
             .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
     }
 
+    /// Give a degraded spool its disk back: the in-memory events go into a
+    /// fresh segment first, then appends resume.
     fn retry_storage(&mut self) {
         if self.file.is_some() || !self.degraded || !self.retry_due() {
             return;
         }
-        let Some(path) = self.recovery_path.clone() else {
+        if self.recovery_path.is_none() {
             return;
-        };
+        }
         self.last_storage_retry = Some(Instant::now());
-        if let Ok(handle) = open_private_append(&path) {
-            self.file = Some(JournalFile::new(path, handle));
-            self.compact();
-            if self.degraded {
-                self.file = None;
-            }
+        if let Err(e) = self.persist_volatile() {
+            warn!(error = %e, "spool: storage still unavailable — continuing in memory");
         }
     }
 
-    fn append_to_journal(&mut self, encoded: &[u8]) {
-        // Count-based compaction alone permits gigabytes of stale disk records
-        // between compactions when individual events approach their size limit.
-        let journal_limit = self
-            .max_bytes
-            .saturating_mul(2)
-            .max(MAX_RECORD_BYTES as u64 * 2);
-        let exceeds_limit = |file: &JournalFile| {
-            file.len
-                .is_some_and(|len| len.saturating_add(encoded.len() as u64) > journal_limit)
-        };
-        if self.file.as_ref().is_some_and(exceeds_limit) {
+    /// Mark the open segment unusable for this run and continue in memory.
+    fn lose_durability(&mut self) {
+        self.file = None;
+        self.last_storage_retry = Some(Instant::now());
+        self.degraded = true;
+    }
+
+    /// Append one encoded record; returns where it landed, or `None` if the
+    /// spool is (now) not durable and the entry must stay in memory.
+    fn append_to_journal(&mut self, encoded: &[u8]) -> Option<(u32, u32)> {
+        let header = segment_header().len() as u64;
+        let target = self.segment_target;
+        let full = self.file.as_ref().is_some_and(|f| {
+            f.len.is_some_and(|len| {
+                len > header && len.saturating_add(encoded.len() as u64) > target
+            })
+        });
+        if full {
+            if let Err(e) = self.roll_segment() {
+                warn!(error = %e, "spool: cannot start a new journal segment — durability lost, continuing in memory");
+                self.lose_durability();
+                return None;
+            }
+            self.refresh_disk_cap();
             if self.retry_due() {
-                self.compact();
+                self.maintain();
             }
-            if self.file.as_ref().is_some_and(exceeds_limit) {
-                self.file = None;
-                self.last_storage_retry = Some(Instant::now());
-                self.degraded = true;
-                warn!("spool: unable to reclaim journal space, collecting in memory");
-            }
+        } else if self.appends_since_disk_check >= DISK_CHECK_EVERY {
+            self.refresh_disk_cap();
         }
-        if self.file.is_none() {
-            return;
-        }
+        let id = self.file.as_ref()?.id;
+        let Some(offset) = self.file.as_ref()?.len else {
+            self.lose_durability();
+            return None;
+        };
         self.unseal();
         let mut result = self.write_journal(encoded);
         if let Err(e) = &result {
@@ -719,31 +1290,163 @@ impl Spool {
                 error = %e,
                 "spool: journal append failed — durability lost, continuing in memory"
             );
-            self.file = None;
-            self.last_storage_retry = Some(Instant::now());
-            self.degraded = true;
-            return;
+            self.lose_durability();
+            return None;
+        }
+        if let Some(seg) = self.segments.get_mut(&id) {
+            seg.file_bytes += encoded.len() as u64;
         }
         self.appends_since_compact += 1;
         self.appends_since_fsync += 1;
+        self.appends_since_disk_check += 1;
 
         // `write()` alone only reaches the page cache — fsync on a short,
-        // fixed cadence independent of compaction so durability does not wait
-        // for COMPACT_EVERY (see the module-level durability note).
+        // fixed cadence (see the module-level durability note).
         if self.appends_since_fsync >= FSYNC_EVERY {
             if let Err(e) = self.sync_journal() {
+                // The record is in the segment, just not known to be stable:
+                // it keeps its place there rather than being written twice.
                 warn!(error = %e, "spool: periodic journal fsync failed — durability lost, continuing in memory");
-                self.file = None;
-                self.last_storage_retry = Some(Instant::now());
-                self.degraded = true;
-                return;
+                self.lose_durability();
+            } else {
+                self.fsyncs_total += 1;
+                self.appends_since_fsync = 0;
             }
-            self.fsyncs_total += 1;
+        }
+        Some((id, offset as u32))
+    }
+
+    /// Close the active segment (fsync) and start the next one.
+    fn roll_segment(&mut self) -> std::io::Result<()> {
+        let dir = self.seg_dir.clone().ok_or_else(no_dir)?;
+        if self.file.is_some() {
+            self.sync_journal()?;
             self.appends_since_fsync = 0;
+        }
+        self.unseal();
+        let id = self.next_segment_id()?;
+        let path = segments::segment_path(&dir, id);
+        let header = segment_header();
+        let mut handle = open_private_create_new(&path)?;
+        let created = handle
+            .write_all(header.as_bytes())
+            .and_then(|()| handle.sync_all());
+        if let Err(e) = created {
+            drop(handle);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        drop(handle);
+        segments::sync_dir(&dir);
+        let handle = open_private_append(&path)?;
+        let reader = segments::open_segment(&path).ok();
+        self.segments
+            .insert(id, Segment::new(reader, header.len() as u64));
+        self.file = Some(JournalFile {
+            path,
+            id,
+            handle,
+            len: Some(header.len() as u64),
+        });
+        self.reap_dead_segments();
+        Ok(())
+    }
+
+    fn next_segment_id(&self) -> std::io::Result<u32> {
+        match self.segments.keys().next_back() {
+            None => Ok(1),
+            Some(&last) if last < u32::MAX - 1 => Ok(last + 1),
+            Some(_) => Err(std::io::Error::other("segment ids exhausted")),
         }
     }
 
-    /// Append one encoded record to the open journal.
+    /// Write every volatile entry into a new segment (temp file, fsync,
+    /// rename) and make it the active one.
+    fn persist_volatile(&mut self) -> std::io::Result<()> {
+        let dir = self.seg_dir.clone().ok_or_else(no_dir)?;
+        create_private_dir(&dir)?;
+        self.unseal();
+        let id = self.next_segment_id()?;
+        let path = segments::segment_path(&dir, id);
+        let tmp = path.with_extension(format!("journal.tmp.{}", std::process::id()));
+        let start = self.index.len() - self.volatile.len();
+        let mut placed: Vec<(u32, u32)> = Vec::with_capacity(self.volatile.len());
+        let written = (|| -> std::io::Result<u64> {
+            let mut f = BufWriter::new(open_private_write(&tmp)?);
+            let header = segment_header();
+            f.write_all(header.as_bytes())?;
+            let mut offset = header.len() as u64;
+            for e in self.index.range(start..) {
+                let Some(event) = self.volatile.get(&e.seq) else {
+                    return Err(std::io::Error::other("volatile payload missing"));
+                };
+                let rec = JournalRecord {
+                    v: journal::RECORD_VERSION,
+                    seq: e.seq,
+                    attempts: e.attempts,
+                    event: event.clone(),
+                };
+                let encoded = journal::encode(&rec)?;
+                f.write_all(&encoded)?;
+                placed.push((offset as u32, encoded.len() as u32));
+                offset += encoded.len() as u64;
+            }
+            f.flush()?;
+            f.get_ref().sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            segments::sync_dir(&dir);
+            Ok(offset)
+        })();
+        let total = match written {
+            Ok(total) => total,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let handle = match open_private_append(&path) {
+            Ok(h) => h,
+            Err(e) => {
+                // The records are durable; only appends cannot continue.
+                let _ = std::fs::remove_file(&path);
+                segments::sync_dir(&dir);
+                return Err(e);
+            }
+        };
+        let mut seg = Segment::new(segments::open_segment(&path).ok(), total);
+        let volatile = std::mem::take(&mut self.volatile);
+        self.volatile_bytes = 0;
+        for (e, (offset, len)) in self.index.range_mut(start..).zip(placed) {
+            self.bytes = self.bytes - u64::from(e.len) + u64::from(len);
+            e.seg = id;
+            e.offset = offset;
+            e.len = len;
+            seg.live += 1;
+            seg.live_bytes += u64::from(len);
+        }
+        for e in self.index.range(start..) {
+            if let Some(event) = volatile.get(&e.seq) {
+                if self.cache_bytes + u64::from(e.len) <= CACHE_MAX_BYTES {
+                    self.cache_bytes += u64::from(e.len);
+                    self.cache.insert(e.seq, event.clone());
+                }
+            }
+        }
+        self.segments.insert(id, seg);
+        self.file = Some(JournalFile {
+            path,
+            id,
+            handle,
+            len: Some(total),
+        });
+        self.degraded = false;
+        self.last_storage_retry = None;
+        self.appends_since_fsync = 0;
+        Ok(())
+    }
+
+    /// Append one encoded record to the open segment.
     ///
     /// Torn-write safety: the journal is line-oriented and the reader only
     /// tolerates a torn record at the very *end* of the file. A failed
@@ -802,11 +1505,12 @@ impl Spool {
         }
     }
 
-    /// `fsync` the journal. On a disk-full error (delayed allocation can
-    /// surface ENOSPC only here) the reserve is released and the sync retried
-    /// once. Caveat: after a failed `fsync` some kernels drop the dirty pages,
-    /// so a successful retry is best-effort evidence, not proof; the journal's
-    /// per-record checksums still catch whatever did not reach the disk.
+    /// `fsync` the active segment. On a disk-full error (delayed allocation
+    /// can surface ENOSPC only here) the reserve is released and the sync
+    /// retried once. Caveat: after a failed `fsync` some kernels drop the
+    /// dirty pages, so a successful retry is best-effort evidence, not proof;
+    /// the journal's per-record checksums still catch whatever did not reach
+    /// the disk.
     fn sync_journal(&mut self) -> std::io::Result<()> {
         let mut result = self.sync_once();
         if let Err(e) = &result {
@@ -827,6 +1531,56 @@ impl Spool {
             Some(f) => f.handle.sync_all(),
             None => Ok(()),
         }
+    }
+
+    // ── Disk budget ──────────────────────────────────────────────────────────
+
+    /// Bytes the segment files occupy.
+    fn disk_bytes(&self) -> u64 {
+        self.segments.values().map(|s| s.file_bytes).sum()
+    }
+
+    /// Recompute the byte budget the free-space floor allows: the queue may
+    /// use what it already occupies plus the free space above
+    /// `min(10 % of the filesystem, 1 GiB)`, minus space held by dead records.
+    fn refresh_disk_cap(&mut self) {
+        self.appends_since_disk_check = 0;
+        let Some(dir) = self.seg_dir.clone() else {
+            return;
+        };
+        let Some((free, total)) = self.disk_space(&dir.join("x")) else {
+            self.disk_cap = u64::MAX;
+            return;
+        };
+        let floor = (total / 10).min(DISK_FLOOR_MAX);
+        let used = self.disk_bytes();
+        let live: u64 = self.segments.values().map(|s| s.live_bytes).sum();
+        let dead = used.saturating_sub(live);
+        let cap = used
+            .saturating_add(free)
+            .saturating_sub(floor)
+            .saturating_sub(dead);
+        if cap < self.max_bytes && self.disk_cap >= self.max_bytes {
+            warn!(
+                free_bytes = free,
+                floor_bytes = floor,
+                budget_bytes = cap,
+                "spool: disk nearly full — shrinking the queue to keep the free-space floor"
+            );
+        }
+        self.disk_cap = cap;
+    }
+
+    fn disk_space(&self, path: &Path) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        if let Some(free) = self.free_space_override {
+            return Some((free, self.total_space_override.unwrap_or(0)));
+        }
+        disk_space_bytes(path)
+    }
+
+    fn free_space(&self, path: &Path) -> Option<u64> {
+        self.disk_space(path).map(|(free, _)| free)
     }
 
     // ── Emergency reserve ────────────────────────────────────────────────────
@@ -910,14 +1664,6 @@ impl Spool {
         }
     }
 
-    fn free_space(&self, path: &Path) -> Option<u64> {
-        #[cfg(test)]
-        if let Some(v) = self.free_space_override {
-            return Some(v);
-        }
-        free_space_bytes(path)
-    }
-
     // ── Consumer side ────────────────────────────────────────────────────────
 
     /// Up to `n` entries eligible for delivery, without removing them.
@@ -935,54 +1681,142 @@ impl Spool {
         // process/network events, not starve them. Slots a class cannot fill are
         // handed to the other, so a batch is only short when the queue is.
         let priority_cap = n - n / 4;
-        // Indices of the selected entries, kept sorted. Bounded by `n`, so it
-        // stays small however large the backlog is.
-        let mut chosen: Vec<usize> = Vec::with_capacity(n.min(self.mem.len()));
+        // Selected entries by index position, kept sorted. Bounded by `n`, so
+        // it stays small however large the backlog is.
+        let mut chosen: Vec<(usize, SpoolEntry)> = Vec::with_capacity(n.min(self.index.len()));
         let mut count = 0usize;
         let mut bytes = 0usize;
 
-        let mut take = |want_priority: Option<bool>, limit: usize, chosen: &mut Vec<usize>| {
-            for (i, entry) in self.mem.iter().enumerate() {
-                if count >= limit {
-                    break;
+        let mut take =
+            |want_priority: bool, limit: usize, chosen: &mut Vec<(usize, SpoolEntry)>| {
+                for (i, entry) in self.index.iter().enumerate() {
+                    if count >= limit {
+                        break;
+                    }
+                    if !self.is_eligible(entry, now) {
+                        continue;
+                    }
+                    let Err(slot) = chosen.binary_search_by_key(&i, |(pos, _)| *pos) else {
+                        continue;
+                    };
+                    if want_priority != entry.has(F_PRIORITY) {
+                        continue;
+                    }
+                    if count > 0 && bytes + entry.len as usize > MAX_BATCH_BYTES {
+                        break;
+                    }
+                    let Some(event) = self.load(entry) else {
+                        continue;
+                    };
+                    bytes += entry.len as usize;
+                    chosen.insert(
+                        slot,
+                        (
+                            i,
+                            SpoolEntry {
+                                seq: entry.seq,
+                                event,
+                                attempts: entry.attempts,
+                                bytes: entry.len as usize,
+                                not_before: self.decode_instant(entry.not_before),
+                            },
+                        ),
+                    );
+                    count += 1;
                 }
-                if !entry.is_eligible(now) {
-                    continue;
-                }
-                let Err(slot) = chosen.binary_search(&i) else {
-                    continue;
-                };
-                if want_priority.is_some_and(|w| w != is_priority(&entry.event)) {
-                    continue;
-                }
-                if count > 0 && bytes + entry.bytes > MAX_BATCH_BYTES {
-                    break;
-                }
-                bytes += entry.bytes;
-                chosen.insert(slot, i);
-                count += 1;
-            }
-        };
-        take(Some(true), priority_cap, &mut chosen);
-        take(Some(false), n, &mut chosen);
-        take(Some(true), n, &mut chosen);
+            };
+        take(true, priority_cap, &mut chosen);
+        take(false, n, &mut chosen);
+        take(true, n, &mut chosen);
 
-        chosen.iter().map(|&i| self.mem[i].clone()).collect()
+        chosen.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn is_eligible(&self, entry: &IndexEntry, now: Instant) -> bool {
+        self.decode_instant(entry.not_before)
+            .is_none_or(|t| now >= t)
+    }
+
+    fn encode_instant(&self, t: Instant) -> u64 {
+        let nanos = t.saturating_duration_since(self.epoch).as_nanos();
+        u64::try_from(nanos).unwrap_or(u64::MAX).max(1)
+    }
+
+    fn decode_instant(&self, v: u64) -> Option<Instant> {
+        (v != 0).then(|| self.epoch + Duration::from_nanos(v))
+    }
+
+    /// The payload of an entry: memory first, else read back from its
+    /// segment. A record that no longer reads back is queued for removal.
+    fn load(&self, e: &IndexEntry) -> Option<AgentEvent> {
+        if e.seg == VOLATILE {
+            return self.volatile.get(&e.seq).cloned();
+        }
+        if let Some(event) = self.cache.get(&e.seq) {
+            return Some(event.clone());
+        }
+        let read = self
+            .segments
+            .get(&e.seg)
+            .and_then(|s| s.reader.as_ref())
+            .ok_or_else(|| std::io::Error::other("segment not readable"))
+            .and_then(|r| segments::read_record_at(r, u64::from(e.offset), e.len))
+            .and_then(|rec| {
+                if rec.seq == e.seq {
+                    Ok(rec.event)
+                } else {
+                    Err(std::io::Error::other("record moved"))
+                }
+            });
+        match read {
+            Ok(event) => Some(event),
+            Err(err) => {
+                warn!(error = %err, seq = e.seq, segment = e.seg, "spool: queued record no longer reads back — dropping it as corrupt");
+                if let Ok(mut bad) = self.unreadable.lock() {
+                    bad.push(e.seq);
+                }
+                None
+            }
+        }
+    }
+
+    /// Remove entries a read found unreadable, counted as corruption.
+    fn drop_unreadable(&mut self) {
+        let bad = match self.unreadable.get_mut() {
+            Ok(bad) if !bad.is_empty() => std::mem::take(bad),
+            _ => return,
+        };
+        let mut dropped = 0u64;
+        for seq in bad {
+            if let Ok(pos) = self.index.binary_search_by_key(&seq, |e| e.seq) {
+                if let Some(e) = self.index.remove(pos) {
+                    self.release(e, Exit::Corrupt);
+                    dropped += 1;
+                }
+            }
+        }
+        if dropped > 0 {
+            self.corrupt_records += dropped;
+            metrics().spool_corrupt_record(dropped);
+            metrics().events_dropped(DropReason::PersistentQueueCorrupt, dropped);
+            self.after_removals();
+            self.publish();
+        }
     }
 
     /// Whether the entry with this sequence number is still queued, i.e. not
     /// yet acknowledged, rejected or evicted.
     pub fn contains_seq(&self, seq: u64) -> bool {
-        self.mem.binary_search_by_key(&seq, |e| e.seq).is_ok()
+        self.index.binary_search_by_key(&seq, |e| e.seq).is_ok()
     }
 
     /// Number of leading entries whose `seq` is at most the largest of `seqs`.
-    /// `mem` is in strictly ascending `seq` order (appends take the next
+    /// `index` is in strictly ascending `seq` order (appends take the next
     /// sequence number; replay skips non-increasing ones), so every entry an
     /// ack or nack names lies in this prefix and the rest need not be visited.
     fn prefix_covering(&self, seqs: &[u64]) -> usize {
         let max = seqs.iter().copied().max().unwrap_or(0);
-        self.mem.partition_point(|e| e.seq <= max)
+        self.index.partition_point(|e| e.seq <= max)
     }
 
     /// Remove acknowledged entries.
@@ -992,7 +1826,7 @@ impl Spool {
     /// backend cannot remove the wrong event. Returns how many entries this call
     /// actually removed.
     pub fn ack(&mut self, seqs: &[u64]) -> usize {
-        self.remove(seqs, None)
+        self.remove(seqs, Exit::Acked)
     }
 
     /// Remove entries that will never be delivered (the backend refused them
@@ -1000,46 +1834,36 @@ impl Spool {
     /// [`Spool::ack`], but a validation-marked event among them is recorded as
     /// dropped with `reason`, not as acknowledged. The caller counts the loss.
     pub fn reject(&mut self, seqs: &[u64], reason: DropReason) -> usize {
-        self.remove(seqs, Some(reason))
+        self.remove(seqs, Exit::Rejected(reason))
     }
 
-    fn remove(&mut self, seqs: &[u64], dropped: Option<DropReason>) -> usize {
+    fn remove(&mut self, seqs: &[u64], exit: Exit) -> usize {
+        self.drop_unreadable();
         if seqs.is_empty() {
             return 0;
         }
         let ackset: std::collections::HashSet<u64> = seqs.iter().copied().collect();
-        let before = self.mem.len();
-        let mut freed = 0u64;
         // Only the prefix up to the highest named seq can match. An ack usually
         // names the head of the queue, so a large backlog behind it is neither
         // walked nor shifted.
         let end = self.prefix_covering(seqs);
-        let kept: Vec<SpoolEntry> = self
-            .mem
-            .drain(..end)
-            .filter(|e| {
-                let keep = !ackset.contains(&e.seq);
-                if !keep {
-                    freed += e.bytes as u64;
-                    if e.event.validation.is_some() {
-                        match dropped {
-                            None => crate::validation::fate::acked(e.event.event_id),
-                            Some(reason) => {
-                                crate::validation::fate::dropped(e.event.event_id, reason.as_str())
-                            }
-                        }
-                    }
-                }
-                keep
-            })
-            .collect();
-        for entry in kept.into_iter().rev() {
-            self.mem.push_front(entry);
+        let prefix: Vec<IndexEntry> = self.index.drain(..end).collect();
+        let mut removed = 0usize;
+        let mut kept = Vec::with_capacity(prefix.len());
+        for e in prefix {
+            if ackset.contains(&e.seq) {
+                self.release(e, exit);
+                removed += 1;
+            } else {
+                kept.push(e);
+            }
         }
-        self.bytes = self.bytes.saturating_sub(freed);
-        let removed = before - self.mem.len();
+        for entry in kept.into_iter().rev() {
+            self.index.push_front(entry);
+        }
         if removed > 0 {
             self.appends_since_compact += removed;
+            self.after_removals();
         }
         self.publish();
         removed
@@ -1052,18 +1876,32 @@ impl Spool {
     }
 
     pub(crate) fn nack_at(&mut self, seqs: &[u64], now: Instant) {
+        self.drop_unreadable();
         if seqs.is_empty() {
             return;
         }
         let nackset: std::collections::HashSet<u64> = seqs.iter().copied().collect();
-        let mut retried = 0u64;
         let end = self.prefix_covering(seqs);
-        for entry in self.mem.range_mut(..end) {
+        let mut changed: Vec<(u32, u64, u32)> = Vec::new();
+        let epoch = self.epoch;
+        for entry in self.index.range_mut(..end) {
             if nackset.contains(&entry.seq) {
                 entry.attempts = entry.attempts.saturating_add(1);
-                entry.not_before = Some(now + backoff::jittered_delay(entry.attempts));
-                retried += 1;
+                let at = now + backoff::jittered_delay(entry.attempts);
+                let nanos = at.saturating_duration_since(epoch).as_nanos();
+                entry.not_before = u64::try_from(nanos).unwrap_or(u64::MAX).max(1);
+                changed.push((entry.seg, entry.seq, entry.attempts));
             }
+        }
+        let retried = changed.len() as u64;
+        for (seg, seq, attempts) in changed {
+            if let Some(s) = self.segments.get_mut(&seg) {
+                s.pending_attempts.push((seq, attempts));
+                self.pending_tombstones += 1;
+            }
+        }
+        if self.pending_tombstones >= TOMBSTONE_FLUSH_EVERY {
+            self.flush_tombstones();
         }
         if retried > 0 {
             metrics().transport_events_retried(retried);
@@ -1073,25 +1911,26 @@ impl Spool {
     /// Force an entry's next attempt time, for deterministic tests.
     #[cfg(test)]
     pub(crate) fn set_not_before(&mut self, seq: u64, when: Option<Instant>) {
-        for e in self.mem.iter_mut() {
+        let encoded = when.map_or(0, |t| self.encode_instant(t));
+        for e in self.index.iter_mut() {
             if e.seq == seq {
-                e.not_before = when;
+                e.not_before = encoded;
             }
         }
     }
 
     fn publish(&self) {
-        metrics().set_spool_state(self.mem.len() as u64, self.bytes);
+        metrics().set_spool_state(self.index.len() as u64, self.bytes);
         metrics().set_spool_durability_lost(self.degraded);
         let (reserve_state, reserve_consumed) = self
             .reserve
             .as_ref()
             .map_or((ReserveState::Disabled, 0), |r| (r.state, r.consumed_total));
         metrics().set_spool_reserve(reserve_state, reserve_consumed);
-        let age = self.mem.front().map_or(0, |entry| {
+        let age = self.index.front().map_or(0, |entry| {
             chrono::Utc::now()
-                .signed_duration_since(entry.event.timestamp)
-                .num_milliseconds()
+                .timestamp_millis()
+                .saturating_sub(entry.ts_ms)
                 .max(0) as u64
         });
         metrics().set_spool_oldest_age_ms(age);
@@ -1101,221 +1940,220 @@ impl Spool {
         metrics().set_spool_capacity(self.max_events as u64, self.max_bytes);
     }
 
-    // ── Recovery ─────────────────────────────────────────────────────────────
+    // ── Maintenance ──────────────────────────────────────────────────────────
 
-    /// Replay a journal into memory, classifying every line.
-    ///
-    /// Returns the number of valid records recovered. Corrupt and unsupported
-    /// records are counted (and surfaced as `recovery_required` health) rather
-    /// than silently skipped: a checksum failure means telemetry was destroyed,
-    /// and that has to reach an operator.
-    fn replay(&mut self, path: &Path) -> (usize, bool) {
-        let file = match crate::paths::open_bounded_regular(path, 3 * 1024 * 1024 * 1024) {
-            Ok(f) => f,
-            // No journal yet is the normal first-run case.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
-            Err(e) => {
-                warn!(error = %e, path = %path.display(), "spool: cannot read journal");
-                self.degraded = true;
-                return (0, true);
-            }
-        };
-
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::with_capacity(4096);
-        let mut recovered = 0usize;
-        let mut corrupt = 0u64;
-        let mut torn = 0u64;
-        let mut unsupported = 0u64;
-        let mut first_line = true;
-        let mut after_header = false;
-        let mut legacy_layout = true;
-        let mut max_seq = 0u64;
-
-        loop {
-            let outcome = match journal::read_line_bounded(&mut reader, MAX_RECORD_BYTES, &mut line)
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    warn!(error = %e, "spool: journal read failed — stopping recovery here");
-                    self.degraded = true;
-                    break;
-                }
-            };
-
-            match outcome {
-                LineRead::Eof => break,
-                LineRead::Overlong => {
-                    corrupt += 1;
-                    continue;
-                }
-                LineRead::Complete | LineRead::Unterminated => {}
-            }
-            let terminated = outcome == LineRead::Complete;
-
-            // The header identifies the format; skip it rather than parsing it
-            // as a record.
-            if first_line {
-                first_line = false;
-                if line == journal::JOURNAL_HEADER.as_bytes() {
-                    after_header = true;
-                    continue;
-                }
-            }
-
-            if after_header {
-                // Writers using the resident budget put a blank line after the
-                // header. Previous agents already accept blank journal records.
-                legacy_layout = !line.is_empty();
-                after_header = false;
-            }
-            match journal::decode(&line, terminated) {
-                RecordOutcome::Valid(rec) => {
-                    if rec.seq <= max_seq || rec.seq > i64::MAX as u64 {
-                        corrupt += 1;
-                        continue;
-                    }
-                    max_seq = rec.seq;
-                    let bytes = line.len() + 1;
-                    self.bytes += bytes as u64;
-                    self.mem.push_back(SpoolEntry {
-                        seq: rec.seq,
-                        event: rec.event,
-                        attempts: rec.attempts,
-                        bytes,
-                        // Records that already failed resume their backoff at
-                        // the level they left off at, rather than stampeding
-                        // the backend on every restart.
-                        not_before: (rec.attempts > 0)
-                            .then(|| Instant::now() + backoff::jittered_delay(rec.attempts)),
-                    });
-                    recovered += 1;
-                    self.enforce_caps();
-                }
-                RecordOutcome::TruncatedTail => torn += 1,
-                RecordOutcome::UnsupportedVersion(v) => {
-                    warn!(
-                        version = v,
-                        "spool: journal record from a newer agent — skipping"
-                    );
-                    unsupported += 1;
-                }
-                RecordOutcome::Corrupt(why) => {
-                    warn!(reason = why, "spool: corrupt journal record discarded");
-                    corrupt += 1;
-                }
-                RecordOutcome::Blank => {}
-            }
+    /// Persist buffered removals and retry counters to the segment sidecars.
+    fn flush_tombstones(&mut self) {
+        if self.pending_tombstones == 0 {
+            return;
         }
-
-        // Continue the sequence past anything recovered so a restart cannot
-        // reissue a handle that is still in flight.
-        self.next_seq = max_seq + 1;
-
-        self.corrupt_records += corrupt;
-        if corrupt > 0 {
-            metrics().spool_corrupt_record(corrupt);
-            metrics().events_dropped(DropReason::PersistentQueueCorrupt, corrupt);
-            warn!(
-                corrupt,
-                "spool: journal records failed checksum validation — telemetry was lost to \
-                 corruption; agent health is now recovery_required"
-            );
-        }
-        if unsupported > 0 {
-            metrics().events_dropped(DropReason::UnsupportedEventVersion, unsupported);
-        }
-        if torn > 0 {
-            // Expected after an unclean stop: the last append never completed.
-            metrics().spool_truncated_tail_record(torn);
-            info!(
-                records = torn,
-                "spool: discarded torn tail record(s) from an interrupted append"
-            );
-        }
-        if recovered > 0 {
-            metrics().spool_recovered_records(recovered as u64);
-        }
-        (recovered, legacy_layout)
-    }
-
-    /// Rewrite the journal from the live set: temp file, fsync, atomic rename.
-    ///
-    /// The rename is what makes this crash-safe — a reader (this agent on its
-    /// next start) sees either the old complete journal or the new one, never a
-    /// partially rewritten file.
-    pub(crate) fn compact(&mut self) -> bool {
-        let Some(path) = self.file.as_ref().map(|f| f.path.clone()) else {
-            return false;
+        self.pending_tombstones = 0;
+        let Some(dir) = self.seg_dir.clone() else {
+            return;
         };
         self.unseal();
+        for (&id, seg) in self.segments.iter_mut() {
+            if seg.pending_removed.is_empty() && seg.pending_attempts.is_empty() {
+                continue;
+            }
+            let removed = std::mem::take(&mut seg.pending_removed);
+            let attempts = std::mem::take(&mut seg.pending_attempts);
+            if seg.live == 0 {
+                // About to be unlinked; nothing to record.
+                continue;
+            }
+            let mut records = Vec::with_capacity(2);
+            if !removed.is_empty() {
+                records.push(segments::SidecarRecord::Removed(removed));
+            }
+            if !attempts.is_empty() {
+                records.push(segments::SidecarRecord::Attempts(attempts));
+            }
+            if let Err(e) = segments::append_sidecar(&segments::sidecar_path(&dir, id), &records) {
+                // Costs duplicates after a restart, never an event.
+                warn!(error = %e, segment = id, "spool: cannot record removals — entries may be redelivered after a restart");
+            }
+        }
+    }
 
+    /// Unlink closed segments that hold no live entry.
+    fn reap_dead_segments(&mut self) {
+        let Some(dir) = self.seg_dir.clone() else {
+            return;
+        };
+        let active = self.file.as_ref().map(|f| f.id);
+        let dead: Vec<u32> = self
+            .segments
+            .iter()
+            .filter(|(&id, s)| s.live == 0 && Some(id) != active)
+            .map(|(&id, _)| id)
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        self.unseal();
+        for id in dead {
+            match std::fs::remove_file(segments::segment_path(&dir, id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!(error = %e, segment = id, "spool: cannot remove a drained segment");
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_file(segments::sidecar_path(&dir, id));
+            if let Some(seg) = self.segments.remove(&id) {
+                self.pending_tombstones = self
+                    .pending_tombstones
+                    .saturating_sub(seg.pending_removed.len() + seg.pending_attempts.len());
+            }
+        }
+        segments::sync_dir(&dir);
+    }
+
+    /// The closed segment most worth rewriting, if any: one that is mostly
+    /// dead, or — while the files exceed 1.5 × the budget — the emptiest one.
+    fn rewrite_candidate(&self) -> Option<u32> {
+        let active = self.file.as_ref().map(|f| f.id);
+        let over_budget = self.disk_bytes() > self.max_bytes.saturating_mul(3) / 2;
+        self.segments
+            .iter()
+            .filter(|(&id, s)| Some(id) != active && s.live > 0)
+            .filter(|(_, s)| over_budget || s.live_bytes.saturating_mul(4) < s.file_bytes)
+            .min_by_key(|(_, s)| s.live_bytes.saturating_mul(1000) / s.file_bytes.max(1))
+            .map(|(&id, _)| id)
+    }
+
+    /// Rewrite one segment with only its live records (temp file, fsync,
+    /// rename) and drop its sidecar.
+    fn rewrite_segment(&mut self, id: u32) -> std::io::Result<()> {
+        let dir = self.seg_dir.clone().ok_or_else(no_dir)?;
+        let path = segments::segment_path(&dir, id);
         let tmp = path.with_extension(format!("journal.tmp.{}", std::process::id()));
-        let result = (|| -> std::io::Result<()> {
+        let positions: Vec<usize> = self
+            .index
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.seg == id)
+            .map(|(i, _)| i)
+            .collect();
+        self.unseal();
+        let mut placed: Vec<Option<(u32, u32)>> = Vec::with_capacity(positions.len());
+        let written = (|| -> std::io::Result<u64> {
             let mut f = BufWriter::new(open_private_write(&tmp)?);
-            writeln!(f, "{}\n", journal::JOURNAL_HEADER)?;
-            for entry in &self.mem {
+            let header = segment_header();
+            f.write_all(header.as_bytes())?;
+            let mut offset = header.len() as u64;
+            for &i in &positions {
+                let e = self.index[i];
+                let Some(event) = self.load(&e) else {
+                    placed.push(None);
+                    continue;
+                };
                 let rec = JournalRecord {
                     v: journal::RECORD_VERSION,
-                    seq: entry.seq,
-                    attempts: entry.attempts,
-                    event: entry.event.clone(),
+                    seq: e.seq,
+                    attempts: e.attempts,
+                    event,
                 };
-                f.write_all(&journal::encode(&rec)?)?;
+                let encoded = journal::encode(&rec)?;
+                f.write_all(&encoded)?;
+                placed.push(Some((offset as u32, encoded.len() as u32)));
+                offset += encoded.len() as u64;
             }
             f.flush()?;
             f.get_ref().sync_all()?;
             drop(f);
-            std::fs::rename(&tmp, &path)
+            std::fs::rename(&tmp, &path)?;
+            Ok(offset)
         })();
-
-        match result {
-            Ok(()) => match open_private_append(&path) {
-                Ok(handle) => {
-                    self.file = Some(JournalFile::new(path, handle));
-                    self.degraded = false;
-                    self.last_storage_retry = None;
-                    self.appends_since_compact = 0;
-                    // Compaction just fsync'd the rewritten journal, so the
-                    // periodic-fsync clock also resets here.
-                    self.appends_since_fsync = 0;
-                    self.maybe_rearm(true);
-                    true
-                }
-                Err(e) => {
-                    warn!(error = %e, "spool: reopen after compaction failed — memory only");
-                    self.file = None;
-                    self.degraded = true;
-                    false
-                }
-            },
+        let total = match written {
+            Ok(total) => total,
             Err(e) => {
-                self.last_storage_retry = Some(Instant::now());
                 let _ = std::fs::remove_file(&tmp);
-                warn!(error = %e, "spool: compaction failed — journal left as-is");
-                // The existing journal is still valid, so durability is intact;
-                // only the space reclamation was lost.
-                false
+                return Err(e);
+            }
+        };
+        let _ = std::fs::remove_file(segments::sidecar_path(&dir, id));
+        segments::sync_dir(&dir);
+        let mut live_bytes = 0u64;
+        for (&i, place) in positions.iter().zip(placed) {
+            // Unreadable records were left out and are dropped by
+            // `drop_unreadable`; their old offsets are never read again.
+            if let Some((offset, len)) = place {
+                let e = &mut self.index[i];
+                self.bytes = self.bytes - u64::from(e.len) + u64::from(len);
+                e.offset = offset;
+                e.len = len;
+                live_bytes += u64::from(len);
             }
         }
+        let reader = segments::open_segment(&path).ok();
+        if let Some(seg) = self.segments.get_mut(&id) {
+            self.pending_tombstones = self
+                .pending_tombstones
+                .saturating_sub(seg.pending_removed.len() + seg.pending_attempts.len());
+            seg.pending_removed.clear();
+            seg.pending_attempts.clear();
+            seg.reader = reader;
+            seg.file_bytes = total;
+            seg.live_bytes = live_bytes;
+        }
+        Ok(())
     }
 
-    /// Flush and compact — called on a clean shutdown so the next start replays
+    /// Bounded maintenance: unlink drained segments and rewrite at most one.
+    fn maintain(&mut self) {
+        self.reap_dead_segments();
+        if let Some(id) = self.rewrite_candidate() {
+            if let Err(e) = self.rewrite_segment(id) {
+                self.last_storage_retry = Some(Instant::now());
+                warn!(error = %e, segment = id, "spool: segment rewrite failed — left as-is");
+            }
+        }
+        self.drop_unreadable();
+    }
+
+    /// Persist removals, reclaim space (bounded: one segment rewrite at most)
+    /// and re-arm the reserve. A degraded spool first tries to get its disk
+    /// back. Returns whether the spool is durable afterwards.
+    pub(crate) fn compact(&mut self) -> bool {
+        if self.file.is_none() {
+            if !self.degraded || self.recovery_path.is_none() {
+                return false;
+            }
+            self.last_storage_retry = Some(Instant::now());
+            if let Err(e) = self.persist_volatile() {
+                warn!(error = %e, "spool: storage still unavailable — continuing in memory");
+                return false;
+            }
+        }
+        self.flush_tombstones();
+        self.maintain();
+        self.refresh_disk_cap();
+        self.enforce_caps();
+        self.appends_since_compact = 0;
+        self.maybe_rearm(true);
+        self.file.is_some()
+    }
+
+    /// Flush everything — called on a clean shutdown so the next start replays
     /// exactly the un-acknowledged set.
     pub fn checkpoint(&mut self) {
+        self.drop_unreadable();
         if self.file.is_some() {
             if let Err(e) = self.sync_journal() {
                 warn!(error = %e, "spool: final journal fsync failed — durability lost, continuing in memory");
-                self.file = None;
-                self.last_storage_retry = Some(Instant::now());
-                self.degraded = true;
+                self.lose_durability();
                 self.publish();
                 return;
             }
+            self.appends_since_fsync = 0;
         }
         if self.compact() {
-            if let Some(path) = self.file.as_ref().map(|f| f.path.clone()) {
-                match spool_seal::write(&path, self.mem.len() as u64) {
+            if let Some(path) = self.recovery_path.clone() {
+                let records = (self.index.len() - self.volatile.len()) as u64;
+                match spool_seal::write(&path, records) {
                     Ok(()) => self.sealed = true,
                     Err(e) => warn!(error = %e, "spool: cannot seal journal on shutdown"),
                 }
@@ -1324,12 +2162,12 @@ impl Spool {
         self.publish();
     }
 
-    /// Drop the clean-shutdown seal before the journal changes again, so a
+    /// Drop the clean-shutdown seal before the segments change again, so a
     /// later crash is judged by the torn-tail rules, never against the seal.
     fn unseal(&mut self) {
         if self.sealed {
-            if let Some(f) = &self.file {
-                spool_seal::discard(&f.path);
+            if let Some(path) = &self.recovery_path {
+                spool_seal::discard(path);
             }
             self.sealed = false;
         }
@@ -1357,10 +2195,10 @@ impl Spool {
 impl Spool {
     /// Events currently awaiting acknowledgement.
     pub fn len(&self) -> usize {
-        self.mem.len()
+        self.index.len()
     }
 
-    /// Bytes currently held, matching what the journal would occupy.
+    /// Bytes currently held, matching what the live records occupy on disk.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -1370,14 +2208,19 @@ impl Spool {
         self.dropped_total
     }
 
+    /// Of those, evictions forced by the free-space floor.
+    pub fn floor_evictions(&self) -> u64 {
+        self.floor_evictions
+    }
+
     /// Journal records that failed checksum validation during recovery.
     pub fn corrupt_records(&self) -> u64 {
         self.corrupt_records
     }
 
-    /// Successful journal fsyncs performed independent of compaction — proves
-    /// durability does not wait for [`COMPACT_EVERY`] (see the module-level
-    /// durability note and [`FSYNC_EVERY`]).
+    /// Successful periodic journal fsyncs — proves durability does not wait
+    /// for maintenance (see the module-level durability note and
+    /// [`FSYNC_EVERY`]).
     pub fn fsyncs_total(&self) -> u64 {
         self.fsyncs_total
     }
@@ -1407,6 +2250,20 @@ impl Spool {
     }
 }
 
+/// Header and layout marker every segment starts with.
+fn segment_header() -> String {
+    format!("{}\n\n", journal::JOURNAL_HEADER)
+}
+
+/// Path of the first segment of a journal, for tests that edit it on disk.
+#[cfg(test)]
+pub(super) fn first_segment(journal: &Path) -> PathBuf {
+    segments::segment_path(&segments::segment_dir(journal), 1)
+}
+
+fn no_dir() -> std::io::Error {
+    std::io::Error::other("spool has no segment directory")
+}
 /// Create a directory only the agent user can enter (`0700`).
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
@@ -1475,7 +2332,7 @@ fn secure_windows_spool_dir(path: &Path) -> std::io::Result<()> {
 /// afterwards: the journal holds full command lines and file paths, and a
 /// world-readable window between creation and chmod would leak them on a
 /// multi-user host.
-fn open_private_append(path: &Path) -> std::io::Result<File> {
+pub(super) fn open_private_append(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     set_private_mode(&mut opts);
@@ -1540,10 +2397,11 @@ pub(crate) fn is_disk_full(e: &std::io::Error) -> bool {
     }
 }
 
-/// Bytes available to the unprivileged agent on the filesystem holding `path`'s
-/// directory, or `None` if the platform query is unavailable or fails.
+/// Bytes available to the unprivileged agent and total size of the
+/// filesystem holding `path`'s directory, or `None` if the platform query is
+/// unavailable or fails.
 #[cfg(unix)]
-fn free_space_bytes(path: &Path) -> Option<u64> {
+fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt as _;
     let dir = path.parent()?;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -1556,31 +2414,36 @@ fn free_space_bytes(path: &Path) -> Option<u64> {
         }
         st.assume_init()
     };
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    let frsize = st.f_frsize as u64;
+    Some((
+        (st.f_bavail as u64).saturating_mul(frsize),
+        (st.f_blocks as u64).saturating_mul(frsize),
+    ))
 }
 
 #[cfg(windows)]
-fn free_space_bytes(path: &Path) -> Option<u64> {
+fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let dir = path.parent()?;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut available = 0u64;
-    // SAFETY: `wide` is NUL-terminated and `available` is a valid out-pointer;
-    // the other two out-parameters are optional and passed as null.
+    let mut total = 0u64;
+    // SAFETY: `wide` is NUL-terminated and `available`/`total` are valid
+    // out-pointers; the last out-parameter is optional and passed as null.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
             &mut available,
-            std::ptr::null_mut(),
+            &mut total,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then_some(available)
+    (ok != 0).then_some((available, total))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn free_space_bytes(_path: &Path) -> Option<u64> {
+fn disk_space_bytes(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -1617,7 +2480,7 @@ pub fn spool_max_bytes_from_env() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(SPOOL_MAX_BYTES)
-        .min(SPOOL_MAX_BYTES)
+        .min(SPOOL_MAX_BYTES_LIMIT)
 }
 
 /// Resolve the emergency reserve size in bytes, honouring
@@ -1895,7 +2758,10 @@ mod reserve_tests {
         drop(spool);
         let restored = Spool::durable_at(path, 10);
         assert_eq!(restored.len(), 2);
-        assert!(restored.mem.iter().any(|entry| entry.event.event_id == id));
+        assert!(restored
+            .peek_batch(usize::MAX / 2)
+            .iter()
+            .any(|entry| entry.event.event_id == id));
         drop(restored);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1936,7 +2802,8 @@ mod reserve_tests {
         let dir = temp_dir();
         let mut spool = spool_with_reserve(&dir, 1);
         // A read-only handle fails with EBADF / access denied, not disk-full.
-        spool.file.as_mut().unwrap().handle = File::open(dir.join("queue.journal")).unwrap();
+        spool.file.as_mut().unwrap().handle =
+            File::open(&spool.file.as_ref().unwrap().path).unwrap();
         spool.push(event()).unwrap();
         assert!(spool.is_degraded());
         assert_eq!(spool.reserve_state(), ReserveState::Armed);
@@ -2032,7 +2899,9 @@ mod reserve_tests {
     fn free_space_query_reports_something_for_a_real_directory() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(free_space_bytes(&dir.join("x")).is_some_and(|b| b > 0));
+        assert!(
+            disk_space_bytes(&dir.join("x")).is_some_and(|(free, total)| free > 0 && total >= free)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -2097,10 +2966,10 @@ mod seal_tests {
         // The field case: `truncate -s 777 queue.journal` with the agent down.
         let path = journal();
         clean_run(&path, 5);
-        let expected = std::fs::metadata(&path).unwrap().len();
+        let expected = std::fs::metadata(first_segment(&path)).unwrap().len();
         OpenOptions::new()
             .write(true)
-            .open(&path)
+            .open(first_segment(&path))
             .unwrap()
             .set_len(expected / 2)
             .unwrap();
@@ -2120,7 +2989,7 @@ mod seal_tests {
     fn deleted_and_rewritten_journals_are_reported() {
         let path = journal();
         clean_run(&path, 2);
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(first_segment(&path)).unwrap();
         let mut spool = Spool::durable_at(path.clone(), 100);
         assert_eq!(state(&mut spool).as_deref(), Some("deleted"));
         drop(spool);
@@ -2128,10 +2997,10 @@ mod seal_tests {
 
         let path = journal();
         clean_run(&path, 2);
-        let mut bytes = std::fs::read(&path).unwrap();
+        let mut bytes = std::fs::read(first_segment(&path)).unwrap();
         let last = bytes.len() - 2;
         bytes[last] ^= 0x01;
-        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(first_segment(&path), bytes).unwrap();
         let mut spool = Spool::durable_at(path.clone(), 100);
         assert_eq!(state(&mut spool).as_deref(), Some("modified"));
         cleanup(&path);
@@ -2148,10 +3017,10 @@ mod seal_tests {
             }
             spool.sync_journal().unwrap();
         }
-        let len = std::fs::metadata(&path).unwrap().len();
+        let len = std::fs::metadata(first_segment(&path)).unwrap().len();
         OpenOptions::new()
             .write(true)
-            .open(&path)
+            .open(first_segment(&path))
             .unwrap()
             .set_len(len - 5)
             .unwrap();
@@ -2174,10 +3043,10 @@ mod seal_tests {
         assert!(!spool_seal::seal_path(&path).exists());
         spool.sync_journal().unwrap();
         drop(spool);
-        let len = std::fs::metadata(&path).unwrap().len();
+        let len = std::fs::metadata(first_segment(&path)).unwrap().len();
         OpenOptions::new()
             .write(true)
-            .open(&path)
+            .open(first_segment(&path))
             .unwrap()
             .set_len(len - 5)
             .unwrap();
@@ -2246,5 +3115,434 @@ mod perf_tests {
             "spool perf: push {N} = {pushed:?}, select+ack = {:?}",
             start.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+    use crate::schema::{EventAction, EventData, Severity};
+
+    fn event() -> AgentEvent {
+        AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Exec,
+            Severity::Info,
+            EventData::ProcessExec(Box::default()),
+        )
+    }
+
+    fn priority_event() -> AgentEvent {
+        let mut e = event();
+        e.class = EventClass::Detection;
+        e
+    }
+
+    fn bulk_event() -> AgentEvent {
+        AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Fork,
+            Severity::Info,
+            EventData::Fork(crate::schema::ForkData {
+                parent_pid: 1,
+                child_pid: 2,
+                parent_comm: "a".into(),
+                child_comm: "b".into(),
+            }),
+        )
+    }
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Dir {
+        fn new() -> Self {
+            let d = std::env::temp_dir().join(format!("trapd-seg-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn journal(&self) -> PathBuf {
+            self.0.join("queue.journal")
+        }
+        fn seg_dir(&self) -> PathBuf {
+            segments::segment_dir(&self.journal())
+        }
+        fn segment_files(&self) -> Vec<u32> {
+            segments::list_segments(&self.seg_dir()).unwrap()
+        }
+    }
+
+    /// A durable spool that closes segments after a few records.
+    fn small_segments(dir: &Dir, max: usize) -> Spool {
+        let mut s = Spool::durable_at(dir.journal(), max);
+        s.segment_target = 2048;
+        s
+    }
+
+    fn reopen(dir: &Dir, max: usize) -> Spool {
+        let mut s = Spool::durable_at(dir.journal(), max);
+        s.segment_target = 2048;
+        s
+    }
+
+    /// Forget the hot cache so reads must come from the segments.
+    fn cold(s: &mut Spool) {
+        s.cache.clear();
+        s.cache_bytes = 0;
+    }
+
+    fn all_seqs(s: &Spool) -> Vec<u64> {
+        s.peek_batch(usize::MAX / 2).iter().map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn index_entry_stays_compact() {
+        assert!(std::mem::size_of::<IndexEntry>() <= 48);
+    }
+
+    #[test]
+    fn records_roll_over_into_segments_and_replay_in_order() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        let ids: Vec<_> = (0..60)
+            .map(|_| {
+                let e = event();
+                let id = e.event_id;
+                s.push(e).unwrap();
+                id
+            })
+            .collect();
+        assert!(dir.segment_files().len() > 3, "expected several segments");
+        cold(&mut s);
+        let read: Vec<_> = s
+            .peek_batch(1000)
+            .into_iter()
+            .map(|e| e.event.event_id)
+            .collect();
+        assert_eq!(read, ids, "cold reads come back from disk in order");
+        s.checkpoint();
+        drop(s);
+        let s = reopen(&dir, 1000);
+        assert_eq!(s.len(), 60);
+        assert_eq!(s.corrupt_records(), 0);
+        let read: Vec<_> = s
+            .peek_batch(1000)
+            .into_iter()
+            .map(|e| e.event.event_id)
+            .collect();
+        assert_eq!(read, ids);
+    }
+
+    #[test]
+    fn acknowledged_records_are_not_resurrected() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        let seqs: Vec<u64> = (0..60).map(|_| s.push(event()).unwrap()).collect();
+        // Every third event, spread over all segments.
+        let acked: Vec<u64> = seqs.iter().copied().step_by(3).collect();
+        assert_eq!(s.ack(&acked), acked.len());
+        // Retry state survives too.
+        s.nack(&[seqs[1]]);
+        s.checkpoint();
+        drop(s);
+        let s = reopen(&dir, 1000);
+        let left: Vec<u64> = s.index.iter().map(|e| e.seq).collect();
+        assert_eq!(left.len(), 60 - acked.len());
+        assert!(left.iter().all(|q| !acked.contains(q)));
+        let retried = s.index.iter().find(|e| e.seq == seqs[1]).unwrap();
+        assert_eq!(retried.attempts, 1);
+    }
+
+    #[test]
+    fn a_fully_acknowledged_segment_is_deleted() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        let seqs: Vec<u64> = (0..60).map(|_| s.push(event()).unwrap()).collect();
+        let first = dir.segment_files()[0];
+        let in_first: Vec<u64> = s
+            .index
+            .iter()
+            .filter(|e| e.seg == first)
+            .map(|e| e.seq)
+            .collect();
+        assert!(!in_first.is_empty());
+        s.ack(&in_first);
+        assert!(
+            !dir.segment_files().contains(&first),
+            "drained segment unlinked"
+        );
+        assert!(!segments::sidecar_path(&dir.seg_dir(), first).exists());
+        s.ack(&seqs);
+        assert_eq!(s.len(), 0);
+        assert_eq!(
+            dir.segment_files().len(),
+            1,
+            "only the active segment remains"
+        );
+    }
+
+    #[test]
+    fn a_mostly_dead_segment_is_compacted_and_stays_readable() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        for _ in 0..60 {
+            s.push(event()).unwrap();
+        }
+        let first = dir.segment_files()[0];
+        let in_first: Vec<u64> = s
+            .index
+            .iter()
+            .filter(|e| e.seg == first)
+            .map(|e| e.seq)
+            .collect();
+        assert!(in_first.len() >= 4);
+        let keep = in_first[in_first.len() / 2];
+        let gone: Vec<u64> = in_first.iter().copied().filter(|&q| q != keep).collect();
+        s.ack(&gone);
+        let path = segments::segment_path(&dir.seg_dir(), first);
+        let before = std::fs::metadata(&path).unwrap().len();
+        assert!(s.compact());
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after < before / 2, "rewritten: {before} -> {after}");
+        assert!(!segments::sidecar_path(&dir.seg_dir(), first).exists());
+        cold(&mut s);
+        let seqs = all_seqs(&s);
+        assert!(seqs.contains(&keep));
+        assert_eq!(s.corrupt_records(), 0);
+        s.checkpoint();
+        drop(s);
+        let s = reopen(&dir, 1000);
+        assert_eq!(s.len(), 60 - gone.len());
+        assert!(all_seqs(&s).contains(&keep));
+        assert_eq!(s.corrupt_records(), 0);
+    }
+
+    #[test]
+    fn a_torn_tail_in_the_active_segment_is_trimmed_not_corruption() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        for _ in 0..30 {
+            s.push(event()).unwrap();
+        }
+        s.sync_journal().unwrap();
+        drop(s);
+        let last = *dir.segment_files().last().unwrap();
+        let path = segments::segment_path(&dir.seg_dir(), last);
+        let len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 7)
+            .unwrap();
+        let mut s = reopen(&dir, 1000);
+        assert_eq!(s.len(), 29);
+        assert_eq!(s.corrupt_records(), 0);
+        // Appends continue behind the trimmed tail.
+        s.push(event()).unwrap();
+        s.sync_journal().unwrap();
+        drop(s);
+        let s = reopen(&dir, 1000);
+        assert_eq!(s.len(), 30);
+        assert_eq!(s.corrupt_records(), 0);
+    }
+
+    #[test]
+    fn a_checksum_error_in_a_middle_segment_loses_only_that_record() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        for _ in 0..60 {
+            s.push(event()).unwrap();
+        }
+        s.sync_journal().unwrap();
+        drop(s);
+        let ids = dir.segment_files();
+        assert!(ids.len() >= 3);
+        let path = segments::segment_path(&dir.seg_dir(), ids[1]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Flip a byte in the payload of the first record (after header + blank).
+        let header = segment_header().len();
+        bytes[header + 40] ^= 0x01;
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = reopen(&dir, 1000);
+        assert_eq!(s.corrupt_records(), 1);
+        assert_eq!(s.len(), 59);
+        cold(&mut s);
+        assert_eq!(all_seqs(&s).len(), 59, "every other record reads back");
+    }
+
+    #[test]
+    fn eviction_prefers_bulk_and_survives_a_restart() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 20);
+        let mut keep = Vec::new();
+        for i in 0..20 {
+            if i % 2 == 0 {
+                keep.push(s.push(event()).unwrap());
+            } else {
+                s.push(bulk_event()).unwrap();
+            }
+        }
+        for _ in 0..10 {
+            keep.push(s.push(event()).unwrap());
+        }
+        assert_eq!(s.len(), 20);
+        assert_eq!(s.dropped_total(), 10);
+        keep.sort_unstable();
+        assert_eq!(all_seqs(&s), keep, "all bulk events went first");
+        s.checkpoint();
+        drop(s);
+        let s = reopen(&dir, 20);
+        assert_eq!(all_seqs(&s), keep);
+    }
+
+    #[test]
+    fn the_byte_cap_bounds_the_queue() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 10_000).with_max_bytes(8 * 1024);
+        for _ in 0..200 {
+            s.push(event()).unwrap();
+        }
+        assert!(s.bytes() <= 8 * 1024);
+        assert!(s.dropped_total() > 0);
+        assert_eq!(s.floor_evictions(), 0);
+        // Drained segments are reclaimed, so the files stay near the cap.
+        assert!(s.disk_bytes() <= 8 * 1024 + 2 * 2048 + 1024);
+    }
+
+    #[test]
+    fn the_disk_floor_shrinks_the_queue_and_counts_evictions() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 10_000);
+        for _ in 0..50 {
+            s.push(event()).unwrap();
+        }
+        let before = s.bytes();
+        // 100 MB filesystem, floor 10 MB, and 4 KiB less than that free.
+        s.free_space_override = Some(10_000_000 - 4096);
+        s.total_space_override = Some(100_000_000);
+        s.refresh_disk_cap();
+        s.push(event()).unwrap();
+        assert!(s.floor_evictions() > 0);
+        assert!(s.bytes() + 4096 <= before + 1024);
+        assert!(s.bytes() <= s.disk_cap);
+    }
+
+    #[test]
+    fn degraded_spool_keeps_events_in_bounded_memory_and_persists_them_later() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 10_000).with_max_bytes(64 * 1024);
+        s.push(event()).unwrap();
+        s.inject_write_disk_full = 1;
+        s.push(event()).unwrap();
+        assert!(s.is_degraded());
+        s.volatile_cap = Some((5, u64::MAX));
+        for _ in 0..20 {
+            s.push(event()).unwrap();
+        }
+        assert_eq!(s.volatile.len(), 5, "memory fallback is bounded");
+        assert_eq!(s.len(), 6);
+        s.last_storage_retry = None;
+        assert!(s.compact(), "storage came back");
+        assert!(!s.is_degraded());
+        assert!(s.volatile.is_empty());
+        s.checkpoint();
+        drop(s);
+        let s = reopen(&dir, 10_000);
+        assert_eq!(s.len(), 6);
+    }
+
+    #[test]
+    fn tampering_with_a_closed_segment_or_sidecar_is_reported() {
+        for target in ["segment", "sidecar"] {
+            let dir = Dir::new();
+            let mut s = small_segments(&dir, 1000);
+            let seqs: Vec<u64> = (0..40).map(|_| s.push(event()).unwrap()).collect();
+            s.ack(&seqs[..1]);
+            s.checkpoint();
+            drop(s);
+            let first = dir.segment_files()[0];
+            let path = if target == "segment" {
+                segments::segment_path(&dir.seg_dir(), first)
+            } else {
+                segments::sidecar_path(&dir.seg_dir(), first)
+            };
+            assert!(path.exists(), "{target} exists");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let at = bytes.len() / 2;
+            bytes[at] ^= 0x01;
+            std::fs::write(&path, bytes).unwrap();
+            let mut s = reopen(&dir, 1000);
+            let finding = s.take_integrity_finding().expect(target);
+            assert_eq!(finding.evidence["state"], "modified");
+        }
+    }
+
+    #[test]
+    fn a_legacy_journal_is_migrated_and_removed() {
+        let dir = Dir::new();
+        let mut body = format!("{}\n", journal::JOURNAL_HEADER).into_bytes();
+        let mut ids = Vec::new();
+        for seq in 1..=5u64 {
+            let e = event();
+            ids.push(e.event_id);
+            let mut rec = JournalRecord::new(seq, e);
+            rec.attempts = u32::from(seq == 2);
+            body.extend_from_slice(&journal::encode(&rec).unwrap());
+        }
+        std::fs::write(dir.journal(), &body).unwrap();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 5);
+        assert!(s.is_durable());
+        assert!(
+            !dir.journal().exists(),
+            "legacy file removed after migration"
+        );
+        assert_eq!(dir.segment_files().len(), 1);
+        let next = s.push(event()).unwrap();
+        assert_eq!(next, 6, "sequence continues past migrated records");
+        drop(s);
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 6);
+        assert_eq!(s.index.iter().find(|e| e.seq == 2).unwrap().attempts, 1);
+        let batch = s.peek_batch_at(10, Instant::now() + Duration::from_secs(3600));
+        let retried = batch.iter().find(|e| e.seq == 2).unwrap();
+        assert!(
+            retried.not_before.is_some(),
+            "backoff resumes after restart"
+        );
+        assert!(batch
+            .iter()
+            .all(|e| e.bytes > 0 && e.not_before.is_none() == (e.seq != 2)));
+        let read: Vec<_> = s
+            .peek_batch_at(10, Instant::now() + Duration::from_secs(3600))
+            .into_iter()
+            .take(5)
+            .map(|e| e.event.event_id)
+            .collect();
+        assert_eq!(read, ids);
+    }
+
+    #[test]
+    fn priority_events_on_disk_are_selected_first() {
+        let dir = Dir::new();
+        let mut s = small_segments(&dir, 1000);
+        for _ in 0..30 {
+            s.push(bulk_event()).unwrap();
+        }
+        let p = s.push(priority_event()).unwrap();
+        cold(&mut s);
+        // The batch is returned in queue order; the priority event made it in
+        // although 30 bulk events were queued ahead of it.
+        let batch = s.peek_batch(4);
+        assert_eq!(batch.len(), 4);
+        assert!(batch.iter().any(|e| e.seq == p));
     }
 }
