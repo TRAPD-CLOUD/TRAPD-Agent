@@ -365,6 +365,15 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
     out
 }
 
+/// A shell script (an inline `-c` program, a decoded payload), with the
+/// credentials of the commands in it replaced.
+pub fn script(text: &str) -> Cow<'_, str> {
+    if !may_hold_secret(text) {
+        return Cow::Borrowed(text);
+    }
+    replace(text, scan_script(text))
+}
+
 /// A command line already joined with single spaces (no argument boundaries
 /// known), redacted as if each space separated an argument.
 pub fn joined(cmdline: &str) -> Cow<'_, str> {
@@ -551,6 +560,16 @@ mod tests {
         let input = format!("mysql -uroot -p{S} db");
         assert_eq!(joined(&input), "mysql -uroot -p***redacted*** db");
         assert!(matches!(joined("ls -la /tmp"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn scripts_are_redacted_command_by_command() {
+        let decoded = format!("curl -s -H 'Authorization: Bearer {S}' https://h/x | sh");
+        assert_eq!(
+            script(&decoded),
+            "curl -s -H 'Authorization: Bearer ***redacted***' https://h/x | sh"
+        );
+        assert!(matches!(script("id; uname -a"), Cow::Borrowed(_)));
     }
 
     #[test]
