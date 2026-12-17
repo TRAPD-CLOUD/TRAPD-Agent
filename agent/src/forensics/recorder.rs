@@ -179,13 +179,33 @@ fn bounded_summary(args: std::fmt::Arguments<'_>) -> String {
     out.0
 }
 
+/// The command line as the history ring keeps it: redacted again, so a
+/// collector path that forgot to redact cannot put a secret into incident
+/// evidence through the recorder (TRAPD-Agent#402). Redacting twice is a no-op.
+fn redacted_cmdline(cmdline: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        crate::schema::redact::command_line(cmdline)
+    }
+    #[cfg(not(windows))]
+    {
+        trapd_schema::redact_unix::joined(cmdline)
+    }
+}
+
 /// Extract `(pid, summary)` from event data for the history ring. Returns `None`
 /// for events with no associated pid (those are not process history).
 fn extract(data: &EventData) -> Option<(i32, String)> {
     macro_rules! summary { ($($arg:tt)*) => { bounded_summary(format_args!($($arg)*)) }; }
     Some(match data {
-        EventData::ProcessCreate(d) => (d.pid, summary!("exec {} ({})", d.name, d.cmdline)),
-        EventData::ProcessExec(d) => (d.pid, summary!("exec {} [{}]", d.exe, d.cmdline)),
+        EventData::ProcessCreate(d) => (
+            d.pid,
+            summary!("exec {} ({})", d.name, redacted_cmdline(&d.cmdline)),
+        ),
+        EventData::ProcessExec(d) => (
+            d.pid,
+            summary!("exec {} [{}]", d.exe, redacted_cmdline(&d.cmdline)),
+        ),
         EventData::ProcessTerminate(d) => (d.pid, summary!("exit {}", d.name)),
         EventData::FileOpen(d) => (d.pid, summary!("open {} (flags {:#x})", d.path, d.flags)),
         EventData::FileUnlink(d) => (d.pid, summary!("unlink {}", d.path)),
@@ -235,6 +255,28 @@ mod tests {
         let history = recorder.history_for(&[4], 1);
         assert_eq!(history.len(), 1);
         assert!(history[0].summary.len() <= MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn history_keeps_command_lines_redacted() {
+        let recorder = FlightRecorder::new(2);
+        let mut event = exec_event(7, "/usr/bin/mysql");
+        if let EventData::ProcessExec(d) = &mut event.data {
+            d.cmdline = "mysql --user=app --password=PLACEHOLDER-NOT-A-SECRET db".into();
+        }
+        recorder.record(&event);
+        let history = recorder.history_for(&[7], 1);
+        assert_eq!(history.len(), 1);
+        assert!(
+            !history[0].summary.contains("PLACEHOLDER-NOT-A-SECRET"),
+            "{}",
+            history[0].summary
+        );
+        assert!(
+            history[0].summary.contains("--user=app"),
+            "{}",
+            history[0].summary
+        );
     }
 
     fn exec_event(pid: i32, exe: &str) -> AgentEvent {
