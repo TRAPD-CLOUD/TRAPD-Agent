@@ -177,13 +177,36 @@ pub fn encode(record: &JournalRecord) -> Result<Vec<u8>, serde_json::Error> {
         data_kind: data_kind(&record.event.data),
         event: &record.event,
     })?;
-    let crc = crc32(&payload);
+    Ok(encode_frame(&payload))
+}
+
+/// Frame an arbitrary single-line payload as `<crc> <len> <payload>\n`.
+///
+/// Shared by event records and the spool's removal sidecars, so both get the
+/// same torn-tail and corruption classification. `payload` must not contain a
+/// newline (compact JSON never does).
+pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
+    debug_assert!(!payload.contains(&b'\n'));
+    let crc = crc32(payload);
     let mut out = Vec::with_capacity(payload.len() + 24);
     // Header written in place: avoids a temporary String per record.
     let _ = write!(out, "{crc:08x} {} ", payload.len());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(payload);
     out.push(b'\n');
-    Ok(out)
+    out
+}
+
+/// Outcome of checking one frame, before its payload is interpreted.
+#[derive(Debug)]
+pub enum FrameOutcome<'a> {
+    /// Framing and checksum are intact.
+    Payload(&'a [u8]),
+    /// See [`RecordOutcome::Corrupt`].
+    Corrupt(&'static str),
+    /// See [`RecordOutcome::TruncatedTail`].
+    TruncatedTail,
+    /// An empty line.
+    Blank,
 }
 
 /// Parse one framed line.
@@ -192,25 +215,45 @@ pub fn encode(record: &JournalRecord) -> Result<Vec<u8>, serde_json::Error> {
 /// reader actually found a terminator: without one, this is the torn tail of an
 /// interrupted append rather than damaged content.
 pub fn decode(line: &[u8], saw_newline: bool) -> RecordOutcome {
+    let payload = match decode_frame(line, saw_newline) {
+        FrameOutcome::Payload(p) => p,
+        FrameOutcome::Corrupt(why) => return RecordOutcome::Corrupt(why),
+        FrameOutcome::TruncatedTail => return RecordOutcome::TruncatedTail,
+        FrameOutcome::Blank => return RecordOutcome::Blank,
+    };
+    match serde_json::from_slice::<JournalRecord>(payload) {
+        Ok(rec) if rec.v > RECORD_VERSION => RecordOutcome::UnsupportedVersion(rec.v),
+        Ok(mut rec) => {
+            restore_tagged_data(payload, &mut rec);
+            RecordOutcome::Valid(Box::new(rec))
+        }
+        // A payload that checksums correctly but will not parse means the
+        // schema moved under us, not that the disk lied.
+        Err(_) => RecordOutcome::Corrupt("payload is not a valid record"),
+    }
+}
+
+/// Check the framing and checksum of one line and return its payload.
+pub fn decode_frame(line: &[u8], saw_newline: bool) -> FrameOutcome<'_> {
     if line.is_empty() {
-        return RecordOutcome::Blank;
+        return FrameOutcome::Blank;
     }
 
     // Split `<crc> <len> <payload>` — exactly two spaces before the payload,
     // and the payload may itself contain spaces.
     let Some(sp1) = line.iter().position(|&b| b == b' ') else {
         return if saw_newline {
-            RecordOutcome::Corrupt("missing checksum separator")
+            FrameOutcome::Corrupt("missing checksum separator")
         } else {
-            RecordOutcome::TruncatedTail
+            FrameOutcome::TruncatedTail
         };
     };
     let rest = &line[sp1 + 1..];
     let Some(sp2) = rest.iter().position(|&b| b == b' ') else {
         return if saw_newline {
-            RecordOutcome::Corrupt("missing length separator")
+            FrameOutcome::Corrupt("missing length separator")
         } else {
-            RecordOutcome::TruncatedTail
+            FrameOutcome::TruncatedTail
         };
     };
 
@@ -222,45 +265,35 @@ pub fn decode(line: &[u8], saw_newline: bool) -> RecordOutcome {
         .ok()
         .and_then(|s| u32::from_str_radix(s, 16).ok())
     else {
-        return RecordOutcome::Corrupt("unparseable checksum field");
+        return FrameOutcome::Corrupt("unparseable checksum field");
     };
 
     let Some(expected_len) = std::str::from_utf8(len_field)
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
     else {
-        return RecordOutcome::Corrupt("unparseable length field");
+        return FrameOutcome::Corrupt("unparseable length field");
     };
 
     // Validate the declared length *before* trusting it for anything. A corrupt
     // prefix must never drive an allocation.
     if expected_len > MAX_RECORD_BYTES {
-        return RecordOutcome::Corrupt("declared length exceeds the record limit");
+        return FrameOutcome::Corrupt("declared length exceeds the record limit");
     }
 
     if payload.len() != expected_len {
         // Short payload with no terminator is the classic interrupted append.
         return if !saw_newline && payload.len() < expected_len {
-            RecordOutcome::TruncatedTail
+            FrameOutcome::TruncatedTail
         } else {
-            RecordOutcome::Corrupt("payload length does not match its prefix")
+            FrameOutcome::Corrupt("payload length does not match its prefix")
         };
     }
 
     if crc32(payload) != expected_crc {
-        return RecordOutcome::Corrupt("checksum mismatch");
+        return FrameOutcome::Corrupt("checksum mismatch");
     }
-
-    match serde_json::from_slice::<JournalRecord>(payload) {
-        Ok(rec) if rec.v > RECORD_VERSION => RecordOutcome::UnsupportedVersion(rec.v),
-        Ok(mut rec) => {
-            restore_tagged_data(payload, &mut rec);
-            RecordOutcome::Valid(Box::new(rec))
-        }
-        // A payload that checksums correctly but will not parse means the
-        // schema moved under us, not that the disk lied.
-        Err(_) => RecordOutcome::Corrupt("payload is not a valid record"),
-    }
+    FrameOutcome::Payload(payload)
 }
 
 /// Re-decode `event.data` as the variant named by the record's `data_kind`.
