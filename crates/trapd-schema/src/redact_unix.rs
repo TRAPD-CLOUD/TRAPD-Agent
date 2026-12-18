@@ -250,9 +250,9 @@ fn unquote(arg: &str) -> &str {
     arg
 }
 
-/// Split a shell script into words; quotes keep whitespace inside a word and
-/// stay part of it. `;`, newline, `|` and `&` outside quotes are words of
-/// their own.
+/// Split a shell script into words; quotes and backslash escapes keep
+/// whitespace inside a word and stay part of it. `;`, newline, `|` and `&`
+/// outside quotes are words of their own.
 fn shell_words(script: &str) -> Vec<Range<usize>> {
     let mut words = Vec::new();
     let mut start: Option<usize> = None;
@@ -262,10 +262,16 @@ fn shell_words(script: &str) -> Vec<Range<usize>> {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
+            } else if c == '\\' && q == '"' {
+                chars.next();
             }
             continue;
         }
         match c {
+            '\\' => {
+                start.get_or_insert(at);
+                chars.next();
+            }
             '\'' | '"' => {
                 quote = Some(c);
                 start.get_or_insert(at);
@@ -371,14 +377,32 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
     // `sh -c '<script>'`: the script is one argument holding commands.
     let shell = args.first().is_some_and(|a| SHELLS.contains(&basename(a)));
     if shell {
+        // `-c` may sit anywhere in an option group (`-ce`, `-ec`); the script
+        // is the first operand after the options, skipping `-o name` values.
         if let Some(c) = args.iter().position(|a| {
-            *a == "-c"
-                || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c') && a.len() <= 4)
+            a.len() > 1
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && a[1..].contains('c')
         }) {
-            if let Some(script) = args.get(c + 1) {
+            let mut at = c + 1;
+            while let Some(a) = args.get(at) {
+                if *a == "-o" || *a == "+o" {
+                    at += 2;
+                } else if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 && *a != "--" {
+                    at += 1;
+                } else {
+                    if *a == "--" {
+                        at += 1;
+                    }
+                    break;
+                }
+            }
+            if let Some(script) = args.get(at) {
                 // Read as a script, not as one word: a leading assignment
                 // would otherwise swallow every command after it.
-                per_arg[c + 1] = scan_script(script);
+                per_arg[at] = scan_script(script);
             }
         }
     }
@@ -621,6 +645,40 @@ mod tests {
         assert!(out[1].starts_with("-uadmin:"));
         let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
         assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn shell_option_groups_with_c_anywhere_find_the_script() {
+        for argv in [
+            &["bash", "-ce", "mysql -pSyn7hetic db"][..],
+            &["bash", "-ec", "mysql -pSyn7hetic db"],
+            &["sh", "-c", "-e", "mysql -pSyn7hetic db"],
+            &["bash", "-c", "-o", "pipefail", "mysql -pSyn7hetic db"],
+            &["bash", "-xc", "--", "mysql -pSyn7hetic db"],
+        ] {
+            let out = args(argv);
+            assert!(
+                out.iter().all(|a| !a.contains("Syn7hetic")),
+                "{argv:?} -> {out:?}"
+            );
+        }
+        // A shell without -c keeps its file operand untouched.
+        let out = args(&["bash", "-e", "deploy.sh"]);
+        assert_eq!(out[2], "deploy.sh");
+    }
+
+    #[test]
+    fn escaped_whitespace_stays_in_the_word() {
+        for s in [
+            "mysql -pSyn7hetic\\ Value db",
+            "tool --password=\"Syn7hetic \\\" Value\" run",
+        ] {
+            let out = script(s);
+            assert!(
+                !out.contains("Syn7hetic") && !out.contains("Value"),
+                "{s} -> {out}"
+            );
+        }
     }
 
     #[test]
