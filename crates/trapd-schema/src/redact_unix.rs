@@ -95,6 +95,25 @@ fn option_name(arg: &str) -> Option<(&str, Option<usize>)> {
     .then_some((name, value_at))
 }
 
+/// Long credential options that always take a value, per program. For these
+/// the next word is the value even when it starts with `-`; elsewhere a
+/// following option may mean the flag takes none (`psql --password -h db`).
+const REQUIRED_VALUE: &[(&str, &[&str])] = &[(
+    "wget",
+    &[
+        "--password",
+        "--http-password",
+        "--ftp-password",
+        "--proxy-password",
+    ],
+)];
+
+fn requires_value(program: &str, option: &str) -> bool {
+    REQUIRED_VALUE
+        .iter()
+        .any(|(p, opts)| *p == program && opts.contains(&option))
+}
+
 fn is_credential_option(name: &str, double_dash: bool) -> bool {
     is_secret_name(name)
         || (!double_dash && SECRET_SHORT.iter().any(|s| name.eq_ignore_ascii_case(s)))
@@ -256,10 +275,9 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
                     Some(at) if at < bare.len() => findings.push(inner(at)),
                     Some(_) => {}
                     None => {
-                        if let Some(next) = args
-                            .get(i + 1)
-                            .filter(|n| !n.starts_with('-') && !boundary(n))
-                        {
+                        if let Some(next) = args.get(i + 1).filter(|n| {
+                            !boundary(n) && (!n.starts_with('-') || requires_value(program, bare))
+                        }) {
                             findings.push((i + 1, 0..next.len()));
                             i += 2;
                             continue;
@@ -681,6 +699,14 @@ mod tests {
         assert!(out[1].starts_with("-uadmin:"));
         let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
         assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn dash_leading_value_of_a_required_option_is_redacted() {
+        let out = args(&["wget", "--password", "-Syn7hetic", "https://h/"]);
+        assert_eq!(out[2], "***redacted***");
+        // A valueless flag keeps the next option.
+        assert_eq!(args(&["psql", "--password", "-h", "db"])[2], "-h");
     }
 
     #[test]
