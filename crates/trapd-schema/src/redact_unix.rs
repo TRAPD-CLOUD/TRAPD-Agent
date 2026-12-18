@@ -63,8 +63,10 @@ const MYSQL_FAMILY: [&str; 9] = [
 const SHELLS: [&str; 7] = ["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox"];
 
 /// Cheap prefilter: every rule needs one of these (ASCII, case-insensitive).
-const HINTS: [&[u8]; 9] = [
+const HINTS: [&[u8]; 10] = [
     b"pass", b"pw", b"secret", b"token", b"key", b"auth", b"://", b"-p", b"-u",
+    // curl groups short options: `-su user:pass` holds none of the above.
+    b"curl",
 ];
 
 fn basename(arg: &str) -> &str {
@@ -107,6 +109,25 @@ const REQUIRED_VALUE: &[(&str, &[&str])] = &[(
         "--proxy-password",
     ],
 )];
+
+/// curl short options that take a value (`curl --manual`); the others are
+/// flags and may be grouped in front of one (`-su user:pass`).
+const CURL_SHORT_WITH_VALUE: &str = "AbcCdDeEFHKmoPQrTtuUwxXyYz";
+
+/// In a short-option group of curl, the credential option (`u`, `U` or `H`)
+/// and its byte offset, if no other value-taking option comes first.
+fn curl_value_option(arg: &str) -> Option<(char, usize)> {
+    let group = arg.strip_prefix('-').filter(|g| !g.starts_with('-'))?;
+    for (i, c) in group.char_indices() {
+        if CURL_SHORT_WITH_VALUE.contains(c) {
+            return matches!(c, 'u' | 'U' | 'H').then_some((c, i + 1));
+        }
+        if !c.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    None
+}
 
 fn requires_value(program: &str, option: &str) -> bool {
     REQUIRED_VALUE
@@ -243,20 +264,30 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
                 i += 2;
                 continue;
             }
-        } else if program == "curl"
-            && (bare.starts_with("-u") || bare.starts_with("-U"))
-            && bare.len() > 2
+        } else if let Some((letter, at)) = (program == "curl")
+            .then(|| curl_value_option(bare))
+            .flatten()
         {
-            // Attached short option: `-uuser:pass`.
-            if let Some(at) = after_colon(&bare[2..]) {
-                findings.push(inner(2 + at));
+            // `-u user:pass`, `-uuser:pass`, `-su user:pass`, `-sHAuthorization: …`
+            let rest = &bare[at + 1..];
+            if letter == 'H' {
+                if let Some(v) = authorization_value(rest) {
+                    findings.push(inner(at + 1 + v));
+                }
+            } else if !rest.is_empty() {
+                if let Some(v) = after_colon(rest) {
+                    findings.push(inner(at + 1 + v));
+                }
+            } else if let Some(v) = args
+                .get(i + 1)
+                .filter(|n| !boundary(n))
+                .and_then(|n| after_colon(n))
+            {
+                findings.push((i + 1, v..args[i + 1].len()));
+                i += 2;
+                continue;
             }
-        } else if program == "curl" && bare.starts_with("-H") && bare.len() > 2 {
-            // Attached header: `-HAuthorization: Bearer <v>`.
-            if let Some(at) = authorization_value(&bare[2..]) {
-                findings.push(inner(2 + at));
-            }
-        } else if program == "curl" && matches!(bare, "-u" | "--user" | "-U" | "--proxy-user") {
+        } else if program == "curl" && matches!(bare, "--user" | "--proxy-user") {
             if let Some(at) = args
                 .get(i + 1)
                 .filter(|n| !boundary(n))
@@ -466,6 +497,36 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
         }
     }
     out
+}
+
+/// Inline source of a non-shell interpreter (`python3 -c`, `perl -e`, …):
+/// no shell syntax applies, so only language-neutral credentials are
+/// redacted: URL userinfo passwords and `Authorization:` header values.
+/// Option-like text in string literals stays as it is.
+pub fn source(text: &str) -> Cow<'_, str> {
+    if !may_hold_secret(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for part in text.split(['"', '\'', '`', '\n']) {
+        let mut word_at = at;
+        for word in part.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+            if let Some(r) = url_password(word) {
+                ranges.push(word_at + r.start..word_at + r.end);
+            }
+            word_at += word.len() + 1;
+        }
+        let lower = part.to_ascii_lowercase();
+        if let Some(h) = lower.find("authorization:") {
+            let h = lower[..h].strip_suffix("proxy-").map_or(h, str::len);
+            if let Some(v) = authorization_value(&part[h..]) {
+                ranges.push(at + h + v..at + part.len());
+            }
+        }
+        at += part.len() + 1;
+    }
+    replace(text, ranges)
 }
 
 /// A shell script (an inline `-c` program, a decoded payload), with the
@@ -707,6 +768,40 @@ mod tests {
         assert_eq!(out[2], "***redacted***");
         // A valueless flag keeps the next option.
         assert_eq!(args(&["psql", "--password", "-h", "db"])[2], "-h");
+    }
+
+    #[test]
+    fn curl_grouped_short_options_are_redacted() {
+        let out = args(&["curl", "-su", "admin:Syn7hetic", "https://h/"]);
+        assert_eq!(out[2], "admin:***redacted***");
+        let out = args(&["curl", "-sHAuthorization: Bearer Syn7hetic", "h"]);
+        assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+        assert_eq!(
+            args(&["curl", "-suadmin:Syn7hetic"])[1],
+            "-suadmin:***redacted***"
+        );
+        // A value-taking option first: `-o` takes `u…` as its file name.
+        assert_eq!(args(&["curl", "-ou:x", "h"])[1], "-ou:x");
+    }
+
+    #[test]
+    fn source_redacts_only_language_neutral_credentials() {
+        let code = "print('--password=example'); u = 'https://app:Syn7hetic@h/x'";
+        assert_eq!(
+            source(code),
+            "print('--password=example'); u = 'https://app:***redacted***@h/x'"
+        );
+        let code = "fetch(u, {headers: {'Authorization': 'Bearer Syn7hetic'}})";
+        assert_eq!(
+            source(code),
+            code,
+            "split header name and value are not one header line"
+        );
+        let code = "h = {'x': 'Authorization: Bearer Syn7hetic'}";
+        assert_eq!(
+            source(code),
+            "h = {'x': 'Authorization: Bearer ***redacted***'}"
+        );
     }
 
     #[test]

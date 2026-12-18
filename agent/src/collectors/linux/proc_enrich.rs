@@ -236,9 +236,19 @@ pub fn interpreter_context(comm: &str, exe: &str, cmdline: &str) -> Option<Inter
     let indicators = script_indicators(cmdline, &inline_script, &decoded_payloads);
     // Indicators are taken from the clear text above; what is kept and shipped
     // is redacted (TRAPD-Agent#403). The command line itself already is.
-    let redact = |s: String| match trapd_schema::redact_unix::script(&s) {
-        std::borrow::Cow::Owned(clean) => clean,
-        std::borrow::Cow::Borrowed(_) => s,
+    // Shell syntax only for shells: in Python, Perl, Ruby, Node … a
+    // `--password=x` inside a string literal is no option.
+    let shell = matches!(lang, "bash" | "sh" | "zsh");
+    let redact = |s: String| {
+        let clean = if shell {
+            trapd_schema::redact_unix::script(&s)
+        } else {
+            trapd_schema::redact_unix::source(&s)
+        };
+        match clean {
+            std::borrow::Cow::Owned(clean) => clean,
+            std::borrow::Cow::Borrowed(_) => s,
+        }
     };
     let inline_script = inline_script.map(redact);
     let decoded_payloads: Vec<String> = decoded_payloads.into_iter().map(redact).collect();
@@ -673,6 +683,15 @@ mod tests {
         .unwrap();
         assert_eq!(i.lang, "bash");
         assert!(i.indicators.contains(&"reverse_shell".to_string()));
+    }
+
+    #[test]
+    fn non_shell_inline_code_keeps_option_like_literals() {
+        let cmdline = "python3 -c print('--password=example'); open('https://app:Syn7hetic@h/')";
+        let i = interpreter_context("python3", "/usr/bin/python3", cmdline).unwrap();
+        let script = i.inline_script.unwrap();
+        assert!(script.contains("--password=example"), "{script}");
+        assert!(!script.contains("Syn7hetic"), "{script}");
     }
 
     #[test]
