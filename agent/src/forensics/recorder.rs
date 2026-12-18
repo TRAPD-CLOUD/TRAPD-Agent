@@ -257,6 +257,9 @@ mod tests {
         assert!(history[0].summary.len() <= MAX_SUMMARY_BYTES);
     }
 
+    // Unix only: the Windows redactor covers `net user` passwords, not
+    // credential options (its own tests live in trapd-schema).
+    #[cfg(unix)]
     #[test]
     fn history_keeps_command_lines_redacted() {
         let recorder = FlightRecorder::new(2);
