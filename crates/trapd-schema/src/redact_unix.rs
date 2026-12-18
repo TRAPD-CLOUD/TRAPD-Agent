@@ -177,12 +177,15 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
     let boundary = |w: &str| script && is_separator(w);
     let mut program = "";
     let mut command_start = true;
+    // After `--` a command takes no more options: `grep -- --password f`.
+    let mut options_done = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
         let bare = unquote(arg);
         if boundary(arg) {
             command_start = true;
+            options_done = false;
             i += 1;
             continue;
         }
@@ -210,7 +213,10 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
             findings.push(inner(at));
         }
         let mysql = MYSQL_FAMILY.contains(&program);
-        if (mysql || program == "sshpass") && bare.starts_with("-p") && bare.len() > 2 {
+        if options_done {
+        } else if bare == "--" && !command_start {
+            options_done = true;
+        } else if (mysql || program == "sshpass") && bare.starts_with("-p") && bare.len() > 2 {
             findings.push(inner(2));
         } else if program == "sshpass" && arg == "-p" {
             if let Some(next) = args.get(i + 1).filter(|n| !boundary(n)) {
@@ -268,7 +274,7 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
 
 /// A command boundary word of a shell script (`shell_words` emits these).
 fn is_separator(word: &str) -> bool {
-    matches!(word, ";" | "\n" | "|" | "||" | "&" | "&&")
+    matches!(word, ";" | "\n" | "|" | "||" | "&" | "&&" | "(" | ")")
 }
 
 fn unquote(arg: &str) -> &str {
@@ -281,8 +287,8 @@ fn unquote(arg: &str) -> &str {
 }
 
 /// Split a shell script into words; quotes and backslash escapes keep
-/// whitespace inside a word and stay part of it. `;`, newline, `|` and `&`
-/// outside quotes are words of their own.
+/// whitespace inside a word and stay part of it. `;`, newline, `|`, `&` and
+/// the subshell parentheses outside quotes are words of their own.
 fn shell_words(script: &str) -> Vec<Range<usize>> {
     let mut words = Vec::new();
     let mut start: Option<usize> = None;
@@ -306,7 +312,7 @@ fn shell_words(script: &str) -> Vec<Range<usize>> {
                 quote = Some(c);
                 start.get_or_insert(at);
             }
-            ';' | '\n' | '|' | '&' => {
+            ';' | '\n' | '|' | '&' | '(' | ')' => {
                 if let Some(s) = start.take() {
                     words.push(s..at);
                 }
@@ -675,6 +681,27 @@ mod tests {
         assert!(out[1].starts_with("-uadmin:"));
         let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
         assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn subshells_and_substitutions_are_scanned() {
+        for s in [
+            "(mysql -pSyn7hetic db)",
+            "echo $(mysql -pSyn7hetic -e 'select 1')",
+        ] {
+            let out = script(s);
+            assert!(!out.contains("Syn7hetic"), "{s} -> {out}");
+        }
+    }
+
+    #[test]
+    fn no_options_after_the_option_terminator() {
+        let argv = ["grep", "--", "--password", "report.sql"];
+        assert_eq!(args(&argv)[3], "report.sql");
+        assert_eq!(
+            script("grep -- -pfoo x; mysql -pSyn7hetic db"),
+            "grep -- -pfoo x; mysql -p***redacted*** db"
+        );
     }
 
     #[test]
