@@ -190,28 +190,42 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
         } else if let Some(at) = authorization_value(bare) {
             findings.push(whole(at + (arg.len() - bare.len()).min(1)));
         }
+        // Options are matched on the unquoted word (`'-pSecret'` reaches the
+        // program as `-pSecret`); `inner` maps a range back into `arg` and
+        // keeps a closing quote out of it.
+        let off = arg.len() - bare.len();
+        let off = off.min(1);
+        let inner = |at: usize| (i, off + at..off + bare.len());
         let mysql = MYSQL_FAMILY.contains(&program);
-        if (mysql || program == "sshpass") && arg.starts_with("-p") && arg.len() > 2 {
-            findings.push(whole(2));
+        if (mysql || program == "sshpass") && bare.starts_with("-p") && bare.len() > 2 {
+            findings.push(inner(2));
         } else if program == "sshpass" && arg == "-p" {
             if let Some(next) = args.get(i + 1) {
                 findings.push((i + 1, 0..next.len()));
                 i += 2;
                 continue;
             }
-        } else if program == "curl" && matches!(arg, "-u" | "--user" | "-U" | "--proxy-user") {
+        } else if program == "curl"
+            && (bare.starts_with("-u") || bare.starts_with("-U"))
+            && bare.len() > 2
+        {
+            // Attached short option: `-uuser:pass`.
+            if let Some(at) = after_colon(&bare[2..]) {
+                findings.push(inner(2 + at));
+            }
+        } else if program == "curl" && matches!(bare, "-u" | "--user" | "-U" | "--proxy-user") {
             if let Some(at) = args.get(i + 1).and_then(|n| after_colon(n)) {
                 findings.push((i + 1, at..args[i + 1].len()));
                 i += 2;
                 continue;
             }
-        } else if let Some((name, value_at)) = option_name(arg) {
+        } else if let Some((name, value_at)) = option_name(bare) {
             // `--from-literal=password=<v>`: an assignment as the value.
-            if let Some(v) = value_at.and_then(|at| assignment_value(&arg[at..]).map(|v| at + v)) {
-                findings.push(whole(v));
-            } else if is_credential_option(name, arg.starts_with("--")) {
+            if let Some(v) = value_at.and_then(|at| assignment_value(&bare[at..]).map(|v| at + v)) {
+                findings.push(inner(v));
+            } else if is_credential_option(name, bare.starts_with("--")) {
                 match value_at {
-                    Some(at) if at < arg.len() => findings.push(whole(at)),
+                    Some(at) if at < bare.len() => findings.push(inner(at)),
                     Some(_) => {}
                     None => {
                         if let Some(next) = args.get(i + 1).filter(|n| !n.starts_with('-')) {
@@ -598,6 +612,29 @@ mod tests {
         let out = args(&["curl", "-u", "admin:Syn7hetic", "localhost"]);
         assert!(!out[2].contains("Syn7hetic"), "{out:?}");
         assert!(out[2].starts_with("admin:"));
+    }
+
+    #[test]
+    fn curl_attached_user_is_redacted() {
+        let out = args(&["curl", "-uadmin:Syn7hetic", "https://h/"]);
+        assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+        assert!(out[1].starts_with("-uadmin:"));
+        let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
+        assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn quoted_credential_options_in_scripts_are_redacted() {
+        for s in [
+            "mysql '-pSyn7hetic' db",
+            "mysql \"-pSyn7hetic\" db",
+            "tool '--password=Syn7hetic' run",
+            "curl '-uadmin:Syn7hetic' https://h/",
+        ] {
+            let out = script(s);
+            assert!(!out.contains("Syn7hetic"), "{s} -> {out}");
+            assert_eq!(out.matches('\'').count(), s.matches('\'').count(), "{out}");
+        }
     }
 
     #[test]
