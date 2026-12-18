@@ -329,11 +329,13 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
 fn substitutions(word: &str) -> Vec<Range<usize>> {
     let b = word.as_bytes();
     let mut out = Vec::new();
-    let (mut i, mut single) = (0, false);
+    let (mut i, mut single, mut double) = (0, false, false);
     while i < b.len() {
         match b[i] {
             b'\\' if !single => i += 1,
-            b'\'' => single = !single,
+            // An apostrophe inside double quotes is literal.
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
             b'$' if !single && b.get(i + 1) == Some(&b'(') => {
                 let mut depth = 1;
                 let mut j = i + 2;
@@ -1022,6 +1024,12 @@ mod tests {
         assert!(!out.join(" ").contains("Syn7hetic"), "{out:?}");
         let lit = args(&["sh", "-c", "echo '$(not run)' done"]);
         assert_eq!(lit[2], "echo '$(not run)' done");
+    }
+
+    #[test]
+    fn apostrophe_in_double_quotes_keeps_substitution_scanned() {
+        let out = args(&["sh", "-c", "echo \"it's $(mysql -pSyn7hetic db)\""]);
+        assert!(!out.join(" ").contains("Syn7hetic"), "{out:?}");
     }
 
     #[test]
