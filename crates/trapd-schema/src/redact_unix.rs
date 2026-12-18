@@ -170,14 +170,18 @@ type Finding = (usize, Range<usize>);
 /// Ranges to redact in a list of arguments that form one or more commands.
 /// `quoted` arguments may still carry their shell quotes; a closing quote is
 /// kept out of a range that runs to the end.
-fn scan(args: &[&str], findings: &mut Vec<Finding>) {
+/// `script` is true for the words of a shell script, where an unquoted `;`,
+/// `|`, `&&` … ends a command; in an argument vector they are plain data.
+fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
+    // Checked on the raw word: a quoted `';'` is data in a script too.
+    let boundary = |w: &str| script && is_separator(w);
     let mut program = "";
     let mut command_start = true;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
         let bare = unquote(arg);
-        if is_separator(bare) {
+        if boundary(arg) {
             command_start = true;
             i += 1;
             continue;
@@ -209,7 +213,7 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
         if (mysql || program == "sshpass") && bare.starts_with("-p") && bare.len() > 2 {
             findings.push(inner(2));
         } else if program == "sshpass" && arg == "-p" {
-            if let Some(next) = args.get(i + 1).filter(|n| !is_separator(n)) {
+            if let Some(next) = args.get(i + 1).filter(|n| !boundary(n)) {
                 findings.push((i + 1, 0..next.len()));
                 i += 2;
                 continue;
@@ -222,10 +226,15 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
             if let Some(at) = after_colon(&bare[2..]) {
                 findings.push(inner(2 + at));
             }
+        } else if program == "curl" && bare.starts_with("-H") && bare.len() > 2 {
+            // Attached header: `-HAuthorization: Bearer <v>`.
+            if let Some(at) = authorization_value(&bare[2..]) {
+                findings.push(inner(2 + at));
+            }
         } else if program == "curl" && matches!(bare, "-u" | "--user" | "-U" | "--proxy-user") {
             if let Some(at) = args
                 .get(i + 1)
-                .filter(|n| !is_separator(n))
+                .filter(|n| !boundary(n))
                 .and_then(|n| after_colon(n))
             {
                 findings.push((i + 1, at..args[i + 1].len()));
@@ -243,7 +252,7 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
                     None => {
                         if let Some(next) = args
                             .get(i + 1)
-                            .filter(|n| !n.starts_with('-') && !is_separator(n))
+                            .filter(|n| !n.starts_with('-') && !boundary(n))
                         {
                             findings.push((i + 1, 0..next.len()));
                             i += 2;
@@ -331,7 +340,7 @@ fn scan_script(script: &str) -> Vec<Range<usize>> {
     let words = shell_words(script);
     let texts: Vec<&str> = words.iter().map(|r| &script[r.clone()]).collect();
     let mut findings = Vec::new();
-    scan(&texts, &mut findings);
+    scan(&texts, true, &mut findings);
     findings
         .into_iter()
         .map(|(i, r)| {
@@ -390,7 +399,7 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
         return out;
     }
     let mut findings = Vec::new();
-    scan(args, &mut findings);
+    scan(args, false, &mut findings);
     let mut per_arg: Vec<Vec<Range<usize>>> = vec![Vec::new(); args.len()];
     for (i, r) in findings {
         per_arg[i].push(r);
@@ -666,6 +675,24 @@ mod tests {
         assert!(out[1].starts_with("-uadmin:"));
         let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
         assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn separators_in_an_argument_vector_are_data() {
+        let argv = ["printf", "%s", ";", "mysql", "-pnot-a-password"];
+        assert_eq!(args(&argv)[4], "-pnot-a-password");
+        // Quoted in a script, `;` is data as well.
+        assert_eq!(
+            script("printf %s ';' mysql -pnotsecret"),
+            "printf %s ';' mysql -pnotsecret"
+        );
+    }
+
+    #[test]
+    fn curl_attached_authorization_header_is_redacted() {
+        let out = args(&["curl", "-HAuthorization: Bearer Syn7hetic", "localhost"]);
+        assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+        assert!(out[1].starts_with("-HAuthorization: Bearer "), "{out:?}");
     }
 
     #[test]
