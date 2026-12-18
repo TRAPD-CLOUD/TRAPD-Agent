@@ -510,12 +510,17 @@ pub fn source(text: &str) -> Cow<'_, str> {
     let mut ranges = Vec::new();
     let mut at = 0;
     for part in text.split(['"', '\'', '`', '\n']) {
-        let mut word_at = at;
-        for word in part.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
-            if let Some(r) = url_password(word) {
-                ranges.push(word_at + r.start..word_at + r.end);
+        // Byte offsets come from the separators themselves: whitespace may
+        // be wider than one byte (U+00A0, U+3000).
+        let mut word_at = 0;
+        for (sep_at, sep) in part
+            .match_indices(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+            .chain(std::iter::once((part.len(), "")))
+        {
+            if let Some(r) = url_password(&part[word_at..sep_at]) {
+                ranges.push(at + word_at + r.start..at + word_at + r.end);
             }
-            word_at += word.len() + 1;
+            word_at = sep_at + sep.len();
         }
         let lower = part.to_ascii_lowercase();
         if let Some(h) = lower.find("authorization:") {
@@ -929,6 +934,15 @@ mod tests {
         let out = script("echo ready\nmysql -pSyn7hetic db");
         assert!(!out.contains("Syn7hetic"), "{out}");
         assert!(out.starts_with("echo ready\nmysql -p"));
+    }
+
+    #[test]
+    fn source_offsets_survive_multibyte_whitespace() {
+        let text = "x =\u{3000}\u{a0}'https://u:Syn7hetic@h/' # \u{3000}ok";
+        let out = source(text);
+        assert!(!out.contains("Syn7hetic"), "{out}");
+        assert!(out.contains("https://u:"), "{out}");
+        assert!(out.ends_with("@h/' # \u{3000}ok"), "{out}");
     }
 
     #[test]
