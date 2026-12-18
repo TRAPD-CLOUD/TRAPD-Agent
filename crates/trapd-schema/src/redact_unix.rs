@@ -149,14 +149,17 @@ fn after_colon(value: &str) -> Option<usize> {
 }
 
 /// The password of URL userinfo: `scheme://user:password@...`.
-fn url_password(arg: &str) -> Option<Range<usize>> {
-    let start = arg.find("://")? + 3;
-    let rest = &arg[start..];
-    let authority_end = rest.find(['/', '?', '#', ' ']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let at = authority.rfind('@')?;
-    let colon = authority[..at].find(':')?;
-    (colon + 1 < at).then(|| start + colon + 1..start + at)
+/// The userinfo password of every URL in `arg`.
+fn url_passwords(arg: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    arg.match_indices("://").filter_map(|(scheme_end, _)| {
+        let start = scheme_end + 3;
+        let rest = &arg[start..];
+        let authority_end = rest.find(['/', '?', '#', ' ']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let at = authority.rfind('@')?;
+        let colon = authority[..at].find(':')?;
+        (colon + 1 < at).then(|| start + colon + 1..start + at)
+    })
 }
 
 /// `NAME=value` with a name that names a secret.
@@ -244,7 +247,7 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
         // range back into `arg` and keeps a closing quote out of it.
         let off = (arg.len() - bare.len()).min(1);
         let inner = |at: usize| (i, off + at..off + bare.len());
-        if let Some(r) = url_password(arg) {
+        for r in url_passwords(arg) {
             findings.push((i, r));
         }
         if let Some(at) = assignment_value(bare) {
@@ -321,9 +324,48 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
     }
 }
 
+/// Bodies of the command substitutions `$(…)` and `` `…` `` in one shell
+/// word, outermost only. Text in single quotes is literal and skipped.
+fn substitutions(word: &str) -> Vec<Range<usize>> {
+    let b = word.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut single) = (0, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if !single => i += 1,
+            b'\'' => single = !single,
+            b'$' if !single && b.get(i + 1) == Some(&b'(') => {
+                let mut depth = 1;
+                let mut j = i + 2;
+                while j < b.len() && depth > 0 {
+                    match b[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let end = if depth == 0 { j - 1 } else { b.len() };
+                out.push(i + 2..end);
+                i = j;
+                continue;
+            }
+            b'`' if !single => {
+                let end = word[i + 1..].find('`').map_or(b.len(), |e| i + 1 + e);
+                out.push(i + 1..end);
+                i = end + 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 /// A command boundary word of a shell script (`shell_words` emits these).
 fn is_separator(word: &str) -> bool {
-    matches!(word, ";" | "\n" | "|" | "||" | "&" | "&&" | "(" | ")")
+    matches!(word, ";" | "\n" | "|" | "||" | "&" | "&&" | "(" | ")" | "`")
 }
 
 fn unquote(arg: &str) -> &str {
@@ -337,7 +379,8 @@ fn unquote(arg: &str) -> &str {
 
 /// Split a shell script into words; quotes and backslash escapes keep
 /// whitespace inside a word and stay part of it. `;`, newline, `|`, `&` and
-/// the subshell parentheses outside quotes are words of their own.
+/// the subshell parentheses and backticks outside quotes are words of their
+/// own.
 fn shell_words(script: &str) -> Vec<Range<usize>> {
     let mut words = Vec::new();
     let mut start: Option<usize> = None;
@@ -361,7 +404,7 @@ fn shell_words(script: &str) -> Vec<Range<usize>> {
                 quote = Some(c);
                 start.get_or_insert(at);
             }
-            ';' | '\n' | '|' | '&' | '(' | ')' => {
+            ';' | '\n' | '|' | '&' | '(' | ')' | '`' => {
                 if let Some(s) = start.take() {
                     words.push(s..at);
                 }
@@ -392,7 +435,30 @@ fn shell_words(script: &str) -> Vec<Range<usize>> {
 
 /// Ranges to redact in a shell script (the argument of `sh -c`).
 fn scan_script(script: &str) -> Vec<Range<usize>> {
+    scan_script_nested(script, 0)
+}
+
+/// Command substitutions nest at most this deep before the rest of a word
+/// is left to the outer scan.
+const MAX_SUBSTITUTION_DEPTH: usize = 4;
+
+fn scan_script_nested(script: &str, depth: usize) -> Vec<Range<usize>> {
     let words = shell_words(script);
+    // A double-quoted word stays one word, but `$(…)` and `` `…` `` inside it
+    // still run as commands: scan their bodies as scripts of their own.
+    let mut nested = Vec::new();
+    if depth < MAX_SUBSTITUTION_DEPTH {
+        for w in &words {
+            for body in substitutions(&script[w.clone()]) {
+                let base = w.start + body.start;
+                nested.extend(
+                    scan_script_nested(&script[base..w.start + body.end], depth + 1)
+                        .into_iter()
+                        .map(|r| base + r.start..base + r.end),
+                );
+            }
+        }
+    }
     let texts: Vec<&str> = words.iter().map(|r| &script[r.clone()]).collect();
     let mut findings = Vec::new();
     scan(&texts, true, &mut findings);
@@ -416,6 +482,7 @@ fn scan_script(script: &str) -> Vec<Range<usize>> {
             }
             words[i].start + start..words[i].start + end
         })
+        .chain(nested)
         .collect()
 }
 
@@ -517,7 +584,7 @@ pub fn source(text: &str) -> Cow<'_, str> {
             .match_indices(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
             .chain(std::iter::once((part.len(), "")))
         {
-            if let Some(r) = url_password(&part[word_at..sep_at]) {
+            for r in url_passwords(&part[word_at..sep_at]) {
                 ranges.push(at + word_at + r.start..at + word_at + r.end);
             }
             word_at = sep_at + sep.len();
@@ -943,6 +1010,25 @@ mod tests {
         assert!(!out.contains("Syn7hetic"), "{out}");
         assert!(out.contains("https://u:"), "{out}");
         assert!(out.ends_with("@h/' # \u{3000}ok"), "{out}");
+    }
+
+    #[test]
+    fn command_substitution_in_double_quotes_is_scanned() {
+        let out = args(&[
+            "sh",
+            "-c",
+            "echo \"$(mysql -pSyn7hetic db)\" `curl -u u:Syn7hetic h`",
+        ]);
+        assert!(!out.join(" ").contains("Syn7hetic"), "{out:?}");
+        let lit = args(&["sh", "-c", "echo '$(not run)' done"]);
+        assert_eq!(lit[2], "echo '$(not run)' done");
+    }
+
+    #[test]
+    fn every_url_in_inline_source_is_redacted() {
+        let out = source("a=\"https://public/\"; b=\"https://u:Syn7hetic@h/\"");
+        assert!(!out.contains("Syn7hetic"), "{out}");
+        assert!(out.contains("https://public/"), "{out}");
     }
 
     #[test]
