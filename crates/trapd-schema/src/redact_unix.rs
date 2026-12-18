@@ -159,6 +159,11 @@ fn authorization_value(arg: &str) -> Option<usize> {
     (value_at + skip < arg.len()).then_some(value_at + skip)
 }
 
+/// Shell reserved words after which a new command starts.
+const SHELL_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "while", "until", "do", "!", "{", "time",
+];
+
 /// One finding: argument index and the byte range inside it to replace.
 type Finding = (usize, Range<usize>);
 
@@ -178,6 +183,12 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
             continue;
         }
         if command_start && !is_env_assignment(bare) {
+            // A reserved word (`if mysql …`, `then curl …`) opens a command
+            // without being one; the program is the word after it.
+            if SHELL_KEYWORDS.contains(&bare) {
+                i += 1;
+                continue;
+            }
             program = basename(bare);
             command_start = false;
         }
@@ -645,6 +656,19 @@ mod tests {
         assert!(out[1].starts_with("-uadmin:"));
         let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
         assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn commands_after_shell_keywords_are_scanned() {
+        for s in [
+            "if mysql -pSyn7hetic db; then echo ok; fi",
+            "true; then sshpass -pSyn7hetic ssh h",
+            "while mysql -pSyn7hetic -e 'select 1'; do sleep 1; done",
+            "! mysql -pSyn7hetic db",
+        ] {
+            let out = script(s);
+            assert!(!out.contains("Syn7hetic"), "{s} -> {out}");
+        }
     }
 
     #[test]
