@@ -177,7 +177,7 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
     while i < args.len() {
         let arg = args[i];
         let bare = unquote(arg);
-        if matches!(bare, ";" | "\n" | "|" | "||" | "&" | "&&") {
+        if is_separator(bare) {
             command_start = true;
             i += 1;
             continue;
@@ -192,26 +192,24 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
             program = basename(bare);
             command_start = false;
         }
-        let whole = |at: usize| (i, at..arg.len());
+        // Assignments and options are matched on the unquoted word
+        // (`'-pSecret'` reaches the program as `-pSecret`); `inner` maps a
+        // range back into `arg` and keeps a closing quote out of it.
+        let off = (arg.len() - bare.len()).min(1);
+        let inner = |at: usize| (i, off + at..off + bare.len());
         if let Some(r) = url_password(arg) {
             findings.push((i, r));
         }
-        if let Some(at) = assignment_value(arg) {
-            findings.push(whole(at));
+        if let Some(at) = assignment_value(bare) {
+            findings.push(inner(at));
         } else if let Some(at) = authorization_value(bare) {
-            findings.push(whole(at + (arg.len() - bare.len()).min(1)));
+            findings.push(inner(at));
         }
-        // Options are matched on the unquoted word (`'-pSecret'` reaches the
-        // program as `-pSecret`); `inner` maps a range back into `arg` and
-        // keeps a closing quote out of it.
-        let off = arg.len() - bare.len();
-        let off = off.min(1);
-        let inner = |at: usize| (i, off + at..off + bare.len());
         let mysql = MYSQL_FAMILY.contains(&program);
         if (mysql || program == "sshpass") && bare.starts_with("-p") && bare.len() > 2 {
             findings.push(inner(2));
         } else if program == "sshpass" && arg == "-p" {
-            if let Some(next) = args.get(i + 1) {
+            if let Some(next) = args.get(i + 1).filter(|n| !is_separator(n)) {
                 findings.push((i + 1, 0..next.len()));
                 i += 2;
                 continue;
@@ -225,7 +223,11 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
                 findings.push(inner(2 + at));
             }
         } else if program == "curl" && matches!(bare, "-u" | "--user" | "-U" | "--proxy-user") {
-            if let Some(at) = args.get(i + 1).and_then(|n| after_colon(n)) {
+            if let Some(at) = args
+                .get(i + 1)
+                .filter(|n| !is_separator(n))
+                .and_then(|n| after_colon(n))
+            {
                 findings.push((i + 1, at..args[i + 1].len()));
                 i += 2;
                 continue;
@@ -239,7 +241,10 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
                     Some(at) if at < bare.len() => findings.push(inner(at)),
                     Some(_) => {}
                     None => {
-                        if let Some(next) = args.get(i + 1).filter(|n| !n.starts_with('-')) {
+                        if let Some(next) = args
+                            .get(i + 1)
+                            .filter(|n| !n.starts_with('-') && !is_separator(n))
+                        {
                             findings.push((i + 1, 0..next.len()));
                             i += 2;
                             continue;
@@ -250,6 +255,11 @@ fn scan(args: &[&str], findings: &mut Vec<Finding>) {
         }
         i += 1;
     }
+}
+
+/// A command boundary word of a shell script (`shell_words` emits these).
+fn is_separator(word: &str) -> bool {
+    matches!(word, ";" | "\n" | "|" | "||" | "&" | "&&")
 }
 
 fn unquote(arg: &str) -> &str {
@@ -656,6 +666,26 @@ mod tests {
         assert!(out[1].starts_with("-uadmin:"));
         let out = args(&["curl", "-Uproxy:Syn7hetic", "https://h/"]);
         assert!(!out[1].contains("Syn7hetic"), "{out:?}");
+    }
+
+    #[test]
+    fn separators_are_never_option_values() {
+        let s = "psql --password; curl -u admin:Syn7hetic https://h/";
+        let out = script(s);
+        assert!(!out.contains("Syn7hetic"), "{out}");
+        assert!(out.starts_with("psql --password; curl -u admin:"), "{out}");
+    }
+
+    #[test]
+    fn quoted_assignments_are_redacted() {
+        for s in [
+            "env 'PGPASSWORD=Syn7hetic' psql",
+            "env \"PGPASSWORD=Syn7hetic\" psql",
+        ] {
+            let out = script(s);
+            assert!(!out.contains("Syn7hetic"), "{s} -> {out}");
+            assert_eq!(out.matches(['\'', '"']).count(), 2, "{out}");
+        }
     }
 
     #[test]
