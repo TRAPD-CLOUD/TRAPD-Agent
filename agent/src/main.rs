@@ -269,7 +269,8 @@ async fn main() -> Result<()> {
     // (enrollment, ingest, heartbeat, config-pull, command-pull) are skipped.
     // Enabled explicitly with TRAPD_OFFLINE=1, or implicitly when no backend
     // URL is configured (so a bare `trapd-agent` run just works for testing).
-    let backend_configured = std::env::var("TRAPD_BACKEND_URL").is_ok_and(|u| !u.trim().is_empty());
+    let backend_configured =
+        std::env::var("TRAPD_BACKEND_URL").is_ok_and(|u| !u.trim().is_empty());
     let offline = env_truthy("TRAPD_OFFLINE") || !backend_configured;
 
     let mut backend_change = None;

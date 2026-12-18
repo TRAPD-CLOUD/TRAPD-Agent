@@ -407,6 +407,7 @@ impl Metrics {
         self.spool_evicted_priority.fetch_add(n, Ordering::Relaxed);
     }
 
+
     // ── Transport ────────────────────────────────────────────────────────────
 
     pub fn transport_batch_sent(&self) {
