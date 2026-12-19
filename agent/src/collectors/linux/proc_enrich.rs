@@ -767,8 +767,8 @@ mod tests {
         let cmdline = "python3 -c print('--password=example'); open('https://app:Syn7hetic@h/')";
         let i = interpreter_context("python3", "/usr/bin/python3", cmdline).unwrap();
         let script = i.inline_script.unwrap();
-        assert!(script.contains("--password=example"), "{script}");
-        assert!(!script.contains("Syn7hetic"), "{script}");
+        assert!(script.contains("--password=example"));
+        assert!(!script.contains("Syn7hetic"));
     }
 
     #[test]
@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(i.lang, "powershell");
         assert_no_secret(&i, "Syn7hetic");
         let script = i.inline_script.unwrap();
-        assert!(script.contains("Connect-Thing -Password"), "{script}");
+        assert!(script.contains("Connect-Thing -Password"));
     }
 
     #[test]
@@ -830,7 +830,7 @@ mod tests {
         let i = interpreter_context("pwsh", "/usr/bin/pwsh", cmdline).unwrap();
         assert_no_secret(&i, "Syn7hetic");
         let script = i.inline_script.unwrap();
-        assert!(script.contains("ConvertTo-SecureString"), "{script}");
+        assert!(script.contains("ConvertTo-SecureString"));
         let payload = utf16le_b64("$token = 'Syn7hetic4'; Invoke-Thing");
         let cmdline = format!("pwsh -EncodedCommand {payload}");
         let i = interpreter_context("pwsh", "/usr/bin/pwsh", &cmdline).unwrap();
@@ -869,8 +869,8 @@ mod tests {
                 format!("{comm} -c import base64,os; os.system(base64.b64decode('{b64}'))");
             let i = interpreter_context(comm, exe, &cmdline).unwrap();
             let script = i.inline_script.clone().unwrap();
-            assert!(!script.contains(&b64), "{comm}: {script}");
-            assert!(script.contains("b64decode("), "{comm}: {script}");
+            assert!(!script.contains(&b64), "{comm}");
+            assert!(script.contains("b64decode("), "{comm}");
             assert_no_secret(&i, "Syn7hetic");
         }
     }
@@ -914,10 +914,7 @@ mod tests {
         let cmdline = format!("bash -c echo {} | base64 -d | sh", b64(&payload));
         let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
         let script = i.inline_script.clone().unwrap();
-        assert!(
-            !script.contains(&b64("mysql -pSyn7hetic")[..12]),
-            "{script}"
-        );
+        assert!(!script.contains(&b64("mysql -pSyn7hetic")[..12]));
         assert_no_secret(&i, "Syn7hetic");
     }
 
@@ -1034,9 +1031,9 @@ mod tests {
         let cmdline = format!("bash -c export T={blob}; echo $T | base64 -d | sh");
         let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
         let inline = i.inline_script.unwrap();
-        assert!(!inline.contains(&blob), "{inline}");
+        assert!(!inline.contains(&blob));
         let clean = b64(&format!("mysql -p{MARKER}"));
-        assert!(inline.contains(&format!("T={clean}")), "{inline}");
+        assert!(inline.contains(&format!("T={clean}")));
     }
 
     #[test]
