@@ -646,9 +646,12 @@ fn may_hold_secret(arg: &str) -> bool {
 /// argument boundaries stay as the program received them.
 pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
     let mut out = credential_args(args);
-    // `powershell -Command "$Password = 'x'"`: PowerShell syntax in every
-    // argument of a PowerShell process.
-    if program_index(args).is_some_and(|p| crate::redact_ps::is_powershell(args[p])) {
+    // `pwsh -Command "$Password = 'x'"`, also behind a shell
+    // (`bash -c "pwsh -c '…'"`): PowerShell syntax in every argument.
+    if args
+        .iter()
+        .any(|a| crate::redact_ps::mentions_powershell(a))
+    {
         for arg in &mut out {
             if let Cow::Owned(clean) = crate::redact_ps::redact(arg) {
                 *arg = Cow::Owned(clean);
@@ -657,9 +660,13 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
     }
     // Base64 blobs whose decoded text holds a credential, all arguments
     // sharing one work budget.
+    // Blobs that cannot be checked are kept: the command line is the only
+    // copy of the evidence, and padding must not erase it.
     let mut budget = crate::redact_blob::WORK_BUDGET;
     for arg in &mut out {
-        if let Cow::Owned(clean) = crate::redact_blob::mask(arg, &mut budget) {
+        if let Cow::Owned(clean) =
+            crate::redact_blob::mask(arg, &mut budget, crate::redact_blob::Unchecked::Keep)
+        {
             *arg = Cow::Owned(clean);
         }
     }
@@ -793,10 +800,19 @@ pub fn script(text: &str) -> Cow<'_, str> {
 pub fn joined(cmdline: &str) -> Cow<'_, str> {
     let parts: Vec<&str> = cmdline.split(' ').collect();
     let clean = args(&parts);
-    if clean.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
-        return Cow::Borrowed(cmdline);
+    let mut line = if clean.iter().all(|c| matches!(c, Cow::Borrowed(_))) {
+        Cow::Borrowed(cmdline)
+    } else {
+        Cow::Owned(clean.join(" "))
+    };
+    // PowerShell statements span spaces (`$Password = 'x'`): read them on
+    // the whole line, not per fragment.
+    if crate::redact_ps::mentions_powershell(cmdline) {
+        if let Cow::Owned(clean) = crate::redact_ps::redact(&line) {
+            line = Cow::Owned(clean);
+        }
     }
-    Cow::Owned(clean.join(" "))
+    line
 }
 
 #[cfg(test)]
@@ -1372,7 +1388,8 @@ mod tests {
         let blob = b64(format!("curl -u admin:{S} https://h/x").as_bytes());
         let script = format!("echo {blob} | base64 -d | sh");
         let out = red(&["bash", "-c", &script]);
-        assert_eq!(out[2], format!("echo {MARKER} | base64 -d | sh"));
+        let clean = b64(format!("curl -u admin:{MARKER} https://h/x").as_bytes());
+        assert_eq!(out[2], format!("echo {clean} | base64 -d | sh"));
         let line = format!("bash -c echo {blob}|base64 -d|sh");
         let out = joined(&line);
         assert!(!out.contains(&blob), "{out}");
@@ -1404,5 +1421,14 @@ mod tests {
         // Not PowerShell: an assignment in Python source stays.
         let argv = ["python3", "-c", "password = 'x' if a else None"];
         assert_eq!(red(&argv)[2], argv[2]);
+    }
+
+    #[test]
+    fn pwsh_behind_a_shell_and_in_a_joined_line_is_redacted() {
+        let out = red(&["bash", "-c", &format!("pwsh -c \"$Password = '{S}'\"")]);
+        assert!(!out[2].contains(S), "{}", out[2]);
+        let line = format!("pwsh -NoProfile -Command $Password = '{S}'; Connect-X");
+        let out = joined(&line);
+        assert!(!out.contains(S) && out.contains("$Password = '"), "{out}");
     }
 }

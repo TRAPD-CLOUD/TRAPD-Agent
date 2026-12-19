@@ -343,7 +343,11 @@ fn redact_then_truncate(lang: &str, text: String, budget: &mut usize) -> String 
 /// decoded copy is shipped in `decoded_payloads`, the encoded copy would
 /// carry the secret past the redactor.
 fn mask_secret_blobs(script: String, budget: &mut usize) -> String {
-    match trapd_schema::redact_blob::mask(&script, budget) {
+    match trapd_schema::redact_blob::mask(
+        &script,
+        budget,
+        trapd_schema::redact_blob::Unchecked::Mask,
+    ) {
         std::borrow::Cow::Owned(clean) => clean,
         std::borrow::Cow::Borrowed(_) => script,
     }
@@ -1031,7 +1035,8 @@ mod tests {
         let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
         let inline = i.inline_script.unwrap();
         assert!(!inline.contains(&blob), "{inline}");
-        assert!(inline.contains(&format!("T={MARKER}")), "{inline}");
+        let clean = b64(&format!("mysql -p{MARKER}"));
+        assert!(inline.contains(&format!("T={clean}")), "{inline}");
     }
 
     #[test]

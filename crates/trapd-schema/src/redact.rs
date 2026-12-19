@@ -226,14 +226,15 @@ fn collect(text: &str, offset: usize, depth: u8, shell: bool, secrets: &mut Vec<
 /// there is nothing to redact.
 pub fn command_line(cmdline: &str) -> Cow<'_, str> {
     let mut line = net_user(cmdline);
-    let lower = cmdline.to_ascii_lowercase();
-    if lower.contains("powershell") || lower.contains("pwsh") {
+    if crate::redact_ps::mentions_powershell(cmdline) {
         if let Cow::Owned(clean) = crate::redact_ps::redact(&line) {
             line = Cow::Owned(clean);
         }
     }
     let mut budget = crate::redact_blob::WORK_BUDGET;
-    if let Cow::Owned(clean) = crate::redact_blob::mask(&line, &mut budget) {
+    if let Cow::Owned(clean) =
+        crate::redact_blob::mask(&line, &mut budget, crate::redact_blob::Unchecked::Keep)
+    {
         line = Cow::Owned(clean);
     }
     line
@@ -497,9 +498,14 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         let blob = base64::engine::general_purpose::STANDARD.encode(script);
+        let clean: Vec<u8> = format!("$token = '{MARKER}'")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let clean = base64::engine::general_purpose::STANDARD.encode(clean);
         assert_eq!(
             redacted(&format!("powershell -NoP -EncodedCommand {blob}")),
-            format!("powershell -NoP -EncodedCommand {MARKER}")
+            format!("powershell -NoP -EncodedCommand {clean}")
         );
         // Not PowerShell and no blob: kept.
         let plain = "cmd /c set password=x && echo done";
