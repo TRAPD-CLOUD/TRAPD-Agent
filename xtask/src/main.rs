@@ -13,6 +13,7 @@
 
 mod chain;
 mod chain_cli;
+mod compat;
 mod module_deps;
 mod release;
 
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
             build_ebpf(release)
         }
         Some("sign-release") => sign_release(&args[2..]),
+        Some("sign-compat") => sign_compat(&args[2..]),
         Some("release-keygen") => release_keygen(),
         Some(
             cmd @ ("release-keygen-v2"
@@ -112,6 +114,50 @@ fn sign_release(args: &[String]) -> ExitCode {
     }
 }
 
+/// `cargo xtask sign-compat --tag T --version V --statements FILE --proof FILE`
+/// — prints one `{"context","payload","signature"}` JSON line: the
+/// compatibility attestation for this release (see `compat.rs`). Same key and
+/// key source as `sign-release` (`RELEASE_SIGNING_KEY`), own signing context.
+fn sign_compat(args: &[String]) -> ExitCode {
+    let get = |name: &str| -> Option<&str> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    };
+    let (Some(tag), Some(version), Some(statements), Some(proof)) = (
+        get("--tag"),
+        get("--version"),
+        get("--statements"),
+        get("--proof"),
+    ) else {
+        return usage();
+    };
+    let result = (|| -> Result<String, String> {
+        let seed = env::var("RELEASE_SIGNING_KEY")
+            .map_err(|_| "RELEASE_SIGNING_KEY is not set".to_string())?;
+        let key = release::signing_key(&seed)?;
+        let statements =
+            std::fs::read(statements).map_err(|e| format!("read {statements}: {e}"))?;
+        let proof = std::fs::read(proof).map_err(|e| format!("read {proof}: {e}"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        compat::attest(&key, tag, version, &statements, &proof, now)
+    })();
+    match result {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `cargo xtask release-keygen` — one-time, run offline. Prints the secret seed
 /// (store it as the `RELEASE_SIGNING_KEY` secret, nowhere else) and the public
 /// key (provision it to agents as `TRAPD_RELEASE_PUBKEY_B64` and to the backend
@@ -137,6 +183,8 @@ fn usage() -> ExitCode {
         "Usage:\n  cargo xtask build-ebpf [--release]\n  cargo xtask module-deps [agent/src]\n  \
          cargo xtask sign-release --version V --os O --arch A --tag T \\\n    \
            --asset-name N --file PATH [--ebpf-asset-name N --ebpf-file PATH]\n    \
+           (key in $RELEASE_SIGNING_KEY)\n  \
+         cargo xtask sign-compat --tag T --version V --statements FILE --proof FILE\n    \
            (key in $RELEASE_SIGNING_KEY)\n  \
          cargo xtask release-keygen\n  \
          cargo xtask sign-release --v2 --delegation FILE … (key in $RELEASE_SIGNING_KEY_V2)\n  \
