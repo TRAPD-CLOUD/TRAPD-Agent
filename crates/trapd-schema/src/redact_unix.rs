@@ -196,7 +196,7 @@ fn authorization_value(arg: &str) -> Option<usize> {
     let value_at = arg.len() - value.len();
     // Keep a scheme word (`Bearer`, `Basic`) when one precedes the credential.
     let skip = match value.find(' ') {
-        Some(sp) if value[..sp].bytes().all(|b| b.is_ascii_alphabetic()) => sp + 1,
+        Some(sp) if is_scheme(&value[..sp]) => sp + 1,
         _ => 0,
     };
     (value_at + skip < arg.len()).then_some(value_at + skip)
@@ -211,10 +211,41 @@ fn is_header_name(word: &str) -> bool {
     })
 }
 
-/// An auth scheme word in front of a credential (`Bearer`, `Basic`).
+/// An HTTP auth scheme in front of a credential. Only known names: an
+/// all-letters credential must not be mistaken for a scheme and kept.
 fn is_scheme(word: &str) -> bool {
-    !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic())
+    [
+        "basic",
+        "bearer",
+        "digest",
+        "token",
+        "negotiate",
+        "ntlm",
+        "aws4-hmac-sha256",
+        "apikey",
+    ]
+    .iter()
+    .any(|s| word.eq_ignore_ascii_case(s))
 }
+
+/// Wrapper flags whose value is the next word (`sudo -u root`, `nice -n 5`).
+fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
+    let flags: &[&str] = match wrapper {
+        "sudo" => &[
+            "-u", "-g", "-C", "-h", "-U", "-r", "-t", "-p", "-D", "-R", "-T",
+        ],
+        "doas" => &["-u", "-C"],
+        "env" => &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+        "nice" => &["-n", "--adjustment"],
+        _ => &[],
+    };
+    flags.contains(&flag)
+}
+
+/// Commands that run the word after them (and their flags) as the program.
+const WRAPPERS: &[&str] = &[
+    "exec", "command", "builtin", "nohup", "setsid", "sudo", "doas", "env", "nice", "time",
+];
 
 /// Shell reserved words after which a new command starts.
 const SHELL_KEYWORDS: &[&str] = &[
@@ -234,6 +265,8 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
     let boundary = |w: &str| script && is_separator(w);
     let mut program = "";
     let mut command_start = true;
+    let mut wrapped = false;
+    let mut wrapper = "";
     // After `--` a command takes no more options: `grep -- --password f`.
     let mut options_done = false;
     let mut i = 0;
@@ -253,6 +286,23 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
                 i += 1;
                 continue;
             }
+            // `exec mysql …`, `sudo -E mysql …`: a wrapper runs the next word;
+            // its own flags (without values) are skipped too.
+            if WRAPPERS.contains(&basename(bare)) {
+                wrapper = basename(bare);
+                wrapped = true;
+                i += 1;
+                continue;
+            }
+            if wrapped && bare.starts_with('-') && bare.len() > 1 {
+                i += if wrapper_flag_takes_value(wrapper, bare) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            wrapped = false;
             program = basename(bare);
             command_start = false;
         }
@@ -1081,6 +1131,12 @@ mod tests {
     fn adversarial_inputs_never_leak_the_value() {
         let argvs: Vec<Vec<String>> = vec![
             vec!["mysql".into(), format!("-p{S}")],
+            vec![
+                "curl".into(),
+                "-H".into(),
+                format!("Authorization: Bearer {S}"),
+            ],
+            vec!["sudo".into(), "-E".into(), "mysql".into(), format!("-p{S}")],
             vec!["/opt/x/bin/mariadb".into(), format!("-p{S}")],
             vec!["app".into(), format!("--PASSWORD={S}")],
             vec!["app".into(), format!("--Db_Password={S}")],
@@ -1137,6 +1193,9 @@ mod tests {
             format!("mysql -p{S}\nls"),
             format!("echo \"$(echo \"$(mysql -p{S})\")\""),
             format!("PASSWORD={S} ./run"),
+            format!("exec mysql -p{S} db"),
+            format!("sudo -u admin nice -n 10 mysql -p{S} db"),
+            format!("sudo -E nohup /usr/bin/mysql -p{S} db"),
             format!("curl -H Authorization: Bearer {S} h"),
         ] {
             assert!(!script(&text).contains(S), "{text}");
@@ -1156,5 +1215,10 @@ mod tests {
             let _ = joined(&text);
         }
         assert!(!script(&format!("{}mysql -p{S}", "$(".repeat(64))).contains(S));
+        // An all-letters credential is no auth scheme.
+        assert_eq!(
+            joined("curl -H Authorization: Synthetic h"),
+            "curl -H Authorization: ***redacted*** h"
+        );
     }
 }
