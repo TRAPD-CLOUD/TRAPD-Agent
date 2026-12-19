@@ -366,7 +366,10 @@ fn run_sync(
 
             // ── Basic inotify event (always emitted) ──────────────────────────
             if let Some(action) = mask_to_action(mask) {
-                if suppress_generic_event(&path, &action, &mut coalescer, Instant::now()) {
+                if let Some(filtered) =
+                    suppress_generic_event(&path, &action, &mut coalescer, Instant::now())
+                {
+                    crate::telemetry::metrics::metrics().fs_event_filtered(filtered);
                     continue;
                 }
                 let operation = match action {
@@ -516,13 +519,9 @@ fn suppress_generic_event(
     action: &EventAction,
     coalescer: &mut Coalescer,
     now: Instant,
-) -> bool {
+) -> Option<heur::FsFiltered> {
     let critical = is_security_critical_path(path);
-    let noisy = path.contains("/__pycache__/")
-        || path.contains("/.cache/")
-        || path.ends_with('~')
-        || path.ends_with(".swp")
-        || path.ends_with(".tmp");
+    let noisy = noisy_class(path);
     let action_key = match action {
         EventAction::Create => "create",
         EventAction::Delete => "delete",
@@ -530,6 +529,24 @@ fn suppress_generic_event(
         _ => "other",
     };
     coalescer.suppress(path, action_key, critical, noisy, now)
+}
+
+/// Noise class of a low-value path, or `None`. Events on these paths are
+/// dropped but counted per class (TRAPD-Agent#399).
+fn noisy_class(path: &str) -> Option<&'static str> {
+    if path.contains("/__pycache__/") {
+        Some("pycache")
+    } else if path.contains("/.cache/") {
+        Some("user_cache")
+    } else if path.ends_with('~') {
+        Some("backup")
+    } else if path.ends_with(".swp") {
+        Some("swap")
+    } else if path.ends_with(".tmp") {
+        Some("tmp")
+    } else {
+        None
+    }
 }
 
 fn is_security_critical_path(path: &str) -> bool {
@@ -1180,24 +1197,27 @@ mod tests {
     fn repetitive_generic_events_are_coalesced() {
         let now = Instant::now();
         let mut recent = Coalescer::default();
-        assert!(!suppress_generic_event(
+        assert!(suppress_generic_event(
             "/tmp/trapd-detection-test",
             &EventAction::Modify,
             &mut recent,
             now
-        ));
+        )
+        .is_none());
         assert!(suppress_generic_event(
             "/tmp/trapd-detection-test",
             &EventAction::Modify,
             &mut recent,
             now + Duration::from_millis(10)
-        ));
-        assert!(!suppress_generic_event(
+        )
+        .is_some());
+        assert!(suppress_generic_event(
             "/tmp/trapd-detection-test",
             &EventAction::Modify,
             &mut recent,
             now + heur::GENERIC_COALESCE_WINDOW
-        ));
+        )
+        .is_none());
     }
 
     #[test]
@@ -1231,19 +1251,42 @@ mod tests {
             "/etc/ld.so.preload",
             "/usr/bin/sudo",
         ] {
-            assert!(!suppress_generic_event(
-                path,
-                &EventAction::Modify,
-                &mut recent,
-                now
-            ));
-            assert!(!suppress_generic_event(
-                path,
-                &EventAction::Modify,
-                &mut recent,
-                now
-            ));
+            assert!(suppress_generic_event(path, &EventAction::Modify, &mut recent, now).is_none());
+            assert!(suppress_generic_event(path, &EventAction::Modify, &mut recent, now).is_none());
         }
+    }
+
+    #[test]
+    fn noisy_drops_report_their_path_class() {
+        // TRAPD-Agent#399: staging locations are still filtered, but every
+        // drop names its class so the loss can be counted.
+        let mut recent = Coalescer::default();
+        let now = Instant::now();
+        for (path, class) in [
+            ("/home/a/.cache/pip/x.whl", "user_cache"),
+            ("/srv/app/__pycache__/m.pyc", "pycache"),
+            ("/tmp/payload.tmp", "tmp"),
+            ("/tmp/.notes.swp", "swap"),
+            ("/home/a/notes~", "backup"),
+        ] {
+            assert_eq!(
+                suppress_generic_event(path, &EventAction::Create, &mut recent, now),
+                Some(heur::FsFiltered {
+                    reason: "noisy",
+                    class,
+                    action: "create"
+                }),
+                "{path}"
+            );
+        }
+        // Not a noise class: forwarded.
+        assert!(suppress_generic_event(
+            "/tmp/payload.part",
+            &EventAction::Create,
+            &mut recent,
+            now
+        )
+        .is_none());
     }
 
     #[test]
@@ -1251,12 +1294,7 @@ mod tests {
         let mut recent = Coalescer::default();
         let now = Instant::now();
         for path in ["/home/a/.cache/x", "/tmp/a.swp", "/tmp/a.tmp", "/tmp/a~"] {
-            assert!(suppress_generic_event(
-                path,
-                &EventAction::Modify,
-                &mut recent,
-                now
-            ));
+            assert!(suppress_generic_event(path, &EventAction::Modify, &mut recent, now).is_some());
         }
     }
 }

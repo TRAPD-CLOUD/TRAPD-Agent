@@ -686,8 +686,7 @@ fn gather_network() -> Vec<NetInterface> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let mac = read_trim(&format!("/sys/class/net/{name}/address"))
             .filter(|m| m != "00:00:00:00:00:00");
-        let up = read_trim(&format!("/sys/class/net/{name}/operstate"))
-            .is_some_and(|s| s == "up");
+        let up = read_trim(&format!("/sys/class/net/{name}/operstate")).is_some_and(|s| s == "up");
         let (ipv4, ipv6) = ip_map.get(&name).cloned().unwrap_or_default();
         out.push(NetInterface {
             name,
