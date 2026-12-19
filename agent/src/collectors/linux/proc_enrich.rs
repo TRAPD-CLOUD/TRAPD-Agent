@@ -235,23 +235,17 @@ pub fn interpreter_context(comm: &str, exe: &str, cmdline: &str) -> Option<Inter
     let decoded_payloads = decode_base64_blobs(cmdline);
     let indicators = script_indicators(cmdline, &inline_script, &decoded_payloads);
     // Indicators are taken from the clear text above; what is kept and shipped
-    // is redacted (TRAPD-Agent#403). The command line itself already is.
-    // Shell syntax only for shells: in Python, Perl, Ruby, Node … a
-    // `--password=x` inside a string literal is no option.
-    let shell = matches!(lang, "bash" | "sh" | "zsh");
-    let redact = |s: String| {
-        let clean = if shell {
-            trapd_schema::redact_unix::script(&s)
-        } else {
-            trapd_schema::redact_unix::source(&s)
-        };
-        match clean {
-            std::borrow::Cow::Owned(clean) => clean,
-            std::borrow::Cow::Borrowed(_) => s,
-        }
-    };
-    let inline_script = inline_script.map(redact);
-    let decoded_payloads: Vec<String> = decoded_payloads.into_iter().map(redact).collect();
+    // is redacted (TRAPD-Agent#403). The command line itself already is. Both
+    // texts are cut to MAX_SCRIPT_LEN before the scan, so the scan cost is
+    // bounded and what is stored is exactly what was scanned.
+    // Decoded payloads are almost always piped to a shell or `os.system`, so
+    // they get shell rules whatever the outer interpreter is.
+    let inline_script =
+        inline_script.map(|s| mask_secret_blobs(lang, redact_script(lang, s), BLOB_DEPTH));
+    let decoded_payloads: Vec<String> = decoded_payloads
+        .into_iter()
+        .map(|s| mask_secret_blobs("sh", redact_script("sh", s), BLOB_DEPTH))
+        .collect();
 
     // Only emit when we actually learned something beyond "this is an interpreter".
     if inline_script.is_none() && decoded_payloads.is_empty() && indicators.is_empty() {
@@ -265,6 +259,161 @@ pub fn interpreter_context(comm: &str, exe: &str, cmdline: &str) -> Option<Inter
     })
 }
 
+/// `text` with its credentials redacted by the shared redactor.
+///
+/// Shell syntax only for shells and PowerShell: in Python, Perl, Ruby, Node …
+/// a `--password=x` inside a string literal is no option, while PowerShell
+/// passes credentials as `-Password x` parameters. Language-neutral forms (URL
+/// userinfo, `Authorization:` headers) are redacted for every language.
+fn redact_script(lang: &str, text: String) -> String {
+    use std::borrow::Cow;
+    use trapd_schema::redact_unix::{script, source};
+    let shell = matches!(lang, "bash" | "sh" | "zsh" | "powershell");
+    let shelled = if shell {
+        script(&text)
+    } else {
+        Cow::Borrowed(text.as_str())
+    };
+    let clean = match source(&shelled) {
+        Cow::Owned(clean) => clean,
+        Cow::Borrowed(_) => match shelled {
+            Cow::Owned(clean) => clean,
+            Cow::Borrowed(_) => return text,
+        },
+    };
+    clean
+}
+
+/// Nesting levels of base64 looked into when judging whether a blob hides a
+/// credential (`echo B64(echo B64(secret) | base64 -d | sh) | …`).
+const BLOB_DEPTH: usize = 3;
+
+/// Replace base64 blobs in a (redacted) script whose decoded text holds a
+/// credential, also inside nested blobs: the redacted decoded copy is shipped
+/// in `decoded_payloads`, the encoded copy would carry the secret past the
+/// redactor.
+fn mask_secret_blobs(lang: &str, script: String, depth: usize) -> String {
+    let ranges = secret_blobs(lang, &script, depth);
+    if ranges.is_empty() {
+        return script;
+    }
+    let mut out = String::with_capacity(script.len());
+    let mut copied = 0;
+    for r in ranges {
+        out.push_str(&script[copied..r.start]);
+        out.push_str(trapd_schema::redact_unix::MARKER);
+        copied = r.end;
+    }
+    out.push_str(&script[copied..]);
+    out
+}
+
+/// Byte ranges of the base64 blobs in `script` that decode to a credential.
+fn secret_blobs(lang: &str, script: &str, depth: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    if depth == 0 {
+        return ranges;
+    }
+    let mut word_at = 0;
+    // Offsets from the separators themselves: whitespace may be wider than
+    // one byte.
+    for (sep_at, sep) in script
+        .match_indices(is_blob_separator)
+        .chain(std::iter::once((script.len(), "")))
+    {
+        let tok = &script[word_at..sep_at];
+        let start = word_at;
+        word_at = sep_at + sep.len();
+        // A blob cut by truncation ends in the ellipsis.
+        let trimmed = tok.trim_matches('`').trim_end_matches('…');
+        if !is_blob_like(trimmed) {
+            continue;
+        }
+        let Some(text) = decode_blob(trimmed) else {
+            continue;
+        };
+        let holds_secret = redact_script("sh", text.clone()) != text
+            || redact_script(lang, text.clone()) != text
+            || !secret_blobs(lang, &text, depth - 1).is_empty();
+        if holds_secret {
+            let offset = start + tok.find(trimmed).unwrap_or(0);
+            ranges.push(offset..offset + trimmed.len());
+        }
+    }
+    ranges
+}
+
+fn is_blob_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\'' | '"' | '(' | ')' | ',' | '|' | ';' | '&' | '<' | '>'
+        )
+}
+
+/// Long enough and only from the base64 alphabet, with some letters so a long
+/// number is not mistaken for base64. Length need not be a multiple of four:
+/// a blob cut by truncation still decodes by its whole quads.
+fn is_blob_like(s: &str) -> bool {
+    s.len() >= 16
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Base64 characters decoded at most per blob: enough for a MAX_SCRIPT_LEN
+/// preview even of UTF-16 text; longer blobs are decoded by their prefix.
+const MAX_BLOB_CHARS: usize = (MAX_SCRIPT_LEN / 3 * 4 * 2 + 8) / 8 * 8;
+
+/// Decode a base64 blob (its first [`MAX_BLOB_CHARS`] characters, whole quads
+/// only) to text when it is a script: printable ASCII/UTF-8 or UTF-16LE (what
+/// PowerShell `-EncodedCommand` takes). Truncated to MAX_SCRIPT_LEN.
+fn decode_blob(blob: &str) -> Option<String> {
+    use base64::Engine as _;
+    let len = blob.len().min(MAX_BLOB_CHARS) / 4 * 4;
+    let mut prefix = &blob[..len];
+    if len < blob.len() {
+        // A cut blob has no padding at its end; `=` inside means it is no
+        // base64 at all.
+        prefix = prefix.trim_end_matches('=');
+        prefix = &prefix[..prefix.len() / 4 * 4];
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(prefix)
+        .ok()?;
+    let text = utf16le_text(&bytes).or_else(|| mostly_printable(&bytes))?;
+    Some(truncate_script(&text))
+}
+
+/// Cut a script to MAX_SCRIPT_LEN before it is scanned, dropping the word the
+/// cut falls into: a credential cut in half (`https://u:pa…` before its `@`)
+/// would lose the context the redactor needs while its prefix stays.
+fn truncate_script(s: &str) -> String {
+    if s.len() <= MAX_SCRIPT_LEN {
+        return s.to_string();
+    }
+    let cut = truncate(s, MAX_SCRIPT_LEN);
+    let body = cut.strip_suffix('…').unwrap_or(&cut);
+    let end = body.rfind(char::is_whitespace).unwrap_or(0);
+    format!("{}…", &body[..end])
+}
+
+/// UTF-16LE text whose code units are mostly ASCII (every high byte zero),
+/// as PowerShell encodes `-EncodedCommand`.
+fn utf16le_text(bytes: &[u8]) -> Option<String> {
+    // A blob decoded by its prefix may end in half a code unit.
+    let (units, _) = bytes.as_chunks::<2>();
+    if units.len() < 2 {
+        return None;
+    }
+    let ascii_units = units.iter().filter(|u| u[1] == 0 && u[0] != 0).count();
+    if (ascii_units as f64) / (units.len() as f64) < 0.85 {
+        return None;
+    }
+    let decoded: Vec<u16> = units.iter().map(|u| u16::from_le_bytes(*u)).collect();
+    mostly_printable(String::from_utf16_lossy(&decoded).as_bytes())
+}
+
 /// Pull the argument following `-c` / `-e` / `-E` (inline program flags shared by
 /// python/perl/ruby/node/bash/sh). Returns the remainder of the command line
 /// after the flag, which is the script body.
@@ -274,7 +423,7 @@ fn inline_script_arg(cmdline: &str) -> Option<String> {
         if matches!(*tok, "-c" | "-e" | "-E") {
             if let Some(rest) = toks.get(i + 1..) {
                 if !rest.is_empty() {
-                    return Some(truncate(&rest.join(" "), MAX_SCRIPT_LEN));
+                    return Some(truncate_script(&rest.join(" ")));
                 }
             }
         }
@@ -286,23 +435,18 @@ fn inline_script_arg(cmdline: &str) -> Option<String> {
 /// UTF-8 (lossy) preview. Catches the `echo <b64> | base64 -d | sh` family and
 /// `python -c "...b64decode('...')..."` droppers.
 fn decode_base64_blobs(cmdline: &str) -> Vec<String> {
-    use base64::Engine as _;
     let mut out = Vec::new();
-    for tok in
-        cmdline.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | ','))
-    {
+    for tok in cmdline.split(is_blob_separator) {
         let candidate = tok.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
         if !looks_base64(candidate) {
             continue;
         }
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(candidate) {
-            // Keep only payloads that decode to mostly-printable text — random
-            // binary blobs are noise here.
-            if let Some(text) = mostly_printable(&bytes) {
-                out.push(truncate(&text, MAX_SCRIPT_LEN));
-                if out.len() >= 8 {
-                    break;
-                }
+        // Keep only payloads that decode to mostly-printable text — random
+        // binary blobs are noise here.
+        if let Some(text) = decode_blob(candidate) {
+            out.push(text);
+            if out.len() >= 8 {
+                break;
             }
         }
     }
@@ -716,6 +860,200 @@ mod tests {
             .decoded_payloads
             .iter()
             .any(|p| p.contains("-p***redacted***")));
+    }
+
+    // ── TRAPD-Agent#403: synthetic placeholder secrets only ──────────────
+
+    fn utf16le_b64(text: &str) -> String {
+        use base64::Engine as _;
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn assert_no_secret(i: &InterpreterContext, secret: &str) {
+        let stored = format!("{:?} {:?}", i.inline_script, i.decoded_payloads);
+        assert!(!stored.contains(secret), "{stored}");
+    }
+
+    #[test]
+    fn powershell_inline_parameters_are_redacted() {
+        let cmdline = "pwsh -c Connect-Thing -Password Syn7hetic -ApiKey Syn7heticKey; \
+                       Invoke-RestMethod https://u:Syn7heticPw@h/x";
+        let i = interpreter_context("pwsh", "/usr/bin/pwsh", cmdline).unwrap();
+        assert_eq!(i.lang, "powershell");
+        assert_no_secret(&i, "Syn7hetic");
+        let script = i.inline_script.unwrap();
+        assert!(script.contains("Connect-Thing -Password"), "{script}");
+    }
+
+    #[test]
+    fn powershell_encoded_command_is_decoded_and_redacted() {
+        let b64 = utf16le_b64(
+            "$c = New-Object Net.WebClient; $c.Credentials = 'x'; \
+             Invoke-WebRequest https://admin:Syn7hetic@h/p -Token Syn7heticTok",
+        );
+        let cmdline = format!("pwsh -NoProfile -e {b64}");
+        let i = interpreter_context("pwsh", "/usr/bin/pwsh", &cmdline).unwrap();
+        assert!(
+            i.decoded_payloads
+                .iter()
+                .any(|p| p.contains("Invoke-WebRequest")),
+            "{:?}",
+            i.decoded_payloads
+        );
+        assert_no_secret(&i, "Syn7hetic");
+    }
+
+    #[test]
+    fn encoded_copy_of_a_redacted_payload_is_not_kept_in_the_inline_script() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD
+            .encode("curl -H 'Authorization: Bearer Syn7hetic' https://h/x");
+        for (comm, exe) in [("python3", "/usr/bin/python3"), ("bash", "/bin/bash")] {
+            let cmdline =
+                format!("{comm} -c import base64,os; os.system(base64.b64decode('{b64}'))");
+            let i = interpreter_context(comm, exe, &cmdline).unwrap();
+            let script = i.inline_script.clone().unwrap();
+            assert!(!script.contains(&b64), "{comm}: {script}");
+            assert!(script.contains("b64decode("), "{comm}: {script}");
+            assert_no_secret(&i, "Syn7hetic");
+        }
+    }
+
+    #[test]
+    fn harmless_encoded_payload_stays_in_the_inline_script() {
+        use base64::Engine as _;
+        let b64 =
+            base64::engine::general_purpose::STANDARD.encode("echo hello from a decoded script");
+        let cmdline = format!("bash -c echo {b64} | base64 -d | sh");
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        assert!(i.inline_script.unwrap().contains(&b64));
+    }
+
+    #[test]
+    fn secret_past_the_scan_window_is_not_stored() {
+        // Truncation happens before the scan: what is stored is what was scanned.
+        let filler = "x".repeat(MAX_SCRIPT_LEN);
+        let cmdline = format!("bash -c echo {filler}; mysql -pSyn7hetic");
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        assert_no_secret(&i, "Syn7hetic");
+        let big = base64_of_len(64 * 1024);
+        let cmdline = format!("bash -c echo {big} | base64 -d | sh");
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        assert!(i
+            .decoded_payloads
+            .iter()
+            .all(|p| p.len() <= MAX_SCRIPT_LEN + 3));
+        assert_no_secret(&i, "Syn7hetic");
+    }
+
+    fn b64(text: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(text)
+    }
+
+    #[test]
+    fn secret_at_the_start_of_a_blob_cut_by_truncation_is_masked() {
+        let mut payload = "mysql -pSyn7hetic; ".to_string();
+        payload.push_str(&"echo a; ".repeat(1000));
+        let cmdline = format!("bash -c echo {} | base64 -d | sh", b64(&payload));
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        let script = i.inline_script.clone().unwrap();
+        assert!(
+            !script.contains(&b64("mysql -pSyn7hetic")[..12]),
+            "{script}"
+        );
+        assert_no_secret(&i, "Syn7hetic");
+    }
+
+    #[test]
+    fn long_powershell_encoded_command_is_decoded() {
+        let mut text = "Invoke-WebRequest https://admin:Syn7hetic@h/p; ".to_string();
+        text.push_str(&"Write-Output a; ".repeat(800));
+        let cmdline = format!("pwsh -e {}", utf16le_b64(&text));
+        let i = interpreter_context("pwsh", "/usr/bin/pwsh", &cmdline).unwrap();
+        assert!(
+            i.decoded_payloads
+                .iter()
+                .any(|p| p.contains("Invoke-WebRequest")),
+            "{:?}",
+            i.decoded_payloads
+        );
+        assert_no_secret(&i, "Syn7hetic");
+        assert!(!i.inline_script.unwrap().contains(&utf16le_b64(&text)[..64]));
+    }
+
+    #[test]
+    fn nested_blobs_holding_a_secret_are_masked() {
+        let inner = b64("mysql -pSyn7hetic db");
+        let outer = b64(&format!("echo {inner} | base64 -d | sh"));
+        let cmdline = format!("bash -c echo {outer} | base64 -d | sh");
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        let stored = format!("{:?} {:?}", i.inline_script, i.decoded_payloads);
+        assert!(
+            !stored.contains(&outer) && !stored.contains(&inner),
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn shell_payload_decoded_by_python_gets_shell_rules() {
+        let blob = b64("mysql -pSyn7hetic db");
+        let cmdline = format!("python3 -c import os,base64; os.system(base64.b64decode('{blob}'))");
+        let i = interpreter_context("python3", "/usr/bin/python3", &cmdline).unwrap();
+        assert!(!i.decoded_payloads.is_empty());
+        assert_no_secret(&i, "Syn7hetic");
+        assert!(!i.inline_script.unwrap().contains(&blob));
+    }
+
+    #[test]
+    fn blob_glued_to_a_pipe_is_decoded_and_masked() {
+        let blob = b64("mysql -pSyn7hetic db");
+        let cmdline = format!("bash -c echo {blob}|base64 -d|sh");
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        assert!(!i.decoded_payloads.is_empty());
+        assert!(!i.inline_script.clone().unwrap().contains(&blob));
+        assert_no_secret(&i, "Syn7hetic");
+    }
+
+    #[test]
+    fn credential_cut_by_truncation_is_dropped() {
+        let filler = "echo a; ".repeat(MAX_SCRIPT_LEN / 8);
+        let cmdline = format!(
+            "bash -c {} curl https://admin:Syn7heticPassword@h/x",
+            &filler[..filler.len() - 20]
+        );
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        assert_no_secret(&i, "Syn7het");
+    }
+
+    fn base64_of_len(n: usize) -> String {
+        use base64::Engine as _;
+        let mut payload = "echo a; ".repeat(n / 8);
+        payload.push_str("mysql -pSyn7hetic");
+        base64::engine::general_purpose::STANDARD.encode(payload)
+    }
+
+    #[test]
+    fn malformed_input_does_not_panic() {
+        let odd_utf16 = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode([
+                b'a', 0, b'b', 0, 0xD8, 0xD8, b'c', 0, b'd', 0, b'e', 0, b'f', 0, b'g', 0, b'h',
+            ])
+        };
+        for cmdline in [
+            "pwsh -e".to_string(),
+            "pwsh -e ====================".to_string(),
+            format!("pwsh -e {odd_utf16}"),
+            "bash -c \u{0}\u{a0}--password\u{3000}".to_string(),
+            format!("bash -c {}", "'\"$(`".repeat(5000)),
+            format!("python3 -c {}", "ü".repeat(10_000)),
+        ] {
+            let _ = interpreter_context("pwsh", "/usr/bin/pwsh", &cmdline);
+            let _ = interpreter_context("bash", "/bin/bash", &cmdline);
+            let _ = interpreter_context("python3", "/usr/bin/python3", &cmdline);
+        }
     }
 
     #[test]
