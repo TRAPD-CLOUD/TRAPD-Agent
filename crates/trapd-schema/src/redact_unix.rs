@@ -689,10 +689,35 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
             }
         }
     }
+    // `python3 -c '<code>'`, `perl -e '<code>'`: the operand is source code,
+    // not shell words; an assignment in it (`token=0; print(1)`) is code.
+    let mut inline_source = None;
+    if let (false, Some(prog)) = (shell, prog) {
+        let name = basename(args[prog]);
+        if ["python", "perl", "ruby", "node", "php"]
+            .iter()
+            .any(|i| name.starts_with(i))
+        {
+            if let Some(f) = args
+                .iter()
+                .skip(prog + 1)
+                .position(|a| matches!(*a, "-c" | "-e" | "-E" | "-r"))
+            {
+                let at = prog + 1 + f + 1;
+                if at < args.len() {
+                    per_arg[at].clear();
+                    inline_source = Some(at);
+                }
+            }
+        }
+    }
     for (i, ranges) in per_arg.into_iter().enumerate() {
         if let Cow::Owned(clean) = replace(args[i], ranges) {
             out[i] = Cow::Owned(clean);
         }
+    }
+    if let Some(at) = inline_source {
+        out[at] = source(args[at]);
     }
     out
 }
@@ -1206,6 +1231,19 @@ mod tests {
         // Plain words after a nested `sh -c` stay as they are.
         let out = args(&["sh", "-c", "sh -c 'echo keep-c'"]).join(" ");
         assert_eq!(out, "sh -c sh -c 'echo keep-c'");
+    }
+
+    #[test]
+    fn interpreter_inline_code_is_read_as_source() {
+        let code = "token=0; print(123)";
+        assert_eq!(args(&["python3", "-c", code])[2], code);
+        assert_eq!(args(&["perl", "-e", code])[2], code);
+        // Language-neutral credentials in the source are still redacted.
+        let out = args(&["python3", "-c", "u='https://u:Syn7hetic@h/'"]).join(" ");
+        assert!(!out.contains("Syn7hetic"), "{out}");
+        // Other arguments of the interpreter keep the argv rules.
+        let out = args(&["python3", "app.py", "--password=Syn7hetic"]).join(" ");
+        assert!(!out.contains("Syn7hetic"), "{out}");
     }
 
     /// Adversarial inputs: the secret never survives, nothing panics.
