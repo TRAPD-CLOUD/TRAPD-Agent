@@ -235,18 +235,14 @@ pub fn interpreter_context(comm: &str, exe: &str, cmdline: &str) -> Option<Inter
     let decoded_payloads = decode_base64_blobs(cmdline);
     let indicators = clear_indicators(cmdline, &inline_script, &decoded_payloads);
     // Indicators are taken from the clear text above; what is kept and shipped
-    // is redacted (TRAPD-Agent#403). The command line itself already is.
+    // is redacted (TRAPD-Agent#403). The command line is redacted by
+    // `redact_unix::args`; base64 blobs in it are TRAPD-Agent#423.
     // Redact first, then cut to MAX_SCRIPT_LEN, so a credential straddling
     // the cut keeps the context the redactor needs. Work is bounded by the
     // limits below; past any of them content is replaced, never passed on
     // unscanned. Decoded payloads are almost always piped to a shell or
     // `os.system`, so they get shell rules whatever the outer interpreter is.
-    let mut budget = DECODE_BUDGET;
-    let inline_script = inline_script.map(|s| redact_then_truncate(lang, s, &mut budget));
-    let decoded_payloads: Vec<String> = decoded_payloads
-        .into_iter()
-        .map(|s| redact_then_truncate("sh", s, &mut budget))
-        .collect();
+    let (inline_script, decoded_payloads) = redact_context(lang, inline_script, decoded_payloads);
 
     // Only emit when we actually learned something beyond "this is an interpreter".
     if inline_script.is_none() && decoded_payloads.is_empty() && indicators.is_empty() {
@@ -258,6 +254,24 @@ pub fn interpreter_context(comm: &str, exe: &str, cmdline: &str) -> Option<Inter
         decoded_payloads,
         indicators,
     })
+}
+
+/// The inline script and decoded payloads as they are stored: redacted, then
+/// cut, all within one WORK_BUDGET per event.
+fn redact_context(
+    lang: &str,
+    inline_script: Option<String>,
+    decoded_payloads: Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    // Decoded payloads first: they are the evidence an analyst needs, and the
+    // inline script repeats their blobs, which then may no longer fit.
+    let mut budget = WORK_BUDGET;
+    let decoded_payloads = decoded_payloads
+        .into_iter()
+        .map(|s| redact_then_truncate("sh", s, &mut budget))
+        .collect();
+    let inline_script = inline_script.map(|s| redact_then_truncate(lang, s, &mut budget));
+    (inline_script, decoded_payloads)
 }
 
 /// `text` with its credentials redacted by the shared redactor.
@@ -286,12 +300,13 @@ fn redact_script(lang: &str, text: String) -> String {
 }
 
 // Hard limits of the interpreter-context redaction (TRAPD-Agent#403). Every
-// scan is linear in its input, so these bound the work per process event.
+// scan is linear in its input, so these bound the work per process event:
+// WORK_BUDGET caps the total, the others single texts, blobs and nesting.
 // Past a limit the affected text or blob is replaced by the marker.
 
 /// Longest inline script or decoded payload that is scanned; a longer one is
 /// stored as the marker alone.
-const MAX_SCAN_LEN: usize = 64 * 1024;
+const MAX_SCAN_LEN: usize = 8 * 1024;
 
 /// Longest base64 blob that is decoded (its text fits MAX_SCAN_LEN). A longer
 /// blob in stored text is masked: it cannot be cleared.
@@ -301,16 +316,18 @@ const MAX_BLOB_CHARS: usize = MAX_SCAN_LEN / 3 * 4;
 /// A blob still decodable at the last level is masked.
 const BLOB_DEPTH: usize = 3;
 
-/// Decoded bytes per process event, over all blobs and levels. Blobs met
-/// once it is spent are masked.
-const DECODE_BUDGET: usize = 256 * 1024;
+/// Bytes scanned or decoded per process event, over the inline script, all
+/// payloads, blobs and nesting levels. A text or blob met once it is spent is
+/// replaced by the marker. Sized so the worst case stays near 2 ms (bench).
+const WORK_BUDGET: usize = 16 * 1024;
 
 /// Redact (credentials, then secret-bearing blobs) the whole text, then cut
 /// it to MAX_SCRIPT_LEN.
 fn redact_then_truncate(lang: &str, text: String, budget: &mut usize) -> String {
-    if text.len() > MAX_SCAN_LEN {
+    if text.len() > MAX_SCAN_LEN || text.len() > *budget {
         return trapd_schema::redact_unix::MARKER.to_string();
     }
+    *budget -= text.len();
     let clean = mask_secret_blobs(lang, redact_script(lang, text), BLOB_DEPTH, budget);
     truncate(&clean, MAX_SCRIPT_LEN)
 }
@@ -354,12 +371,18 @@ fn secret_blobs(
         let start = word_at;
         word_at = sep_at + sep.len();
         let trimmed = tok.trim_matches('`');
+        // `NAME=<b64>`: `=` is base64 padding only at the end.
+        let trimmed = match trimmed.find('=') {
+            Some(at) if !trimmed[at..].bytes().all(|b| b == b'=') => &trimmed[at + 1..],
+            _ => trimmed,
+        };
         if !is_blob_like(trimmed) {
             continue;
         }
         let range = start + tok.find(trimmed).unwrap_or(0)
             ..start + tok.find(trimmed).unwrap_or(0) + trimmed.len();
-        let cost = trimmed.len() / 4 * 3;
+        // Decoding plus the two redactor scans of the decoded text.
+        let cost = trimmed.len() / 4 * 3 * 3;
         if trimmed.len() > MAX_BLOB_CHARS || cost > *budget {
             ranges.push(range);
             continue;
@@ -396,14 +419,12 @@ fn is_blob_like(s: &str) -> bool {
         && s.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// Decode a whole base64 blob (whole quads, at most MAX_BLOB_CHARS) to text
-/// when it is a script: printable ASCII/UTF-8 or UTF-16LE (what PowerShell
-/// `-EncodedCommand` takes). Not truncated: callers redact first.
+/// Decode a whole base64 blob (whole quads) to text when it is a script:
+/// printable ASCII/UTF-8 or UTF-16LE (what PowerShell `-EncodedCommand`
+/// takes). Not truncated: callers redact first. Bounded by the command line
+/// (MAX_CMDLINE_BYTES); the redaction path checks MAX_BLOB_CHARS first.
 fn decode_blob(blob: &str) -> Option<String> {
     use base64::Engine as _;
-    if blob.len() > MAX_BLOB_CHARS {
-        return None;
-    }
     let quads = &blob[..blob.len() / 4 * 4];
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(quads)
@@ -995,7 +1016,7 @@ mod tests {
     #[test]
     fn long_powershell_encoded_command_is_decoded() {
         let mut text = "Invoke-WebRequest https://admin:Syn7hetic@h/p; ".to_string();
-        text.push_str(&"Write-Output a; ".repeat(800));
+        text.push_str(&"Write-Output a; ".repeat(400));
         let cmdline = format!("pwsh -e {}", utf16le_b64(&text));
         let i = interpreter_context("pwsh", "/usr/bin/pwsh", &cmdline).unwrap();
         assert!(
@@ -1085,18 +1106,41 @@ mod tests {
     fn blob_over_the_decode_limit_is_masked() {
         let blob = "QUFB".repeat(MAX_BLOB_CHARS / 4 + 1);
         let script = format!("echo {blob} | base64 -d | sh");
-        let mut budget = DECODE_BUDGET;
+        let mut budget = WORK_BUDGET;
         let out = mask_secret_blobs("sh", script, BLOB_DEPTH, &mut budget);
         assert_eq!(out, format!("echo {MARKER} | base64 -d | sh"));
     }
 
     #[test]
-    fn spent_decode_budget_masks_the_rest() {
+    fn spent_work_budget_masks_the_rest() {
         let harmless = b64("echo hello from a decoded script");
         let script = format!("echo {harmless}; echo {harmless}");
-        let mut budget = harmless.len() / 4 * 3; // enough for one blob only
+        let mut budget = harmless.len() / 4 * 3 * 3; // enough for one blob only
         let out = mask_secret_blobs("sh", script, BLOB_DEPTH, &mut budget);
         assert_eq!(out, format!("echo {harmless}; echo {MARKER}"));
+    }
+
+    #[test]
+    fn assignment_prefixed_blob_with_secret_is_masked() {
+        let blob = b64("mysql -pSyn7hetic");
+        let cmdline = format!("bash -c export T={blob}; echo $T | base64 -d | sh");
+        let i = interpreter_context("bash", "/bin/bash", &cmdline).unwrap();
+        let inline = i.inline_script.unwrap();
+        assert!(!inline.contains(&blob), "{inline}");
+        assert!(inline.contains(&format!("T={MARKER}")), "{inline}");
+    }
+
+    #[test]
+    fn spent_work_budget_replaces_later_texts() {
+        // Each text fits MAX_SCAN_LEN, two fit WORK_BUDGET; payloads go first.
+        let filler = "echo a; ".repeat(MAX_SCAN_LEN / 8 - 8);
+        let payload = format!("mysql -pSyn7hetic; {filler}");
+        let (inline, payloads) =
+            redact_context("sh", Some(payload.clone()), vec![payload.clone(); 3]);
+        assert!(payloads[0] != MARKER && !payloads[0].contains("Syn7hetic"));
+        assert!(payloads[1] != MARKER && !payloads[1].contains("Syn7hetic"));
+        assert_eq!(payloads[2], MARKER);
+        assert_eq!(inline.as_deref(), Some(MARKER));
     }
 
     #[test]
@@ -1249,6 +1293,23 @@ mod tests {
             "/bin/bash",
             format!("bash -c {}", "echo -p --token x ".repeat(3500)),
         ));
+        // Just inside the limits: the most work a single event can cost.
+        corpus.push((
+            "bash",
+            "/bin/bash",
+            format!(
+                "bash -c {}",
+                "echo -p --token x ".repeat(MAX_SCAN_LEN / 18 - 2)
+            ),
+        ));
+        corpus.push((
+            "bash",
+            "/bin/bash",
+            format!(
+                "bash -c echo {} | base64 -d | sh",
+                b64(&"echo -p --token x; ".repeat(MAX_SCAN_LEN / 19 - 2))
+            ),
+        ));
         corpus.push((
             "bash",
             "/bin/bash",
@@ -1267,6 +1328,30 @@ mod tests {
             format!("bash -c {}", format!("echo {nested}; ").repeat(20)),
         ));
         for (name, range) in [("typical", 0..typical), ("worst", typical..corpus.len())] {
+            // Redaction alone (TRAPD-Agent#403), without parsing and indicators.
+            let inputs: Vec<_> = corpus[range.clone()]
+                .iter()
+                .map(|(comm, exe, cmd)| {
+                    let lang = interpreter_lang(comm, exe).unwrap();
+                    (lang, inline_script_arg(cmd), decode_base64_blobs(cmd))
+                })
+                .collect();
+            let mut ns = Vec::new();
+            for _ in 0..200 {
+                for (lang, inline, decoded) in &inputs {
+                    let (inline, decoded) = (inline.clone(), decoded.clone());
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(redact_context(lang, inline, decoded));
+                    ns.push(t.elapsed().as_nanos());
+                }
+            }
+            ns.sort_unstable();
+            println!(
+                "{name} redaction only: p50 {} us, p99 {} us",
+                ns[ns.len() / 2] / 1000,
+                ns[ns.len() * 99 / 100] / 1000
+            );
+
             let mut ns = Vec::new();
             let mut bytes = 0usize;
             let start = std::time::Instant::now();
