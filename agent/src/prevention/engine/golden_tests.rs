@@ -869,3 +869,57 @@ async fn rtr_refusal_audit_is_pinned() {
     );
     drained(&mut rx);
 }
+
+// ── flight recorder redaction (TRAPD-Agent#402) ─────────────────────────────
+
+/// A synthetic secret on a command line the recorder buffered must not reach
+/// the honeytoken audit event, the only path that uploads recorder history.
+/// The collector is assumed to have forgotten to redact, so the recorder's own
+/// redaction is what this pins, for both process event kinds.
+#[tokio::test]
+async fn honeytoken_flight_recorder_never_uploads_a_command_line_secret() {
+    use crate::schema::{EventAction, EventClass, ExecEventData, ProcessCreateData, Severity};
+    const SECRET: &str = "PLACEHOLDER-NOT-A-SECRET";
+    #[cfg(windows)]
+    let cmdline = format!("net user bob {SECRET} /add");
+    #[cfg(not(windows))]
+    let cmdline = format!("mysql --user=app --password={SECRET} db");
+
+    let (engine, mut rx) = engine();
+    set_response(&engine, "alert", false);
+    let create = EventData::ProcessCreate(ProcessCreateData {
+        pid: 4242,
+        name: "client".into(),
+        cmdline: cmdline.clone(),
+        ..Default::default()
+    });
+    let exec = EventData::ProcessExec(Box::new(ExecEventData {
+        pid: 4242,
+        exe: "/usr/bin/client".into(),
+        cmdline: cmdline.clone(),
+        ..Default::default()
+    }));
+    for (action, data) in [(EventAction::Create, create), (EventAction::Exec, exec)] {
+        engine.recorder.record(&AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            EventClass::Process,
+            action,
+            Severity::Info,
+            data,
+        ));
+    }
+
+    engine
+        .respond_honeytoken(&access(4242, Some(99), None))
+        .await;
+    let event = rx.try_recv().expect("an audit event");
+    let wire = serde_json::to_string(&event).unwrap();
+    assert!(!wire.contains(SECRET), "{wire}");
+    let EventData::Prevention(p) = &event.data else {
+        panic!("expected a prevention event");
+    };
+    let history = p.details["flight_recorder"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    drained(&mut rx);
+}
