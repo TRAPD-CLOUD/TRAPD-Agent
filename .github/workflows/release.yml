@@ -457,6 +457,27 @@ jobs:
           done
           wc -l release-statements.ndjson
 
+      - name: Sign the compatibility attestation (TRAPD B-0027 D4.1)
+        # Binds the backend gate's compatibility proof (trapd/compat-proof/v1)
+        # to this release: tag, version, the exact release-statements.ndjson
+        # bytes and every artifact hash. Same release key, own signing context
+        # ("trapd/compat/v1"), separate file: the statements stay unchanged, so
+        # deployed agents (deny_unknown_fields) keep updating.
+        # Without a proof the beta release still ships, but neither
+        # promote-release.yml nor the backend promotes it to stable.
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ ! -s compat-proof.json ]; then
+            echo "::warning::no compatibility proof for ${GITHUB_REF_NAME}: this release cannot be promoted to stable"
+            exit 0
+          fi
+          cargo run --release -q -p xtask -- sign-compat \
+            --tag "${GITHUB_REF_NAME}" --version "${GITHUB_REF_NAME#v}" \
+            --statements release-statements.ndjson --proof compat-proof.json \
+            > compat-attestation.json
+
       - name: Verify the statements against the pinned release key
         # Fails closed before anything is published if RELEASE_SIGNING_KEY (an
         # environment secret, unreadable once set) is not the key the fleet
@@ -609,6 +630,7 @@ jobs:
             sbom-trapd-agent-ebpf.cdx.json
             SHA256SUMS
             release-statements.ndjson
+            compat-attestation.json
             release-linux.json
             release-updater.json
             release-verifier.json
