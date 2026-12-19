@@ -1782,6 +1782,37 @@ impl Collector for EbpfSyscallCollector {
                 }
             }};
         }
+
+        // Anti-forensics / shell-persistence file rules (fs_rules). The central
+        // sensor policy sets the final severity and mode from the rule catalog;
+        // the event severity here is a placeholder it overrides.
+        macro_rules! emit_fs_rule {
+            ($path:expr, $change:expr, $exe:expr, $uid:expr) => {{
+                if let Some(hit) = trapd_detection::fs_rules::classify($path, $change, $exe) {
+                    emit!(
+                        EventClass::Detection,
+                        EventAction::Detected,
+                        Severity::Medium,
+                        EventData::Detection(Box::new(trapd_schema::DetectionData {
+                            rule_id: hit.rule_id.to_string(),
+                            title: hit.title.to_string(),
+                            category: hit.category.to_string(),
+                            mitre_tactic: Some(hit.tactic.to_string()),
+                            mitre_technique: Some(hit.technique.to_string()),
+                            confidence: hit.confidence,
+                            subject: $path.to_string(),
+                            detail: hit.detail,
+                            evidence: serde_json::json!({
+                                "path": $path,
+                                "writer_exe": $exe,
+                                "uid": $uid,
+                            }),
+                            ..Default::default()
+                        }))
+                    );
+                }
+            }};
+        }
         // Drains up to 64 records of `$raw` from a readable ring buffer, runs
         // `$body` per decoded record (`continue` skips one), and clears
         // readiness only once the buffer is empty.
@@ -1837,15 +1868,20 @@ impl Collector for EbpfSyscallCollector {
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       let path = cstr(&ev.filename).to_string();
+                                       let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
+                                       if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
+                                           emit_fs_rule!(&path, change, exe.as_deref(), ev.uid);
+                                       }
                                        emit!(EventClass::Filesystem, EventAction::Open, Severity::Info, EventData::FileOpen(FileOpenData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
                                                gid: ev.gid,
                                                username,
                                                comm: cstr(&ev.comm).to_string(),
-                                               path: cstr(&ev.filename).to_string(),
+                                               path,
                                                flags: ev.flags,
-            exe: match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
+            exe,
             process_start_time: start_time_after(&item, FILE_OPEN_FIXED),
             cmdline: None,
             cmdline_evidence: None,
@@ -1905,15 +1941,18 @@ impl Collector for EbpfSyscallCollector {
                                        let username = proc_username(ev.uid);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
                                        record_rotated_log_unlink(&ev, &item);
+                                       let path = cstr(&ev.path).to_string();
+                                       let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
+                                       emit_fs_rule!(&path, trapd_detection::fs_rules::FileChange::Unlink, exe.as_deref(), ev.uid);
                                        emit!(EventClass::Filesystem, EventAction::Unlink, Severity::Low, EventData::FileUnlink(FileUnlinkData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
                                                gid: ev.gid,
                                                username,
                                                comm: cstr(&ev.comm).to_string(),
-                                               path: cstr(&ev.path).to_string(),
+                                               path,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()),
-                                               exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
+                                               exe,
                                            }));
                                    }),
 
