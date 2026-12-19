@@ -540,9 +540,14 @@ mod tests {
             )]),
             spool_recovered_records_total: 4,
             spool_events: 7,
+            fs_events_filtered_by_reason: BTreeMap::from([("noisy:tmp:create".to_string(), 2)]),
             ..Default::default()
         };
         let c = PipelineCounters::from_snapshot(&snap);
+        // Additive wire field: filtered events are reported apart from drops.
+        let wire = serde_json::to_value(&c).unwrap();
+        assert_eq!(wire["filtered_by_reason"]["noisy:tmp:create"], 2);
+        assert_eq!(c.dropped_total, 1, "filtering is not loss");
         assert_eq!(c.produced, 10);
         assert_eq!(c.produced_by_class["process"], 7);
         assert_eq!((c.spooled, c.sent, c.acked, c.queued), (10, 8, 6, 7));
