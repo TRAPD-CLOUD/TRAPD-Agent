@@ -100,6 +100,9 @@ struct PipelineCounters {
     /// Events discarded, all reasons.
     dropped_total: u64,
     dropped_by_reason: BTreeMap<String, u64>,
+    /// Generic file events withheld on purpose (noise class or repeat inside
+    /// the coalescing window), keyed `reason:class:action`. Not loss.
+    filtered_by_reason: BTreeMap<String, u64>,
     /// Detection/prevention events lost to queue overflow (subset of dropped).
     priority_evicted: u64,
     /// Cache entries evicted or refused when a tracker reached capacity.
@@ -134,6 +137,7 @@ impl PipelineCounters {
             acked: s.transport_events_acknowledged_total,
             dropped_total: s.collector_events_dropped_total,
             dropped_by_reason: s.collector_events_dropped_by_reason.clone(),
+            filtered_by_reason: s.fs_events_filtered_by_reason.clone(),
             priority_evicted: s.spool_priority_evicted_total,
             local_mirror_misses_total: s.local_mirror_misses_total,
             siem_delivery_misses_total: s.siem_delivery_misses_total,
@@ -536,9 +540,14 @@ mod tests {
             )]),
             spool_recovered_records_total: 4,
             spool_events: 7,
+            fs_events_filtered_by_reason: BTreeMap::from([("noisy:tmp:create".to_string(), 2)]),
             ..Default::default()
         };
         let c = PipelineCounters::from_snapshot(&snap);
+        // Additive wire field: filtered events are reported apart from drops.
+        let wire = serde_json::to_value(&c).unwrap();
+        assert_eq!(wire["filtered_by_reason"]["noisy:tmp:create"], 2);
+        assert_eq!(c.dropped_total, 1, "filtering is not loss");
         assert_eq!(c.produced, 10);
         assert_eq!(c.produced_by_class["process"], 7);
         assert_eq!((c.spooled, c.sent, c.acked, c.queued), (10, 8, 6, 7));
