@@ -567,6 +567,28 @@ fn scan_script_nested(script: &str, depth: usize) -> Vec<Range<usize>> {
         }
     }
     let texts: Vec<&str> = words.iter().map(|r| &script[r.clone()]).collect();
+    // `sh -c 'mysql -p…'` inside a script: the quoted operand is a script too.
+    if depth < MAX_SUBSTITUTION_DEPTH {
+        for k in 0..texts.len().saturating_sub(2) {
+            let flag = unquote(texts[k + 1]);
+            let is_c_group = flag.len() > 1
+                && flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && flag[1..].contains('c');
+            if !(SHELLS.contains(&basename(unquote(texts[k]))) && is_c_group) {
+                continue;
+            }
+            let operand = texts[k + 2];
+            let inner = unquote(operand);
+            let base = words[k + 2].start + (operand.len() - inner.len()).min(1);
+            nested.extend(
+                scan_script_nested(inner, depth + 1)
+                    .into_iter()
+                    .map(|r| base + r.start..base + r.end),
+            );
+        }
+    }
     let mut findings = Vec::new();
     scan(&texts, true, &mut findings);
     findings
@@ -1168,6 +1190,22 @@ mod tests {
         // A wrapper running a non-shell keeps its `-c` operand.
         let out = args(&["env", "python3", "-c", "print('-pkeep')"]).join(" ");
         assert!(out.contains("-c print('-pkeep')"), "{out}");
+    }
+
+    #[test]
+    fn nested_shell_scripts_are_scanned() {
+        for argv in [
+            vec!["sh", "-c", "sh -c 'mysql -pSyn7hetic db'"],
+            vec!["bash", "-c", "echo ok; bash -ec \"mysql -pSyn7hetic db\""],
+            vec!["sh", "-c", "sh -c 'sh -c \"mysql -pSyn7hetic db\"'"],
+        ] {
+            let out = args(&argv).join(" ");
+            assert!(!out.contains("Syn7hetic"), "{out}");
+            assert!(out.contains("mysql -p"), "{out}");
+        }
+        // Plain words after a nested `sh -c` stay as they are.
+        let out = args(&["sh", "-c", "sh -c 'echo keep-c'"]).join(" ");
+        assert_eq!(out, "sh -c sh -c 'echo keep-c'");
     }
 
     /// Adversarial inputs: the secret never survives, nothing panics.
