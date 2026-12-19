@@ -252,6 +252,31 @@ const SHELL_KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "while", "until", "do", "!", "{", "time",
 ];
 
+/// Index of the program an argument vector runs, past wrappers (`env`,
+/// `sudo -u root`, `nice -n 5`), their flags and environment assignments.
+fn program_index(args: &[&str]) -> Option<usize> {
+    let mut wrapper = "";
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        let name = basename(a);
+        if WRAPPERS.contains(&name) {
+            wrapper = name;
+            i += 1;
+        } else if !wrapper.is_empty() && a.starts_with('-') && a.len() > 1 {
+            i += if wrapper_flag_takes_value(wrapper, a) {
+                2
+            } else {
+                1
+            };
+        } else if !wrapper.is_empty() && is_env_assignment(a) {
+            i += 1;
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// One finding: argument index and the byte range inside it to replace.
 type Finding = (usize, Range<usize>);
 
@@ -609,18 +634,20 @@ pub fn args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
         per_arg[i].push(r);
     }
     // `sh -c '<script>'`: the script is one argument holding commands.
-    let shell = args.first().is_some_and(|a| SHELLS.contains(&basename(a)));
-    if shell {
+    // `env sh -c …`, `sudo -u x bash -c …`: the shell may sit behind wrappers.
+    let prog = program_index(args);
+    let shell = prog.is_some_and(|p| SHELLS.contains(&basename(args[p])));
+    if let (true, Some(prog)) = (shell, prog) {
         // `-c` may sit anywhere in an option group (`-ce`, `-ec`); the script
         // is the first operand after the options, skipping `-o name` values.
-        if let Some(c) = args.iter().position(|a| {
+        if let Some(c) = args.iter().skip(prog + 1).position(|a| {
             a.len() > 1
                 && a.starts_with('-')
                 && !a.starts_with("--")
                 && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
                 && a[1..].contains('c')
         }) {
-            let mut at = c + 1;
+            let mut at = prog + 1 + c + 1;
             while let Some(a) = args.get(at) {
                 if *a == "-o" || *a == "+o" {
                     at += 2;
@@ -1124,6 +1151,23 @@ mod tests {
         let out = script("MYSQL_HOST=db mysql -pSyn7hetic db");
         assert!(!out.contains("Syn7hetic"), "{out}");
         assert!(out.contains("MYSQL_HOST=db"));
+    }
+
+    #[test]
+    fn shell_scripts_behind_wrappers_are_scanned() {
+        for argv in [
+            vec!["env", "sh", "-c", "mysql -pSyn7hetic db"],
+            vec!["env", "A=1", "bash", "-c", "mysql -pSyn7hetic db"],
+            vec!["sudo", "-u", "root", "sh", "-ec", "mysql -pSyn7hetic db"],
+            vec!["nice", "-n", "5", "/bin/sh", "-c", "mysql -pSyn7hetic db"],
+        ] {
+            let out = args(&argv).join(" ");
+            assert!(!out.contains("Syn7hetic"), "{out}");
+            assert!(out.contains("mysql -p"), "{out}");
+        }
+        // A wrapper running a non-shell keeps its `-c` operand.
+        let out = args(&["env", "python3", "-c", "print('-pkeep')"]).join(" ");
+        assert!(out.contains("-c print('-pkeep')"), "{out}");
     }
 
     /// Adversarial inputs: the secret never survives, nothing panics.
