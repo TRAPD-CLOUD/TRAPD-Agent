@@ -202,6 +202,20 @@ fn authorization_value(arg: &str) -> Option<usize> {
     (value_at + skip < arg.len()).then_some(value_at + skip)
 }
 
+/// `Authorization:` (or a secret-named header) with its value in the next word.
+fn is_header_name(word: &str) -> bool {
+    word.strip_suffix(':').is_some_and(|name| {
+        name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || (!name.starts_with('-') && is_secret_name(name))
+    })
+}
+
+/// An auth scheme word in front of a credential (`Bearer`, `Basic`).
+fn is_scheme(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 /// Shell reserved words after which a new command starts.
 const SHELL_KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "while", "until", "do", "!", "{", "time",
@@ -254,6 +268,22 @@ fn scan(args: &[&str], script: bool, findings: &mut Vec<Finding>) {
             findings.push(inner(at));
         } else if let Some(at) = authorization_value(bare) {
             findings.push(inner(at));
+        } else if is_header_name(bare) {
+            // A header split into words (a joined line, an unquoted script):
+            // `Authorization: Bearer <v>`; keep a scheme word, take the next.
+            // Empty words come from runs of spaces in a joined line.
+            let word = |from: usize| (from..args.len()).find(|&k| !args[k].is_empty());
+            let mut v = word(i + 1);
+            if let Some(k) = v.filter(|&k| is_scheme(args[k])) {
+                if let Some(n) = word(k + 1).filter(|&n| !boundary(args[n])) {
+                    v = Some(n);
+                }
+            }
+            if let Some(v) = v.filter(|&v| !boundary(args[v])) {
+                findings.push((v, 0..args[v].len()));
+                i = v + 1;
+                continue;
+            }
         }
         let mysql = MYSQL_FAMILY.contains(&program);
         if options_done {
@@ -1044,5 +1074,87 @@ mod tests {
         let out = script("MYSQL_HOST=db mysql -pSyn7hetic db");
         assert!(!out.contains("Syn7hetic"), "{out}");
         assert!(out.contains("MYSQL_HOST=db"));
+    }
+
+    /// Adversarial inputs: the secret never survives, nothing panics.
+    #[test]
+    fn adversarial_inputs_never_leak_the_value() {
+        let argvs: Vec<Vec<String>> = vec![
+            vec!["mysql".into(), format!("-p{S}")],
+            vec!["/opt/x/bin/mariadb".into(), format!("-p{S}")],
+            vec!["app".into(), format!("--PASSWORD={S}")],
+            vec!["app".into(), format!("--Db_Password={S}")],
+            vec!["app".into(), "--token".into(), S.into()],
+            vec!["curl".into(), "-H".into(), format!("Authorization: {S}")],
+            vec![
+                "git".into(),
+                "clone".into(),
+                format!("https://u:{S}@h/r.git"),
+            ],
+            vec!["x".into(), format!("a=https://u:{S}@h/,https://v:{S}@g/")],
+            vec!["env".into(), format!("MYSQL_PWD_TOKEN={S}"), "x".into()],
+            vec!["curl".into(), "-sSfu".into(), format!("me:{S}"), "h".into()],
+            vec![
+                "curl".into(),
+                "-H".into(),
+                format!("authorization:   Bearer {S}"),
+            ],
+            vec![
+                "curl".into(),
+                "--header".into(),
+                format!("X-Api-Token: {S}"),
+            ],
+            vec!["sh".into(), "-c".into(), format!("mysql -p{S} db")],
+            vec![
+                "bash".into(),
+                "-ec".into(),
+                format!("x=1; PGPASSWORD={S} psql"),
+            ],
+            vec!["sh".into(), "-c".into(), format!("echo `mysql -p{S}`")],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("a && (curl -u u:{S} h) | b"),
+            ],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("if true; then sshpass -p {S} ssh h; fi"),
+            ],
+            vec!["sh".into(), "-c".into(), format!("mysql -p'{S}' db")],
+            vec!["sh".into(), "-c".into(), format!("app --password \"{S}\"")],
+        ];
+        for argv in &argvs {
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let out = line(&refs);
+            assert!(!out.contains(S), "{argv:?} -> {out}");
+            // Joined, argument boundaries are lost; scripts then read as argv.
+            if argv[0] != "sh" && argv[0] != "bash" {
+                assert!(!joined(&argv.join(" ")).contains(S), "joined {argv:?}");
+            }
+        }
+        for text in [
+            format!("mysql -p{S}\nls"),
+            format!("echo \"$(echo \"$(mysql -p{S})\")\""),
+            format!("PASSWORD={S} ./run"),
+            format!("curl -H Authorization: Bearer {S} h"),
+        ] {
+            assert!(!script(&text).contains(S), "{text}");
+        }
+        // Malformed shell must not panic and must not leak.
+        for text in [
+            "'unterminated --password x".to_string(),
+            "\"$(((((".to_string(),
+            "`".to_string(),
+            "\\".to_string(),
+            format!("{}mysql -p{S}", "$(".repeat(64)),
+            "--password".to_string(),
+            "a\u{00a0}--password\u{3000}x é".to_string(),
+        ] {
+            let _ = script(&text);
+            let _ = source(&text);
+            let _ = joined(&text);
+        }
+        assert!(!script(&format!("{}mysql -p{S}", "$(".repeat(64))).contains(S));
     }
 }
