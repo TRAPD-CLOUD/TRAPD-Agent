@@ -380,26 +380,14 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             }
         }
         for (owner, id, capability, gate) in FEATURE_GATES {
-            // A feature shares its owner's fate: a faulted owner leaves the
-            // feature faulted, not silently missing.
-            let Some(o) = detectors.iter().find(|d| d.id == *owner) else {
-                continue;
+            let own = if gate(cfg) {
+                (DetectorState::Enabled, None)
+            } else {
+                (DetectorState::DisabledByPolicy, Some("policy".to_string()))
             };
-            let (state, cause) = match o.state {
-                DetectorState::Enabled if gate(cfg) => (DetectorState::Enabled, None),
-                DetectorState::Enabled => (DetectorState::DisabledByPolicy, Some("policy".into())),
-                other => (
-                    other,
-                    Some("owner_".to_string() + o.cause.as_deref().unwrap_or("down")),
-                ),
-            };
-            detectors.push(Detector {
-                id: (*id).to_string(),
-                capability,
-                state,
-                cause,
-                counters: BTreeMap::new(),
-            });
+            if let Some(d) = owned(&detectors, owner, id, capability, Some(own)) {
+                detectors.push(d);
+            }
         }
     }
     // Sub-sources whose read/attach result lives only in coverage: a failed
@@ -451,28 +439,25 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
         }
     }
     for (owner, id, capability, result, gate) in PROBES {
-        if !running(owner) {
-            continue;
-        }
-        if let (Some(gate), Some(cfg)) = (gate, config) {
-            if !gate(cfg) {
-                sub.push(Detector {
-                    id: (*id).to_string(),
-                    capability,
-                    state: DetectorState::DisabledByPolicy,
-                    cause: Some("policy".into()),
-                    counters: BTreeMap::new(),
-                });
-                continue;
-            }
-        }
-        if let Some(ok) = result(coverage) {
-            let cause = if id.starts_with("etw:") {
-                "provider_failed"
-            } else {
-                "attach_failed"
-            };
-            sub.push(source_detector((*id).to_string(), capability, ok, cause));
+        let gated_off = matches!((gate, config), (Some(g), Some(c)) if !g(c));
+        let own = if gated_off {
+            Some((DetectorState::DisabledByPolicy, Some("policy".to_string())))
+        } else {
+            result(coverage).map(|ok| {
+                let cause = if id.starts_with("etw:") {
+                    "provider_failed"
+                } else {
+                    "attach_failed"
+                };
+                if ok {
+                    (DetectorState::Enabled, None)
+                } else {
+                    (DetectorState::DisabledFault, Some(cause.to_string()))
+                }
+            })
+        };
+        if let Some(d) = owned(&detectors, owner, id, capability, own) {
+            sub.push(d);
         }
     }
     // A healthy sub-source is listed only when nothing else represents its
@@ -539,6 +524,34 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
 /// their own attach results.
 fn is_fallback_program(program: &str) -> bool {
     program == "raw_syscalls/sys_enter"
+}
+
+/// One inheritance path for every sub-detector (feature gates and probes):
+/// absent owner -> not reported; owner not running -> the owner's state with
+/// cause `owner_<cause>`, so the capability stays visible; owner running ->
+/// the sub-detector's own state (`None`: no result yet, not reported).
+fn owned(
+    detectors: &[Detector],
+    owner: &str,
+    id: &str,
+    capability: &'static str,
+    own: Option<(DetectorState, Option<String>)>,
+) -> Option<Detector> {
+    let o = detectors.iter().find(|d| d.id == owner)?;
+    let (state, cause) = match o.state {
+        DetectorState::Enabled => own?,
+        other => (
+            other,
+            Some(format!("owner_{}", o.cause.as_deref().unwrap_or("down"))),
+        ),
+    };
+    Some(Detector {
+        id: id.to_string(),
+        capability,
+        state,
+        cause,
+        counters: BTreeMap::new(),
+    })
 }
 
 fn source_detector(id: String, capability: &'static str, ok: bool, cause: &str) -> Detector {
@@ -1073,6 +1086,59 @@ mod tests {
                 assert_eq!(d.state, DetectorState::DisabledByPolicy, "{id}");
                 assert!(cap(&block, capability).is_some(), "{id}: capability absent");
             }
+        }
+    }
+
+    /// Third state for every sub-detector: its owner faulted or is policy-off.
+    /// The capability stays present and the cause names the owner.
+    #[test]
+    fn sub_detectors_inherit_a_down_owner() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let all_true = Coverage {
+            ebpf_sensitive_file_read: Some(true),
+            ebpf_honeytoken_inode: Some(true),
+            etw_process_provider: Some(true),
+            etw_driver_load: Some(true),
+            etw_network_provider: Some(true),
+            etw_dns_provider: Some(true),
+            etw_pipe_provider: Some(true),
+            etw_amsi_provider: Some(true),
+            ..Coverage::default()
+        };
+        let cfg = AgentConfig::default();
+        let subs: Vec<(&str, &str, &str)> = PROBES
+            .iter()
+            .map(|(o, i, c, ..)| (*o, *i, *c))
+            .chain(FEATURE_GATES.iter().map(|(o, i, c, _)| (*o, *i, *c)))
+            .collect();
+        for (owner, id, capability) in subs {
+            for (down, expected_state, expected_cause) in [
+                (true, DetectorState::DisabledFault, "owner_panicked"),
+                (false, DetectorState::DisabledByPolicy, "owner_policy"),
+            ] {
+                started(owner);
+                if down {
+                    faulted(owner, "panicked");
+                } else {
+                    set_policy_enabled(owner, false);
+                }
+                // Policy-off owners must stay off: switch their own gate off
+                // too, or POLICY_GATES would re-enable them from the config.
+                let cfg = AgentConfig {
+                    etw_enabled: down,
+                    ..cfg.clone()
+                };
+                let block = snapshot_with_policy(&all_true, Some(&cfg));
+                let d = block
+                    .detectors
+                    .iter()
+                    .find(|d| d.id == id)
+                    .unwrap_or_else(|| panic!("{id} vanished with its owner"));
+                assert_eq!(d.state, expected_state, "{id}");
+                assert_eq!(d.cause.as_deref(), Some(expected_cause), "{id}");
+                assert!(cap(&block, capability).is_some(), "{id}: capability absent");
+            }
+            started(owner);
         }
     }
 }
