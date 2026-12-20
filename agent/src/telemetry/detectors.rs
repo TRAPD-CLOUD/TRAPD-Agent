@@ -245,6 +245,26 @@ pub fn snapshot(coverage: &Coverage) -> DetectorsBlock {
             d.cause = Some("stalled".into());
         }
     }
+    // Sub-sources a live collector reports as failed (`log:<source>`,
+    // `LogCollector/source-retry`): add them under the owner's capability, so
+    // a running loop with failing sources rolls up as degraded or worse.
+    for name in &coverage.failed_collectors {
+        if detectors.iter().any(|d| d.id == *name) {
+            continue;
+        }
+        let owner = if name.starts_with("log:") {
+            "LogCollector"
+        } else {
+            name.split('/').next().unwrap_or(name)
+        };
+        detectors.push(Detector {
+            id: name.clone(),
+            capability: capability_of(owner),
+            state: DetectorState::DisabledFault,
+            cause: Some("source_failed".into()),
+            counters: BTreeMap::new(),
+        });
+    }
     // Linux: eBPF refused by perf_event_paranoid, process telemetry polls.
     if coverage.process_sensor.as_deref() == Some("polling_perf_paranoid") {
         detectors.push(Detector {
@@ -401,6 +421,21 @@ mod tests {
             state("DetectorsTestPolicy"),
             Some(DetectorState::DisabledFault)
         );
+    }
+
+    #[test]
+    fn failed_sources_of_a_live_collector_degrade_its_capability() {
+        let coverage = Coverage {
+            failed_collectors: vec!["log:/var/log/x".into(), "LogCollector/source-retry".into()],
+            ..Coverage::default()
+        };
+        let block = snapshot(&coverage);
+        for id in ["log:/var/log/x", "LogCollector/source-retry"] {
+            let d = block.detectors.iter().find(|d| d.id == id).unwrap();
+            assert_eq!(d.capability, "log_sources");
+            assert_eq!(d.state, DetectorState::DisabledFault);
+        }
+        assert_ne!(cap(&block, "log_sources"), Some(CapabilityState::Running));
     }
 
     #[test]
