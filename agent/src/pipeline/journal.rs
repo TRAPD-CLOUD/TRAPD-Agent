@@ -36,10 +36,56 @@ use crate::telemetry::limits::MAX_RECORD_BYTES;
 /// File header identifying the format and its version.
 pub const JOURNAL_HEADER: &str = "TRAPD-SPOOL v1";
 
-/// Record schema version.  A record carrying a higher version is counted as
-/// [`crate::telemetry::DropReason::UnsupportedEventVersion`] rather than being
-/// parsed on a guess.
+/// Record schema version.  A record carrying a higher version is never parsed
+/// on a guess: the spool keeps it on disk untouched (see [`RecordOutcome::Incompatible`])
+/// so a rollback followed by a re-update loses nothing.
+///
+/// Bump it only for a change an older build would misread. An additive,
+/// optional field (such as [`Provenance`]) keeps the version: older builds
+/// ignore unknown fields, and bumping would make every rollback hold the
+/// whole spool instead of delivering it.
 pub const RECORD_VERSION: u32 = 1;
+
+/// Version of the file header written by this build. A file whose header
+/// names a higher version is kept whole and never parsed (B-0027 D3).
+pub const JOURNAL_FORMAT: u32 = 1;
+
+/// Capture-time provenance of a spooled record (B-0027 D3): which build and
+/// schema wrote it. It stays with the record through restarts, segment
+/// rewrites, updates and rollbacks, so a record is never attributed to the
+/// build that happens to deliver it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    /// Agent build that captured the event (`trapd-agent/<version>`).
+    pub build: String,
+    /// Event schema of that build (`ocsf-<version>+ext<schema_version>`).
+    pub schema: String,
+    /// Configuration revision (B-0026 D9). The agent has no config revision
+    /// yet, so this build writes none; the field is read and preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+}
+
+impl Provenance {
+    /// Provenance of records written by this build.
+    pub fn current() -> Self {
+        Self {
+            build: concat!("trapd-agent/", env!("CARGO_PKG_VERSION")).to_string(),
+            schema: format!("ocsf-{}+ext1", trapd_schema::ocsf::OCSF_VERSION),
+            config: None,
+        }
+    }
+}
+
+/// Why an intact record cannot be read by this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Incompatible {
+    /// Record schema version newer than [`RECORD_VERSION`].
+    NewerVersion(u32),
+    /// Payload variant (`data_kind`) this build does not know: an event class
+    /// added by a newer build. Not corruption.
+    UnknownKind,
+}
 
 /// A queued event plus the delivery state that has to survive a restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +102,9 @@ pub struct JournalRecord {
     /// never regenerated here — that stability is what makes backend
     /// deduplication work across retries and restarts.
     pub event: AgentEvent,
+    /// Capture-time provenance; absent on records written before it existed.
+    #[serde(default)]
+    pub prov: Option<Provenance>,
 }
 
 impl JournalRecord {
@@ -68,6 +117,7 @@ impl JournalRecord {
             seq,
             attempts: 0,
             event,
+            prov: None,
         }
     }
 }
@@ -82,6 +132,11 @@ macro_rules! event_data_kinds {
             match data {
                 $(EventData::$variant(_) => stringify!($variant),)*
             }
+        }
+
+        /// Whether this build knows the payload variant `kind`.
+        fn known_kind(kind: &str) -> bool {
+            matches!(kind, $(stringify!($variant))|*)
         }
 
         /// Decode `value` as exactly the named variant.
@@ -148,6 +203,8 @@ struct EncodedRecord<'a> {
     attempts: u32,
     data_kind: &'static str,
     event: &'a AgentEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prov: Option<&'a Provenance>,
 }
 
 /// Outcome of parsing one line from the journal.
@@ -161,21 +218,34 @@ pub enum RecordOutcome {
     /// The final record of a file cut short mid-append.  Expected after a
     /// crash, and **not** counted as corruption.
     TruncatedTail,
-    /// A record schema version this build cannot read.
-    UnsupportedVersion(u32),
+    /// An intact record this build cannot read (written by a newer build).
+    /// It must be kept, not dropped: `seq` (if it could be read) still
+    /// reserves its place in the spool's ordering.
+    Incompatible { why: Incompatible, seq: Option<u64> },
     /// A blank line (e.g. trailing newline at EOF).
     Blank,
 }
 
 /// Serialize a record into its framed on-disk form, including the trailing
-/// newline.
+/// newline. Used by tests, the queue fuzzer and the Windows size preflight.
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
 pub fn encode(record: &JournalRecord) -> Result<Vec<u8>, serde_json::Error> {
+    encode_with(record, record.prov.as_ref())
+}
+
+/// [`encode`] with the provenance passed separately, so the hot path does not
+/// clone it into every record.
+pub fn encode_with(
+    record: &JournalRecord,
+    prov: Option<&Provenance>,
+) -> Result<Vec<u8>, serde_json::Error> {
     let payload = serde_json::to_vec(&EncodedRecord {
         v: record.v,
         seq: record.seq,
         attempts: record.attempts,
         data_kind: data_kind(&record.event.data),
         event: &record.event,
+        prov,
     })?;
     Ok(encode_frame(&payload))
 }
@@ -221,8 +291,24 @@ pub fn decode(line: &[u8], saw_newline: bool) -> RecordOutcome {
         FrameOutcome::TruncatedTail => return RecordOutcome::TruncatedTail,
         FrameOutcome::Blank => return RecordOutcome::Blank,
     };
+    // Classify by the envelope first: a newer build may change the event
+    // shape, so the full parse is attempted only for a version we know.
+    let envelope = serde_json::from_slice::<Envelope>(payload).ok();
+    if let Some(env) = &envelope {
+        if env.v > RECORD_VERSION {
+            return RecordOutcome::Incompatible {
+                why: Incompatible::NewerVersion(env.v),
+                seq: env.seq,
+            };
+        }
+        if env.data_kind.as_deref().is_some_and(|k| !known_kind(k)) {
+            return RecordOutcome::Incompatible {
+                why: Incompatible::UnknownKind,
+                seq: env.seq,
+            };
+        }
+    }
     match serde_json::from_slice::<JournalRecord>(payload) {
-        Ok(rec) if rec.v > RECORD_VERSION => RecordOutcome::UnsupportedVersion(rec.v),
         Ok(mut rec) => {
             restore_tagged_data(payload, &mut rec);
             RecordOutcome::Valid(Box::new(rec))
@@ -231,6 +317,26 @@ pub fn decode(line: &[u8], saw_newline: bool) -> RecordOutcome {
         // schema moved under us, not that the disk lied.
         Err(_) => RecordOutcome::Corrupt("payload is not a valid record"),
     }
+}
+
+/// The fields every record version is expected to keep, read leniently.
+#[derive(Deserialize)]
+struct Envelope {
+    v: u32,
+    #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default)]
+    data_kind: Option<String>,
+}
+
+/// The format version named by a file header, if `line` is one
+/// (`TRAPD-SPOOL v<n>`).
+pub fn header_version(line: &[u8]) -> Option<u32> {
+    std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix("TRAPD-SPOOL v")?
+        .parse()
+        .ok()
 }
 
 /// Check the framing and checksum of one line and return its payload.
@@ -640,9 +746,65 @@ mod tests {
         rec.v = RECORD_VERSION + 1;
         let encoded = encode(&rec).unwrap();
         match decode(&encoded[..encoded.len() - 1], true) {
-            RecordOutcome::UnsupportedVersion(v) => assert_eq!(v, RECORD_VERSION + 1),
-            other => panic!("expected UnsupportedVersion, got {other:?}"),
+            RecordOutcome::Incompatible { why, seq } => {
+                assert_eq!(why, Incompatible::NewerVersion(RECORD_VERSION + 1));
+                assert_eq!(seq, Some(rec.seq));
+            }
+            other => panic!("expected Incompatible, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_newer_record_with_a_different_event_shape_is_still_incompatible() {
+        // A newer build may restructure `event`; the version alone decides.
+        let payload = br#"{"v":2,"seq":9,"event":{"shape":"new"}}"#;
+        let line = encode_frame(payload);
+        match decode(&line[..line.len() - 1], true) {
+            RecordOutcome::Incompatible { why, seq } => {
+                assert_eq!(why, Incompatible::NewerVersion(2));
+                assert_eq!(seq, Some(9));
+            }
+            other => panic!("expected Incompatible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_class_is_incompatible_not_corrupt_or_misread() {
+        let encoded = encode(&record()).unwrap();
+        let text = String::from_utf8(encoded[..encoded.len() - 1].to_vec()).unwrap();
+        let payload = &text[text.find('{').unwrap()..];
+        let mut value: serde_json::Value = serde_json::from_str(payload).unwrap();
+        value["data_kind"] = "FutureClass".into();
+        let line = encode_frame(&serde_json::to_vec(&value).unwrap());
+        match decode(&line[..line.len() - 1], true) {
+            RecordOutcome::Incompatible { why, seq } => {
+                assert_eq!(why, Incompatible::UnknownKind);
+                assert_eq!(seq, Some(record().seq));
+            }
+            other => panic!("expected Incompatible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provenance_round_trips_and_is_optional() {
+        let mut rec = record();
+        rec.prov = Some(Provenance::current());
+        assert_eq!(replay(&rec).prov, Some(Provenance::current()));
+        // Records of builds before provenance decode with none.
+        assert_eq!(replay(&record()).prov, None);
+        // An older build ignores the field: its record type has no `prov`.
+        let encoded = encode(&rec).unwrap();
+        assert!(std::str::from_utf8(&encoded).unwrap().contains("\"prov\""));
+    }
+
+    #[test]
+    fn header_matches_the_format_version() {
+        assert_eq!(
+            header_version(JOURNAL_HEADER.as_bytes()),
+            Some(JOURNAL_FORMAT)
+        );
+        assert_eq!(header_version(b"TRAPD-SPOOL v7"), Some(7));
+        assert_eq!(header_version(b"0000 12 {}"), None);
     }
 
     #[test]
