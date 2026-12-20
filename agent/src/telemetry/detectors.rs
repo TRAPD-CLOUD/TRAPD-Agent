@@ -245,6 +245,74 @@ pub(crate) const FEATURE_GATES: &[(&str, &str, &str, Gate)] = &[
     ),
 ];
 
+type Probe = fn(&Coverage) -> Option<bool>;
+/// Single attach results kept as `Option<bool>` coverage fields:
+/// (owner, detector id, capability, result, policy gate). Deliberately not
+/// listed: `exec_argv_from_image` (fidelity, argv still captured),
+/// `amsi_content_capture` (content policy), `audit_*` (host audit policy, not
+/// an agent attach), `binary_integrity` (a tamper finding, not sensor
+/// health), `security/sysmon_eventlog_active` (in `eventlog_channels`).
+pub(crate) const PROBES: &[(&str, &str, &str, Probe, Option<Gate>)] = &[
+    // Gate rechecked every refresh loop: linux/sensitive_files.rs enabled().
+    (
+        "EbpfSyscallCollector",
+        "ebpf_sensitive_file_read",
+        "credential_access",
+        |c| c.ebpf_sensitive_file_read,
+        Some(|c| c.sensitive_file_read_enabled),
+    ),
+    // Gate rechecked every refresh tick (set_kernel_arming_enabled).
+    (
+        "EbpfSyscallCollector",
+        "ebpf_honeytoken_inode",
+        "deception",
+        |c| c.ebpf_honeytoken_inode,
+        Some(|c| c.honeytoken_detection_enabled),
+    ),
+    (
+        "WindowsEtwCollector",
+        "etw:process",
+        "process_execution",
+        |c| c.etw_process_provider,
+        None,
+    ),
+    (
+        "WindowsEtwCollector",
+        "etw:driver_load",
+        "kernel_integrity",
+        |c| c.etw_driver_load,
+        None,
+    ),
+    (
+        "WindowsEtwCollector",
+        "etw:network",
+        "network",
+        |c| c.etw_network_provider,
+        None,
+    ),
+    (
+        "WindowsEtwCollector",
+        "etw:dns",
+        "network",
+        |c| c.etw_dns_provider,
+        None,
+    ),
+    (
+        "WindowsEtwCollector",
+        "etw:pipe",
+        "process_execution",
+        |c| c.etw_pipe_provider,
+        None,
+    ),
+    (
+        "WindowsEtwCollector",
+        "etw:amsi",
+        "script_activity",
+        |c| c.etw_amsi_provider,
+        None,
+    ),
+];
+
 /// Current block, from the lifecycle registry and `coverage` only.
 pub fn snapshot(coverage: &Coverage) -> DetectorsBlock {
     snapshot_with_policy(coverage, None)
@@ -382,67 +450,37 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             ));
         }
     }
-    // Single attach results kept as `Option<bool>` fields. Deliberately not
-    // folded: `exec_argv_from_image` (fidelity, argv still captured),
-    // `amsi_content_capture` (content policy), `audit_*` (host audit policy,
-    // not an agent attach), `binary_integrity` (a tamper finding, not sensor
-    // health), `security/sysmon_eventlog_active` (in `eventlog_channels`).
-    if running("EbpfSyscallCollector") {
-        let mut probes = vec![(
-            "ebpf_sensitive_file_read",
-            "credential_access",
-            coverage.ebpf_sensitive_file_read,
-        )];
-        if honeytoken_on {
-            probes.push((
-                "ebpf_honeytoken_inode",
-                "deception",
-                coverage.ebpf_honeytoken_inode,
-            ));
+    for (owner, id, capability, result, gate) in PROBES {
+        if !running(owner) {
+            continue;
         }
-        for (id, capability, ok) in probes {
-            if let Some(ok) = ok {
-                sub.push(source_detector(
-                    id.to_string(),
+        if let (Some(gate), Some(cfg)) = (gate, config) {
+            if !gate(cfg) {
+                sub.push(Detector {
+                    id: (*id).to_string(),
                     capability,
-                    ok,
-                    "attach_failed",
-                ));
+                    state: DetectorState::DisabledByPolicy,
+                    cause: Some("policy".into()),
+                    counters: BTreeMap::new(),
+                });
+                continue;
             }
         }
-    }
-    if running("WindowsEtwCollector") {
-        for (id, capability, ok) in [
-            (
-                "etw:process",
-                "process_execution",
-                coverage.etw_process_provider,
-            ),
-            (
-                "etw:driver_load",
-                "kernel_integrity",
-                coverage.etw_driver_load,
-            ),
-            ("etw:network", "network", coverage.etw_network_provider),
-            ("etw:dns", "network", coverage.etw_dns_provider),
-            ("etw:pipe", "process_execution", coverage.etw_pipe_provider),
-            ("etw:amsi", "script_activity", coverage.etw_amsi_provider),
-        ] {
-            if let Some(ok) = ok {
-                sub.push(source_detector(
-                    id.to_string(),
-                    capability,
-                    ok,
-                    "provider_failed",
-                ));
-            }
+        if let Some(ok) = result(coverage) {
+            let cause = if id.starts_with("etw:") {
+                "provider_failed"
+            } else {
+                "attach_failed"
+            };
+            sub.push(source_detector((*id).to_string(), capability, ok, cause));
         }
     }
-    // Only failures are listed; a healthy sub-source adds nothing the owner
-    // does not already say.
+    // A healthy sub-source is listed only when nothing else represents its
+    // capability; otherwise the owner already says it runs.
+    let represented: Vec<&'static str> = detectors.iter().map(|d| d.capability).collect();
     detectors.extend(
         sub.into_iter()
-            .filter(|d| d.state != DetectorState::Enabled),
+            .filter(|d| d.state != DetectorState::Enabled || !represented.contains(&d.capability)),
     );
     // A collector between a failure and its restart, or one whose liveness
     // beat stopped, is not running whatever its last lifecycle call said.
@@ -974,15 +1012,67 @@ mod tests {
             find("etw:process").is_none(),
             "healthy providers add nothing"
         );
-        // Honeytoken detection off: its probe is scope, not a fault.
+        // Honeytoken detection off: its probe is policy scope, not a fault.
         let off = AgentConfig {
             honeytoken_detection_enabled: false,
             ..cfg
         };
         let block = snapshot_with_policy(&coverage, Some(&off));
-        assert!(!block
+        let inode = block
             .detectors
             .iter()
-            .any(|d| d.id == "ebpf_honeytoken_inode"));
+            .find(|d| d.id == "ebpf_honeytoken_inode")
+            .unwrap();
+        assert_eq!(inode.state, DetectorState::DisabledByPolicy);
+    }
+
+    /// Every capability a probe can produce is reported, not absent: running
+    /// when healthy, disabled_by_policy when its gate is off.
+    #[test]
+    fn every_probe_capability_is_reported_healthy_and_policy_off() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let all_true = Coverage {
+            ebpf_sensitive_file_read: Some(true),
+            ebpf_honeytoken_inode: Some(true),
+            etw_process_provider: Some(true),
+            etw_driver_load: Some(true),
+            etw_network_provider: Some(true),
+            etw_dns_provider: Some(true),
+            etw_pipe_provider: Some(true),
+            etw_amsi_provider: Some(true),
+            ..Coverage::default()
+        };
+        for (owner, id, capability, result, gate) in PROBES {
+            assert_eq!(
+                result(&all_true),
+                Some(true),
+                "{id}: fixture misses its field"
+            );
+            started(owner);
+            let on = AgentConfig::default();
+            let block = snapshot_with_policy(&all_true, Some(&on));
+            assert_eq!(
+                cap(&block, capability),
+                Some(CapabilityState::Running),
+                "{id} healthy"
+            );
+            if let Some(gate) = gate {
+                // Find an off config by flipping the switches gates read.
+                let off = AgentConfig {
+                    sensitive_file_read_enabled: false,
+                    honeytoken_detection_enabled: false,
+                    ..AgentConfig::default()
+                };
+                assert!(!gate(&off), "{id}: gate not covered by the off fixture");
+                let block = snapshot_with_policy(&all_true, Some(&off));
+                let d = block
+                    .detectors
+                    .iter()
+                    .find(|d| d.id == *id)
+                    .expect("policy-off probe absent");
+                assert_eq!(d.state, DetectorState::DisabledByPolicy, "{id}");
+                assert!(cap(&block, capability).is_some(), "{id}: capability absent");
+            }
+        }
     }
 }
