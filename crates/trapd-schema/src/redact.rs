@@ -8,6 +8,9 @@
 //! Covered: the password of `net user <name> <password> [/add ...]` (also
 //! `net1`, `net users`, a full image path, `/domain`, quoted arguments, and the
 //! same command inside a quoted argument such as `cmd /c "net user ..."`).
+//! Also covered, by the shared modules: PowerShell assignments, headers and
+//! `ConvertTo-SecureString` literals ([`crate::redact_ps`]) and Base64 blobs
+//! that decode to a credential ([`crate::redact_blob`]).
 //! Not a general secret scanner: other tools that take a password on the
 //! command line are not recognised.
 //!
@@ -222,6 +225,23 @@ fn collect(text: &str, offset: usize, depth: u8, shell: bool, secrets: &mut Vec<
 /// `cmdline` with credential arguments replaced by [`MARKER`]. Borrowed when
 /// there is nothing to redact.
 pub fn command_line(cmdline: &str) -> Cow<'_, str> {
+    let mut line = net_user(cmdline);
+    if crate::redact_ps::mentions_powershell(cmdline) {
+        if let Cow::Owned(clean) = crate::redact_ps::redact(&line) {
+            line = Cow::Owned(clean);
+        }
+    }
+    let mut budget = crate::redact_blob::WORK_BUDGET;
+    if let Cow::Owned(clean) =
+        crate::redact_blob::mask(&line, &mut budget, crate::redact_blob::Unchecked::Keep)
+    {
+        line = Cow::Owned(clean);
+    }
+    line
+}
+
+/// The password of `net user <name> <password>`.
+fn net_user(cmdline: &str) -> Cow<'_, str> {
     // Every covered syntax contains this verb; most command lines do not.
     if !cmdline
         .as_bytes()
@@ -461,5 +481,36 @@ mod tests {
         );
         assert_eq!(argv(&["svc.exe", ""]), r#"svc.exe """#);
         assert_eq!(argv::<&str>(&[]), "");
+    }
+
+    #[test]
+    fn powershell_command_lines_are_redacted() {
+        // TRAPD-Agent#423.
+        use base64::Engine as _;
+        let secret = "Syn7hetic-Value";
+        let line = format!(
+            r#"powershell.exe -c "$Password = '{secret}'; ConvertTo-SecureString '{secret}' -AsPlainText -Force""#
+        );
+        let out = redacted(&line);
+        assert!(!out.contains(secret), "{out}");
+        let script: Vec<u8> = format!("$token = '{secret}'")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let blob = base64::engine::general_purpose::STANDARD.encode(script);
+        let clean: Vec<u8> = format!("$token = '{MARKER}'")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let clean = base64::engine::general_purpose::STANDARD.encode(clean);
+        assert_eq!(
+            redacted(&format!("powershell -NoP -EncodedCommand {blob}")),
+            format!("powershell -NoP -EncodedCommand {clean}")
+        );
+        // Not PowerShell and no blob: kept.
+        let plain = "cmd /c set password=x && echo done";
+        assert_eq!(redacted(plain), plain);
+        let harmless = "powershell -c Get-ChildItem C:\\Users -Recurse";
+        assert_eq!(redacted(harmless), harmless);
     }
 }
