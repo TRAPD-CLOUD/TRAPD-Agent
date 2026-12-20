@@ -246,7 +246,16 @@ struct IndexEntry {
     len: u32,
     attempts: u32,
     flags: u8,
+    /// Index into `Spool::provenances`, or [`NO_PROVENANCE`].
+    prov: u16,
 }
+
+/// Records written before provenance existed carry none.
+const NO_PROVENANCE: u16 = u16::MAX;
+
+/// Distinct provenances one spool keeps. One per build and config revision
+/// that left records behind; beyond this a record keeps none (logged).
+const MAX_PROVENANCES: usize = 256;
 
 impl IndexEntry {
     fn has(&self, flag: u8) -> bool {
@@ -279,6 +288,12 @@ struct Segment {
     sidecar_bytes: u64,
     pending_removed: Vec<u64>,
     pending_attempts: Vec<(u64, u32)>,
+    /// Intact records of a newer build this build cannot read (B-0027 D3),
+    /// and their bytes. A segment holding any is never reaped, rewritten or
+    /// appended to, so a later update reads them again. `held_bytes` is the
+    /// whole file when the segment has a newer header.
+    held: u64,
+    held_bytes: u64,
 }
 
 impl Segment {
@@ -291,6 +306,8 @@ impl Segment {
             sidecar_bytes: 0,
             pending_removed: Vec::new(),
             pending_attempts: Vec::new(),
+            held: 0,
+            held_bytes: 0,
         }
     }
 }
@@ -364,6 +381,12 @@ pub struct Spool {
     /// Byte budget the free-space floor currently allows.
     disk_cap: u64,
     bytes: u64,
+    /// Totals over `Segment::held`/`held_bytes`. Held bytes count against
+    /// the byte budget and are evicted first.
+    held_records: u64,
+    held_bytes: u64,
+    /// Interned capture-time provenances; index 0 is this build's.
+    provenances: Vec<journal::Provenance>,
     next_seq: u64,
     file: Option<JournalFile>,
     /// Set when the journal became unusable (disk full, read-only mount) and
@@ -434,6 +457,9 @@ impl Spool {
             segment_target: SEGMENT_TARGET_BYTES,
             disk_cap: u64::MAX,
             bytes: 0,
+            held_records: 0,
+            held_bytes: 0,
+            provenances: vec![journal::Provenance::current()],
             next_seq: 1,
             file: None,
             degraded: false,
@@ -698,13 +724,14 @@ impl Spool {
         };
         let now = Instant::now();
         let mut max_seq = 0u64;
-        let (mut corrupt, mut torn, mut unsupported) = (0u64, 0u64, 0u64);
+        let (mut corrupt, mut torn) = (0u64, 0u64);
+        let mut held = 0u64;
         let mut recovered = 0usize;
         for (pos, &id) in ids.iter().enumerate() {
             let is_last = pos + 1 == ids.len();
             let path = segments::segment_path(dir, id);
             let sidecar = segments::read_sidecar(&segments::sidecar_path(dir, id));
-            let mut found: Vec<(IndexEntry, AgentEvent)> = Vec::new();
+            let mut found: Vec<(IndexEntry, AgentEvent, Option<journal::Provenance>)> = Vec::new();
             let mut out_of_order = 0u64;
             let stats = segments::scan(&path, true, |item| {
                 let rec = item.record;
@@ -731,8 +758,10 @@ impl Spool {
                         len: item.len,
                         attempts,
                         flags: flags_for(&rec.event),
+                        prov: NO_PROVENANCE,
                     },
                     rec.event,
+                    rec.prov,
                 ));
             });
             let stats = match stats {
@@ -746,8 +775,23 @@ impl Spool {
             if stats.read_error {
                 return None;
             }
+            // Records of a newer build keep their place in the ordering, so a
+            // later update reads them and this build's records in order.
+            max_seq = max_seq.max(stats.incompatible_max_seq);
+            if stats.newer_format.is_some() {
+                let file_bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+                let mut seg = Segment::new(None, file_bytes);
+                seg.held = 1;
+                seg.held_bytes = file_bytes;
+                seg.sidecar_bytes =
+                    std::fs::metadata(segments::sidecar_path(dir, id)).map_or(0, |m| m.len());
+                held += 1;
+                self.held_records += 1;
+                self.held_bytes += file_bytes;
+                self.segments.insert(id, seg);
+                continue;
+            }
             corrupt += stats.corrupt + out_of_order;
-            unsupported += stats.unsupported;
             if is_last {
                 torn += stats.torn;
             } else {
@@ -758,7 +802,13 @@ impl Spool {
             let mut seg = Segment::new(segments::open_segment(&path).ok(), file_bytes);
             seg.sidecar_bytes =
                 std::fs::metadata(segments::sidecar_path(dir, id)).map_or(0, |m| m.len());
-            for (mut entry, event) in found {
+            seg.held = stats.incompatible;
+            seg.held_bytes = stats.incompatible_bytes;
+            held += stats.incompatible;
+            self.held_records += stats.incompatible;
+            self.held_bytes += stats.incompatible_bytes;
+            for (mut entry, event, prov) in found {
+                entry.prov = self.intern_provenance(prov);
                 if entry.attempts > 0 {
                     // Records that already failed resume their backoff at the
                     // level they left off at, rather than stampeding the
@@ -773,8 +823,12 @@ impl Spool {
                 self.index.push_back(entry);
                 recovered += 1;
             }
+            let holds = seg.held > 0;
             self.segments.insert(id, seg);
-            if let Some(start) = stats.unterminated_from {
+            if holds {
+                // Never modify a file that holds records this build cannot
+                // read; it is not appended to either.
+            } else if let Some(start) = stats.unterminated_from {
                 self.repair_terminator(&path, id, start);
             } else if is_last && stats.torn > 0 {
                 self.truncate_torn_tail(&path, id, stats.good_end);
@@ -783,7 +837,15 @@ impl Spool {
         // Continue the sequence past anything recovered so a restart cannot
         // reissue a handle that is still in flight.
         self.next_seq = max_seq + 1;
-        self.count_recovery(corrupt, torn, unsupported, recovered);
+        self.count_recovery(corrupt, torn, 0, recovered);
+        if held > 0 {
+            warn!(
+                held,
+                held_bytes = self.held_bytes,
+                "spool: keeping journal records of a newer agent unread (rollback); \
+                 they count against the spool budget and are delivered after the next update"
+            );
+        }
         Some(recovered)
     }
 
@@ -840,7 +902,7 @@ impl Spool {
     fn load_legacy(&mut self, path: &Path) -> Result<Option<bool>, ()> {
         let disk_max = self.next_seq - 1;
         let mut max_seq = disk_max;
-        let mut found: Vec<(IndexEntry, AgentEvent)> = Vec::new();
+        let mut found: Vec<(IndexEntry, AgentEvent, Option<journal::Provenance>)> = Vec::new();
         let now = Instant::now();
         let stats = segments::scan(path, true, |item| {
             let rec = item.record;
@@ -859,8 +921,10 @@ impl Spool {
                     len: item.len,
                     attempts: rec.attempts,
                     flags: flags_for(&rec.event),
+                    prov: NO_PROVENANCE,
                 },
                 rec.event,
+                rec.prov,
             ));
         });
         let stats = match stats {
@@ -875,7 +939,8 @@ impl Spool {
             return Err(());
         }
         let recovered = found.len();
-        for (mut entry, event) in found {
+        for (mut entry, event, prov) in found {
+            entry.prov = self.intern_provenance(prov);
             if entry.attempts > 0 {
                 entry.not_before =
                     self.encode_instant(now + backoff::jittered_delay(entry.attempts));
@@ -886,8 +951,10 @@ impl Spool {
             self.volatile.insert(entry.seq, event);
             self.index.push_back(entry);
         }
-        self.next_seq = max_seq + 1;
-        self.count_recovery(stats.corrupt, stats.torn, stats.unsupported, recovered);
+        self.next_seq = max_seq.max(stats.incompatible_max_seq) + 1;
+        // The single-file journal predates segments and is removed once
+        // migrated, so a newer record in it cannot be kept: counted as lost.
+        self.count_recovery(stats.corrupt, stats.torn, stats.incompatible, recovered);
         Ok(Some(stats.legacy_layout))
     }
 
@@ -918,6 +985,36 @@ impl Spool {
         }
     }
 
+    /// Index of `prov` in the provenance table, adding it if new.
+    fn intern_provenance(&mut self, prov: Option<journal::Provenance>) -> u16 {
+        let Some(prov) = prov else {
+            return NO_PROVENANCE;
+        };
+        if let Some(i) = self.provenances.iter().position(|p| *p == prov) {
+            return i as u16;
+        }
+        if self.provenances.len() >= MAX_PROVENANCES {
+            warn!(
+                build = %prov.build,
+                "spool: too many distinct record provenances — this record keeps none"
+            );
+            return NO_PROVENANCE;
+        }
+        self.provenances.push(prov);
+        (self.provenances.len() - 1) as u16
+    }
+
+    fn provenance_of(&self, e: &IndexEntry) -> Option<&journal::Provenance> {
+        self.provenances.get(usize::from(e.prov))
+    }
+
+    /// Capture-time provenance of a queued record, if it has one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn provenance(&self, seq: u64) -> Option<&journal::Provenance> {
+        let pos = self.index.binary_search_by_key(&seq, |e| e.seq).ok()?;
+        self.provenance_of(&self.index[pos])
+    }
+
     /// Record the side information of a new index entry.
     #[allow(unused_variables)]
     fn index_event(&mut self, entry: &mut IndexEntry, event: &AgentEvent, receipt: bool) {
@@ -939,6 +1036,7 @@ impl Spool {
         if let Some((&id, seg)) = self.segments.iter().next_back() {
             let header = segment_header().len() as u64;
             if seg.reader.is_some()
+                && seg.held == 0
                 && seg.file_bytes >= header
                 && seg.file_bytes < self.segment_target
             {
@@ -1027,9 +1125,10 @@ impl Spool {
             seq,
             attempts: 0,
             event,
+            prov: None,
         };
 
-        let encoded = match journal::encode(&record) {
+        let encoded = match journal::encode_with(&record, self.provenances.first()) {
             Ok(b) => b,
             Err(e) => {
                 warn!(error = %e, "spool: event could not be serialized");
@@ -1093,6 +1192,7 @@ impl Spool {
             len,
             attempts: 0,
             flags: flags_for(&record.event),
+            prov: 0,
         };
         #[cfg(any(windows, test))]
         self.index_event(&mut entry, &record.event, wants_receipt);
@@ -1182,6 +1282,9 @@ impl Spool {
         let mut evicted = 0u64;
         let mut priority_evicted = 0u64;
         let mut floor_evicted = 0u64;
+        // Records a newer build left behind go first, under their own reason
+        // (B-0027 D3): this build cannot deliver them anyway.
+        self.evict_held();
         loop {
             let byte_cap = self.effective_max_bytes();
             let over_total = self.index.len() > self.max_events || self.bytes > byte_cap;
@@ -1239,6 +1342,34 @@ impl Spool {
                 );
             }
             self.after_removals();
+        }
+    }
+
+    /// Give up held records, oldest segment first, while the queue plus the
+    /// held bytes exceed the byte budget. A segment without live records is
+    /// unlinked; one with live records becomes rewritable, which drops them.
+    fn evict_held(&mut self) {
+        let mut lost = 0u64;
+        while self.held_bytes > 0
+            && self.bytes.saturating_add(self.held_bytes) > self.effective_max_bytes()
+        {
+            let Some(seg) = self.segments.values_mut().find(|s| s.held > 0) else {
+                break;
+            };
+            lost += seg.held;
+            self.held_records = self.held_records.saturating_sub(seg.held);
+            self.held_bytes = self.held_bytes.saturating_sub(seg.held_bytes);
+            seg.held = 0;
+            seg.held_bytes = 0;
+        }
+        if lost > 0 {
+            self.dropped_total += lost;
+            metrics().events_dropped(DropReason::UnsupportedEventVersion, lost);
+            warn!(
+                lost,
+                "spool: evicted journal records of a newer agent to stay within the spool budget"
+            );
+            self.reap_dead_segments();
         }
     }
 
@@ -1491,8 +1622,9 @@ impl Spool {
                     seq: e.seq,
                     attempts: e.attempts,
                     event: event.clone(),
+                    prov: None,
                 };
-                let encoded = journal::encode(&rec)?;
+                let encoded = journal::encode_with(&rec, self.provenance_of(e))?;
                 f.write_all(&encoded)?;
                 placed.push((offset as u32, encoded.len() as u32));
                 offset += encoded.len() as u64;
@@ -2068,7 +2200,7 @@ impl Spool {
             }
             let removed = std::mem::take(&mut seg.pending_removed);
             let attempts = std::mem::take(&mut seg.pending_attempts);
-            if seg.live == 0 && Some(id) != active {
+            if seg.live == 0 && seg.held == 0 && Some(id) != active {
                 // About to be unlinked; nothing to record. The active segment
                 // is never reaped, so its removals must be persisted.
                 continue;
@@ -2105,7 +2237,7 @@ impl Spool {
         let dead: Vec<u32> = self
             .segments
             .iter()
-            .filter(|(&id, s)| s.live == 0 && Some(id) != active)
+            .filter(|(&id, s)| s.live == 0 && s.held == 0 && Some(id) != active)
             .map(|(&id, _)| id)
             .collect();
         if dead.is_empty() {
@@ -2138,7 +2270,7 @@ impl Spool {
         let over_budget = self.disk_bytes() > self.max_bytes.saturating_mul(3) / 2;
         self.segments
             .iter()
-            .filter(|(&id, s)| Some(id) != active && s.live > 0)
+            .filter(|(&id, s)| Some(id) != active && s.live > 0 && s.held == 0)
             .filter(|(_, s)| {
                 over_budget || s.live_bytes.saturating_mul(4) < s.file_bytes || sidecar_oversized(s)
             })
@@ -2177,8 +2309,10 @@ impl Spool {
                     seq: e.seq,
                     attempts: e.attempts,
                     event,
+                    prov: None,
                 };
-                let encoded = journal::encode(&rec)?;
+                // The capture-time provenance, not this build's.
+                let encoded = journal::encode_with(&rec, self.provenance_of(&e))?;
                 f.write_all(&encoded)?;
                 placed.push(Some((offset as u32, encoded.len() as u32)));
                 offset += encoded.len() as u64;
@@ -2329,6 +2463,12 @@ impl Spool {
 #[cfg_attr(not(test), allow(dead_code))]
 impl Spool {
     /// Events currently awaiting acknowledgement.
+    /// Intact records of a newer build kept on disk unread (a segment with a
+    /// newer header counts as one).
+    pub fn held_records(&self) -> u64 {
+        self.held_records
+    }
+
     pub fn len(&self) -> usize {
         self.index.len()
     }
@@ -3368,7 +3508,8 @@ mod segment_tests {
     /// A durable spool that closes segments after a few records.
     fn small_segments(dir: &Dir, max: usize) -> Spool {
         let mut s = Spool::durable_at(dir.journal(), max);
-        s.segment_target = 2048;
+        // A few records per segment, provenance included.
+        s.segment_target = 3072;
         s
     }
 
@@ -3942,5 +4083,334 @@ mod alloc_tests {
         );
         drop(spool);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Spool format version and provenance across update and rollback
+/// (B-0027 D3, TRAPD-Agent#411).
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use crate::schema::{EventAction, EventData, Severity};
+
+    fn event() -> AgentEvent {
+        AgentEvent::new(
+            "test".into(),
+            "host".into(),
+            EventClass::Process,
+            EventAction::Exec,
+            Severity::Info,
+            EventData::ProcessExec(Box::default()),
+        )
+    }
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Dir {
+        fn new() -> Self {
+            let d = std::env::temp_dir().join(format!("trapd-ver-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn journal(&self) -> PathBuf {
+            self.0.join("queue.journal")
+        }
+        fn seg_dir(&self) -> PathBuf {
+            segments::segment_dir(&self.journal())
+        }
+    }
+
+    /// The payload JSON of a framed record line.
+    fn payload_of(line: &[u8]) -> serde_json::Value {
+        match journal::decode_frame(line, true) {
+            journal::FrameOutcome::Payload(p) => serde_json::from_slice(p).unwrap(),
+            other => panic!("not a record: {other:?}"),
+        }
+    }
+
+    /// A record line as a newer build would write it: same event, higher
+    /// record version, and a provenance naming that build.
+    fn newer_line(seq: u64) -> Vec<u8> {
+        let mut rec = JournalRecord::new(seq, event());
+        rec.prov = Some(journal::Provenance {
+            build: "trapd-agent/99.0.0".into(),
+            schema: "ocsf-9.9.9+ext2".into(),
+            config: Some("cfg-7".into()),
+        });
+        let encoded = journal::encode(&rec).unwrap();
+        let mut value = payload_of(&encoded[..encoded.len() - 1]);
+        value["v"] = (journal::RECORD_VERSION + 1).into();
+        journal::encode_frame(&serde_json::to_vec(&value).unwrap())
+    }
+
+    /// Write segment `id` as the newer build would, with records `seqs`.
+    fn write_newer_segment(dir: &Dir, id: u32, seqs: std::ops::RangeInclusive<u64>) -> Vec<u8> {
+        let mut bytes = segment_header().into_bytes();
+        for seq in seqs {
+            bytes.extend(newer_line(seq));
+        }
+        std::fs::write(segments::segment_path(&dir.seg_dir(), id), &bytes).unwrap();
+        bytes
+    }
+
+    /// What a later build that reads every version finds on disk: the
+    /// `(seq, v)` of every record not tombstoned in its sidecar, in file
+    /// order. Panics on anything that is not an intact record.
+    fn everything_on_disk(dir: &Dir) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for id in segments::list_segments(&dir.seg_dir()).unwrap() {
+            let removed =
+                segments::read_sidecar(&segments::sidecar_path(&dir.seg_dir(), id)).removed;
+            let bytes = std::fs::read(segments::segment_path(&dir.seg_dir(), id)).unwrap();
+            for line in bytes.split(|&b| b == b'\n') {
+                if line.is_empty() || journal::header_version(line).is_some() {
+                    continue;
+                }
+                let value = payload_of(line);
+                let seq = value["seq"].as_u64().unwrap();
+                if !removed.contains(&seq) {
+                    out.push((seq, value["v"].as_u64().unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn update_rollback_update_with_a_full_spool_loses_no_event() {
+        let dir = Dir::new();
+        // This build fills the spool close to its budget.
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.segment_target = 2048;
+        for _ in 0..40 {
+            s.push(event()).unwrap();
+        }
+        let before = s.len();
+        let last_old = s.next_seq - 1;
+        drop(s);
+
+        // Update: the newer build appends its own records in a new segment.
+        let newest = *segments::list_segments(&dir.seg_dir())
+            .unwrap()
+            .last()
+            .unwrap();
+        let newer_seqs = last_old + 1..=last_old + 10;
+        let newer_bytes = write_newer_segment(&dir, newest + 1, newer_seqs.clone());
+
+        // Rollback: this build again. It keeps its own records, holds the
+        // newer ones and counts them, without counting them as lost.
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.segment_target = 2048;
+        assert_eq!(s.len(), before, "own records are all readable");
+        assert_eq!(s.held_records(), 10, "newer records are counted as held");
+        assert_eq!(s.dropped_total(), 0, "held is not lost");
+        assert_eq!(s.corrupt_records(), 0, "held is not corruption");
+        // New records continue after the newer build's sequence numbers.
+        let first_new = s.push(event()).unwrap();
+        assert!(
+            first_new > *newer_seqs.end(),
+            "{first_new} reuses a newer seq"
+        );
+        for _ in 0..19 {
+            s.push(event()).unwrap();
+        }
+        // Delivering some of this build's records must not touch the held file.
+        let delivered: Vec<u64> = s.peek_batch(15).iter().map(|e| e.seq).collect();
+        assert_eq!(s.ack(&delivered), 15);
+        assert!(s.compact());
+        drop(s);
+        assert_eq!(
+            std::fs::read(segments::segment_path(&dir.seg_dir(), newest + 1)).unwrap(),
+            newer_bytes,
+            "the held segment is byte-identical"
+        );
+
+        // Update again: everything not delivered is still there, in order,
+        // each sequence number exactly once.
+        let found = everything_on_disk(&dir);
+        let seqs: Vec<u64> = found.iter().map(|&(seq, _)| seq).collect();
+        let mut sorted = seqs.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), seqs.len(), "no duplicate sequence numbers");
+        let expected: Vec<u64> = (1..=last_old + 10)
+            .chain(first_new..first_new + 20)
+            .filter(|seq| !delivered.contains(seq))
+            .collect();
+        assert_eq!(sorted, expected, "no event lost");
+        let held: Vec<u64> = found
+            .iter()
+            .filter(|&&(_, v)| v > u64::from(journal::RECORD_VERSION))
+            .map(|&(seq, _)| seq)
+            .collect();
+        assert_eq!(held, newer_seqs.collect::<Vec<_>>());
+
+        // A second restart of the rolled-back build is stable.
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.held_records(), 10);
+        assert_eq!(s.len(), before + 20 - 15);
+    }
+
+    #[test]
+    fn a_segment_with_a_newer_header_is_kept_whole_and_unread() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        let path = segments::segment_path(&dir.seg_dir(), 9);
+        // A layout this build does not know, possibly not even line-framed.
+        let bytes = b"TRAPD-SPOOL v2\n\x00\x01binary\n".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.held_records(), 1);
+        assert_eq!(s.corrupt_records(), 0, "a newer format is not corruption");
+        let seq = s.push(event()).unwrap();
+        let all: Vec<u64> = s.peek_batch(10).iter().map(|e| e.seq).collect();
+        s.ack(&all);
+        assert!(s.compact());
+        drop(s);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "never appended to or rewritten"
+        );
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.held_records(), 1);
+        assert!(s.len() == 0 && seq > 1);
+    }
+
+    #[test]
+    fn an_unknown_event_class_is_held_not_misread() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        let encoded = journal::encode(&JournalRecord::new(5, event())).unwrap();
+        let mut value = payload_of(&encoded[..encoded.len() - 1]);
+        value["data_kind"] = "FutureClass".into();
+        let mut bytes = segment_header().into_bytes();
+        bytes.extend(journal::encode_frame(&serde_json::to_vec(&value).unwrap()));
+        std::fs::write(segments::segment_path(&dir.seg_dir(), 2), &bytes).unwrap();
+
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 1, "not decoded as some other class");
+        assert_eq!(s.held_records(), 1);
+        assert_eq!(s.corrupt_records(), 0);
+        assert!(s.push(event()).unwrap() > 5);
+    }
+
+    #[test]
+    fn held_records_count_against_the_budget_and_are_evicted_first_counted() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        let newer = write_newer_segment(&dir, 2, 2..=40);
+        let path = segments::segment_path(&dir.seg_dir(), 2);
+
+        // Budget fits this build's record but not the held ones on top.
+        let s = Spool::open_at(dir.journal(), 1000, newer.len() as u64 / 2);
+        assert_eq!(s.held_records(), 0, "held records gave way first");
+        assert_eq!(s.dropped_total(), 39, "and every one is counted");
+        assert_eq!(s.len(), 1, "this build's record is kept");
+        assert!(!path.exists(), "the evicted segment is reclaimed");
+
+        // Within budget nothing is evicted.
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        write_newer_segment(&dir, 2, 2..=40);
+        let s = Spool::open_at(dir.journal(), 1000, SPOOL_MAX_BYTES);
+        assert_eq!((s.held_records(), s.dropped_total()), (39, 0));
+    }
+
+    #[test]
+    fn a_mixed_segment_is_neither_rewritten_nor_reaped_while_it_holds_records() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        for _ in 0..3 {
+            s.push(event()).unwrap();
+        }
+        drop(s);
+        // The newer build appended to the same segment.
+        let seg = first_segment(&dir.journal());
+        let mut bytes = std::fs::read(&seg).unwrap();
+        bytes.extend(newer_line(4));
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!((s.len(), s.held_records()), (3, 1));
+        s.ack(&[1, 2, 3]);
+        assert!(s.compact());
+        drop(s);
+        assert_eq!(std::fs::read(&seg).unwrap(), bytes);
+        assert_eq!(everything_on_disk(&dir), vec![(4, 2)]);
+    }
+
+    #[test]
+    fn provenance_is_captured_and_survives_restart_and_rewrite() {
+        let dir = Dir::new();
+        // A record of a build before provenance existed.
+        let mut bytes = segment_header().into_bytes();
+        bytes.extend(journal::encode(&JournalRecord::new(1, event())).unwrap());
+        create_private_dir(&dir.seg_dir()).unwrap();
+        std::fs::write(segments::segment_path(&dir.seg_dir(), 1), &bytes).unwrap();
+        // And one of an older build that had it.
+        let mut older = JournalRecord::new(2, event());
+        let old_prov = journal::Provenance {
+            build: "trapd-agent/0.8.4".into(),
+            schema: "ocsf-1.9.0+ext1".into(),
+            config: Some("rev-3".into()),
+        };
+        older.prov = Some(old_prov.clone());
+        let mut bytes = segment_header().into_bytes();
+        bytes.extend(journal::encode(&older).unwrap());
+        std::fs::write(segments::segment_path(&dir.seg_dir(), 2), &bytes).unwrap();
+
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.segment_target = 2048;
+        let own = s.push(event()).unwrap();
+        assert_eq!(s.provenance(1), None, "none is invented");
+        assert_eq!(s.provenance(2), Some(&old_prov));
+        assert_eq!(s.provenance(own), Some(&journal::Provenance::current()));
+        drop(s);
+
+        // Rewrite every segment: provenance is the capture-time one, never
+        // the rewriting build's.
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        for id in s.segments.keys().copied().collect::<Vec<_>>() {
+            if Some(id) != s.file.as_ref().map(|f| f.id) {
+                s.rewrite_segment(id).unwrap();
+            }
+        }
+        drop(s);
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.provenance(1), None);
+        assert_eq!(s.provenance(2), Some(&old_prov));
+        assert_eq!(s.provenance(own), Some(&journal::Provenance::current()));
+    }
+
+    #[test]
+    fn the_wire_event_does_not_carry_spool_provenance() {
+        // Provenance stays local until the backend contract carries it
+        // (B-0027 compat gate); the delivered event is unchanged.
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        let e = event();
+        let expected = serde_json::to_vec(&e).unwrap();
+        s.push(e).unwrap();
+        drop(s);
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.cache.clear();
+        let batch = s.peek_batch(1);
+        assert_eq!(serde_json::to_vec(&batch[0].event).unwrap(), expected);
     }
 }
