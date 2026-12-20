@@ -157,6 +157,23 @@ pub fn faulted(name: &str, cause: &'static str) {
     });
 }
 
+/// A running collector loop applied a policy gate: `enabled == false` means
+/// it keeps running but does nothing, which is scope, not a fault. Leaves a
+/// faulted state alone so a policy tick cannot mask a failure.
+pub fn set_policy_enabled(name: &str, enabled: bool) {
+    with_entry(name, |e| {
+        let next = if enabled {
+            (DetectorState::Enabled, None)
+        } else {
+            (DetectorState::DisabledByPolicy, Some("policy"))
+        };
+        match e.state {
+            Some((DetectorState::DisabledFault, _)) if enabled => {}
+            _ => e.state = Some(next),
+        }
+    });
+}
+
 /// A collector was not started because its sensor is missing on this host.
 pub fn unavailable(name: &str, cause: &'static str) {
     with_entry(name, |e| {
@@ -358,6 +375,32 @@ mod tests {
             .unwrap();
         assert_eq!(d.state, DetectorState::DisabledFault);
         assert_eq!(d.cause.as_deref(), Some("stalled"));
+    }
+
+    #[test]
+    fn policy_gate_switches_a_live_loop_between_enabled_and_policy_off() {
+        let state = |id: &str| {
+            snapshot(&Coverage::default())
+                .detectors
+                .into_iter()
+                .find(|d| d.id == id)
+                .map(|d| d.state)
+        };
+        started("DetectorsTestPolicy");
+        set_policy_enabled("DetectorsTestPolicy", false);
+        assert_eq!(
+            state("DetectorsTestPolicy"),
+            Some(DetectorState::DisabledByPolicy)
+        );
+        set_policy_enabled("DetectorsTestPolicy", true);
+        assert_eq!(state("DetectorsTestPolicy"), Some(DetectorState::Enabled));
+        // A policy "on" tick never hides a fault.
+        faulted("DetectorsTestPolicy", "exited_with_error");
+        set_policy_enabled("DetectorsTestPolicy", true);
+        assert_eq!(
+            state("DetectorsTestPolicy"),
+            Some(DetectorState::DisabledFault)
+        );
     }
 
     #[test]
