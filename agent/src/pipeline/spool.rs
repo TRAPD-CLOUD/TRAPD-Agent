@@ -802,11 +802,18 @@ impl Spool {
             let mut seg = Segment::new(segments::open_segment(&path).ok(), file_bytes);
             seg.sidecar_bytes =
                 std::fs::metadata(segments::sidecar_path(dir, id)).map_or(0, |m| m.len());
-            seg.held = stats.incompatible;
-            seg.held_bytes = stats.incompatible_bytes;
-            held += stats.incompatible;
-            self.held_records += stats.incompatible;
-            self.held_bytes += stats.incompatible_bytes;
+            // Records the newer build already removed (acked) before the
+            // rollback are listed in the sidecar: neither held nor budgeted.
+            for &(seq, bytes) in &stats.incompatible_items {
+                if seq.is_some_and(|s| sidecar.removed.contains(&s)) {
+                    continue;
+                }
+                seg.held += 1;
+                seg.held_bytes += bytes;
+            }
+            held += seg.held;
+            self.held_records += seg.held;
+            self.held_bytes += seg.held_bytes;
             for (mut entry, event, prov) in found {
                 entry.prov = self.intern_provenance(prov);
                 if entry.attempts > 0 {
@@ -1353,14 +1360,28 @@ impl Spool {
         while self.held_bytes > 0
             && self.bytes.saturating_add(self.held_bytes) > self.effective_max_bytes()
         {
-            let Some(seg) = self.segments.values_mut().find(|s| s.held > 0) else {
+            let Some((&id, seg)) = self.segments.iter_mut().find(|(_, s)| s.held > 0) else {
                 break;
             };
-            lost += seg.held;
-            self.held_records = self.held_records.saturating_sub(seg.held);
-            self.held_bytes = self.held_bytes.saturating_sub(seg.held_bytes);
+            let (held, held_bytes, mixed) = (seg.held, seg.held_bytes, seg.live > 0);
             seg.held = 0;
             seg.held_bytes = 0;
+            if mixed {
+                // Readable records keep the file alive, so the held ones are
+                // only gone once a rewrite has dropped them from disk.
+                if let Err(e) = self.rewrite_segment(id) {
+                    warn!(error = %e, segment = id, "spool: cannot evict records of a newer agent — keeping them");
+                    if let Some(seg) = self.segments.get_mut(&id) {
+                        seg.held = held;
+                        seg.held_bytes = held_bytes;
+                    }
+                    self.last_storage_retry = Some(Instant::now());
+                    break;
+                }
+            }
+            lost += held;
+            self.held_records = self.held_records.saturating_sub(held);
+            self.held_bytes = self.held_bytes.saturating_sub(held_bytes);
         }
         if lost > 0 {
             self.dropped_total += lost;
@@ -4352,6 +4373,70 @@ mod version_tests {
         drop(s);
         assert_eq!(std::fs::read(&seg).unwrap(), bytes);
         assert_eq!(everything_on_disk(&dir), vec![(4, 2)]);
+    }
+
+    #[test]
+    fn evicting_held_records_of_a_mixed_segment_removes_them_from_disk() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        for _ in 0..3 {
+            s.push(event()).unwrap();
+        }
+        drop(s);
+        let seg = first_segment(&dir.journal());
+        let mut bytes = std::fs::read(&seg).unwrap();
+        for seq in 4..=40 {
+            bytes.extend(newer_line(seq));
+        }
+        std::fs::write(&seg, &bytes).unwrap();
+
+        let s = Spool::open_at(dir.journal(), 1000, bytes.len() as u64 / 2);
+        assert_eq!((s.len(), s.held_records(), s.dropped_total()), (3, 0, 37));
+        drop(s);
+        let on_disk = everything_on_disk(&dir);
+        assert_eq!(
+            on_disk,
+            vec![(1, 1), (2, 1), (3, 1)],
+            "held records are gone"
+        );
+        // Not counted again on the next start.
+        let s = Spool::open_at(dir.journal(), 1000, bytes.len() as u64 / 2);
+        assert_eq!((s.len(), s.held_records(), s.dropped_total()), (3, 0, 0));
+    }
+
+    #[test]
+    fn held_records_the_newer_build_already_acked_are_not_held() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        write_newer_segment(&dir, 2, 2..=5);
+        segments::append_sidecar(
+            &segments::sidecar_path(&dir.seg_dir(), 2),
+            &[segments::SidecarRecord::Removed(vec![2, 3])],
+        )
+        .unwrap();
+
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.held_records(), 2, "only seqs 4 and 5 are pending");
+        assert!(s.push(event()).unwrap() > 5, "acked seqs stay reserved");
+    }
+
+    #[test]
+    fn sequence_numbers_in_a_newer_format_segment_are_reserved() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        let bytes = b"TRAPD-SPOOL v2\n{\"seq\":70,\"x\":1}\n\x00\x01\n{\"seq\":90}".to_vec();
+        std::fs::write(segments::segment_path(&dir.seg_dir(), 9), &bytes).unwrap();
+
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.held_records(), 1);
+        assert!(
+            s.push(event()).unwrap() > 90,
+            "never reuses a newer build's seq"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write as _};
+use std::io::{self, BufRead, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,9 @@ pub(super) struct ScanStats {
     pub incompatible_bytes: u64,
     /// Highest sequence number among them, so new records never reuse one.
     pub incompatible_max_seq: u64,
+    /// Sequence number (when readable) and line bytes of each such record,
+    /// so the caller can leave out those its sidecar already removed.
+    pub incompatible_items: Vec<(Option<u64>, u64)>,
     /// The file header names a newer format: nothing in it was parsed and
     /// the whole file must be kept.
     pub newer_format: Option<u32>,
@@ -199,6 +202,7 @@ pub(super) fn scan(
                     warn!(format = v, path = %path.display(), "spool: segment from a newer agent — keeping it unread");
                 }
                 stats.newer_format = Some(v);
+                stats.incompatible_max_seq = newer_format_max_seq(&mut reader, &mut line);
                 break;
             }
         }
@@ -239,7 +243,9 @@ pub(super) fn scan(
                 }
                 stats.incompatible += 1;
                 stats.incompatible_bytes += end - start;
-                if let Some(seq) = seq.filter(|&s| s <= i64::MAX as u64) {
+                let seq = seq.filter(|&s| s <= i64::MAX as u64);
+                stats.incompatible_items.push((seq, end - start));
+                if let Some(seq) = seq {
                     stats.incompatible_max_seq = stats.incompatible_max_seq.max(seq);
                     max_seq = max_seq.max(seq);
                 }
@@ -257,6 +263,34 @@ pub(super) fn scan(
 }
 
 /// Read and decode the record stored at `offset`.
+/// Highest sequence number in a segment of a newer format, read without
+/// understanding that format: every line is searched for a `"seq":<n>`
+/// field. Each later [`journal::JOURNAL_FORMAT`] must keep that field in
+/// every newline-framed record, so a rolled-back build never hands out a
+/// sequence number the newer build already used.
+fn newer_format_max_seq(reader: &mut impl BufRead, line: &mut Vec<u8>) -> u64 {
+    let mut max = 0u64;
+    loop {
+        match journal::read_line_bounded(reader, MAX_RECORD_BYTES, line) {
+            Ok(LineRead::Eof) | Err(_) => return max,
+            Ok(LineRead::Overlong) => continue,
+            Ok(LineRead::Complete | LineRead::Unterminated) => {}
+        }
+        if let Some(seq) = seq_field(line).filter(|&s| s <= i64::MAX as u64) {
+            max = max.max(seq);
+        }
+    }
+}
+
+/// The first `"seq":<digits>` value in `line`, if any.
+fn seq_field(line: &[u8]) -> Option<u64> {
+    const KEY: &[u8] = b"\"seq\":";
+    let at = line.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+    let digits: &[u8] = &line[at..];
+    let n = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    std::str::from_utf8(&digits[..n]).ok()?.parse().ok()
+}
+
 pub(super) fn read_record_at(file: &File, offset: u64, len: u32) -> io::Result<JournalRecord> {
     if len as usize > MAX_RECORD_BYTES + 32 || len < 2 {
         return Err(io::Error::new(

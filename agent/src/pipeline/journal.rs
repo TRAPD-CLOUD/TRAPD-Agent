@@ -227,8 +227,8 @@ pub enum RecordOutcome {
 }
 
 /// Serialize a record into its framed on-disk form, including the trailing
-/// newline.
-#[cfg(test)]
+/// newline. Used by tests, the queue fuzzer and the Windows size preflight.
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
 pub fn encode(record: &JournalRecord) -> Result<Vec<u8>, serde_json::Error> {
     encode_with(record, record.prov.as_ref())
 }
