@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use super::coverage::Coverage;
+use crate::config::AgentConfig;
 
 /// Bump when a catalog entry is added, removed or remapped.
 pub const CATALOG_VERSION: u32 = 1;
@@ -194,8 +195,47 @@ fn sensor_label(label: &str) -> (DetectorState, Option<&'static str>) {
     }
 }
 
-/// Current block, from the lifecycle registry and `coverage`.
+/// Signed-config switches that silence a collector whose loop stays alive.
+/// One table for every such gate, applied at snapshot time, so a hot config
+/// change shows up in the next beat whatever the loop does.
+type Gate = fn(&AgentConfig) -> bool;
+pub(crate) const POLICY_GATES: &[(&str, Gate)] = &[
+    ("memscan", |c| c.memory_scan_enabled),
+    ("WindowsMemScanCollector", |c| c.memory_scan_enabled),
+    ("LogCollector", |c| c.logs_enabled),
+    ("WindowsEventLogCollector", |c| c.logs_enabled),
+    ("FimCollector", |c| c.fim_enabled),
+    ("WindowsHoneytokenCollector", |c| {
+        c.honeytoken_detection_enabled
+    }),
+    ("WindowsEtwCollector", |c| c.etw_enabled),
+];
+
+/// Gated features inside a collector that keeps running for other work:
+/// (owner, sub-detector id, capability, gate). Reported only while the
+/// owner itself runs.
+pub(crate) const FEATURE_GATES: &[(&str, &str, &str, Gate)] = &[
+    (
+        "WindowsFilesystemCollector",
+        "WindowsFilesystemCollector/fim",
+        "file_activity",
+        |c| c.fim_enabled,
+    ),
+    (
+        "EbpfSyscallCollector",
+        "EbpfSyscallCollector/honeytoken",
+        "deception",
+        |c| c.honeytoken_detection_enabled,
+    ),
+];
+
+/// Current block, from the lifecycle registry and `coverage` only.
 pub fn snapshot(coverage: &Coverage) -> DetectorsBlock {
+    snapshot_with_policy(coverage, None)
+}
+
+/// Current block, with the live config's policy gates applied.
+pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -> DetectorsBlock {
     let mut detectors: Vec<Detector> = Vec::new();
     if let Ok(r) = registry().lock() {
         for (name, e) in r.iter() {
@@ -236,6 +276,91 @@ pub fn snapshot(coverage: &Coverage) -> DetectorsBlock {
             });
         }
     }
+    if let Some(cfg) = config {
+        for (id, gate) in POLICY_GATES {
+            let on = gate(cfg);
+            if let Some(d) = detectors.iter_mut().find(|d| d.id == *id) {
+                match (on, d.state) {
+                    (false, DetectorState::Enabled) => {
+                        d.state = DetectorState::DisabledByPolicy;
+                        d.cause = Some("policy".into());
+                    }
+                    (true, DetectorState::DisabledByPolicy)
+                        if d.cause.as_deref() == Some("policy") =>
+                    {
+                        d.state = DetectorState::Enabled;
+                        d.cause = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (owner, id, capability, gate) in FEATURE_GATES {
+            let owner_runs = detectors
+                .iter()
+                .any(|d| d.id == *owner && d.state == DetectorState::Enabled);
+            if owner_runs {
+                let on = gate(cfg);
+                detectors.push(Detector {
+                    id: (*id).to_string(),
+                    capability,
+                    state: if on {
+                        DetectorState::Enabled
+                    } else {
+                        DetectorState::DisabledByPolicy
+                    },
+                    cause: (!on).then(|| "policy".to_string()),
+                    counters: BTreeMap::new(),
+                });
+            }
+        }
+    }
+    // Sub-sources whose read/attach result lives only in coverage: a failed
+    // event-log channel or eBPF program is lost telemetry under the owner's
+    // capability while the owning loop keeps running.
+    let running = |owner: &str| {
+        detectors
+            .iter()
+            .any(|d| d.id == owner && d.state == DetectorState::Enabled)
+    };
+    let mut sub: Vec<Detector> = Vec::new();
+    if running("WindowsEventLogCollector") {
+        for (channel, ok) in &coverage.eventlog_channels {
+            sub.push(source_detector(
+                format!("eventlog:{channel}"),
+                "authentication",
+                *ok,
+                "read_failed",
+            ));
+        }
+    }
+    if running("EbpfSyscallCollector") || running("EbpfExecCollector") {
+        for (program, ok) in &coverage.ebpf_telemetry_programs {
+            sub.push(source_detector(
+                format!("ebpf:{program}"),
+                "syscall_activity",
+                *ok,
+                "attach_failed",
+            ));
+        }
+    }
+    let honeytoken_on = config.is_none_or(|c| c.honeytoken_detection_enabled);
+    if running("EbpfSyscallCollector") && honeytoken_on {
+        for (program, ok) in &coverage.ebpf_honeytoken_programs {
+            sub.push(source_detector(
+                format!("ebpf_honeytoken:{program}"),
+                "deception",
+                *ok,
+                "attach_failed",
+            ));
+        }
+    }
+    // Only failures are listed; a healthy sub-source adds nothing the owner
+    // does not already say.
+    detectors.extend(
+        sub.into_iter()
+            .filter(|d| d.state != DetectorState::Enabled),
+    );
     // A collector between a failure and its restart, or one whose liveness
     // beat stopped, is not running whatever its last lifecycle call said.
     for d in &mut detectors {
@@ -285,6 +410,20 @@ pub fn snapshot(coverage: &Coverage) -> DetectorsBlock {
         build: env!("CARGO_PKG_VERSION"),
         detectors,
         capabilities,
+    }
+}
+
+fn source_detector(id: String, capability: &'static str, ok: bool, cause: &str) -> Detector {
+    Detector {
+        id,
+        capability,
+        state: if ok {
+            DetectorState::Enabled
+        } else {
+            DetectorState::DisabledFault
+        },
+        cause: (!ok).then(|| cause.to_string()),
+        counters: BTreeMap::new(),
     }
 }
 
@@ -465,5 +604,196 @@ mod tests {
         assert_eq!(d["state"], "disabled_fault");
         assert_eq!(d["cause"], "binary_missing");
         assert_eq!(d["capability"], "other");
+    }
+
+    /// Every `impl Collector for` in the source tree: (file, reported name).
+    fn collector_names() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let full = std::fs::read_to_string(&path).unwrap();
+                // Test doubles implement Collector too; only production
+                // collectors belong in the catalog.
+                let text = full.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                for (at, _) in text.match_indices("impl Collector for ") {
+                    let body = &text[at..];
+                    let fn_at = body.find("fn name(").expect("collector without name()");
+                    let rest = &body[fn_at..];
+                    let open = rest.find('"').unwrap() + 1;
+                    let close = open + rest[open..].find('"').unwrap();
+                    out.push((path.display().to_string(), rest[open..close].to_string()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut out,
+        );
+        out
+    }
+
+    #[test]
+    fn every_collector_type_is_in_the_capability_catalog() {
+        let names = collector_names();
+        assert!(names.len() >= 30, "collector scan found only {names:?}");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|(_, n)| capability_of(n) == "other")
+            .collect();
+        assert!(missing.is_empty(), "uncatalogued collectors: {missing:?}");
+        let known: Vec<&str> = names.iter().map(|(_, n)| n.as_str()).collect();
+        for (id, _) in POLICY_GATES {
+            assert!(known.contains(id), "policy gate for unknown collector {id}");
+        }
+        for (owner, ..) in FEATURE_GATES {
+            assert!(
+                known.contains(owner),
+                "feature gate for unknown collector {owner}"
+            );
+        }
+    }
+
+    /// A collector's `run()` called anywhere but a registration point never
+    /// reaches the registry. Allowed: `supervise()`, the spawn macros
+    /// (main.rs, winsvc/run.rs) and `SensorSupervisor`'s hooked ETW loops.
+    #[test]
+    fn collectors_only_run_through_registration_points() {
+        let allowed = [
+            "collectors/supervisor.rs",
+            "main.rs",
+            "winsvc/run.rs",
+            "collectors/windows/sensor_supervisor.rs",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, f)
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    f(&p)
+                }
+            }
+        }
+        walk(&src, &mut |p| {
+            let rel = p
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if allowed.contains(&rel.as_str()) {
+                return;
+            }
+            let text = std::fs::read_to_string(p).unwrap();
+            // Unit tests drive collectors directly; only production code counts.
+            let prod = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            for line in prod.lines() {
+                let l = line.trim();
+                if l.contains(".run(tx") && !l.starts_with("//") {
+                    offenders.push(format!("{rel}: {l}"));
+                }
+            }
+        });
+        assert!(
+            offenders.is_empty(),
+            "collector run() outside registration points: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn policy_gates_apply_to_live_loops_on_every_beat() {
+        started("WindowsHoneytokenCollector");
+        started("WindowsFilesystemCollector");
+        let mut cfg = AgentConfig {
+            honeytoken_detection_enabled: false,
+            fim_enabled: false,
+            ..AgentConfig::default()
+        };
+        let block = snapshot_with_policy(&Coverage::default(), Some(&cfg));
+        let get =
+            |b: &DetectorsBlock, id: &str| b.detectors.iter().find(|d| d.id == id).map(|d| d.state);
+        assert_eq!(
+            get(&block, "WindowsHoneytokenCollector"),
+            Some(DetectorState::DisabledByPolicy)
+        );
+        assert_eq!(
+            cap(&block, "deception"),
+            Some(CapabilityState::DisabledByPolicy)
+        );
+        assert_eq!(
+            get(&block, "WindowsFilesystemCollector/fim"),
+            Some(DetectorState::DisabledByPolicy)
+        );
+        // Hot re-enable shows up without the loop calling anything.
+        cfg.honeytoken_detection_enabled = true;
+        cfg.fim_enabled = true;
+        let block = snapshot_with_policy(&Coverage::default(), Some(&cfg));
+        assert_eq!(
+            get(&block, "WindowsHoneytokenCollector"),
+            Some(DetectorState::Enabled)
+        );
+        assert_eq!(
+            get(&block, "WindowsFilesystemCollector/fim"),
+            Some(DetectorState::Enabled)
+        );
+    }
+
+    #[test]
+    fn failed_eventlog_channels_degrade_authentication() {
+        started("WindowsEventLogCollector");
+        let mut coverage = Coverage::default();
+        coverage.set_eventlog_active("Security", false);
+        coverage.set_eventlog_active("System", true);
+        let cfg = AgentConfig {
+            logs_enabled: true,
+            ..AgentConfig::default()
+        };
+        let block = snapshot_with_policy(&coverage, Some(&cfg));
+        let failed = block
+            .detectors
+            .iter()
+            .find(|d| d.id == "eventlog:Security")
+            .unwrap();
+        assert_eq!(failed.state, DetectorState::DisabledFault);
+        assert_eq!(failed.cause.as_deref(), Some("read_failed"));
+        assert!(!block.detectors.iter().any(|d| d.id == "eventlog:System"));
+        assert_ne!(
+            cap(&block, "authentication"),
+            Some(CapabilityState::Running)
+        );
+    }
+
+    #[test]
+    fn failed_ebpf_programs_are_reported_under_their_owner() {
+        started("EbpfSyscallCollector");
+        let mut coverage = Coverage::default();
+        coverage
+            .ebpf_telemetry_programs
+            .insert("module/module_load".into(), false);
+        coverage
+            .ebpf_honeytoken_programs
+            .insert("openat".into(), false);
+        let cfg = AgentConfig {
+            honeytoken_detection_enabled: true,
+            ..AgentConfig::default()
+        };
+        let block = snapshot_with_policy(&coverage, Some(&cfg));
+        assert!(block
+            .detectors
+            .iter()
+            .any(|d| d.id == "ebpf:module/module_load" && d.capability == "syscall_activity"));
+        assert!(block
+            .detectors
+            .iter()
+            .any(|d| d.id == "ebpf_honeytoken:openat" && d.capability == "deception"));
     }
 }

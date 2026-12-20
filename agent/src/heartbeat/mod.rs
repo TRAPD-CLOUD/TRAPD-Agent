@@ -340,7 +340,10 @@ impl Heartbeat {
         }
         let life = lifecycle::begin_process();
         let coverage = crate::telemetry::coverage::snapshot();
-        let detectors = crate::telemetry::detectors::snapshot(&coverage);
+        let detectors = {
+            let cfg = self.config.read().ok();
+            crate::telemetry::detectors::snapshot_with_policy(&coverage, cfg.as_deref())
+        };
         let payload = HeartbeatPayload {
             agent_id: self.agent_id.clone(),
             hostname: self.hostname.clone(),
