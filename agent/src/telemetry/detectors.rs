@@ -85,7 +85,10 @@ pub struct DetectorsBlock {
 pub fn capability_of(detector: &str) -> &'static str {
     match detector {
         "ProcessCollector" | "WindowsProcessCollector" | "EbpfExecCollector" => "process_execution",
-        "WindowsEtwCollector" | "WindowsSensorSupervisor" => "process_execution",
+        "WindowsEtwCollector" => "process_execution",
+        // Orchestration loop only: its liveness says nothing about whether a
+        // process sensor collects, so it must not hold that capability up.
+        "WindowsSensorSupervisor" => "sensor_orchestration",
         "EbpfSyscallCollector" => "syscall_activity",
         "FilesystemCollector" | "WindowsFilesystemCollector" | "FimCollector" => "file_activity",
         "WindowsEtwFileActorCollector" => "file_writer_attribution",
@@ -442,6 +445,10 @@ mod tests {
     fn unknown_detector_maps_to_other_capability() {
         assert_eq!(capability_of("SomethingNew"), "other");
         assert_eq!(capability_of("EbpfExecCollector"), "process_execution");
+        assert_eq!(
+            capability_of("WindowsSensorSupervisor"),
+            "sensor_orchestration"
+        );
     }
 
     #[test]

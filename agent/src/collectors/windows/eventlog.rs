@@ -598,7 +598,12 @@ impl Collector for EventLogCollector {
                 ticker.tick().await;
             }
             backlog = false;
-            if !self.config.read().map(|c| c.logs_enabled).unwrap_or(true) {
+            let logs_enabled = self.config.read().map(|c| c.logs_enabled).unwrap_or(true);
+            crate::telemetry::detectors::set_policy_enabled(
+                "WindowsEventLogCollector",
+                logs_enabled,
+            );
+            if !logs_enabled {
                 crate::telemetry::coverage::update(|c| {
                     c.disable_eventlog_channels();
                 });
