@@ -832,11 +832,14 @@ impl Spool {
             }
             let holds = seg.held > 0;
             self.segments.insert(id, seg);
-            if holds {
-                // Never modify a file that holds records this build cannot
-                // read; it is not appended to either.
-            } else if let Some(start) = stats.unterminated_from {
+            if let Some(start) = stats.unterminated_from {
+                // Only adds the newline after a fully decoded record of this
+                // format, so it is safe even in a held file and keeps that
+                // record deliverable.
                 self.repair_terminator(&path, id, start);
+            } else if holds {
+                // Otherwise never modify a file that holds records this build
+                // cannot read; it is not appended to either.
             } else if is_last && stats.torn > 0 {
                 self.truncate_torn_tail(&path, id, stats.good_end);
             }
@@ -1816,7 +1819,12 @@ impl Spool {
         };
         let floor = (total / 10).min(DISK_FLOOR_MAX);
         let used = self.disk_bytes();
-        let live: u64 = self.segments.values().map(|s| s.live_bytes).sum();
+        // Held records are kept on disk as well; they are not reclaimable.
+        let live: u64 = self
+            .segments
+            .values()
+            .map(|s| s.live_bytes + s.held_bytes)
+            .sum();
         let dead = used.saturating_sub(live);
         let cap = used
             .saturating_add(free)
@@ -4437,6 +4445,53 @@ mod version_tests {
             s.push(event()).unwrap() > 90,
             "never reuses a newer build's seq"
         );
+    }
+
+    #[test]
+    fn a_readable_unterminated_tail_in_a_held_segment_stays_deliverable() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        // Newer record, then a readable one cut off before its newline.
+        let mut bytes = segment_header().into_bytes();
+        bytes.extend(newer_line(2));
+        let tail = journal::encode(&JournalRecord::new(3, event())).unwrap();
+        bytes.extend(&tail[..tail.len() - 1]);
+        let path = segments::segment_path(&dir.seg_dir(), 2);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!((s.len(), s.held_records()), (2, 1));
+        let batch: Vec<u64> = s.peek_batch(10).iter().map(|e| e.seq).collect();
+        assert_eq!(batch, vec![1, 3], "the tail record is readable");
+        assert_eq!(s.corrupt_records(), 0);
+        let mut expected = bytes.clone();
+        expected.push(b'\n');
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            expected,
+            "only the newline was added"
+        );
+    }
+
+    #[test]
+    fn the_disk_floor_does_not_treat_held_bytes_as_reclaimable() {
+        let dir = Dir::new();
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        s.push(event()).unwrap();
+        drop(s);
+        write_newer_segment(&dir, 2, 2..=40);
+        let mut s = Spool::durable_at(dir.journal(), 1000);
+        assert_eq!(s.held_records(), 39);
+        // Free space exactly at the floor: the queue may keep what it has.
+        s.free_space_override = Some(10_000_000);
+        s.total_space_override = Some(100_000_000);
+        s.refresh_disk_cap();
+        assert!(s.disk_cap >= s.bytes() + s.held_bytes);
+        s.evict_held();
+        assert_eq!(s.held_records(), 39, "nothing held was evicted");
+        assert_eq!(s.dropped_total(), 0);
     }
 
     #[test]
