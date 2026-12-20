@@ -360,6 +360,9 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             });
         }
     }
+    // Health overrides first: probes and features derive their state from
+    // the owner, so a stalled or restarting owner must already show it.
+    apply_health(&mut detectors, coverage);
     if let Some(cfg) = config {
         for (id, gate) in POLICY_GATES {
             let on = gate(cfg);
@@ -467,18 +470,8 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
         sub.into_iter()
             .filter(|d| d.state != DetectorState::Enabled || !represented.contains(&d.capability)),
     );
-    // A collector between a failure and its restart, or one whose liveness
-    // beat stopped, is not running whatever its last lifecycle call said.
-    for d in &mut detectors {
-        if coverage.failed_collectors.contains(&d.id) && d.state == DetectorState::Enabled {
-            d.state = DetectorState::DisabledFault;
-            d.cause = Some("restarting".into());
-        }
-        if coverage.stalled_components.contains(&d.id) {
-            d.state = DetectorState::DisabledFault;
-            d.cause = Some("stalled".into());
-        }
-    }
+    // Again for the folded sub-sources, which may themselves be listed.
+    apply_health(&mut detectors, coverage);
     // Sub-sources a live collector reports as failed (`log:<source>`,
     // `LogCollector/source-retry`): add them under the owner's capability, so
     // a running loop with failing sources rolls up as degraded or worse.
@@ -524,6 +517,21 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
 /// their own attach results.
 fn is_fallback_program(program: &str) -> bool {
     program == "raw_syscalls/sys_enter"
+}
+
+/// A collector between a failure and its restart, or one whose liveness
+/// beat stopped, is not running whatever its last lifecycle call said.
+fn apply_health(detectors: &mut [Detector], coverage: &Coverage) {
+    for d in detectors {
+        if coverage.failed_collectors.contains(&d.id) && d.state == DetectorState::Enabled {
+            d.state = DetectorState::DisabledFault;
+            d.cause = Some("restarting".into());
+        }
+        if coverage.stalled_components.contains(&d.id) {
+            d.state = DetectorState::DisabledFault;
+            d.cause = Some("stalled".into());
+        }
+    }
 }
 
 /// One inheritance path for every sub-detector (feature gates and probes):
@@ -1139,6 +1147,45 @@ mod tests {
                 assert!(cap(&block, capability).is_some(), "{id}: capability absent");
             }
             started(owner);
+        }
+    }
+
+    /// A stalled or restarting owner (health override, not a lifecycle call)
+    /// is inherited by every probe and feature it owns.
+    #[test]
+    fn sub_detectors_inherit_a_stalled_or_restarting_owner() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = AgentConfig::default();
+        let subs: Vec<(&str, &str)> = PROBES
+            .iter()
+            .map(|(o, i, ..)| (*o, *i))
+            .chain(FEATURE_GATES.iter().map(|(o, i, ..)| (*o, *i)))
+            .collect();
+        for (owner, id) in subs {
+            started(owner);
+            for (stalled, cause) in [(true, "owner_stalled"), (false, "owner_restarting")] {
+                let coverage = Coverage {
+                    ebpf_sensitive_file_read: Some(true),
+                    ebpf_honeytoken_inode: Some(true),
+                    etw_process_provider: Some(true),
+                    etw_driver_load: Some(true),
+                    etw_network_provider: Some(true),
+                    etw_dns_provider: Some(true),
+                    etw_pipe_provider: Some(true),
+                    etw_amsi_provider: Some(true),
+                    stalled_components: if stalled { vec![owner.into()] } else { vec![] },
+                    failed_collectors: if stalled { vec![] } else { vec![owner.into()] },
+                    ..Coverage::default()
+                };
+                let block = snapshot_with_policy(&coverage, Some(&cfg));
+                let d = block
+                    .detectors
+                    .iter()
+                    .find(|d| d.id == id)
+                    .unwrap_or_else(|| panic!("{id} vanished with its owner"));
+                assert_eq!(d.state, DetectorState::DisabledFault, "{id}");
+                assert_eq!(d.cause.as_deref(), Some(cause), "{id}");
+            }
         }
     }
 }
