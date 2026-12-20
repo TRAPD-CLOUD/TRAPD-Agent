@@ -1347,6 +1347,23 @@ pub struct DetectionData {
     pub first_seen: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<DateTime<Utc>>,
+    /// What the agent's own policy decided (B-0026 D4). Absent means the
+    /// finding was forwarded normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<DetectionDisposition>,
+    /// Revision of the signed agent config whose policy set `disposition`
+    /// (today its `issued_at`). Absent when no signed config was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+}
+
+/// Decision of the agent's local policy about a finding (B-0026 D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetectionDisposition {
+    /// An alert suppression matched: shipped as a context signal and as
+    /// evidence, never as an alert. Says nothing about prevention.
+    Suppressed,
 }
 
 /// Whether a finding may raise an alert on its own.

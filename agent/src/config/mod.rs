@@ -855,8 +855,34 @@ impl IssuedAtStore {
         );
         crate::paths::write_atomic(&self.path, &bytes, 0o600)?;
         self.last = Some(issued_at);
+        note_applied_revision(issued_at);
         Ok(())
     }
+}
+
+fn applied_revision_slot() -> &'static std::sync::RwLock<Option<DateTime<Utc>>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<DateTime<Utc>>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(Default::default)
+}
+
+fn note_applied_revision(issued_at: DateTime<Utc>) {
+    if let Ok(mut slot) = applied_revision_slot().write() {
+        *slot = Some(issued_at);
+    }
+}
+
+/// Revision of the signed config in force, as findings report it
+/// (`policy_version`, B-0026 D4): today its `issued_at`. Set when the
+/// persisted config is loaded at startup and when a new one is accepted, in
+/// both cases before the config is applied. `None` before any signed config.
+pub fn applied_revision() -> Option<String> {
+    let at = (*applied_revision_slot().read().ok()?)?;
+    Some(revision_label(at))
+}
+
+fn revision_label(issued_at: DateTime<Utc>) -> String {
+    issued_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
 
 /// State file holding the accepted-config `issued_at` high-water mark.
@@ -885,9 +911,12 @@ fn load_persisted_from(watermark_path: &Path, cache_path: &Path) -> Result<Agent
 /// The replay-state record at `path`; `None` on a fresh installation.
 fn read_replay_state(path: &Path) -> Result<Option<IssuedAtRecord>> {
     match crate::paths::bounded_regular_bytes(path, MAX_CONFIG_BYTES as u64) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).context("invalid config replay state at startup")?,
-        )),
+        Ok(bytes) => {
+            let record: IssuedAtRecord =
+                serde_json::from_slice(&bytes).context("invalid config replay state at startup")?;
+            note_applied_revision(record.issued_at);
+            Ok(Some(record))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).context("cannot read config replay state at startup"),
     }
@@ -1260,6 +1289,37 @@ mod signed_config_tests {
 
     fn signing_key() -> SigningKey {
         SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    #[test]
+    fn the_applied_revision_is_the_rfc3339_issued_at_within_the_backend_bound() {
+        let at = DateTime::parse_from_rfc3339("2026-12-20T10:00:00.123456789Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let label = revision_label(at);
+        assert_eq!(label, "2026-12-20T10:00:00.123456789Z");
+        assert!(label.len() <= 64);
+        assert_eq!(
+            revision_label(
+                DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            ),
+            "2026-12-20T10:00:00Z"
+        );
+    }
+
+    /// The slot is process-global and other tests advance stores too, so this
+    /// only asserts that accepting or loading a config leaves a revision set.
+    #[test]
+    fn accepting_and_loading_a_config_records_its_revision() {
+        let w = tmp("rev_wm");
+        let mut store = IssuedAtStore::load(&w).unwrap();
+        store.advance(Utc::now(), &AgentConfig::default()).unwrap();
+        assert!(applied_revision().is_some());
+        assert!(read_replay_state(&w).unwrap().is_some());
+        assert!(applied_revision().is_some());
+        let _ = std::fs::remove_file(&w);
     }
 
     fn make_signed(key: &SigningKey, agent_id: &str, issued_at: DateTime<Utc>) -> SignedConfig {
