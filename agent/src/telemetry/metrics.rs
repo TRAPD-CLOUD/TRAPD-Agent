@@ -116,6 +116,7 @@ pub struct Metrics {
     // ── Detection ────────────────────────────────────────────────────────────
     detection_queue_depth: AtomicU64,
     detections_suppressed: AtomicU64,
+    detections_suppressed_bytes: AtomicU64,
     detections_uncatalogued: AtomicU64,
 
     // ── Persistent queue ─────────────────────────────────────────────────────
@@ -181,6 +182,7 @@ impl Metrics {
             enrichment_duration: LatencyHistogram::new(),
             detection_queue_depth: AtomicU64::new(0),
             detections_suppressed: AtomicU64::new(0),
+            detections_suppressed_bytes: AtomicU64::new(0),
             detections_uncatalogued: AtomicU64::new(0),
             spool_events: AtomicU64::new(0),
             spool_bytes: AtomicU64::new(0),
@@ -367,9 +369,13 @@ impl Metrics {
         self.detection_queue_depth.store(depth, Ordering::Relaxed);
     }
 
-    /// A finding dropped by a suppression rule.
-    pub fn detection_suppressed(&self) {
+    /// A finding an alert suppression marked `suppressed` and shipped as a
+    /// context signal; `bytes` is its serialized size, the transfer volume
+    /// shipping it adds (B-0026: measured, not assumed).
+    pub fn detection_suppressed(&self, bytes: u64) {
         self.detections_suppressed.fetch_add(1, Ordering::Relaxed);
+        self.detections_suppressed_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// A finding from a rule the catalog does not know (conservative defaults).
@@ -557,6 +563,9 @@ impl Metrics {
             enrichment_duration: self.enrichment_duration.snapshot(),
             detection_queue_depth: self.detection_queue_depth.load(Ordering::Relaxed),
             detections_suppressed_total: self.detections_suppressed.load(Ordering::Relaxed),
+            detections_suppressed_bytes_total: self
+                .detections_suppressed_bytes
+                .load(Ordering::Relaxed),
             detections_uncatalogued_total: self.detections_uncatalogued.load(Ordering::Relaxed),
             spool_events: self.spool_events.load(Ordering::Relaxed),
             spool_bytes: self.spool_bytes.load(Ordering::Relaxed),
@@ -628,6 +637,7 @@ impl Metrics {
             .clear();
         self.detection_queue_depth.store(0, Ordering::Relaxed);
         self.detections_suppressed.store(0, Ordering::Relaxed);
+        self.detections_suppressed_bytes.store(0, Ordering::Relaxed);
         self.detections_uncatalogued.store(0, Ordering::Relaxed);
         self.spool_events.store(0, Ordering::Relaxed);
         self.spool_bytes.store(0, Ordering::Relaxed);
@@ -757,6 +767,9 @@ pub struct MetricsSnapshot {
     pub detection_queue_depth: u64,
     #[serde(default)]
     pub detections_suppressed_total: u64,
+    /// Serialized bytes of the suppressed findings counted above.
+    #[serde(default)]
+    pub detections_suppressed_bytes_total: u64,
     #[serde(default)]
     pub detections_uncatalogued_total: u64,
     pub spool_events: u64,

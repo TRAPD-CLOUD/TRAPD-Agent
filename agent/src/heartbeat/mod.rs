@@ -125,10 +125,11 @@ struct PipelineCounters {
     queued: u64,
     queued_bytes: u64,
     oldest_queued_age_ms: u64,
-    /// Findings a local suppression rule discarded before upload: neither
-    /// sent nor dropped. Makes the volume that #400 would add measurable.
-    /// Additive; older backends ignore it.
+    /// Findings an alert suppression marked `suppressed` and shipped as
+    /// context signals (#400), and their serialized size: the transfer volume
+    /// shipping them adds. Additive; older backends ignore them.
     detections_suppressed: u64,
+    detections_suppressed_bytes: u64,
 }
 
 impl PipelineCounters {
@@ -155,6 +156,7 @@ impl PipelineCounters {
             queued_bytes: s.spool_bytes,
             oldest_queued_age_ms: s.spool_oldest_event_age_ms,
             detections_suppressed: s.detections_suppressed_total,
+            detections_suppressed_bytes: s.detections_suppressed_bytes_total,
         }
     }
 }
@@ -179,9 +181,11 @@ mod durability_tests {
         let mut value =
             serde_json::to_value(crate::telemetry::metrics::MetricsSnapshot::default()).unwrap();
         value["detections_suppressed_total"] = serde_json::json!(7);
+        value["detections_suppressed_bytes_total"] = serde_json::json!(4096);
         let snapshot = serde_json::from_value(value).unwrap();
         let counters = serde_json::to_value(PipelineCounters::from_snapshot(&snapshot)).unwrap();
         assert_eq!(counters["detections_suppressed"], 7);
+        assert_eq!(counters["detections_suppressed_bytes"], 4096);
         assert_eq!(counters["dropped_total"], 0);
     }
 

@@ -920,6 +920,8 @@ pub(crate) async fn consume_batch_with(
         }
         // The only place a validation mark is set (or a forged one stripped).
         validation::registry::stamp(&mut event);
+        // An alert-suppressed finding is shipped but kept from prevention.
+        let mut alert_suppressed = false;
         // Findings the host raises itself carry the mode and severity that
         // local auto-response acts on (and the backend recomputes).
         match detection::sensor_policy::classify(&mut event) {
@@ -951,11 +953,15 @@ pub(crate) async fn consume_batch_with(
                 pipeline::receipt::complete_discarded(event.event_id);
                 continue;
             }
+            // Alert suppression (B-0026 D4): shipped as a context signal marked
+            // with disposition and policy version, so host and cross-endpoint
+            // correlation keep the evidence. It is not handed to prevention,
+            // exactly as before it was shipped: alert suppression changes
+            // neither the prevention policy nor what prevention acts on.
             detection::sensor_policy::Disposition::Suppressed => {
-                telemetry::metrics::metrics().detection_suppressed();
-                #[cfg(any(windows, test))]
-                pipeline::receipt::complete_discarded(event.event_id);
-                continue;
+                let bytes = serde_json::to_vec(&event).map_or(0, |b| b.len() as u64);
+                telemetry::metrics::metrics().detection_suppressed(bytes);
+                alert_suppressed = true;
             }
         }
         // Forwarding to prevention is best-effort — a stalled enforcement
@@ -963,7 +969,7 @@ pub(crate) async fn consume_batch_with(
         // counted rather than swallowed.
         let teed_already = tee == PreventionTee::ExceptProcessCreate
             && matches!(event.data, schema::EventData::ProcessCreate(_));
-        if let (Some(p), false) = (prev_tx, teed_already) {
+        if let (Some(p), false) = (prev_tx, teed_already || alert_suppressed) {
             pipeline::try_tee(p, event.clone(), "prevention_tee");
             telemetry::metrics::metrics()
                 .set_detection_queue_depth(p.max_capacity().saturating_sub(p.capacity()) as u64);
@@ -1085,7 +1091,10 @@ fn device_id_at(file: &std::path::Path) -> Result<String> {
 #[cfg(target_os = "linux")]
 fn apply_runtime_policy(cfg: &AgentConfig) {
     detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
-    detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
+    detection::sensor_policy::set_suppressions(
+        &cfg.detection_suppressions,
+        config::applied_revision().as_deref(),
+    );
     validation::set_siem_forward(cfg.validation.as_ref().is_some_and(|v| v.siem_forward));
 }
 
@@ -1214,6 +1223,7 @@ mod tests {
     /// tee) already classified as a signal: auto-response excludes signals.
     #[tokio::test]
     async fn consume_batch_classifies_collector_findings_before_they_are_forwarded() {
+        let _policy = RUNTIME_POLICY.lock().await;
         let spool: Arc<Mutex<Spool>> = Arc::new(Mutex::new(Spool::in_memory(10)));
         let siem = output::siem::SiemForwarder::from_config(
             &config::AgentConfig::default(),
@@ -1248,6 +1258,162 @@ mod tests {
         assert_eq!(d.mode, Some(schema::DetectionMode::Signal));
         assert!(teed.severity <= schema::Severity::Low);
         assert_eq!(spool.lock().unwrap().len(), 1);
+    }
+
+    /// Rule modes and suppressions are process-global; tests that set or
+    /// reset them (also through `apply_runtime_policy`) hold this lock.
+    static RUNTIME_POLICY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn alert_finding(rule: &str) -> schema::AgentEvent {
+        schema::AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            schema::EventClass::Detection,
+            schema::EventAction::Detected,
+            schema::Severity::Critical,
+            schema::EventData::Detection(Box::new(schema::DetectionData {
+                rule_id: rule.into(),
+                confidence: 90,
+                ..Default::default()
+            })),
+        )
+    }
+
+    fn exec_event() -> schema::AgentEvent {
+        schema::AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            schema::EventClass::Process,
+            schema::EventAction::Exec,
+            schema::Severity::Info,
+            schema::EventData::ProcessExec(Box::new(schema::ExecEventData {
+                pid: 42,
+                ..Default::default()
+            })),
+        )
+    }
+
+    fn drop_suppression(rule: &str) -> detection::legacy_config::SuppressionRule {
+        serde_json::from_value(serde_json::json!({
+            "id": "6f1c1d3e-0000-4000-8000-0000000004a0",
+            "rule": rule,
+            "action": "drop",
+        }))
+        .unwrap()
+    }
+
+    /// Consume `batch` and return (what reached prevention, what was queued
+    /// for upload).
+    async fn consume_for_test(
+        batch: Vec<schema::AgentEvent>,
+    ) -> (Vec<schema::AgentEvent>, Vec<schema::AgentEvent>) {
+        let spool: Arc<Mutex<Spool>> = Arc::new(Mutex::new(Spool::in_memory(10)));
+        let siem = output::siem::SiemForwarder::from_config(
+            &config::AgentConfig::default(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let (tee_tx, mut tee_rx) = tokio::sync::mpsc::channel(8);
+        consume_batch_with(
+            batch,
+            &mut detection::CheckpointTracker::default(),
+            Some(&tee_tx),
+            &OutputMode::Off,
+            &spool,
+            &siem,
+            PreventionTee::All,
+        )
+        .await;
+        drop(tee_tx);
+        let mut teed = Vec::new();
+        while let Some(e) = tee_rx.recv().await {
+            teed.push(e);
+        }
+        let queued = spool
+            .lock()
+            .unwrap()
+            .peek_batch(10)
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        (teed, queued)
+    }
+
+    /// #400 / B-0026 D4: an alert-suppressed finding is queued for upload as a
+    /// context signal with disposition and policy version instead of being
+    /// discarded, and is counted with its size.
+    #[tokio::test]
+    async fn a_suppressed_detection_is_uploaded_with_disposition_and_policy_version() {
+        let _policy = RUNTIME_POLICY.lock().await;
+        detection::sensor_policy::set_suppressions(
+            &[drop_suppression("memory.memfd_exec")],
+            Some("2026-12-20T10:00:00Z"),
+        );
+        let before = telemetry::metrics::metrics().snapshot();
+        let (_, queued) = consume_for_test(vec![alert_finding("memory.memfd_exec")]).await;
+        let after = telemetry::metrics::metrics().snapshot();
+        detection::sensor_policy::set_suppressions(&[], None);
+
+        assert_eq!(queued.len(), 1, "a suppressed finding is not discarded");
+        let wire = serde_json::to_value(&queued[0]).unwrap();
+        assert_eq!(wire["data"]["disposition"], "suppressed");
+        assert_eq!(wire["data"]["policy_version"], "2026-12-20T10:00:00Z");
+        assert_eq!(wire["data"]["mode"], "signal");
+        assert_eq!(
+            wire["data"]["evidence"]["suppression_id"],
+            "6f1c1d3e-0000-4000-8000-0000000004a0"
+        );
+        assert!(queued[0].severity <= schema::Severity::Low);
+        assert!(after.detections_suppressed_total > before.detections_suppressed_total);
+        assert!(
+            after.detections_suppressed_bytes_total
+                >= before.detections_suppressed_bytes_total
+                    + serde_json::to_vec(&queued[0]).unwrap().len() as u64,
+            "the shipped volume is measured"
+        );
+    }
+
+    /// B-0026 D4: alert suppression neither enables nor disables a prevention
+    /// action. Prevention sees exactly what it saw before #400: raw activity
+    /// is always teed, a suppressed finding never (it was discarded before),
+    /// and shipping the finding adds nothing to prevention's input.
+    #[tokio::test]
+    async fn alert_suppression_alone_does_not_change_what_prevention_acts_on() {
+        let _policy = RUNTIME_POLICY.lock().await;
+
+        detection::sensor_policy::set_suppressions(&[], None);
+        let (unsuppressed, _) =
+            consume_for_test(vec![exec_event(), alert_finding("memory.memfd_exec")]).await;
+
+        detection::sensor_policy::set_suppressions(
+            &[drop_suppression("memory.memfd_exec")],
+            Some("r1"),
+        );
+        let (suppressed, queued) =
+            consume_for_test(vec![exec_event(), alert_finding("memory.memfd_exec")]).await;
+        // A suppression on the exec activity's own rule namespace changes
+        // nothing for raw events either.
+        detection::sensor_policy::set_suppressions(&[drop_suppression("*")], Some("r2"));
+        let (all_suppressed, _) = consume_for_test(vec![exec_event()]).await;
+        detection::sensor_policy::set_suppressions(&[], None);
+
+        let is_exec = |e: &schema::AgentEvent| matches!(e.data, schema::EventData::ProcessExec(_));
+        let is_finding = |e: &schema::AgentEvent| matches!(e.data, schema::EventData::Detection(_));
+        assert_eq!(unsuppressed.len(), 2);
+        assert!(unsuppressed.iter().any(is_exec) && unsuppressed.iter().any(is_finding));
+
+        assert_eq!(
+            suppressed.len(),
+            1,
+            "prevention input unchanged by shipping"
+        );
+        assert!(
+            is_exec(&suppressed[0]),
+            "prevention still sees raw activity"
+        );
+        assert_eq!(queued.len(), 2, "both are uploaded");
+
+        assert_eq!(all_suppressed.len(), 1);
+        assert!(is_exec(&all_suppressed[0]));
     }
 
     /// The Windows consumer tees raw process creates itself (before merging);
@@ -1310,6 +1476,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn runtime_policy_restores_validation_siem_forwarding() {
+        let _policy = RUNTIME_POLICY.blocking_lock();
         let cfg = AgentConfig {
             validation: Some(config::ValidationConfig {
                 interval_secs: 86_400,
@@ -1331,6 +1498,7 @@ mod tests {
     /// must neither reach the spool nor local auto-response.
     #[tokio::test]
     async fn consume_batch_drops_findings_of_shadow_rules() {
+        let _policy = RUNTIME_POLICY.lock().await;
         detection::sensor_policy::set_rule_modes(&[detection::RuleModeOverride {
             rule: "selfprotect.unclean_shutdown".into(),
             mode: schema::DetectionMode::Shadow,
