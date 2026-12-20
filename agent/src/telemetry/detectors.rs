@@ -91,7 +91,10 @@ pub fn capability_of(detector: &str) -> &'static str {
         // process sensor collects, so it must not hold that capability up.
         "WindowsSensorSupervisor" => "sensor_orchestration",
         "EbpfSyscallCollector" => "syscall_activity",
-        "FilesystemCollector" | "WindowsFilesystemCollector" | "FimCollector" => "file_activity",
+        "FilesystemCollector"
+        | "FilesystemWatcher"
+        | "WindowsFilesystemCollector"
+        | "FimCollector" => "file_activity",
         "WindowsEtwFileActorCollector" => "file_writer_attribution",
         "NetworkCollector" | "WindowsNetworkCollector" | "PacketCaptureCollector" => "network",
         "WindowsRegistryWatchCollector" | "registry_writer" => "registry",
@@ -296,23 +299,26 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             }
         }
         for (owner, id, capability, gate) in FEATURE_GATES {
-            let owner_runs = detectors
-                .iter()
-                .any(|d| d.id == *owner && d.state == DetectorState::Enabled);
-            if owner_runs {
-                let on = gate(cfg);
-                detectors.push(Detector {
-                    id: (*id).to_string(),
-                    capability,
-                    state: if on {
-                        DetectorState::Enabled
-                    } else {
-                        DetectorState::DisabledByPolicy
-                    },
-                    cause: (!on).then(|| "policy".to_string()),
-                    counters: BTreeMap::new(),
-                });
-            }
+            // A feature shares its owner's fate: a faulted owner leaves the
+            // feature faulted, not silently missing.
+            let Some(o) = detectors.iter().find(|d| d.id == *owner) else {
+                continue;
+            };
+            let (state, cause) = match o.state {
+                DetectorState::Enabled if gate(cfg) => (DetectorState::Enabled, None),
+                DetectorState::Enabled => (DetectorState::DisabledByPolicy, Some("policy".into())),
+                other => (
+                    other,
+                    Some("owner_".to_string() + o.cause.as_deref().unwrap_or("down")),
+                ),
+            };
+            detectors.push(Detector {
+                id: (*id).to_string(),
+                capability,
+                state,
+                cause,
+                counters: BTreeMap::new(),
+            });
         }
     }
     // Sub-sources whose read/attach result lives only in coverage: a failed
@@ -335,7 +341,11 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
         }
     }
     if running("EbpfSyscallCollector") || running("EbpfExecCollector") {
-        for (program, ok) in &coverage.ebpf_telemetry_programs {
+        for (program, ok) in coverage
+            .ebpf_telemetry_programs
+            .iter()
+            .filter(|(p, _)| !is_fallback_program(p))
+        {
             sub.push(source_detector(
                 format!("ebpf:{program}"),
                 "syscall_activity",
@@ -346,7 +356,11 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
     }
     let honeytoken_on = config.is_none_or(|c| c.honeytoken_detection_enabled);
     if running("EbpfSyscallCollector") && honeytoken_on {
-        for (program, ok) in &coverage.ebpf_honeytoken_programs {
+        for (program, ok) in coverage
+            .ebpf_honeytoken_programs
+            .iter()
+            .filter(|(p, _)| !is_fallback_program(p))
+        {
             sub.push(source_detector(
                 format!("ebpf_honeytoken:{program}"),
                 "deception",
@@ -413,6 +427,13 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
     }
 }
 
+/// Programs whose absence has a full fallback: `raw_syscalls/sys_enter` is
+/// replaced by per-syscall tracepoints (always so off x86_64), which report
+/// their own attach results.
+fn is_fallback_program(program: &str) -> bool {
+    program == "raw_syscalls/sys_enter"
+}
+
 fn source_detector(id: String, capability: &'static str, ok: bool, cause: &str) -> Detector {
     Detector {
         id,
@@ -472,6 +493,9 @@ fn roll_up(detectors: &[Detector]) -> BTreeMap<&'static str, CapabilityStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that drive the shared registry for the same detector ids.
+    static SERIAL: Mutex<()> = Mutex::new(());
 
     fn cap(block: &DetectorsBlock, name: &str) -> Option<CapabilityState> {
         block.capabilities.get(name).map(|c| c.state)
@@ -621,6 +645,7 @@ mod tests {
                 let full = std::fs::read_to_string(&path).unwrap();
                 // Test doubles implement Collector too; only production
                 // collectors belong in the catalog.
+                let full = full.replace("\r\n", "\n");
                 let text = full.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
                 for (at, _) in text.match_indices("impl Collector for ") {
                     let body = &text[at..];
@@ -671,6 +696,10 @@ mod tests {
             "main.rs",
             "winsvc/run.rs",
             "collectors/windows/sensor_supervisor.rs",
+            // Hooks its nested FimCollector itself (started/finished/report_failure).
+            "collectors/linux/filesystem.rs",
+            // This test's own pattern literal.
+            "telemetry/detectors.rs",
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
@@ -693,12 +722,18 @@ mod tests {
             if allowed.contains(&rel.as_str()) {
                 return;
             }
-            let text = std::fs::read_to_string(p).unwrap();
+            let text = std::fs::read_to_string(p).unwrap().replace("\r\n", "\n");
             // Unit tests drive collectors directly; only production code counts.
             let prod = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
             for line in prod.lines() {
                 let l = line.trim();
-                if l.contains(".run(tx") && !l.starts_with("//") {
+                // Any `<x>.run(<..>tx..., ...)`: a collector's signature
+                // starts with the event sender, nested calls included.
+                let nested = l.find(".run(").is_some_and(|at| {
+                    let args = &l[at + 5..];
+                    args.split(',').next().is_some_and(|a| a.contains("tx"))
+                });
+                if nested && !l.starts_with("//") {
                     offenders.push(format!("{rel}: {l}"));
                 }
             }
@@ -711,6 +746,7 @@ mod tests {
 
     #[test]
     fn policy_gates_apply_to_live_loops_on_every_beat() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         started("WindowsHoneytokenCollector");
         started("WindowsFilesystemCollector");
         let mut cfg = AgentConfig {
@@ -749,6 +785,7 @@ mod tests {
 
     #[test]
     fn failed_eventlog_channels_degrade_authentication() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         started("WindowsEventLogCollector");
         let mut coverage = Coverage::default();
         coverage.set_eventlog_active("Security", false);
@@ -774,6 +811,7 @@ mod tests {
 
     #[test]
     fn failed_ebpf_programs_are_reported_under_their_owner() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         started("EbpfSyscallCollector");
         let mut coverage = Coverage::default();
         coverage
@@ -795,5 +833,43 @@ mod tests {
             .detectors
             .iter()
             .any(|d| d.id == "ebpf_honeytoken:openat" && d.capability == "deception"));
+    }
+
+    #[test]
+    fn feature_detectors_stay_visible_when_their_owner_faults() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        started("WindowsFilesystemCollector");
+        faulted("WindowsFilesystemCollector", "panicked");
+        let cfg = AgentConfig {
+            fim_enabled: true,
+            ..AgentConfig::default()
+        };
+        let block = snapshot_with_policy(&Coverage::default(), Some(&cfg));
+        let fim = block
+            .detectors
+            .iter()
+            .find(|d| d.id == "WindowsFilesystemCollector/fim")
+            .expect("feature detector vanished with its owner");
+        assert_eq!(fim.state, DetectorState::DisabledFault);
+        assert_eq!(fim.cause.as_deref(), Some("owner_panicked"));
+        started("WindowsFilesystemCollector");
+    }
+
+    #[test]
+    fn raw_sys_enter_fallback_is_not_a_fault() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        started("EbpfExecCollector");
+        let mut coverage = Coverage::default();
+        coverage
+            .ebpf_telemetry_programs
+            .insert("raw_syscalls/sys_enter".into(), false);
+        coverage
+            .ebpf_honeytoken_programs
+            .insert("raw_syscalls/sys_enter".into(), false);
+        let block = snapshot_with_policy(&coverage, Some(&AgentConfig::default()));
+        assert!(!block
+            .detectors
+            .iter()
+            .any(|d| d.id.contains("raw_syscalls")));
     }
 }
