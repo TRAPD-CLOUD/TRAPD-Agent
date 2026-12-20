@@ -382,6 +382,62 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             ));
         }
     }
+    // Single attach results kept as `Option<bool>` fields. Deliberately not
+    // folded: `exec_argv_from_image` (fidelity, argv still captured),
+    // `amsi_content_capture` (content policy), `audit_*` (host audit policy,
+    // not an agent attach), `binary_integrity` (a tamper finding, not sensor
+    // health), `security/sysmon_eventlog_active` (in `eventlog_channels`).
+    if running("EbpfSyscallCollector") {
+        let mut probes = vec![(
+            "ebpf_sensitive_file_read",
+            "credential_access",
+            coverage.ebpf_sensitive_file_read,
+        )];
+        if honeytoken_on {
+            probes.push((
+                "ebpf_honeytoken_inode",
+                "deception",
+                coverage.ebpf_honeytoken_inode,
+            ));
+        }
+        for (id, capability, ok) in probes {
+            if let Some(ok) = ok {
+                sub.push(source_detector(
+                    id.to_string(),
+                    capability,
+                    ok,
+                    "attach_failed",
+                ));
+            }
+        }
+    }
+    if running("WindowsEtwCollector") {
+        for (id, capability, ok) in [
+            (
+                "etw:process",
+                "process_execution",
+                coverage.etw_process_provider,
+            ),
+            (
+                "etw:driver_load",
+                "kernel_integrity",
+                coverage.etw_driver_load,
+            ),
+            ("etw:network", "network", coverage.etw_network_provider),
+            ("etw:dns", "network", coverage.etw_dns_provider),
+            ("etw:pipe", "process_execution", coverage.etw_pipe_provider),
+            ("etw:amsi", "script_activity", coverage.etw_amsi_provider),
+        ] {
+            if let Some(ok) = ok {
+                sub.push(source_detector(
+                    id.to_string(),
+                    capability,
+                    ok,
+                    "provider_failed",
+                ));
+            }
+        }
+    }
     // Only failures are listed; a healthy sub-source adds nothing the owner
     // does not already say.
     detectors.extend(
@@ -884,5 +940,49 @@ mod tests {
             .detectors
             .iter()
             .any(|d| d.id.contains("raw_syscalls")));
+    }
+
+    #[test]
+    fn single_probe_failures_reach_their_capability() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        started("EbpfSyscallCollector");
+        started("WindowsEtwCollector");
+        let coverage = Coverage {
+            ebpf_honeytoken_inode: Some(false),
+            ebpf_sensitive_file_read: Some(false),
+            etw_dns_provider: Some(false),
+            etw_process_provider: Some(true),
+            ..Coverage::default()
+        };
+        let cfg = AgentConfig {
+            honeytoken_detection_enabled: true,
+            etw_enabled: true,
+            ..AgentConfig::default()
+        };
+        let block = snapshot_with_policy(&coverage, Some(&cfg));
+        let find = |id: &str| block.detectors.iter().find(|d| d.id == id);
+        let inode = find("ebpf_honeytoken_inode").expect("inode probe failure missing");
+        assert_eq!(inode.capability, "deception");
+        assert_eq!(inode.state, DetectorState::DisabledFault);
+        assert_ne!(cap(&block, "deception"), Some(CapabilityState::Running));
+        assert_eq!(
+            find("ebpf_sensitive_file_read").unwrap().capability,
+            "credential_access"
+        );
+        assert_eq!(find("etw:dns").unwrap().capability, "network");
+        assert!(
+            find("etw:process").is_none(),
+            "healthy providers add nothing"
+        );
+        // Honeytoken detection off: its probe is scope, not a fault.
+        let off = AgentConfig {
+            honeytoken_detection_enabled: false,
+            ..cfg
+        };
+        let block = snapshot_with_policy(&coverage, Some(&off));
+        assert!(!block
+            .detectors
+            .iter()
+            .any(|d| d.id == "ebpf_honeytoken_inode"));
     }
 }
