@@ -62,6 +62,9 @@ struct HeartbeatPayload {
     pipeline: PipelineCounters,
     /// What the sensors can currently see (empty object when unknown).
     coverage: crate::telemetry::coverage::Coverage,
+    /// Per-detector state and per-capability roll-up (ADR B-0030 D4).
+    /// Additive; older backends ignore it.
+    detectors: crate::telemetry::detectors::DetectorsBlock,
     /// Findings of shadow-mode rules since the last accepted beat.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     shadow_hits: std::collections::BTreeMap<String, u64>,
@@ -336,6 +339,8 @@ impl Heartbeat {
             return false;
         }
         let life = lifecycle::begin_process();
+        let coverage = crate::telemetry::coverage::snapshot();
+        let detectors = crate::telemetry::detectors::snapshot(&coverage);
         let payload = HeartbeatPayload {
             agent_id: self.agent_id.clone(),
             hostname: self.hostname.clone(),
@@ -351,7 +356,8 @@ impl Heartbeat {
             pipeline: PipelineCounters::from_snapshot(
                 &crate::telemetry::metrics::metrics().snapshot(),
             ),
-            coverage: crate::telemetry::coverage::snapshot(),
+            coverage,
+            detectors,
             shadow_hits: crate::telemetry::coverage::take_shadow_hits(),
             platform_posture: crate::selfprotect::posture::heartbeat_report(),
             validation: crate::validation::service::heartbeat_status(),
@@ -612,12 +618,26 @@ mod tests {
                 sig_hybrid: sig_envelope.is_some() && flag,
                 pipeline: PipelineCounters::from_snapshot(&MetricsSnapshot::default()),
                 coverage: Default::default(),
+                detectors: crate::telemetry::detectors::snapshot(&Default::default()),
                 shadow_hits: Default::default(),
                 platform_posture: None,
                 validation: None,
             })
             .unwrap()
         }
+    }
+
+    #[test]
+    fn beat_always_carries_the_detectors_block() {
+        // B-0030 D4: an agent without the block is Unknown, so it is never
+        // skipped, even when no detector registered yet.
+        let beat = beat_with(false, None);
+        assert_eq!(
+            beat["detectors"]["catalog_version"],
+            crate::telemetry::detectors::CATALOG_VERSION
+        );
+        assert!(beat["detectors"]["detectors"].is_array());
+        assert!(beat["detectors"]["capabilities"].is_object());
     }
 
     #[test]

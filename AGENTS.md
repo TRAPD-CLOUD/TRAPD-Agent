@@ -228,6 +228,7 @@ accepted:
 - Request body: `HeartbeatPayload`.
 - Cadence: `heartbeat_interval_secs` (default 30, floored at 5); the first beat happens immediately at startup.
 - Any non-2xx is logged and ignored by the agent.
+- `detectors` (ADR B-0030 D4, `agent/src/telemetry/detectors.rs`, always present): `catalog_version`, `build`, `detectors[]` (`id`, `capability`, `state` = `enabled|disabled_by_policy|disabled_fault|throttled|shed`, optional `cause`, `counters` `starts`/`faults`) and `capabilities{}` (`state` = `running|degraded|unavailable|disabled_by_policy`, `affected_detectors`). Built from collector lifecycle (supervisor/spawn macro), coverage sensor labels, failed and stalled components. Additive; the backend schema strips it until it reads it. No applied policy revision yet (#612 has no agent-side revision).
 
 ### `GET /api/v1/agents/{agent_id}/config`
 
