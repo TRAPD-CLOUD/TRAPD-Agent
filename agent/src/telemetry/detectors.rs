@@ -203,14 +203,24 @@ fn sensor_label(label: &str) -> (DetectorState, Option<&'static str>) {
 /// change shows up in the next beat whatever the loop does.
 type Gate = fn(&AgentConfig) -> bool;
 pub(crate) const POLICY_GATES: &[(&str, Gate)] = &[
+    // Rechecked every tick: linux/memscan.rs run loop.
     ("memscan", |c| c.memory_scan_enabled),
+    // Rechecked every tick: windows/memscan.rs run loop.
     ("WindowsMemScanCollector", |c| c.memory_scan_enabled),
+    // Rechecked per reconcile: logs/catalogue.rs resolve() returns no
+    // sources and running source tasks are aborted.
     ("LogCollector", |c| c.logs_enabled),
+    // Rechecked every poll: windows/eventlog.rs run loop skips all channels.
     ("WindowsEventLogCollector", |c| c.logs_enabled),
+    // Rechecked every tick: linux/fim.rs returns Ok on hot-disable, so the
+    // lifecycle turns it to stopped as well (no hot re-enable before restart).
     ("FimCollector", |c| c.fim_enabled),
+    // Rechecked every watcher pass: windows/honeytokens.rs configured_paths()
+    // returns no decoys while disabled.
     ("WindowsHoneytokenCollector", |c| {
         c.honeytoken_detection_enabled
     }),
+    // Rechecked every second: windows/sensor_supervisor.rs stops the session.
     ("WindowsEtwCollector", |c| c.etw_enabled),
 ];
 
@@ -218,12 +228,15 @@ pub(crate) const POLICY_GATES: &[(&str, Gate)] = &[
 /// (owner, sub-detector id, capability, gate). Reported only while the
 /// owner itself runs.
 pub(crate) const FEATURE_GATES: &[(&str, &str, &str, Gate)] = &[
+    // Rechecked every loop pass: windows/filesystem.rs skips the FIM sweep.
     (
         "WindowsFilesystemCollector",
         "WindowsFilesystemCollector/fim",
         "file_activity",
         |c| c.fim_enabled,
     ),
+    // Rechecked every refresh tick: linux/ebpf_syscalls.rs disarms the
+    // kernel honeytoken maps (set_kernel_arming_enabled) while disabled.
     (
         "EbpfSyscallCollector",
         "EbpfSyscallCollector/honeytoken",
