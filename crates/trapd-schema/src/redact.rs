@@ -140,6 +140,25 @@ fn is_net(value: &str) -> bool {
 }
 
 /// `cmd`, with or without a path and `.exe`.
+/// Programs whose quoted operand is itself a command line (`schtasks /tr
+/// "…"`, `runas /user:x "…"`). Only their operands are read again as a
+/// command; an interpreter's inline source (`python -c "…"`) is not.
+fn launches_command(program: &str) -> bool {
+    matches!(
+        program,
+        "cmd"
+            | "start"
+            | "runas"
+            | "schtasks"
+            | "at"
+            | "psexec"
+            | "psexec64"
+            | "paexec"
+            | "wmic"
+            | "sc"
+    )
+}
+
 fn is_cmd(value: &str) -> bool {
     let name = value.rsplit(['\\', '/']).next().unwrap_or(value);
     name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
@@ -264,9 +283,17 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
     // body as its own command line, in shell mode.
     let mut body: Option<Range<usize>> = None;
     if depth < MAX_NESTING {
-        if let Some(k) = (1..tokens.len()).find(|&k| {
-            is_cmd_run_switch(&tokens[k].value()) && tokens[..k].iter().any(|t| is_cmd(&t.value()))
-        }) {
+        // `cmd` must be the program of its command (first token or right
+        // after a separator) and only switches may stand before `/c`; a data
+        // value that happens to read `cmd` starts no shell.
+        let run_switch = (0..tokens.len())
+            .find(|&c| is_cmd(&tokens[c].value()) && (c == 0 || ends_command(&tokens[c - 1])))
+            .and_then(|c| {
+                (c + 1..tokens.len())
+                    .take_while(|&k| tokens[k].value().starts_with('/'))
+                    .find(|&k| is_cmd_run_switch(&tokens[k].value()))
+            });
+        if let Some(k) = run_switch {
             if let Some(next) = tokens.get(k + 1) {
                 let rest = next.range.start..line.trim_end().len();
                 let text = &line[rest.clone()];
@@ -331,6 +358,8 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
                 Cow::Owned(c) if i > 0 || c != args[0] => Some(c),
                 Cow::Owned(_) => None,
                 Cow::Borrowed(arg) => (depth < MAX_NESTING
+                    && i > 0
+                    && launches_command(args[0])
                     && token.quoted_inner().is_some()
                     && arg.contains(char::is_whitespace))
                 .then(|| credential_line(arg, depth + 1, false))
@@ -462,6 +491,14 @@ mod tests {
                 "tool.exe --password ***redacted***",
             ),
             (
+                "curl.exe --data cmd --data /c -u admin:Syn7hetic https://h/",
+                "curl.exe --data cmd --data /c -u admin:***redacted*** https://h/",
+            ),
+            (
+                r#"schtasks.exe /create /tr "curl.exe -u admin:Syn7hetic https://h/""#,
+                r#"schtasks.exe /create /tr "curl.exe -u admin:***redacted*** https://h/""#,
+            ),
+            (
                 "CURL.EXE -u admin:Syn7hetic https://h/",
                 "CURL.EXE -u admin:***redacted*** https://h/",
             ),
@@ -485,6 +522,7 @@ mod tests {
             r#""C:\Program Files\App\app.exe" /S /D=C:\x"#,
             r#"cmd.exe /c "dir C:\Users && echo done""#,
             "powershell.exe -NoProfile -File C:\\x.ps1",
+            r#"python.exe -c "token=0; print(token)""#,
         ] {
             assert!(matches!(command_line(line), Cow::Borrowed(_)), "{line}");
         }
