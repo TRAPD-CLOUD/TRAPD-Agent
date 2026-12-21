@@ -45,19 +45,24 @@ class Artifact(unittest.TestCase):
         return [e["unmapped"]["trapd"]["data"]["pid"] for e in artifact["scenarios"][0]["events"]]
 
     def test_keeps_only_scenario_processes_and_their_children(self):
-        exit_event = event()
-        del exit_event["unmapped"]["trapd"]["data"]["process_start_time"]
         artifact = self.build([
             event(),
-            exit_event,
+            event(start=None),  # exit event of the only process with this pid
             event(pid=11, start=101, ppid=10, parent_start=100),
-            event(start=999),  # reused pid
-            event(pid=12, start=101, ppid=10, parent_start=999),  # child of a reused pid
+            event(pid=12, start=101, ppid=10, parent_start=None),  # unknown parent
             event(pid=13, start=1),  # unrelated
         ])
         self.assertEqual(self.pids(artifact), [10, 10, 11])
         self.assertEqual((artifact["format"], artifact["agent_version"], artifact["os"]),
                          ("trapd/compat-artifact/v1", "1.2.3", "linux"))
+
+    def test_a_reused_pid_is_never_attributed_by_pid_alone(self):
+        unknown = event(start=None)
+        for other in (event(start=999), event(pid=12, start=101, ppid=10, parent_start=999)):
+            artifact = self.build([event(), unknown, other])
+            self.assertEqual(self.pids(artifact), [10], other)
+        with self.assertRaises(ca.ArtifactError):  # generation never seen
+            self.build([unknown])
 
     def test_host_identity_is_replaced_everywhere(self):
         original = event(cmdline=f"echo {HOSTNAME} boot-1", username="BUILD-BOX\\user", note=[CID])

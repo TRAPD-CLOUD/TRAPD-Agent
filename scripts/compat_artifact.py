@@ -116,14 +116,31 @@ def sanitize(event):
     return event
 
 
-def belongs(event, steps):
+def generations(events):
+    """Every start time the recording shows for a pid, as process or parent."""
+    seen = {}
+    for event in events:
+        data = trapd(event).get("data")
+        if not isinstance(data, dict):
+            continue
+        for pid, start in (("pid", "process_start_time"), ("ppid", "parent_start_time")):
+            if data.get(pid) is not None and data.get(start) is not None:
+                seen.setdefault(data[pid], set()).add(data[start])
+    return seen
+
+
+def belongs(event, steps, seen):
     data = trapd(event).get("data")
     if not isinstance(data, dict):
         return False
     for pid, start in steps:
-        # Exit events carry no start time.
-        if data.get("pid") == pid and data.get("process_start_time") in (None, start):
-            return True
+        if data.get("pid") == pid:
+            own = data.get("process_start_time")
+            # Exit events, and other events of agents before 0.8, carry no start
+            # time. A pid alone identifies nothing: they count only if the whole
+            # recording shows this pid as this one process.
+            if own == start or (own is None and seen.get(pid) == {start}):
+                return True
         if data.get("ppid") == pid and data.get("parent_start_time") == start:
             return True
     return False
@@ -151,6 +168,7 @@ def build(os_name, version, events, results):
     if not isinstance(results, list):
         raise ArtifactError("runner results are not a list")
     scenarios = []
+    seen = generations(events)
     for result in results:
         name, status = result["scenario"], result["exec_status"]
         if status == "prerequisite_missing":
@@ -160,7 +178,7 @@ def build(os_name, version, events, results):
         if status != "executed":
             raise ArtifactError(f"scenario {name} ended with status {status}")
         steps = [(s["pid"], s["process_start_time"]) for s in result["steps"]]
-        found = [sanitize(e) for e in events if belongs(e, steps)]
+        found = [sanitize(e) for e in events if belongs(e, steps, seen)]
         print(f"{name}: {len(found)} events", file=sys.stderr)
         scenarios.append({"scenario": name, "events": found})
     if not any(s["events"] for s in scenarios):
