@@ -140,6 +140,24 @@ fn is_net(value: &str) -> bool {
 }
 
 /// `cmd`, with or without a path and `.exe`.
+/// A launcher's quoted operand read again as a command line. Escaped quotes
+/// inside it (`"\"C:\\Program Files\\t.exe\" --password x"`) are decoded
+/// for the scan and encoded again in the result.
+fn nested_operand(token: &Token<'_>, arg: &str, depth: u8) -> Option<String> {
+    if token.quoted_inner().is_some() {
+        return match credential_line(arg, depth + 1, false) {
+            Cow::Owned(c) => Some(c),
+            Cow::Borrowed(_) => None,
+        };
+    }
+    let inner = token.raw.strip_prefix('"')?.strip_suffix('"')?;
+    let decoded = inner.replace("\\\"", "\"");
+    match credential_line(&decoded, depth + 1, false) {
+        Cow::Owned(c) => Some(format!("\"{}\"", c.replace('"', "\\\""))),
+        Cow::Borrowed(_) => None,
+    }
+}
+
 /// Programs whose quoted operand is itself a command line (`schtasks /tr
 /// "…"`, `runas /user:x "…"`). Only their operands are read again as a
 /// command; an interpreter's inline source (`python -c "…"`) is not.
@@ -297,13 +315,14 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
             if let Some(next) = tokens.get(k + 1) {
                 let rest = next.range.start..line.trim_end().len();
                 let text = &line[rest.clone()];
-                body = Some(
-                    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-                        rest.start + 1..rest.end - 1
-                    } else {
-                        rest
-                    },
-                );
+                // cmd strips the first quote and the last one; text after
+                // the last quote (`> out.txt`) stays outside the body.
+                body = Some(match text.rfind('"') {
+                    Some(last) if last > 0 && text.starts_with('"') => {
+                        rest.start + 1..rest.start + last
+                    }
+                    _ => rest,
+                });
                 tokens.truncate(k + 1);
             }
         }
@@ -361,16 +380,15 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
             let replacement = match cleaned {
                 Cow::Owned(c) if i > 0 || c != args[0] => Some(c),
                 Cow::Owned(_) => None,
-                Cow::Borrowed(arg) => (depth < MAX_NESTING
-                    && i > 0
-                    && launches_command(args[0])
-                    && token.quoted_inner().is_some()
-                    && arg.contains(char::is_whitespace))
-                .then(|| credential_line(arg, depth + 1, false))
-                .and_then(|c| match c {
-                    Cow::Owned(c) => Some(c),
-                    Cow::Borrowed(_) => None,
-                }),
+                Cow::Borrowed(arg)
+                    if depth < MAX_NESTING
+                        && i > 0
+                        && launches_command(args[0])
+                        && arg.contains(char::is_whitespace) =>
+                {
+                    nested_operand(token, arg, depth)
+                }
+                Cow::Borrowed(_) => None,
             };
             if let Some(r) = replacement {
                 out.push_str(&line[copied..span.start]);
@@ -501,6 +519,14 @@ mod tests {
             (
                 r#"schtasks.exe /create /tr "curl.exe -u admin:Syn7hetic https://h/""#,
                 r#"schtasks.exe /create /tr "curl.exe -u admin:***redacted*** https://h/""#,
+            ),
+            (
+                r#"cmd.exe /s /c "curl.exe -u admin:Syn7hetic https://h/" > out.txt"#,
+                r#"cmd.exe /s /c "curl.exe -u admin:***redacted*** https://h/" > out.txt"#,
+            ),
+            (
+                r#"schtasks.exe /create /tr "\"C:\Program Files\T\tool.exe\" --password Syn7hetic" /sc daily"#,
+                r#"schtasks.exe /create /tr "\"C:\Program Files\T\tool.exe\" --password ***redacted***" /sc daily"#,
             ),
             (
                 "CURL.EXE -u admin:Syn7hetic https://h/",
