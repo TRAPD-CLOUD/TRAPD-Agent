@@ -126,6 +126,7 @@ jobs:
       - run: python3 deploy/embed-release-verifier.py --check
       - run: python3 deploy/test-release-verification.py
       - run: python3 scripts/test-release-cdn.py
+      - run: python3 scripts/test-compat-proof.py
 
   # RustSec advisory scan of Cargo.lock. cargo-audit (not cargo-deny): we only
   # need the advisory check, it needs no config file, and a prebuilt binary
@@ -393,6 +394,18 @@ jobs:
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
           bash agent/tests/native_linux_honeytokens.sh fallback
+      # The recording release.yml feeds into the compatibility gate (TRAPD
+      # B-0027 D1): fails if a scenario cannot run or its events are missing.
+      - name: Record compatibility events
+        run: |
+          bash agent/tests/compat_events_linux.sh target/release/trapd-agent \
+            target/bpfel-unknown-none/release/trapd-agent-exec compat-events-linux.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-events-linux
+          path: compat-events-linux.json
+          retention-days: 7
+          if-no-files-found: error
       # Informational, never fails the job (issue #306): eBPF time per program
       # on a file write workload. Compare against main with the same script,
       # see docs/ebpf-file-hot-path-benchmark.md.
