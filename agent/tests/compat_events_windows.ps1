@@ -33,19 +33,26 @@ if (Get-Service trapd-agent -ErrorAction SilentlyContinue) { throw 'An installed
 $version = (& $AgentExe --version) -replace '^trapd-agent v', ''
 if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Cannot read the agent version.' }
 
-$dir = Join-Path ([IO.Path]::GetTempPath()) ('trapd-compat-' + [guid]::NewGuid())
+# Scenario events name the runner's path (parent_exe): run copies from a fixed,
+# neutral directory, never from a profile or a lab-specific path.
+$dir = Join-Path $env:SystemDrive 'trapd-compat'
+if (Test-Path -LiteralPath $dir) { throw "$dir already exists; remove it first." }
 New-Item -ItemType Directory $dir | Out-Null
 $saved = @{}
 $settings = @{ TRAPD_OFFLINE = '1'; TRAPD_OUTPUT = 'stdout'; RUST_LOG = 'info' }
 $agent = $null
 try {
+    $agentCopy = Join-Path $dir 'agent.exe'
+    $runnerCopy = Join-Path $dir 'runner.exe'
+    Copy-Item -LiteralPath $AgentExe $agentCopy
+    Copy-Item -LiteralPath $RunnerExe $runnerCopy
     foreach ($name in $settings.Keys) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $settings[$name])
     }
     $log = Join-Path $dir 'agent.log'
     $events = Join-Path $dir 'events.ndjson'
-    $agent = Start-Process $AgentExe -ArgumentList 'run' -PassThru -NoNewWindow -RedirectStandardOutput $events -RedirectStandardError $log
+    $agent = Start-Process $agentCopy -ArgumentList 'run' -PassThru -NoNewWindow -RedirectStandardOutput $events -RedirectStandardError $log
     $attached = $false
     for ($i = 0; $i -lt 60 -and -not $attached; $i++) {
         if ($agent.HasExited) { break }
@@ -59,7 +66,7 @@ try {
     Start-Sleep -Seconds 5
 
     $results = Join-Path $dir 'results.json'
-    $run = Start-Process $RunnerExe -ArgumentList 'validation', 'run', '--offline' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $results -RedirectStandardError (Join-Path $dir 'run.log')
+    $run = Start-Process $runnerCopy -ArgumentList 'validation', 'run', '--offline' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $results -RedirectStandardError (Join-Path $dir 'run.log')
     if ($run.ExitCode -ne 0) {
         Get-Content (Join-Path $dir 'run.log') | Write-Host
         throw "The validation runner failed ($($run.ExitCode))."

@@ -30,9 +30,12 @@ USER = "compat-user"
 SYSTEM_USERS = {"root", "system", "nt authority\\system"}
 VERSION_RE = re.compile(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}")
 IP_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+# A token that may be an IPv6 address; ipaddress decides.
+IP6_RE = re.compile(r"(?<![\w:.])([0-9a-f:]*:[0-9a-f:]*:[0-9a-f:]*)(?![\w:])", re.IGNORECASE)
 # Home directories never belong to a scenario.
 HOME_RE = re.compile(r"/home/|[\\/]Users[\\/]", re.IGNORECASE)
-ALLOWED_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "192.0.2.0/24", "0.0.0.0/32")]
+ALLOWED_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "192.0.2.0/24", "0.0.0.0/32",
+                                                    "::/127", "2001:db8::/32")]
 
 
 class ArtifactError(Exception):
@@ -84,7 +87,7 @@ def sanitize(event):
     def check(text):
         if HOME_RE.search(text):
             raise ArtifactError("a home directory is left in a scenario event")
-        for ip in IP_RE.findall(text):
+        for ip in IP_RE.findall(text) + IP6_RE.findall(text):
             try:
                 address = ipaddress.ip_address(ip)
             except ValueError:

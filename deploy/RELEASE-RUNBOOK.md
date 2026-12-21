@@ -174,9 +174,10 @@ a backend checkout (`backend/compat/README.md` there).
 
 **Setup** (once; until then every release ships with a warning and no proof):
 
-1. Create the environment `compat-gate`, deployment refs `v*` tags only and
-   the same required reviewers as `release`: its secrets read the private
-   backend repository.
+1. Create the environment `compat-gate`, deployment refs `v*` tags only: its
+   secrets read the private backend repository, so restrict who may push `v*`
+   tags. Required reviewers are possible, but `release` then waits for that
+   review too; rejecting it ships the beta without a proof.
 2. Add its secrets `TRAPD_BACKEND_DEPLOY_KEY`, `TRAPD_BACKEND_URL` and
    `TRAPD_RELEASE_PUBLISH_TOKEN`. The backend must already serve
    `GET /api/v1/agent-releases/window`.
@@ -186,7 +187,8 @@ a backend checkout (`backend/compat/README.md` there).
    scenario runner has run on a Windows host. Run
    `agent/tests/compat_events_windows.ps1` in an elevated shell on a disposable
    lab VM, have the reference data accepted in the backend repository, then set
-   `vars.COMPAT_WINDOWS_RUNNER` to a runner label. Without it Windows stays
+   `vars.COMPAT_WINDOWS_RUNNER` to a runner label. That runner must be online when a
+   release is tagged: `release` waits for a queued recording. Without it Windows stays
    `untested` and no release gets a proof.
 
 After a promotion, accept the release as a reference in the backend repository

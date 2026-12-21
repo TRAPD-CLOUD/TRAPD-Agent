@@ -82,11 +82,11 @@ class Artifact(unittest.TestCase):
         self.assertEqual(data["container_id"], ca.CONTAINER)
 
     def test_leaks_fail_the_build(self):
-        for leak in ("connect 10.1.2.3", "8.8.8.8", "/home/alice/x", "C:\\Users\\alice\\x"):
+        for leak in ("connect 10.1.2.3", "8.8.8.8", "fe80::1c2:3", "[2a01:4f8::1]:443", "/home/alice/x", "C:\\Users\\alice\\x"):
             with self.subTest(leak), self.assertRaises(ca.ArtifactError):
                 self.build([event(cmdline=leak)])
         # The catalog's own addresses, and version numbers, are fine.
-        self.build([event(cmdline="192.0.2.9 127.77.77.77 lib.so.1.2.3.4.5 999.1.1.1")])
+        self.build([event(cmdline="192.0.2.9 127.77.77.77 lib.so.1.2.3.4.5 999.1.1.1 ::1 [::]:80 2001:db8::7 12:30:01 std::fs")])
 
     def test_unrelated_host_events_cannot_fail_the_build(self):
         self.build([event(), event(pid=99, start=1, cmdline="10.0.0.1 /home/x")])

@@ -284,8 +284,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # Runs the backend's code and rules, so it holds neither the signing key nor a
-  # write token. Its secrets live in their own environment `compat-gate`
+  # Runs the backend's code and rules, so it holds no signing key, and its
+  # GitHub token is read-only. Its secrets live in their own environment `compat-gate`
   # (RELEASE-RUNBOOK.md): a read-only deploy key of the backend repository, the
   # backend URL and the publish token that reads the support window.
   compat-gate:
@@ -324,19 +324,8 @@ jobs:
           ssh-key: ${{ secrets.TRAPD_BACKEND_DEPLOY_KEY }}
           path: trapd-backend
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.cfg.outputs.enabled == 'true'
-      - name: Build the gate
-        if: steps.cfg.outputs.enabled == 'true'
-        working-directory: trapd-backend/backend
-        run: cargo build --release --locked -q -p trapd-detection --bin detection-cli
-      - name: Download the recorded events
-        if: steps.cfg.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: compat-events-*
-          merge-multiple: true
-          path: compat-events
+      # Before any backend code runs, so that code never shares a step or a
+      # later environment with the token.
       - name: Fetch the support window
         if: steps.cfg.outputs.enabled == 'true'
         env:
@@ -350,6 +339,24 @@ jobs:
             echo "::error::cannot read the support window (HTTP ${code})"
             exit 1
           fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.cfg.outputs.enabled == 'true'
+      - name: Build the gate
+        if: steps.cfg.outputs.enabled == 'true'
+        working-directory: trapd-backend/backend
+        # This log is public: compiler diagnostics quote private source.
+        run: |
+          if ! cargo build --release --locked -q -p trapd-detection --bin detection-cli > "$RUNNER_TEMP/gate-build.log" 2>&1; then
+            echo "::error::the backend's compatibility gate does not build at the tested ref; build detection-cli in a backend checkout"
+            exit 1
+          fi
+      - name: Download the recorded events
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: compat-events-*
+          merge-multiple: true
+          path: compat-events
       - name: Run the gate
         id: gate
         if: steps.cfg.outputs.enabled == 'true'
@@ -445,6 +452,7 @@ jobs:
       # Absent when a recording or the gate did not succeed: handled below.
       - name: Download the recorded compatibility events
         if: needs.compat-events-linux.result == 'success' || needs.compat-events-windows.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: compat-events-*
@@ -452,6 +460,7 @@ jobs:
           path: .
       - name: Download the compatibility proof
         if: needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: compat-proof
@@ -633,10 +642,13 @@ jobs:
             echo "::warning::no compatibility proof for ${GITHUB_REF_NAME}: this release cannot be promoted to stable"
             exit 0
           fi
-          cargo run --release -q -p xtask -- sign-compat \
+          if ! cargo run --release -q -p xtask -- sign-compat \
             --tag "${GITHUB_REF_NAME}" --version "${GITHUB_REF_NAME#v}" \
             --statements release-statements.ndjson --proof compat-proof.json \
-            > compat-attestation.json
+            > compat-attestation.json; then
+            rm -f compat-attestation.json
+            echo "::warning::the compatibility proof was refused: ${GITHUB_REF_NAME} cannot be promoted to stable"
+          fi
 
       - name: Verify the statements against the pinned release key
         # Fails closed before anything is published if RELEASE_SIGNING_KEY (an
