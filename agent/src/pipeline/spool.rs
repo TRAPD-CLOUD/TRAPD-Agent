@@ -143,6 +143,10 @@ fn cache_cost(serialized: u64) -> u64 {
 /// Collections below this capacity are not worth shrinking.
 const SHRINK_MIN_CAPACITY: usize = 1024;
 
+/// An empty map reporting at most this capacity is kept, so a cache that
+/// empties after every small batch is not reallocated each time.
+const EMPTY_MAP_KEEP_CAPACITY: usize = 64;
+
 /// Run maintenance (flush tombstones, unlink and rewrite segments) after this
 /// many appends or removals.
 const COMPACT_EVERY: usize = 5_000;
@@ -1461,9 +1465,15 @@ impl Spool {
         if large_drain {
             self.index.shrink_to(len * 2);
         }
+        // `HashMap::capacity` counts only free slots plus items: slots left
+        // behind by removals are not in it, so a drained map can report a small
+        // capacity while still holding its peak allocation. An empty map is
+        // therefore released whenever it reports more than a few slots.
         macro_rules! shrink_map {
             ($m:expr) => {
-                if wasteful($m.len(), $m.capacity()) {
+                if $m.is_empty() && $m.capacity() > EMPTY_MAP_KEEP_CAPACITY {
+                    $m.shrink_to(0);
+                } else if wasteful($m.len(), $m.capacity()) {
                     let target = $m.len() * 2;
                     $m.shrink_to(target);
                 }

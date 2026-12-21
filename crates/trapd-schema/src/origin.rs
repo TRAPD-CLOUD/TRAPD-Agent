@@ -9,6 +9,10 @@ pub struct EventOrigin {
     /// System boot this event belongs to; scopes `sequence` and every
     /// process identity.
     pub boot_id: String,
+    /// Agent process this event belongs to; scopes `sequence_number`, which
+    /// restarts with every process. Absent on events from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Position in this run's totally-ordered event stream, starting at 1.
     pub sequence_number: u64,
     /// Monotonic clock reading at event creation, in nanoseconds.
@@ -32,6 +36,7 @@ impl EventOrigin {
     pub fn unsourced() -> Self {
         Self {
             boot_id: crate::runtime::runtime().boot_id(),
+            run_id: Some(crate::runtime::run_id().to_string()),
             sequence_number: crate::runtime::next_sequence(),
             monotonic_timestamp_ns: crate::runtime::runtime().monotonic_ns(),
             source: None,
