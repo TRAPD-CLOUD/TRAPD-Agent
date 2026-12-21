@@ -352,6 +352,10 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
                 .collect(),
             _ => args,
         };
+        // PowerShell arguments are script source; `redact_ps` owns them.
+        if matches!(args.first(), Some(&("powershell" | "pwsh"))) {
+            continue;
+        }
         let clean = crate::redact_unix::args(&args);
         for (i, ((token, span), cleaned)) in segment.iter().zip(&spans).zip(clean).enumerate() {
             let replacement = match cleaned {
@@ -523,6 +527,7 @@ mod tests {
             r#"cmd.exe /c "dir C:\Users && echo done""#,
             "powershell.exe -NoProfile -File C:\\x.ps1",
             r#"python.exe -c "token=0; print(token)""#,
+            "powershell.exe -Command Connect-X -Password $cred.Password",
         ] {
             assert!(matches!(command_line(line), Cow::Borrowed(_)), "{line}");
         }
