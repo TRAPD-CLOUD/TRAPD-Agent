@@ -10,6 +10,13 @@ pub fn next_sequence() -> u64 {
 pub fn issued_sequences() -> u64 {
     SEQUENCE.load(Ordering::Relaxed)
 }
+/// Random id of this agent process, minted once. Scopes `next_sequence`: the
+/// counter restarts with the process, while `boot_id` can outlive it (on Linux
+/// it is the host boot), so `(boot_id, run_id, sequence_number)` names one event.
+pub fn run_id() -> &'static str {
+    static RUN_ID: OnceLock<String> = OnceLock::new();
+    RUN_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
 pub trait Runtime: Send + Sync {
     fn boot_id(&self) -> String;
     fn monotonic_ns(&self) -> u64;
@@ -81,6 +88,26 @@ mod tests {
         assert!(o.sequence_number > 0);
         assert!(o.monotonic_timestamp_ns > 0);
         assert_eq!(o.source.as_deref(), Some("ebpf_exec"));
+    }
+
+    #[test]
+    fn origin_carries_the_process_run_id() {
+        let a = EventOrigin::new("ebpf_exec");
+        let b = EventOrigin::unsourced();
+        assert_eq!(a.run_id.as_deref(), Some(run_id()));
+        assert_eq!(a.run_id, b.run_id, "one process, one run id");
+        assert!(uuid::Uuid::parse_str(run_id()).is_ok());
+    }
+
+    #[test]
+    fn origin_without_run_id_still_parses() {
+        // Events journaled by an older agent carry no run id.
+        let o: EventOrigin = serde_json::from_str(
+            r#"{"boot_id":"b","sequence_number":1,"monotonic_timestamp_ns":2}"#,
+        )
+        .unwrap();
+        assert_eq!(o.run_id, None);
+        assert!(!serde_json::to_string(&o).unwrap().contains("run_id"));
     }
 
     #[test]

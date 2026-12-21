@@ -87,6 +87,11 @@ struct HeartbeatPayload {
 /// `agent_last_restart`.
 #[derive(Serialize, Debug, PartialEq, Eq)]
 struct PipelineCounters {
+    /// Identity of the run these counters belong to: the same `boot_id` and
+    /// `run_id` every event of this process carries in `origin`, so the
+    /// backend can join sequence gaps to these counters. Additive.
+    boot_id: String,
+    run_id: String,
     /// Events accepted by the pipeline.
     produced: u64,
     /// Per-sensor split of `produced`, keyed by event class.
@@ -135,6 +140,8 @@ struct PipelineCounters {
 impl PipelineCounters {
     fn from_snapshot(s: &crate::telemetry::metrics::MetricsSnapshot) -> Self {
         Self {
+            boot_id: trapd_schema::runtime::runtime().boot_id(),
+            run_id: trapd_schema::runtime::run_id().to_string(),
             produced: s.collector_events_received_total,
             produced_by_class: s.events_by_class.clone(),
             spooled: s.spool_accepted_total,
@@ -164,6 +171,15 @@ impl PipelineCounters {
 #[cfg(test)]
 mod durability_tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_run_identity_matches_event_origin() {
+        let snapshot = crate::telemetry::metrics::MetricsSnapshot::default();
+        let counters = serde_json::to_value(PipelineCounters::from_snapshot(&snapshot)).unwrap();
+        let origin = trapd_schema::EventOrigin::new("test");
+        assert_eq!(counters["boot_id"], origin.boot_id);
+        assert_eq!(counters["run_id"].as_str(), origin.run_id.as_deref());
+    }
 
     #[test]
     fn heartbeat_surfaces_durability_loss_without_claiming_event_loss() {
