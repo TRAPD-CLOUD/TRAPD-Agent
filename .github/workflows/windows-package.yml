@@ -36,7 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: true  # TEMPORARY: seed the cache for the measurement; reverted in the next commit
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install NASM (aws-lc-sys)
         shell: pwsh
         run: |
