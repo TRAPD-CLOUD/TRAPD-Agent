@@ -63,6 +63,10 @@ fn tokenize(text: &str, shell: bool) -> Vec<Token<'_>> {
     let mut start: Option<usize> = None;
     let mut quoted = false;
     let mut escaped = false;
+    // Backslashes directly before the current character. Outside a shell an
+    // odd run escapes a quote (Windows argument parsing): `"a\" b"` is one
+    // argument.
+    let mut backslashes = 0usize;
     let mut chars = text.char_indices().peekable();
     fn push<'a>(tokens: &mut Vec<Token<'a>>, text: &'a str, range: Range<usize>, line_break: bool) {
         tokens.push(Token {
@@ -72,12 +76,14 @@ fn tokenize(text: &str, shell: bool) -> Vec<Token<'_>> {
         });
     }
     while let Some((at, c)) = chars.next() {
+        let run = backslashes;
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
         if escaped {
             escaped = false;
             start.get_or_insert(at);
             continue;
         }
-        if c == '"' {
+        if c == '"' && (shell || run.is_multiple_of(2)) {
             quoted = !quoted;
         }
         if shell && !quoted && c == '^' {
@@ -311,6 +317,14 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
                 }
             })
             .collect();
+        // Windows file names are case-insensitive: `CURL.EXE` is `curl`.
+        let lowered = args.first().map(|p| p.to_ascii_lowercase());
+        let args: Vec<&str> = match &lowered {
+            Some(p) if p != args[0] => std::iter::once(p.as_str())
+                .chain(args[1..].iter().copied())
+                .collect(),
+            _ => args,
+        };
         let clean = crate::redact_unix::args(&args);
         for (i, ((token, span), cleaned)) in segment.iter().zip(&spans).zip(clean).enumerate() {
             let replacement = match cleaned {
@@ -445,6 +459,14 @@ mod tests {
             ),
             (
                 "tool.exe --password abc(def)ghi",
+                "tool.exe --password ***redacted***",
+            ),
+            (
+                "CURL.EXE -u admin:Syn7hetic https://h/",
+                "CURL.EXE -u admin:***redacted*** https://h/",
+            ),
+            (
+                r#"tool.exe --password "abc\" def""#,
                 "tool.exe --password ***redacted***",
             ),
             (
