@@ -229,11 +229,155 @@ jobs:
           cargo audit --file Cargo.lock
           cargo audit --file trapd-agent-ebpf/Cargo.lock
 
+  # Compatibility proof (TRAPD B-0027 D4.1, #420). Two recording jobs run the
+  # built binaries through the validation scenarios and keep the events they
+  # emit; compat-gate runs the backend's gate over them. None of them can stop a
+  # beta: without a proof `release` ships the beta, and promote-release.yml and
+  # the backend refuse to promote it to stable.
+  compat-events-linux:
+    needs: linux-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: trapd-linux-release
+          path: linux-release
+      - name: Record the events of the release build
+        run: |
+          chmod 0755 linux-release/trapd-agent-linux-x86_64
+          bash agent/tests/compat_events_linux.sh linux-release/trapd-agent-linux-x86_64 \
+            linux-release/trapd-agent-exec compat-events-linux.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-events-linux
+          path: compat-events-linux.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # Not run yet: set vars.COMPAT_WINDOWS_RUNNER to the label of a disposable
+  # Windows runner once the recording has been accepted on one (#420). Skipped
+  # until then, so the gate reports Windows as untested and gives no proof.
+  compat-events-windows:
+    needs: windows-msi
+    if: vars.COMPAT_WINDOWS_RUNNER != ''
+    runs-on: ${{ vars.COMPAT_WINDOWS_RUNNER }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: trapd-windows-release
+          path: windows-release
+      - name: Record the events of the release build
+        shell: pwsh
+        run: ./agent/tests/compat_events_windows.ps1 -AgentExe windows-release/trapd-agent-windows-x86_64.exe -Output compat-events-windows.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-events-windows
+          path: compat-events-windows.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # Runs the backend's code and rules, so it holds neither the signing key nor a
+  # write token. Its secrets live in their own environment `compat-gate`
+  # (RELEASE-RUNBOOK.md): a read-only deploy key of the backend repository, the
+  # backend URL and the publish token that reads the support window.
+  compat-gate:
+    needs: [compat-events-linux, compat-events-windows]
+    if: ${{ !cancelled() && needs.compat-events-linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: compat-gate
+    permissions:
+      contents: read
+    outputs:
+      proof: ${{ steps.gate.outputs.proof }}
+    steps:
+      - name: Check configuration
+        id: cfg
+        env:
+          DEPLOY_KEY: ${{ secrets.TRAPD_BACKEND_DEPLOY_KEY }}
+          TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
+          TRAPD_RELEASE_PUBLISH_TOKEN: ${{ secrets.TRAPD_RELEASE_PUBLISH_TOKEN }}
+        run: |
+          for v in DEPLOY_KEY TRAPD_BACKEND_URL TRAPD_RELEASE_PUBLISH_TOKEN; do
+            if [ -z "${!v}" ]; then
+              echo "::warning::compatibility gate not configured (environment compat-gate): ${GITHUB_REF_NAME} gets no proof and cannot be promoted to stable"
+              exit 0
+            fi
+          done
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.enabled == 'true'
+      - name: Check out the backend
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: TRAPD-CLOUD/TRAPD
+          ref: ${{ vars.COMPAT_BACKEND_REF || 'dev' }}
+          ssh-key: ${{ secrets.TRAPD_BACKEND_DEPLOY_KEY }}
+          path: trapd-backend
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.cfg.outputs.enabled == 'true'
+      - name: Build the gate
+        if: steps.cfg.outputs.enabled == 'true'
+        working-directory: trapd-backend/backend
+        run: cargo build --release --locked -q -p trapd-detection --bin detection-cli
+      - name: Download the recorded events
+        if: steps.cfg.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: compat-events-*
+          merge-multiple: true
+          path: compat-events
+      - name: Fetch the support window
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
+          TRAPD_RELEASE_PUBLISH_TOKEN: ${{ secrets.TRAPD_RELEASE_PUBLISH_TOKEN }}
+        run: |
+          code="$(curl -sS --proto '=https' --max-time 30 -o compat-window.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${TRAPD_RELEASE_PUBLISH_TOKEN}" \
+            "${TRAPD_BACKEND_URL%/}/api/v1/agent-releases/window")"
+          if [ "${code}" != "200" ]; then
+            echo "::error::cannot read the support window (HTTP ${code})"
+            exit 1
+          fi
+      - name: Run the gate
+        id: gate
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          DETECTION_CLI: trapd-backend/backend/target/release/detection-cli
+        run: |
+          BACKEND_REVISION="$(git -C trapd-backend rev-parse HEAD)" \
+            scripts/compat-gate.sh "${GITHUB_REF_NAME#v}" trapd-backend compat-window.json compat-events compat-proof.json
+          echo "proof=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.proof == 'true'
+        with:
+          name: compat-proof
+          path: compat-proof.json
+          retention-days: 7
+          if-no-files-found: error
+
   # Assembles, checksums, signs and publishes. The only job that holds the
   # signing key and the publish token; it compiles nothing except the xtask
   # signer.
   release:
-    needs: [windows-msi, linux-build, sbom-audit, verify-release-build]
+    needs: [windows-msi, linux-build, sbom-audit, verify-release-build, compat-events-linux, compat-events-windows, compat-gate]
+    # The compat jobs may fail or be skipped (no proof, no promotion); every
+    # other job must have succeeded, as without this condition.
+    if: >-
+      ${{ !cancelled()
+      && needs.windows-msi.result == 'success' && needs.linux-build.result == 'success'
+      && needs.sbom-audit.result == 'success' && needs.verify-release-build.result == 'success' }}
     runs-on: ubuntu-latest
     # RELEASE_SIGNING_KEY, TRAPD_BACKEND_URL and TRAPD_RELEASE_PUBLISH_TOKEN are
     # environment secrets of `release` (required reviewer, deployment refs `v*`
@@ -297,6 +441,21 @@ jobs:
           path: .
       - name: Restore verifier executable bits
         run: chmod 0755 trapd-verify-release-linux-x86_64 trapd-verify-release-linux-aarch64
+
+      # Absent when a recording or the gate did not succeed: handled below.
+      - name: Download the recorded compatibility events
+        if: needs.compat-events-linux.result == 'success' || needs.compat-events-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: compat-events-*
+          merge-multiple: true
+          path: .
+      - name: Download the compatibility proof
+        if: needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: compat-proof
+          path: .
 
       - name: Check standalone bootstrap verification
         # The v2 installer tests sign with a dev root generated per run by
@@ -632,6 +791,8 @@ jobs:
             SHA256SUMS
             release-statements.ndjson
             compat-attestation.json
+            compat-events-linux.json
+            compat-events-windows.json
             release-linux.json
             release-updater.json
             release-verifier.json

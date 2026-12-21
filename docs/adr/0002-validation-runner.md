@@ -519,7 +519,8 @@ matchen die Shell-Zeile, die das Werkzeug nennt).
 
 Nicht umgesetzt: Der Validierungsdienst (Ankündigung, Scheduler, Outbox) wird
 im Windows-Dienst (`winsvc`) nicht gestartet; Windows-Läufe gibt es nur über
-`trapd-agent validation run --offline`. Ob ETW-Prozess-Events
+`trapd-agent validation run --offline` (im Einstiegspunkt `winsvc` erst seit
+dem 2026-12-21 verdrahtet, vorher „unknown command"). Ob ETW-Prozess-Events
 `process_start_time` als dieselbe FILETIME tragen, ist nicht auf einem Host
 geprüft; ohne Übereinstimmung bleiben die Events unmarkiert (fail closed: sie
 werden dann als echte Events behandelt, ein Grund mehr, den Dienst erst nach
