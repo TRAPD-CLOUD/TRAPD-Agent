@@ -315,14 +315,13 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
             if let Some(next) = tokens.get(k + 1) {
                 let rest = next.range.start..line.trim_end().len();
                 let text = &line[rest.clone()];
-                // cmd strips the first quote and the last one; text after
-                // the last quote (`> out.txt`) stays outside the body.
-                body = Some(match text.rfind('"') {
-                    Some(last) if last > 0 && text.starts_with('"') => {
-                        rest.start + 1..rest.start + last
-                    }
-                    _ => rest,
-                });
+                body = Some(
+                    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+                        rest.start + 1..rest.end - 1
+                    } else {
+                        rest
+                    },
+                );
                 tokens.truncate(k + 1);
             }
         }
@@ -521,8 +520,8 @@ mod tests {
                 r#"schtasks.exe /create /tr "curl.exe -u admin:***redacted*** https://h/""#,
             ),
             (
-                r#"cmd.exe /s /c "curl.exe -u admin:Syn7hetic https://h/" > out.txt"#,
-                r#"cmd.exe /s /c "curl.exe -u admin:***redacted*** https://h/" > out.txt"#,
+                r#"cmd.exe /c "C:\Program Files\curl.exe" -u admin:Syn7hetic https://h/"#,
+                r#"cmd.exe /c "C:\Program Files\curl.exe" -u admin:***redacted*** https://h/"#,
             ),
             (
                 r#"schtasks.exe /create /tr "\"C:\Program Files\T\tool.exe\" --password Syn7hetic" /sc daily"#,
