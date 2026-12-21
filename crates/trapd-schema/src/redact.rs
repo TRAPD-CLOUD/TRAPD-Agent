@@ -231,7 +231,7 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
             line = Cow::Owned(clean);
         }
     }
-    if let Cow::Owned(clean) = credential_line(&line, 0) {
+    if let Cow::Owned(clean) = credential_line(&line, 0, false) {
         line = Cow::Owned(clean);
     }
     let mut budget = crate::redact_blob::WORK_BUDGET;
@@ -249,11 +249,13 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
 /// [`crate::redact_unix::args`], applied to the Windows tokens of the line.
 /// A fully quoted argument that holds a nested command (`cmd /c "…"`) is
 /// read again as a command line, to [`MAX_NESTING`].
-fn credential_line(line: &str, depth: u8) -> Cow<'_, str> {
-    let mut tokens = tokenize(line, true);
+fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
+    // A program's own command line keeps `&`, `|` and parentheses literal
+    // (they may be part of a password); only a cmd body splits there.
+    let mut tokens = tokenize(line, shell);
     // `cmd /c "<body>"`: cmd drops the first and the last quote of the body,
     // so quotes inside it (`-H "Authorization: …"`) do not end it. Read the
-    // body as its own command line.
+    // body as its own command line, in shell mode.
     let mut body: Option<Range<usize>> = None;
     if depth < MAX_NESTING {
         if let Some(k) = (1..tokens.len()).find(|&k| {
@@ -273,54 +275,65 @@ fn credential_line(line: &str, depth: u8) -> Cow<'_, str> {
             }
         }
     }
-    // The argument each token stands for: a fully quoted one without its quotes.
-    let spans: Vec<Range<usize>> = tokens
-        .iter()
-        .map(|t| match t.quoted_inner() {
-            Some(_) => t.range.start + 1..t.range.end - 1,
-            None => t.range.clone(),
-        })
-        .collect();
-    // The Unix rules name programs bare (`curl`); a Windows token carries a
-    // path and `.exe`. Match on the bare name; it is never written back.
-    let args: Vec<&str> = spans
-        .iter()
-        .map(|r| {
-            let arg = &line[r.clone()];
-            let name = arg.rsplit(['\\', '/']).next().unwrap_or(arg);
-            match name.len().checked_sub(4) {
-                Some(cut)
-                    if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(".exe") =>
-                {
-                    &name[..cut]
-                }
-                _ => arg,
-            }
-        })
-        .collect();
-    let clean = crate::redact_unix::args(&args);
     let mut out = String::new();
     let mut copied = 0;
-    for ((token, span), cleaned) in tokens.iter().zip(&spans).zip(clean) {
-        let replacement = match cleaned {
-            Cow::Owned(c) => Some(c),
-            Cow::Borrowed(arg) => (depth < MAX_NESTING
-                && token.quoted_inner().is_some()
-                && arg.contains(char::is_whitespace))
-            .then(|| credential_line(arg, depth + 1))
-            .and_then(|c| match c {
-                Cow::Owned(c) => Some(c),
-                Cow::Borrowed(_) => None,
-            }),
-        };
-        if let Some(r) = replacement {
-            out.push_str(&line[copied..span.start]);
-            out.push_str(&r);
-            copied = span.end;
+    // Each command between separators (`&&`, `|`, a line break) is scanned on
+    // its own, so the program of one does not decide the rules of the next.
+    for segment in tokens.split(ends_command) {
+        // The argument each token stands for: a fully quoted one without its quotes.
+        let spans: Vec<Range<usize>> = segment
+            .iter()
+            .map(|t| match t.quoted_inner() {
+                Some(_) => t.range.start + 1..t.range.end - 1,
+                None => t.range.clone(),
+            })
+            .collect();
+        // The Unix rules name programs bare (`curl`); a Windows program token
+        // carries a path and `.exe`. Only the program is matched by its bare
+        // name, and that name is never written back.
+        let args: Vec<&str> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let arg = &line[r.clone()];
+                if i > 0 {
+                    return arg;
+                }
+                let name = arg.rsplit(['\\', '/']).next().unwrap_or(arg);
+                match name.len().checked_sub(4) {
+                    Some(cut)
+                        if name.is_char_boundary(cut)
+                            && name[cut..].eq_ignore_ascii_case(".exe") =>
+                    {
+                        &name[..cut]
+                    }
+                    _ => arg,
+                }
+            })
+            .collect();
+        let clean = crate::redact_unix::args(&args);
+        for (i, ((token, span), cleaned)) in segment.iter().zip(&spans).zip(clean).enumerate() {
+            let replacement = match cleaned {
+                Cow::Owned(c) if i > 0 || c != args[0] => Some(c),
+                Cow::Owned(_) => None,
+                Cow::Borrowed(arg) => (depth < MAX_NESTING
+                    && token.quoted_inner().is_some()
+                    && arg.contains(char::is_whitespace))
+                .then(|| credential_line(arg, depth + 1, false))
+                .and_then(|c| match c {
+                    Cow::Owned(c) => Some(c),
+                    Cow::Borrowed(_) => None,
+                }),
+            };
+            if let Some(r) = replacement {
+                out.push_str(&line[copied..span.start]);
+                out.push_str(&r);
+                copied = span.end;
+            }
         }
     }
     if let Some(body) = body {
-        if let Cow::Owned(clean) = credential_line(&line[body.clone()], depth + 1) {
+        if let Cow::Owned(clean) = credential_line(&line[body.clone()], depth + 1, true) {
             out.push_str(&line[copied..body.start]);
             out.push_str(&clean);
             copied = body.end;
@@ -418,6 +431,25 @@ mod tests {
             (
                 "git.exe clone https://u:Syn7hetic@h/r",
                 "git.exe clone https://u:***redacted***@h/r",
+            ),
+            // Review findings on #431: only the program is matched bare,
+            // a direct command line keeps `(`/`&` literal, and each command
+            // of a cmd body is scanned on its own.
+            (
+                "curl.exe https://u:Syn7hetic@h/tool.exe",
+                "curl.exe https://u:***redacted***@h/tool.exe",
+            ),
+            (
+                r"curl.exe -u DOMAIN\admin:Syn7hetic https://h/",
+                r"curl.exe -u DOMAIN\admin:***redacted*** https://h/",
+            ),
+            (
+                "tool.exe --password abc(def)ghi",
+                "tool.exe --password ***redacted***",
+            ),
+            (
+                r#"cmd.exe /c "echo ready && curl.exe -u admin:Syn7hetic https://h/""#,
+                r#"cmd.exe /c "echo ready && curl.exe -u admin:***redacted*** https://h/""#,
             ),
         ];
         for (input, want) in cases {
