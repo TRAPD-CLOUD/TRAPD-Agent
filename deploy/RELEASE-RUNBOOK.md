@@ -22,7 +22,8 @@ GitHub repository or CI cannot order hosts to install anything.
 | Command public key | Repo variable `TRAPD_HOSTED_COMMAND_PUBKEY`; hosts at `/etc/trapd/command_signing.pub` | Public |
 | Maintenance public key | Repo variable `TRAPD_HOSTED_MAINTENANCE_PUBKEY` (uninstall/stop protection) | Public |
 | Backend URL and CA | Repo variables `TRAPD_HOSTED_BACKEND_URL`, `TRAPD_HOSTED_CA_PEM` | Public |
-| Publish token | Environment secret `TRAPD_RELEASE_PUBLISH_TOKEN` of `release` and `compat-gate` (CI) and backend env of the same name | CI and backend |
+| Publish token | Environment secret `TRAPD_RELEASE_PUBLISH_TOKEN` of `release` (CI) and backend env of the same name | CI and backend |
+| Window token (read-only) | Environment secret `TRAPD_RELEASE_WINDOW_TOKEN` of `compat-gate`, derived from the publish token | `compat-gate` job only |
 | Backend deploy key | Environment secret `TRAPD_BACKEND_DEPLOY_KEY` of `compat-gate`: a **read-only** deploy key of the backend repository | `compat-gate` job only |
 
 `/etc/trapd-release` is read-only for the agent service. The agent can write
@@ -179,8 +180,14 @@ a backend checkout (`backend/compat/README.md` there).
    tags. Required reviewers are possible, but `release` then waits for that
    review too; rejecting it ships the beta without a proof.
 2. Add its secrets `TRAPD_BACKEND_DEPLOY_KEY`, `TRAPD_BACKEND_URL` and
-   `TRAPD_RELEASE_PUBLISH_TOKEN`. The backend must already serve
-   `GET /api/v1/agent-releases/window`.
+   `TRAPD_RELEASE_WINDOW_TOKEN`. The backend must already serve
+   `GET /api/v1/agent-releases/window`. The window token can only read that
+   endpoint and changes with the publish token. Derive it with:
+
+   ```sh
+   read -rs TOKEN   # paste the publish token
+   printf 'trapd/release-window/v1' | openssl dgst -sha256 -hmac "$TOKEN" | awk '{print $NF}'
+   ```
 3. Optional: `vars.COMPAT_BACKEND_REF`, the backend ref to test against
    (default `dev`). Set it to the ref that is deployed if that differs.
 4. Windows (**open**, #420): neither the recording script nor the Windows

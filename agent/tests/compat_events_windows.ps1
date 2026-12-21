@@ -11,7 +11,8 @@
 # expected rules in the backend's compat/expectations.json fire.
 #
 # Needs an elevated shell, python and a disposable machine without an
-# installed agent: the console agent writes its state below ProgramData.
+# installed agent. The agent's state lives in the work directory and goes with
+# it, so the next version finds no older binary baseline.
 # RunnerExe (default: AgentExe) provides the scenarios.
 [CmdletBinding()]
 param(
@@ -38,8 +39,12 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Canno
 $dir = Join-Path $env:SystemDrive 'trapd-compat'
 if (Test-Path -LiteralPath $dir) { throw "$dir already exists; remove it first." }
 New-Item -ItemType Directory $dir | Out-Null
+# C:\ lets every user write below it; the agent refuses such a state directory.
+& icacls $dir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Cannot protect $dir." }
 $saved = @{}
 $settings = @{ TRAPD_OFFLINE = '1'; TRAPD_OUTPUT = 'stdout'; RUST_LOG = 'info' }
+foreach ($name in 'STATE', 'CONFIG', 'LOG') { $settings["TRAPD_${name}_DIR"] = Join-Path $dir $name.ToLowerInvariant() }
 $agent = $null
 try {
     $agentCopy = Join-Path $dir 'agent.exe'

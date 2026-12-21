@@ -75,6 +75,14 @@ class Artifact(unittest.TestCase):
         for kept in ("root", "SYSTEM", "NT AUTHORITY\\SYSTEM"):
             self.assertEqual(user(kept), kept)
 
+    def test_account_names_are_replaced_in_the_mapped_fields_too(self):
+        e = event(username="LAB\\alice", cmdline="run as alice in LAB, malice")
+        e["actor"] = {"user": {"name": "LAB\\alice"}, "process": {"user": {"name": "LAB\\bob"}}}
+        text = json.dumps(self.build([e]))
+        for name in ("LAB", "bob", " alice"):
+            self.assertNotIn(name, text)
+        self.assertIn("malice", text, "only whole names are replaced")
+
     def test_container_id_that_starts_with_the_hostname(self):
         e = event()
         e["device"]["hostname"] = CID[:12]
@@ -82,7 +90,7 @@ class Artifact(unittest.TestCase):
         self.assertEqual(data["container_id"], ca.CONTAINER)
 
     def test_leaks_fail_the_build(self):
-        for leak in ("connect 10.1.2.3", "8.8.8.8", "fe80::1c2:3", "[2a01:4f8::1]:443", "/home/alice/x", "C:\\Users\\alice\\x"):
+        for leak in ("connect 10.1.2.3", "8.8.8.8", "ping 10.1.2.3.", "fe80::1c2:3", "[2a01:4f8::1]:443", "/home/alice/x", "C:\\Users\\alice\\x"):
             with self.subTest(leak), self.assertRaises(ca.ArtifactError):
                 self.build([event(cmdline=leak)])
         # The catalog's own addresses, and version numbers, are fine.

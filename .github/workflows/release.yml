@@ -133,7 +133,7 @@ jobs:
           path: |
             linux-release/trapd-agent-linux-x86_64
             linux-release/trapd-agent-exec
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   # Standalone release verifier (crates/trapd-verify-release) that installers
@@ -171,7 +171,7 @@ jobs:
         with:
           name: ${{ matrix.asset }}
           path: out/${{ matrix.asset }}
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   sbom-audit:
@@ -217,7 +217,7 @@ jobs:
           path: |
             sbom-trapd-agent.cdx.json
             sbom-trapd-agent-ebpf.cdx.json
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
       - name: Dependency vulnerability scan (cargo audit)
@@ -287,7 +287,7 @@ jobs:
   # Runs the backend's code and rules, so it holds no signing key, and its
   # GitHub token is read-only. Its secrets live in their own environment `compat-gate`
   # (RELEASE-RUNBOOK.md): a read-only deploy key of the backend repository, the
-  # backend URL and the publish token that reads the support window.
+  # backend URL and a token that can only read the support window.
   compat-gate:
     needs: [compat-events-linux, compat-events-windows]
     if: ${{ !cancelled() && needs.compat-events-linux.result == 'success' }}
@@ -304,9 +304,9 @@ jobs:
         env:
           DEPLOY_KEY: ${{ secrets.TRAPD_BACKEND_DEPLOY_KEY }}
           TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
-          TRAPD_RELEASE_PUBLISH_TOKEN: ${{ secrets.TRAPD_RELEASE_PUBLISH_TOKEN }}
+          TRAPD_RELEASE_WINDOW_TOKEN: ${{ secrets.TRAPD_RELEASE_WINDOW_TOKEN }}
         run: |
-          for v in DEPLOY_KEY TRAPD_BACKEND_URL TRAPD_RELEASE_PUBLISH_TOKEN; do
+          for v in DEPLOY_KEY TRAPD_BACKEND_URL TRAPD_RELEASE_WINDOW_TOKEN; do
             if [ -z "${!v}" ]; then
               echo "::warning::compatibility gate not configured (environment compat-gate): ${GITHUB_REF_NAME} gets no proof and cannot be promoted to stable"
               exit 0
@@ -330,10 +330,10 @@ jobs:
         if: steps.cfg.outputs.enabled == 'true'
         env:
           TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
-          TRAPD_RELEASE_PUBLISH_TOKEN: ${{ secrets.TRAPD_RELEASE_PUBLISH_TOKEN }}
+          TRAPD_RELEASE_WINDOW_TOKEN: ${{ secrets.TRAPD_RELEASE_WINDOW_TOKEN }}
         run: |
           code="$(curl -sS --proto '=https' --max-time 30 -o compat-window.json -w '%{http_code}' \
-            -H "Authorization: Bearer ${TRAPD_RELEASE_PUBLISH_TOKEN}" \
+            -H "Authorization: Bearer ${TRAPD_RELEASE_WINDOW_TOKEN}" \
             "${TRAPD_BACKEND_URL%/}/api/v1/agent-releases/window")"
           if [ "${code}" != "200" ]; then
             echo "::error::cannot read the support window (HTTP ${code})"
@@ -450,21 +450,29 @@ jobs:
         run: chmod 0755 trapd-verify-release-linux-x86_64 trapd-verify-release-linux-aarch64
 
       # Absent when a recording or the gate did not succeed: handled below.
+      # Downloaded aside, and only the expected JSON files are copied: these
+      # jobs run other code (backend, Windows runner) and must not be able to
+      # replace a release binary or the signer's source.
       - name: Download the recorded compatibility events
         if: needs.compat-events-linux.result == 'success' || needs.compat-events-windows.result == 'success'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: compat-events-*
-          merge-multiple: true
-          path: .
+          path: ${{ runner.temp }}/compat-in
       - name: Download the compatibility proof
         if: needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: compat-proof
-          path: .
+          path: ${{ runner.temp }}/compat-in/compat-proof
+      - name: Take over the compatibility files
+        run: |
+          for name in compat-events-linux compat-events-windows compat-proof; do
+            file="${RUNNER_TEMP}/compat-in/${name}/${name}.json"
+            if [ -f "${file}" ] && [ ! -L "${file}" ]; then cp "${file}" "${name}.json"; fi
+          done
 
       - name: Check standalone bootstrap verification
         # The v2 installer tests sign with a dev root generated per run by

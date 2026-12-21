@@ -29,7 +29,7 @@ USER = "compat-user"
 # Built-in accounts that name nobody.
 SYSTEM_USERS = {"root", "system", "nt authority\\system"}
 VERSION_RE = re.compile(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}")
-IP_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+IP_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 # A token that may be an IPv6 address; ipaddress decides.
 IP6_RE = re.compile(r"(?<![\w:.])([0-9a-f:]*:[0-9a-f:]*:[0-9a-f:]*)(?![\w:])", re.IGNORECASE)
 # Home directories never belong to a scenario.
@@ -56,6 +56,20 @@ def map_strings(value, fn):
     return value
 
 
+def account_names(value, key=""):
+    """Account names anywhere in an event: *username fields and user objects."""
+    if isinstance(value, list):
+        return {n for v in value for n in account_names(v, key)}
+    if not isinstance(value, dict):
+        return set()
+    names = set()
+    for k, v in value.items():
+        if isinstance(v, str) and v and (k.endswith("username") or (k == "name" and key.endswith("user"))):
+            names.add(v)
+        names |= account_names(v, k)
+    return names
+
+
 def sanitize(event):
     """Replace host identity in every string, then refuse what is left."""
     t = trapd(event)
@@ -70,8 +84,14 @@ def sanitize(event):
         # Last: a container's default hostname is a prefix of its id.
         (device.get("hostname"), HOST),
     ]
+    # The mapping repeats the account (data.username, actor.user.name, ...).
+    for user in account_names(event):
+        if user.lower() in SYSTEM_USERS:
+            continue
+        domain, _, name = user.rpartition("\\")
+        known += [(user, USER), (name, USER), (domain, HOST)]
     # Windows spells the host name in either case (HOST\user).
-    subs = [(re.compile(re.escape(old), re.IGNORECASE), new) for old, new in known if old and old != new]
+    subs = [(re.compile(rf"(?<!\w){re.escape(old)}(?!\w)", re.IGNORECASE), new) for old, new in known if old and old != new]
 
     def clean(text):
         for pattern, new in subs:
@@ -79,10 +99,6 @@ def sanitize(event):
         return text
 
     event = map_strings(event, clean)
-    data = trapd(event).get("data") or {}
-    user = data.get("username")
-    if isinstance(user, str) and user and user.lower() not in SYSTEM_USERS:
-        data["username"] = USER
 
     def check(text):
         if HOME_RE.search(text):
