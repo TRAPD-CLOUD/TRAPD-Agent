@@ -47,22 +47,21 @@ class Artifact(unittest.TestCase):
     def test_keeps_only_scenario_processes_and_their_children(self):
         artifact = self.build([
             event(),
-            event(start=None),  # exit event of the only process with this pid
             event(pid=11, start=101, ppid=10, parent_start=100),
             event(pid=12, start=101, ppid=10, parent_start=None),  # unknown parent
             event(pid=13, start=1),  # unrelated
         ])
-        self.assertEqual(self.pids(artifact), [10, 10, 11])
+        self.assertEqual(self.pids(artifact), [10, 11])
         self.assertEqual((artifact["format"], artifact["agent_version"], artifact["os"]),
                          ("trapd/compat-artifact/v1", "1.2.3", "linux"))
 
-    def test_a_reused_pid_is_never_attributed_by_pid_alone(self):
+    def test_an_unknown_start_time_is_never_attributed(self):
         unknown = event(start=None)
-        for other in (event(start=999), event(pid=12, start=101, ppid=10, parent_start=999)):
-            artifact = self.build([event(), unknown, other])
-            self.assertEqual(self.pids(artifact), [10], other)
-        with self.assertRaises(ca.ArtifactError):  # generation never seen
+        self.assertEqual(self.pids(self.build([unknown, event(), unknown])), [10])
+        with self.assertRaises(ca.ArtifactError):
             self.build([unknown])
+        # Neither does a step without one match an event without one.
+        self.assertFalse(ca.belongs(unknown, [(10, None)]))
 
     def test_host_identity_is_replaced_everywhere(self):
         original = event(cmdline=f"echo {HOSTNAME} boot-1", username="BUILD-BOX\\user", note=[CID])
