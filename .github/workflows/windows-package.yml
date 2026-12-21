@@ -15,6 +15,11 @@ on:
       skip_code_checks:
         type: boolean
         default: false
+      # Release builds pass false: no build or tool cache may flow into the
+      # signed MSI (the same rule release.yml applies to the Linux build).
+      use_build_cache:
+        type: boolean
+        default: true
     secrets:
       # Required when `require_signing` is true; otherwise optional (unsigned MSI).
       # The caller must pass it (`secrets: inherit`).
@@ -35,6 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: ${{ inputs.use_build_cache }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install NASM (aws-lc-sys)
@@ -89,6 +95,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: ${{ inputs.use_build_cache }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-dotnet@v4
@@ -108,10 +115,24 @@ jobs:
           "AWS_LC_SYS_PREBUILT_NASM=0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build native Windows agent with static CRT
         run: cargo build --release --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml
+      # CI restores the pinned WiX tool and extension from a cache keyed by
+      # their versions; release builds install them fresh.
+      - uses: actions/cache@v4
+        if: ${{ inputs.use_build_cache }}
+        with:
+          path: |
+            ~/.dotnet/tools
+            ~/.wix/extensions
+          key: wix-4.0.6-util-4.0.6-${{ runner.os }}
       - name: Install pinned packaging and acceptance dependencies
         run: |
-          dotnet tool install --global wix --version 4.0.6
-          wix extension add -g WixToolset.Util.wixext/4.0.6
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.0.6
+          }
+          if ((wix --version) -notmatch '^4\.0\.6') { throw "Unexpected WiX version: $(wix --version)" }
+          if (-not (Test-Path "$HOME/.wix/extensions/WixToolset.Util.wixext/4.0.6")) {
+            wix extension add -g WixToolset.Util.wixext/4.0.6
+          }
           python -m pip install cryptography==44.0.3
       # The acceptance test runs against the generic MSI: it asserts that an
       # install without a backend never contacts one, which a hosted default

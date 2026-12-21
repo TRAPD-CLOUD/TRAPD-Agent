@@ -63,6 +63,7 @@ jobs:
     uses: ./.github/workflows/windows-package.yml
     with:
       skip_code_checks: true
+      use_build_cache: false
       # Beta releases may carry an unsigned MSI while SignPath is not set up
       # (#205). Stable may not: promote-release.yml verifies the Authenticode
       # signature of the published MSI and refuses to promote without one.
