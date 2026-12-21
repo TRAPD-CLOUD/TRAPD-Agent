@@ -231,6 +231,9 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
             line = Cow::Owned(clean);
         }
     }
+    if let Cow::Owned(clean) = credential_line(&line, 0) {
+        line = Cow::Owned(clean);
+    }
     let mut budget = crate::redact_blob::WORK_BUDGET;
     if let Cow::Owned(clean) =
         crate::redact_blob::mask(&line, &mut budget, crate::redact_blob::Unchecked::Keep)
@@ -238,6 +241,96 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
         line = Cow::Owned(clean);
     }
     line
+}
+
+/// Credential arguments that are not tied to `net user` (`--password=`,
+/// `-H "Authorization: Bearer …"`, `-u user:pw`, URL userinfo, secret
+/// environment assignments): the argument-vector rules of
+/// [`crate::redact_unix::args`], applied to the Windows tokens of the line.
+/// A fully quoted argument that holds a nested command (`cmd /c "…"`) is
+/// read again as a command line, to [`MAX_NESTING`].
+fn credential_line(line: &str, depth: u8) -> Cow<'_, str> {
+    let mut tokens = tokenize(line, true);
+    // `cmd /c "<body>"`: cmd drops the first and the last quote of the body,
+    // so quotes inside it (`-H "Authorization: …"`) do not end it. Read the
+    // body as its own command line.
+    let mut body: Option<Range<usize>> = None;
+    if depth < MAX_NESTING {
+        if let Some(k) = (1..tokens.len()).find(|&k| {
+            is_cmd_run_switch(&tokens[k].value()) && tokens[..k].iter().any(|t| is_cmd(&t.value()))
+        }) {
+            if let Some(next) = tokens.get(k + 1) {
+                let rest = next.range.start..line.trim_end().len();
+                let text = &line[rest.clone()];
+                body = Some(
+                    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+                        rest.start + 1..rest.end - 1
+                    } else {
+                        rest
+                    },
+                );
+                tokens.truncate(k + 1);
+            }
+        }
+    }
+    // The argument each token stands for: a fully quoted one without its quotes.
+    let spans: Vec<Range<usize>> = tokens
+        .iter()
+        .map(|t| match t.quoted_inner() {
+            Some(_) => t.range.start + 1..t.range.end - 1,
+            None => t.range.clone(),
+        })
+        .collect();
+    // The Unix rules name programs bare (`curl`); a Windows token carries a
+    // path and `.exe`. Match on the bare name; it is never written back.
+    let args: Vec<&str> = spans
+        .iter()
+        .map(|r| {
+            let arg = &line[r.clone()];
+            let name = arg.rsplit(['\\', '/']).next().unwrap_or(arg);
+            match name.len().checked_sub(4) {
+                Some(cut)
+                    if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(".exe") =>
+                {
+                    &name[..cut]
+                }
+                _ => arg,
+            }
+        })
+        .collect();
+    let clean = crate::redact_unix::args(&args);
+    let mut out = String::new();
+    let mut copied = 0;
+    for ((token, span), cleaned) in tokens.iter().zip(&spans).zip(clean) {
+        let replacement = match cleaned {
+            Cow::Owned(c) => Some(c),
+            Cow::Borrowed(arg) => (depth < MAX_NESTING
+                && token.quoted_inner().is_some()
+                && arg.contains(char::is_whitespace))
+            .then(|| credential_line(arg, depth + 1))
+            .and_then(|c| match c {
+                Cow::Owned(c) => Some(c),
+                Cow::Borrowed(_) => None,
+            }),
+        };
+        if let Some(r) = replacement {
+            out.push_str(&line[copied..span.start]);
+            out.push_str(&r);
+            copied = span.end;
+        }
+    }
+    if let Some(body) = body {
+        if let Cow::Owned(clean) = credential_line(&line[body.clone()], depth + 1) {
+            out.push_str(&line[copied..body.start]);
+            out.push_str(&clean);
+            copied = body.end;
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(line);
+    }
+    out.push_str(&line[copied..]);
+    Cow::Owned(out)
 }
 
 /// The password of `net user <name> <password>`.
@@ -298,6 +391,50 @@ pub fn argv<S: AsRef<str>>(args: &[S]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn credential_arguments_outside_net_user() {
+        let cases = [
+            (
+                r#"curl.exe  -s -m 1 -H "Authorization: Bearer Syn7hetic" http://127.0.0.1:9/"#,
+                r#"curl.exe  -s -m 1 -H "Authorization: Bearer ***redacted***" http://127.0.0.1:9/"#,
+            ),
+            (
+                r#"C:\Windows\System32\where.exe  /q --password=Syn7hetic"#,
+                r#"C:\Windows\System32\where.exe  /q --password=***redacted***"#,
+            ),
+            (
+                r#""C:\WINDOWS\system32\cmd.exe" /c "C:\Windows\System32\where.exe /q --password=Syn7hetic""#,
+                r#""C:\WINDOWS\system32\cmd.exe" /c "C:\Windows\System32\where.exe /q --password=***redacted***""#,
+            ),
+            (
+                r#"cmd.exe /c "curl -s -H "Authorization: Bearer Syn7hetic" http://h""#,
+                r#"cmd.exe /c "curl -s -H "Authorization: Bearer ***redacted***" http://h""#,
+            ),
+            (
+                "curl.exe -u admin:Syn7hetic https://h/",
+                "curl.exe -u admin:***redacted*** https://h/",
+            ),
+            (
+                "git.exe clone https://u:Syn7hetic@h/r",
+                "git.exe clone https://u:***redacted***@h/r",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(command_line(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn plain_command_lines_stay_borrowed() {
+        for line in [
+            r#""C:\Program Files\App\app.exe" /S /D=C:\x"#,
+            r#"cmd.exe /c "dir C:\Users && echo done""#,
+            "powershell.exe -NoProfile -File C:\\x.ps1",
+        ] {
+            assert!(matches!(command_line(line), Cow::Borrowed(_)), "{line}");
+        }
+    }
     use super::*;
 
     fn redacted(cmdline: &str) -> String {
@@ -507,9 +644,11 @@ mod tests {
             redacted(&format!("powershell -NoP -EncodedCommand {blob}")),
             format!("powershell -NoP -EncodedCommand {clean}")
         );
-        // Not PowerShell and no blob: kept.
-        let plain = "cmd /c set password=x && echo done";
-        assert_eq!(redacted(plain), plain);
+        // A secret environment assignment behind cmd (#430).
+        assert_eq!(
+            redacted("cmd /c set password=x && echo done"),
+            format!("cmd /c set password={MARKER} && echo done")
+        );
         let harmless = "powershell -c Get-ChildItem C:\\Users -Recurse";
         assert_eq!(redacted(harmless), harmless);
     }
