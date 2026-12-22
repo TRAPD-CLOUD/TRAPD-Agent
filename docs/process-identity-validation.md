@@ -1,0 +1,93 @@
+# Process identity validation on Linux
+
+Lab procedure for the evidence TRAPD#667 asks for: do the start times and boot
+ids the agent emits form the canonical process identity
+`(boot_id, pid, start_time)` of ADR B-0025 D2 on a given kernel?
+
+A result is evidence for one kernel. Recording it does not pass a ticket or a
+gate; that is a decision of the reviewer of TRAPD#667.
+
+## What is compared
+
+`agent/tests/native_linux_identity.sh` starts test processes, reads field 22 of
+their `/proc/<pid>/stat` in the host's time namespace, and compares it with what
+a real agent process writes to its event output. The agent runs offline with
+temporary state, four times: polling and eBPF, each in the host's time namespace
+and in one whose boot-time clock is 100000 s ahead (what
+`unshare --time --boottime 100000` sets up; done with the system call, because
+the `unshare` of older distributions lacks the options).
+
+| Check | Question |
+|---|---|
+| `polling_ticks_equal_proc` | `create` and `terminate` of one process carry the `/proc` ticks |
+| `ebpf_exec_ticks_equal_proc` | so does the eBPF `exec` event |
+| `ebpf_kernel_ticks_equal_proc` | an `unlink` event, whose start time comes from the kernel record alone, equals the `/proc` ticks |
+| `polling_process_in_time_namespace`, `ebpf_process_in_time_namespace` | a time namespace of the observed process changes nothing |
+| `polling_agent_in_time_namespace`, `ebpf_agent_in_time_namespace`, `ebpf_kernel_agent_in_time_namespace` | an agent inside one still emits host ticks |
+| `pid_reuse_yields_two_keys` | a PID given to a second process: `terminate` carries the first start time, `create` the second, same `boot_id` |
+| `boot_id_is_the_kernels` | every event carries the kernel's boot id, not marked as a fallback |
+| `agent_restart_keeps_the_key` | two agent runs (different `run_id`) name one running process alike |
+| `reboot_changes_the_boot_id` | needs a result from before a reboot |
+
+The JSON result also records kernel, distribution, libc, architecture,
+`CLK_TCK`, whether the kernel has BTF and time namespaces, and the hashes of the
+agent and the eBPF object.
+
+## Procedure
+
+Use a disposable lab VM without an installed agent, as root. The script needs
+`python3` 3.6 or newer. It writes `kernel.ns_last_pid` to provoke PID reuse and
+mounts tracefs if it is missing; everything else is temporary.
+
+Build once, with the glibc floor of the release for older distributions, and copy
+both files to every VM:
+
+```sh
+cargo xtask build-ebpf --release
+cargo build --release -p trapd-agent
+```
+
+On each VM:
+
+```sh
+agent/tests/native_linux_identity.sh ./trapd-agent ./trapd-agent-exec before.json
+reboot
+agent/tests/native_linux_identity.sh ./trapd-agent ./trapd-agent-exec "$(uname -r).json" before.json
+```
+
+`KEEP=1` keeps the agent logs and events of the run.
+
+## Reading the result
+
+Each check is `pass`, `fail` or `not_run` with a reason. What could not be
+measured is `not_run`, never `pass`. `result` and the exit status:
+
+- `pass` (0): every check passed. The only checks excused are those on time
+  namespaces on a kernel that has none (before 5.6, or `CONFIG_TIME_NS=n`); they
+  stay `not_run` in the record.
+- `fail` (1): at least one emitted value was wrong.
+- `incomplete` (3): nothing was wrong, but the checks in `open` were not
+  measured. Not a pass: fix the reason and run again.
+
+The first run on a VM ends `incomplete` by design: only the second one, after the
+reboot, can answer `reboot_changes_the_boot_id`.
+
+An eBPF check that is `not_run` for want of a start time means the kernel offers
+no BTF or the eBPF object is too old. The agent then has no kernel start time there and emits what `/proc` says.
+
+## Kernels to cover
+
+| Kernel | Why | Result |
+|---|---|---|
+| before 5.5, e.g. 4.18 (EL 8, glibc 2.28) | `real_start_time` instead of `start_boottime` | open |
+| 5.10 (Debian 11) | first long-term kernel with `start_boottime` and time namespaces | open |
+| 5.14 (EL 9) | vendor kernel with backports | open |
+| 6.x (Ubuntu 22.04 / 24.04, Debian 12) | current distributions | open |
+
+The agent is released for x86-64, where `USER_HZ` is fixed at 100 (as on arm64),
+so no VM can show another `CLK_TCK`. The conversion is covered
+by unit tests with other rates (`recent_exec.rs`, `procstart.rs`).
+
+Not measured by the script: the three-valued comparison of two processes with one
+PID and one tick ("ambiguous") is the backend's; the agent's own comparison is
+covered by the unit tests of `ProcessKey`.
