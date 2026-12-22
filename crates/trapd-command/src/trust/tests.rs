@@ -170,7 +170,15 @@ impl Host {
             self.clock.clone(),
         )
     }
+    /// Retries briefly: another test may be between fork and exec and still
+    /// hold the lock of a service this one has just dropped.
     fn open(&self) -> Service {
+        for _ in 0..200 {
+            if let Ok(s) = self.open_as(AGENT) {
+                return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         self.open_as(AGENT).unwrap()
     }
     fn stored(&self) -> TrustRecord {
