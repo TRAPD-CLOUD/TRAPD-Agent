@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Duration;
 use tracing::{debug, info, warn};
 
+use trapd_command::trust::protocol::ConfigOutcome;
+
+use crate::trust::Decided;
+
 use crate::prevention::{
     command_pubkey_path,
     commands::{load_verifying_key, verify_canonical},
@@ -626,7 +630,7 @@ pub struct ConfigEnvelope {
 /// A config response in either wire format: v1 [`SignedConfig`] or an
 /// envelope-v2 object for context `trapd/config/v1` whose payload is a
 /// [`ConfigEnvelope`]. v2 is tried first; the shapes are disjoint.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WireConfig {
     V2(trapd_sig::SignedEnvelope),
@@ -634,12 +638,78 @@ pub enum WireConfig {
     V1(Box<SignedConfig>),
 }
 
+/// An authenticated config response.
+pub struct OpenedConfig {
+    pub envelope: ConfigEnvelope,
+    /// Algorithms that verified; empty for v1.
+    pub algorithms: Vec<trapd_sig::SigAlg>,
+    /// `config` exactly as signed; a policy statement hashes this, not what
+    /// this build makes of it.
+    pub raw_config: serde_json::Value,
+    /// The policy statement (`policy`), which only a v2 payload can carry.
+    pub policy: Option<serde_json::Value>,
+}
+
+/// Signature check of a config response in either wire format. Touches no
+/// state; the recipient is for the caller to compare.
+pub fn open_wire(
+    key: &VerifyingKey,
+    v2: Option<&trapd_sig::Verifier>,
+    wire: &WireConfig,
+    now: DateTime<Utc>,
+) -> std::result::Result<OpenedConfig, String> {
+    let env = match wire {
+        WireConfig::V1(signed) => {
+            if v2.is_some_and(|v| !v.policy().accept_legacy_v1) {
+                return Err("legacy v1 config refused by signature policy".into());
+            }
+            verify_canonical(key, &signed.envelope, &signed.signature)?;
+            return Ok(OpenedConfig {
+                raw_config: serde_json::to_value(&signed.envelope.config)
+                    .map_err(|e| e.to_string())?,
+                envelope: signed.envelope.clone(),
+                algorithms: Vec::new(),
+                policy: None,
+            });
+        }
+        WireConfig::V2(env) => env,
+    };
+    let v2 = v2.ok_or("v2 config but no v2 verifier is configured")?;
+    let refuse = |e: trapd_sig::Error| format!("v2 config rejected: {e}");
+    let context = trapd_sig::Context::Config;
+    let verified = match v2.verify(env, context, now.timestamp()) {
+        // A policy statement is ordered by its revision, not by its issue
+        // time, so a local clock that is behind must not refuse it.
+        Err(trapd_sig::Error::NotYetValid) => trapd_sig::claimed_issued_at(env)
+            .and_then(|at| v2.verify(env, context, at).ok())
+            .filter(|v| v.payload.get("policy").is_some())
+            .ok_or_else(|| refuse(trapd_sig::Error::NotYetValid))?,
+        other => other.map_err(refuse)?,
+    };
+    let envelope: ConfigEnvelope = verified
+        .payload_as()
+        .map_err(|e| format!("v2 config payload: {e}"))?;
+    // Group-addressed configs (one signature per policy version)
+    // need a payload without `agent_id`; until that format exists
+    // the signed scope must name exactly the envelope's agent.
+    if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
+        return Err("v2 config scope and envelope name different agents".into());
+    }
+    Ok(OpenedConfig {
+        raw_config: verified.payload.get("config").cloned().unwrap_or_default(),
+        policy: verified.payload.get("policy").cloned(),
+        algorithms: verified.algorithms,
+        envelope,
+    })
+}
+
 /// Verifies `SignedConfig` envelopes against the pinned command-signing key and
 /// enforces a strictly increasing `issued_at` high-water mark.
 pub struct ConfigVerifier {
     key: VerifyingKey,
     agent_id: String,
-    watermark: IssuedAtStore,
+    /// `None` where the trust record orders configs.
+    watermark: Option<IssuedAtStore>,
     /// Envelope-v2 verifier; `None` refuses v2 configs. Its policy decides
     /// whether v1 is still accepted.
     v2: Option<std::sync::Arc<trapd_sig::Verifier>>,
@@ -653,12 +723,23 @@ impl ConfigVerifier {
         // Reuse the response-command key loader so both channels trust the exact
         // same raw 32-byte key provisioned at `<config>/command_signing.pub`.
         let key = load_verifying_key(pubkey_path)?;
-        let watermark = IssuedAtStore::load(watermark_path)?;
+        let watermark = Some(IssuedAtStore::load(watermark_path)?);
         info!(path = %pubkey_path.display(), "Signed-config verifier loaded");
         Ok(Self {
             key,
             agent_id,
             watermark,
+            v2: None,
+        })
+    }
+
+    /// For a host whose trust record orders configs ([`crate::trust`]): the old
+    /// watermark file is not read and [`Self::verify_wire`] accepts nothing.
+    pub fn without_watermark(pubkey_path: &Path, agent_id: String) -> Result<Self> {
+        Ok(Self {
+            key: load_verifying_key(pubkey_path)?,
+            agent_id,
+            watermark: None,
             v2: None,
         })
     }
@@ -669,62 +750,26 @@ impl ConfigVerifier {
         self
     }
 
-    /// Signature (v1 or v2) and recipient check only; returns the
-    /// authenticated envelope. No state is touched.
-    fn authenticate(&self, wire: &WireConfig) -> std::result::Result<ConfigEnvelope, String> {
-        self.authenticate_with_algs(wire).map(|(e, _)| e)
+    /// Signature check only (v1 or v2). No state is touched.
+    fn authenticate(&self, wire: &WireConfig) -> std::result::Result<OpenedConfig, String> {
+        open_wire(&self.key, self.v2.as_deref(), wire, Utc::now())
     }
 
-    /// [`Self::authenticate`] plus the algorithms that verified (empty for v1).
-    fn authenticate_with_algs(
-        &self,
-        wire: &WireConfig,
-    ) -> std::result::Result<(ConfigEnvelope, Vec<trapd_sig::SigAlg>), String> {
-        match wire {
-            WireConfig::V1(signed) => {
-                if self
-                    .v2
-                    .as_ref()
-                    .is_some_and(|v| !v.policy().accept_legacy_v1)
-                {
-                    return Err("legacy v1 config refused by signature policy".into());
-                }
-                verify_canonical(&self.key, &signed.envelope, &signed.signature)?;
-                Ok((signed.envelope.clone(), Vec::new()))
-            }
-            WireConfig::V2(env) => {
-                let v2 = self
-                    .v2
-                    .as_ref()
-                    .ok_or("v2 config but no v2 verifier is configured")?;
-                let verified = v2
-                    .verify(env, trapd_sig::Context::Config, Utc::now().timestamp())
-                    .map_err(|e| format!("v2 config rejected: {e}"))?;
-                let envelope: ConfigEnvelope = verified
-                    .payload_as()
-                    .map_err(|e| format!("v2 config payload: {e}"))?;
-                // Group-addressed configs (one signature per policy version)
-                // need a payload without `agent_id`; until that format exists
-                // the signed scope must name exactly the envelope's agent.
-                if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
-                    return Err("v2 config scope and envelope name different agents".into());
-                }
-                Ok((envelope, verified.algorithms))
-            }
-        }
+    /// The config of a response the trust record has just committed, or
+    /// recognised as the committed one. A control epoch the operator asks for
+    /// is part of the signed message, not of the config, and counts either way.
+    fn committed(&self, wire: &WireConfig) -> std::result::Result<ConfigEnvelope, String> {
+        let now = crate::trust::now().effective;
+        let opened = open_wire(&self.key, self.v2.as_deref(), wire, now)?;
+        request_epoch(&opened, wire);
+        Ok(opened.envelope)
     }
 
     /// Verify a config in either wire format and advance the watermark.
     pub fn verify_wire(&mut self, wire: &WireConfig) -> std::result::Result<AgentConfig, String> {
-        let (envelope, algs) = self.authenticate_with_algs(wire)?;
-        let config = self.accept(&envelope)?;
-        if let Some(epoch) = envelope.sig_control_epoch {
-            let signed = match wire {
-                WireConfig::V2(env) => Some(env),
-                WireConfig::V1(_) => None,
-            };
-            crate::sigv2::request_control_epoch(epoch, &algs, signed);
-        }
+        let opened = self.authenticate(wire)?;
+        let config = self.accept(&opened.envelope)?;
+        request_epoch(&opened, wire);
         Ok(config)
     }
 
@@ -741,6 +786,9 @@ impl ConfigVerifier {
 
     /// Checks after authentication: pins, recipient, freshness, watermark.
     fn accept(&mut self, envelope: &ConfigEnvelope) -> std::result::Result<AgentConfig, String> {
+        let Some(watermark) = self.watermark.as_mut() else {
+            return Err("config replay state is held elsewhere".into());
+        };
         envelope.config.validate_tls_pins()?;
 
         if envelope.agent_id != self.agent_id {
@@ -758,14 +806,14 @@ impl ConfigVerifier {
         }
 
         // Monotonic issued_at: reject stale / replayed (rollback) envelopes.
-        if let Some(last) = self.watermark.last() {
+        if let Some(last) = watermark.last() {
             if issued_at <= last {
                 return Err(format!(
                     "stale config: issued_at {issued_at} not newer than last accepted {last}"
                 ));
             }
         }
-        self.watermark
+        watermark
             .advance(issued_at, &envelope.config)
             .map_err(|e| format!("cannot persist config replay protection: {e:#}"))?;
 
@@ -785,11 +833,11 @@ impl ConfigVerifier {
 
     /// [`Self::is_applied_replay`] for either wire format.
     pub fn is_applied_replay_wire(&self, wire: &WireConfig, current: &AgentConfig) -> bool {
-        let Ok(envelope) = self.authenticate(wire) else {
+        let Ok(OpenedConfig { envelope, .. }) = self.authenticate(wire) else {
             return false;
         };
         envelope.agent_id == self.agent_id
-            && self.watermark.last() == Some(envelope.issued_at)
+            && self.watermark.as_ref().and_then(IssuedAtStore::last) == Some(envelope.issued_at)
             && matches!(
                 (
                     serde_json::to_value(&envelope.config),
@@ -797,6 +845,18 @@ impl ConfigVerifier {
                 ),
                 (Ok(a), Ok(b)) if a == b
             )
+    }
+}
+
+fn request_epoch(opened: &OpenedConfig, wire: &WireConfig) {
+    if let Some(epoch) = opened.envelope.sig_control_epoch {
+        #[cfg(test)]
+        trust_record_tests::EPOCH_REQUESTS.with(|r| r.borrow_mut().push(epoch));
+        let signed = match wire {
+            WireConfig::V2(env) => Some(env),
+            WireConfig::V1(_) => None,
+        };
+        crate::sigv2::request_control_epoch(epoch, &opened.algorithms, signed);
     }
 }
 
@@ -860,28 +920,32 @@ impl IssuedAtStore {
     }
 }
 
-fn applied_revision_slot() -> &'static std::sync::RwLock<Option<DateTime<Utc>>> {
-    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<DateTime<Utc>>>> =
+fn applied_revision_slot() -> &'static std::sync::RwLock<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
         std::sync::OnceLock::new();
     SLOT.get_or_init(Default::default)
 }
 
 fn note_applied_revision(issued_at: DateTime<Utc>) {
+    note_revision_label(Some(issued_at_label(issued_at)));
+}
+
+fn note_revision_label(label: Option<String>) {
     if let Ok(mut slot) = applied_revision_slot().write() {
-        *slot = Some(issued_at);
+        *slot = label;
     }
 }
 
 /// Revision of the signed config in force, as findings report it
-/// (`policy_version`, B-0026 D4): today its `issued_at`. Set when the
+/// (`policy_version`, B-0026 D4): `<control epoch>.<revision>` of a policy
+/// statement, or the `issued_at` of a config without one. Set when the
 /// persisted config is loaded at startup and when a new one is accepted, in
 /// both cases before the config is applied. `None` before any signed config.
 pub fn applied_revision() -> Option<String> {
-    let at = (*applied_revision_slot().read().ok()?)?;
-    Some(revision_label(at))
+    applied_revision_slot().read().ok()?.clone()
 }
 
-fn revision_label(issued_at: DateTime<Utc>) -> String {
+pub fn issued_at_label(issued_at: DateTime<Utc>) -> String {
     issued_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
 
@@ -900,8 +964,40 @@ fn persisted_config_path() -> PathBuf {
 /// snapshot is authoritative; the separate cache is only a legacy fallback.
 /// Existing corrupt/unreadable state is an error, never permission to reset
 /// security policy to defaults. Only a fresh installation starts with defaults.
+///
+/// Once the protected trust record exists it is the only source; the files in
+/// the agent-writable state directory then decide nothing.
 pub fn load_persisted() -> Result<AgentConfig> {
+    if let Some(state) = committed_state()? {
+        return config_from_state(state, &persisted_config_path());
+    }
     load_persisted_from(&config_watermark_path(), &persisted_config_path())
+}
+
+/// Replay state from the trust record; `None` while there is no record.
+fn committed_state() -> Result<Option<Option<ReplayState>>> {
+    let crate::trust::StoredConfig::Committed {
+        config,
+        watermark_only,
+        revision,
+    } = crate::trust::stored_config()?
+    else {
+        return Ok(None);
+    };
+    let config: Option<AgentConfig> = config
+        .map(serde_json::from_value)
+        .transpose()
+        .context("committed config cannot be read by this agent version")?;
+    note_revision_label(revision);
+    Ok(Some(
+        (config.is_some() || watermark_only).then_some(ReplayState { config }),
+    ))
+}
+
+/// What the replay state says about the config to start with.
+struct ReplayState {
+    /// Absent only in the original timestamp-only record.
+    config: Option<AgentConfig>,
 }
 
 fn load_persisted_from(watermark_path: &Path, cache_path: &Path) -> Result<AgentConfig> {
@@ -909,13 +1005,15 @@ fn load_persisted_from(watermark_path: &Path, cache_path: &Path) -> Result<Agent
 }
 
 /// The replay-state record at `path`; `None` on a fresh installation.
-fn read_replay_state(path: &Path) -> Result<Option<IssuedAtRecord>> {
+fn read_replay_state(path: &Path) -> Result<Option<ReplayState>> {
     match crate::paths::bounded_regular_bytes(path, MAX_CONFIG_BYTES as u64) {
         Ok(bytes) => {
             let record: IssuedAtRecord =
                 serde_json::from_slice(&bytes).context("invalid config replay state at startup")?;
             note_applied_revision(record.issued_at);
-            Ok(Some(record))
+            Ok(Some(ReplayState {
+                config: record.config,
+            }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).context("cannot read config replay state at startup"),
@@ -923,11 +1021,9 @@ fn read_replay_state(path: &Path) -> Result<Option<IssuedAtRecord>> {
 }
 
 /// [`load_persisted_from`] once the replay state has been read.
-fn config_from_state(state: Option<IssuedAtRecord>, cache_path: &Path) -> Result<AgentConfig> {
+fn config_from_state(state: Option<ReplayState>, cache_path: &Path) -> Result<AgentConfig> {
     let has_watermark = match state {
-        Some(IssuedAtRecord {
-            config: Some(cfg), ..
-        }) => {
+        Some(ReplayState { config: Some(cfg) }) => {
             info!("Loaded last-known-good config from atomic replay state");
             return Ok(cfg);
         }
@@ -976,21 +1072,30 @@ impl CacheDivergence {
 /// self-protection finding for the caller to ship.
 pub fn load_persisted_and_repair_cache(
 ) -> Result<(AgentConfig, Option<trapd_schema::DetectionData>)> {
-    let (cfg, divergence) =
-        load_and_repair_cache_from(&config_watermark_path(), &persisted_config_path())?;
+    let state = match committed_state()? {
+        Some(state) => state,
+        None => read_replay_state(&config_watermark_path())?,
+    };
+    let (cfg, divergence) = repair_cache(state, &persisted_config_path())?;
     Ok((cfg, divergence.map(|d| cache_divergence_finding(d.0, d.1))))
 }
 
-/// Returns the config plus, when the cache diverged, why and whether the
-/// rewrite succeeded. Without a snapshot this is exactly [`load_persisted_from`].
+#[cfg(test)]
 fn load_and_repair_cache_from(
     watermark_path: &Path,
     cache_path: &Path,
 ) -> Result<(AgentConfig, Option<(CacheDivergence, bool)>)> {
-    let cfg = match read_replay_state(watermark_path)? {
-        Some(IssuedAtRecord {
-            config: Some(cfg), ..
-        }) => cfg,
+    repair_cache(read_replay_state(watermark_path)?, cache_path)
+}
+
+/// Returns the config plus, when the cache diverged, why and whether the
+/// rewrite succeeded. Without a snapshot this is exactly [`config_from_state`].
+fn repair_cache(
+    state: Option<ReplayState>,
+    cache_path: &Path,
+) -> Result<(AgentConfig, Option<(CacheDivergence, bool)>)> {
+    let cfg = match state {
+        Some(ReplayState { config: Some(cfg) }) => cfg,
         state => return Ok((config_from_state(state, cache_path)?, None)),
     };
     info!("Loaded last-known-good config from atomic replay state");
@@ -1070,10 +1175,10 @@ fn cache_divergence_finding(d: CacheDivergence, repaired: bool) -> trapd_schema:
 
 /// Persist the accepted config to disk (`0600`, atomic). Best-effort: a failure
 /// cannot lose the accepted policy: the watermark already contains its snapshot.
-fn persist_config(cfg: &AgentConfig) {
+fn persist_config(path: &Path, cfg: &AgentConfig) {
     match serde_json::to_vec(cfg) {
         Ok(bytes) => {
-            if let Err(e) = crate::paths::write_atomic(&persisted_config_path(), &bytes, 0o600) {
+            if let Err(e) = crate::paths::write_atomic(path, &bytes, 0o600) {
                 warn!(error = %e, "cannot persist last-known-good config");
             }
             // The adopted (signed) policy changed: journal its digest.
@@ -1102,6 +1207,8 @@ pub struct ConfigPuller {
     tokens: std::sync::Arc<crate::identity::SessionTokens>,
     etag: Option<String>,
     verifier: Option<ConfigVerifier>,
+    /// Last-known-good copy (`agent_config.json`).
+    cache: PathBuf,
     on_apply: Option<ApplyHook>,
 }
 
@@ -1116,11 +1223,15 @@ impl ConfigPuller {
         // Config updates must be signed with the pinned command-signing key. If
         // the key is absent/malformed we keep last-known-good rather than trust
         // an unauthenticatable channel — matching the response-command path.
-        let verifier = match ConfigVerifier::new(
-            &command_pubkey_path(),
-            agent_id.to_string(),
-            &config_watermark_path(),
-        ) {
+        let verifier = match if crate::trust::legacy_files_in_use() {
+            ConfigVerifier::new(
+                &command_pubkey_path(),
+                agent_id.to_string(),
+                &config_watermark_path(),
+            )
+        } else {
+            ConfigVerifier::without_watermark(&command_pubkey_path(), agent_id.to_string())
+        } {
             Ok(v) => Some(match crate::sigv2::get() {
                 Some(v2) => v.with_v2(v2),
                 None => v,
@@ -1143,6 +1254,7 @@ impl ConfigPuller {
             tokens,
             etag: None,
             verifier,
+            cache: persisted_config_path(),
             on_apply: None,
         })
     }
@@ -1236,24 +1348,20 @@ impl ConfigPuller {
                 return false;
             }
         };
-        match verifier.verify_wire(&signed) {
-            Ok(new_cfg) => match self.config.write() {
-                Ok(mut cfg) => {
-                    *cfg = new_cfg.clone();
-                    drop(cfg);
-                    persist_config(&new_cfg);
-                    if let Some(hook) = &self.on_apply {
-                        hook(&new_cfg);
-                    }
-                    info!("Agent config updated from backend (signature + issued_at verified)");
-                    true
-                }
-                Err(e) => {
-                    warn!("Config RwLock poisoned: {e}");
-                    false
-                }
-            },
-            Err(why) => {
+        let wire = match serde_json::to_value(&signed) {
+            Ok(w) => w,
+            Err(e) => {
+                warn!("Failed to pass on the signed config: {e}");
+                return false;
+            }
+        };
+        let adopt = match crate::trust::admit_config(wire, || verifier.verify_wire(&signed)) {
+            Err(e) => {
+                warn!(error = %e, "Backend config not committed — keeping last-known-good");
+                return false;
+            }
+            Ok(Decided::Legacy(Ok(new_cfg))) => new_cfg,
+            Ok(Decided::Legacy(Err(why))) => {
                 let unchanged = self
                     .config
                     .read()
@@ -1263,9 +1371,207 @@ impl ConfigPuller {
                     return true;
                 }
                 warn!("Rejected backend config: {why} — keeping last-known-good");
+                return false;
+            }
+            Ok(Decided::Record(ConfigOutcome::Refused { reason })) => {
+                warn!(%reason, "Rejected backend config — keeping last-known-good");
+                return false;
+            }
+            Ok(Decided::Record(outcome)) => {
+                let committed = match verifier.committed(&signed) {
+                    Ok(envelope) => envelope,
+                    Err(why) => {
+                        warn!("Committed config cannot be opened: {why}");
+                        return false;
+                    }
+                };
+                note_revision_label(Some(
+                    crate::trust::accepted_revision()
+                        .unwrap_or_else(|| issued_at_label(committed.issued_at)),
+                ));
+                // Normally nothing changes on a repeat. If the answer to the
+                // commit was lost, the committed config is not running yet
+                // and has to be applied now.
+                if outcome == (ConfigOutcome::AlreadyApplied {})
+                    && self.is_running(&committed.config)
+                {
+                    debug!("backend re-served the config that is already applied");
+                    return true;
+                }
+                committed.config
+            }
+        };
+        self.adopt(adopt)
+    }
+
+    fn is_running(&self, cfg: &AgentConfig) -> bool {
+        self.config.read().is_ok_and(|cur| {
+            matches!(
+                (serde_json::to_value(&*cur), serde_json::to_value(cfg)),
+                (Ok(a), Ok(b)) if a == b
+            )
+        })
+    }
+
+    /// Put a verified config into force.
+    fn adopt(&self, new_cfg: AgentConfig) -> bool {
+        match self.config.write() {
+            Ok(mut cfg) => {
+                *cfg = new_cfg.clone();
+                drop(cfg);
+                persist_config(&self.cache, &new_cfg);
+                if let Some(hook) = &self.on_apply {
+                    hook(&new_cfg);
+                }
+                info!("Agent config updated from backend (signature and order verified)");
+                true
+            }
+            Err(e) => {
+                warn!("Config RwLock poisoned: {e}");
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod trust_record_tests {
+    //! The puller and the loaders on a host with a trust record.
+    use super::*;
+    use crate::trust::test_support::{config_wire, verifier, write_pubkey, TestHost, AGENT};
+
+    thread_local! {
+        pub static EPOCH_REQUESTS: std::cell::RefCell<Vec<u64>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn puller(host: &TestHost) -> ConfigPuller {
+        let key = write_pubkey(&host.root);
+        let watermark = host.state().join("config_issued_at.json");
+        let verifier = if crate::trust::legacy_files_in_use() {
+            ConfigVerifier::new(&key, AGENT.into(), &watermark)
+        } else {
+            ConfigVerifier::without_watermark(&key, AGENT.into())
+        };
+        ConfigPuller {
+            config: Arc::default(),
+            client: crate::http::BackendClient::for_tests(),
+            config_url: String::new(),
+            tokens: crate::identity::SessionTokens::fixed("t"),
+            etag: None,
+            verifier: Some(verifier.unwrap().with_v2(Arc::new(self::verifier()))),
+            cache: host.state().join("agent_config.json"),
+            on_apply: None,
+        }
+    }
+
+    fn running(p: &ConfigPuller) -> u64 {
+        p.config.read().unwrap().config_poll_interval_secs
+    }
+
+    fn apply(p: &mut ConfigPuller, wire: serde_json::Value) -> bool {
+        p.apply_body(&serde_json::to_vec(&wire).unwrap())
+    }
+
+    fn stored_interval() -> Option<u64> {
+        let state = committed_state().unwrap().expect("a record");
+        state
+            .and_then(|s| s.config)
+            .map(|c| c.config_poll_interval_secs)
+    }
+
+    #[test]
+    fn a_config_is_applied_only_after_its_commit() {
+        let host = TestHost::new();
+        host.up();
+        let mut p = puller(&host);
+        assert!(apply(&mut p, config_wire(61, Some(7), None)));
+        assert_eq!((running(&p), stored_interval()), (61, Some(61)));
+        assert_eq!(applied_revision().as_deref(), Some("1.7"));
+        // Lower revision, and one without a statement.
+        assert!(!apply(&mut p, config_wire(62, Some(6), None)));
+        assert!(!apply(&mut p, config_wire(63, None, None)));
+        assert_eq!((running(&p), stored_interval()), (61, Some(61)));
+        // Helper gone: nothing is applied any more.
+        host.down();
+        assert!(!apply(&mut p, config_wire(64, Some(8), None)));
+        assert_eq!(running(&p), 61);
+    }
+
+    #[test]
+    fn a_lost_answer_is_made_up_for_by_the_next_poll() {
+        let host = TestHost::new();
+        host.up();
+        let mut p = puller(&host);
+        let wire = config_wire(61, Some(7), None);
+        host.loses_answers();
+        assert!(!apply(&mut p, wire.clone()));
+        assert_eq!(stored_interval(), Some(61), "committed");
+        assert_ne!(running(&p), 61, "but not confirmed, so not applied");
+        host.up();
+        assert!(apply(&mut p, wire));
+        assert_eq!(running(&p), 61);
+    }
+
+    #[test]
+    fn an_already_applied_config_still_delivers_its_epoch_request() {
+        let host = TestHost::new();
+        host.up();
+        let mut p = puller(&host);
+        assert!(apply(&mut p, config_wire(61, Some(7), None)));
+        EPOCH_REQUESTS.with(|r| r.borrow_mut().clear());
+        assert!(apply(&mut p, config_wire(61, Some(7), Some(2))));
+        EPOCH_REQUESTS.with(|r| assert_eq!(*r.borrow(), vec![2]));
+        assert_eq!(running(&p), 61);
+        // A refused config asks for nothing.
+        assert!(!apply(&mut p, config_wire(61, Some(6), Some(2))));
+        EPOCH_REQUESTS.with(|r| assert_eq!(r.borrow().len(), 1));
+    }
+
+    #[test]
+    fn without_a_record_or_helper_the_old_files_decide_as_before() {
+        let host = TestHost::new();
+        host.down();
+        assert!(committed_state().unwrap().is_none());
+        let mut p = puller(&host);
+        let wire = config_wire(61, None, None);
+        assert!(apply(&mut p, wire.clone()));
+        assert_eq!(running(&p), 61);
+        assert!(host.state().join("config_issued_at.json").exists());
+        assert!(apply(&mut p, wire), "repeat of the applied config");
+        assert_eq!(std::fs::read_dir(host.trust()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn old_files_mean_nothing_once_the_record_exists() {
+        let host = TestHost::new();
+        host.down();
+        let mut p = puller(&host);
+        assert!(apply(&mut p, config_wire(61, None, None)));
+        // First contact with the helper takes the old state over.
+        host.up();
+        crate::trust::init();
+        assert_eq!(stored_interval(), Some(61));
+        // Forged, damaged or deleted afterwards: no effect, not even an error.
+        let old = host.state().join("config_issued_at.json");
+        for content in [
+            &b"{ damaged"[..],
+            b"{\"issued_at\":\"1970-01-01T00:00:00Z\"}",
+        ] {
+            std::fs::write(&old, content).unwrap();
+            assert_eq!(stored_interval(), Some(61));
+            let _starts_without_the_old_file = puller(&host);
+        }
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(stored_interval(), Some(61));
+        // A damaged record is an error, never "no config".
+        let record = std::fs::read_dir(host.trust())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "json"))
+            .unwrap();
+        std::fs::write(record, b"{").unwrap();
+        assert!(committed_state().is_err());
     }
 }
 
@@ -1296,11 +1602,11 @@ mod signed_config_tests {
         let at = DateTime::parse_from_rfc3339("2026-12-20T10:00:00.123456789Z")
             .unwrap()
             .with_timezone(&Utc);
-        let label = revision_label(at);
+        let label = issued_at_label(at);
         assert_eq!(label, "2026-12-20T10:00:00.123456789Z");
         assert!(label.len() <= 64);
         assert_eq!(
-            revision_label(
+            issued_at_label(
                 DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
                     .unwrap()
                     .with_timezone(&Utc)

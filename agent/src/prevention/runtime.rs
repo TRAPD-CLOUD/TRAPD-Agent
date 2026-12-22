@@ -91,8 +91,13 @@ pub async fn start(
         management_host: Some(backend_host(backend_url).context("invalid management backend URL")?),
     };
 
-    let verifier = match Verifier::new(&command_pubkey_path(), agent_id.to_string(), &nonce_store())
-    {
+    // Once the trust record exists it holds the replay state; the old file is
+    // not even read, so a damaged one cannot stop the command channel either.
+    let verifier = match if crate::trust::legacy_files_in_use() {
+        Verifier::new(&command_pubkey_path(), agent_id.to_string(), &nonce_store())
+    } else {
+        Verifier::without_replay_store(&command_pubkey_path(), agent_id.to_string())
+    } {
         Ok(v) => Some(Arc::new(match crate::sigv2::get() {
             Some(v2) => v.with_v2(v2),
             None => v,
@@ -132,7 +137,10 @@ pub async fn start(
     // Without a durable outbox no signed command runs (fail closed).
     let outbox = verifier.as_ref().and_then(|_| {
         match super::result_outbox::ResultOutbox::load(&super::command_result_outbox()) {
-            Ok(outbox) => Some(Arc::new(outbox)),
+            Ok(outbox) => {
+                report_interrupted(&outbox);
+                Some(Arc::new(outbox))
+            }
             Err(e) => {
                 warn!(error = %e, "command result outbox unavailable — backend commands will not be processed");
                 None
@@ -185,6 +193,25 @@ pub async fn start(
     }
 
     Ok(event_tx)
+}
+
+/// Commands the trust record says were consumed but never finished: a crash
+/// between the two. They are reported, never executed.
+fn report_interrupted(outbox: &super::result_outbox::ResultOutbox) {
+    let open = match crate::trust::open_commands() {
+        Ok(open) => open,
+        Err(e) => {
+            warn!(error = %e, "cannot tell which commands were interrupted");
+            return;
+        }
+    };
+    for command in open {
+        let id = command.command_id;
+        match outbox.record_interrupted(id, &command.action) {
+            Ok(()) => crate::trust::finish_command(id, true),
+            Err(e) => warn!(error = %e, command_id = %id, "cannot report an interrupted command"),
+        }
+    }
 }
 
 /// Periodic honeytoken health/existence verifier.

@@ -34,6 +34,7 @@ impl Engine {
                                 );
                             })
                             .await;
+                            crate::trust::finish_command(cmd.command_id, false);
                             continue;
                         }
                         Some((Arc::clone(outbox), cmd.command_id))
@@ -49,6 +50,9 @@ impl Engine {
                             outbox.finish_without_result(command_id);
                         }
                     }
+                    // After the result is durable: a crash in between reports
+                    // the command as interrupted instead of losing it.
+                    crate::trust::finish_command(command_id, false);
                 });
             }
         });
@@ -56,7 +60,7 @@ impl Engine {
 
     pub(super) async fn handle(&self, env: CommandEnvelope) {
         let cmd_id = env.command_id.to_string();
-        if env.expires_at <= chrono::Utc::now() {
+        if env.expires_at <= crate::trust::now().effective {
             self.audit
                 .command_refused(&cmd_id, "command expired before execution");
             return;
@@ -254,7 +258,7 @@ impl Engine {
 /// large dumps) without stalling a runtime worker. `block_in_place` rather than
 /// `spawn_blocking`: the command's result slot is a task-local and must stay
 /// visible. A current-thread runtime (tests) cannot hand its worker over.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),

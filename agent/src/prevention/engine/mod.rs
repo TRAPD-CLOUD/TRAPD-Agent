@@ -15,6 +15,7 @@
 mod action_log;
 mod auto_response;
 mod dispatch;
+pub(crate) use dispatch::blocking;
 mod events;
 mod file_cmds;
 mod firewall_cmds;

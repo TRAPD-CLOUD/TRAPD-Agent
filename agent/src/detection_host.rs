@@ -22,6 +22,7 @@ impl trapd_schema::runtime::Runtime for HostRuntime {
     }
 }
 pub fn initialize() {
+    trapd_schema::runtime::set_epoch_source(crate::trust::membership_epoch);
     trapd_schema::runtime::install(Arc::new(HostRuntime))
         .unwrap_or_else(|_| panic!("schema runtime initialized after event creation"));
 }
