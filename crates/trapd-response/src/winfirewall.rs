@@ -636,21 +636,27 @@ pub(super) fn unblock(target: &IpNet) -> Result<()> {
     Firewall::open()?.remove_pair([&names[0], &names[1]])
 }
 
-/// Targets of the owned block rules that carry no deadline.
-pub(super) fn permanent_blocks() -> Result<std::collections::BTreeSet<IpNet>> {
+/// The agent's block rules: permanent ones, and those that belong to a command
+/// with a deadline.
+pub(super) fn installed_blocks() -> Result<(
+    std::collections::BTreeSet<IpNet>,
+    std::collections::BTreeSet<IpNet>,
+)> {
     let _guard = mutation_guard()?;
-    let mut targets = std::collections::BTreeSet::new();
+    let (mut permanent, mut expiring) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
     for rule in Firewall::open()?.owned_rules()? {
         let name = unsafe { rule.Name() }?.to_string();
-        let Some((target, _)) = firewall::parse_block_rule_name(&name) else {
-            continue;
+        let description = unsafe { rule.Description() }?.to_string();
+        match firewall::classify_block_rule(&name, &description) {
+            Some((target, true)) => permanent.insert(target),
+            Some((target, false)) => expiring.insert(target),
+            None => false,
         };
-        // Unreadable metadata means a command block; leave it to its owner.
-        if let Ok(None) = firewall::block_expiry(&unsafe { rule.Description() }?.to_string()) {
-            targets.insert(target);
-        }
     }
-    Ok(targets)
+    Ok((permanent, expiring))
 }
 
 pub(super) fn isolate(allow: &[IpAddr]) -> Result<()> {
