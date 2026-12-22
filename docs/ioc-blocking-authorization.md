@@ -71,9 +71,9 @@ policy file applies until the next `update_policy` arrives. Until then:
 
 ### First start after the update
 
-> **Decision for the product owner.** Lifting these blocks once follows from B-0029, but
-> it can also remove an operator's block. The alternative is to keep them all, including
-> outdated ones.
+Decided by the product owner (2026-12-22): these blocks are lifted once, as B-0029
+requires, although this can also remove an operator's block. Keeping them all would have
+kept outdated ones too.
 
 Versions before this one recorded nothing. On the first start after the update the agent
 lifts every **single-address block without a deadline** in its own chain or rule group
