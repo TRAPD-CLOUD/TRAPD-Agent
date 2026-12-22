@@ -85,8 +85,24 @@ Every discard names one of these; they are stable metric-label values.
 kernel_ringbuffer_full      userspace_channel_full     event_too_large
 enrichment_timeout          serialization_failed       persistent_queue_full
 persistent_queue_corrupt    backend_rejected           unsupported_event_version
-rate_limit_applied          internal_error
+rate_limit_applied          exec_repeat_folded         prevention_queue_full
+internal_error
 ```
+
+Two of them describe the event's sequence number, which the backend's delivery
+report (`pipeline-reconcile.py`) relies on:
+
+- `exec_repeat_folded`: an identical exec folded under pressure. The event was
+  built, so its number is missing at the backend. `rate_limit_applied` sheds
+  input before an event exists and leaves no gap.
+- `prevention_queue_full`: prevention missed its copy. The event itself is
+  delivered, so there is no gap. Before this reason existed it was counted as
+  `userspace_channel_full`.
+
+Numbered events withheld on purpose are not drops. They are counted in
+`pipeline.filtered_by_reason` as `shadow_rule:detection:detected` (shadow-mode
+finding) and `merged_report:process:create` (second sensor report of one process
+start). All other keys there are file events filtered before they get a number.
 
 `internal_error` is the catch-all so an unattributed failure is still counted;
 a sustained non-zero value there is a bug. The agent checks the invariant

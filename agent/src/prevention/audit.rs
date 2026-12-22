@@ -158,8 +158,8 @@ impl AuditEmitter {
 
         if let Some(slot) = slot {
             slot.send(event);
-        } else if let Err(e) = self.tx.try_send(event) {
-            warn!(kind, error = %e, "prevention audit event dropped");
+        } else if !crate::pipeline::try_emit(&self.tx, event, "prevention_audit") {
+            warn!(kind, "prevention audit event dropped");
         }
     }
 

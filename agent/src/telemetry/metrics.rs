@@ -21,6 +21,27 @@ use super::drops::DropReason;
 use super::histogram::{LatencyHistogram, LatencySnapshot};
 use crate::schema::EventClass;
 
+/// Why a numbered event was withheld. The first segment of [`Self::key`] is
+/// what the backend's delivery report matches on; renaming it is a breaking
+/// change for `pipeline-reconcile.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// A finding of a rule in shadow mode: counted, never shipped.
+    ShadowRule,
+    /// A second sensor's report of a process start, merged into the first.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    MergedReport,
+}
+
+impl Withheld {
+    const fn key(self) -> FsFilteredKey {
+        match self {
+            Withheld::ShadowRule => ("shadow_rule", "detection", "detected"),
+            Withheld::MergedReport => ("merged_report", "process", "create"),
+        }
+    }
+}
+
 type FsFilteredKey = (&'static str, &'static str, &'static str);
 
 /// Which telemetry source the process pipeline is actually running on.
@@ -351,6 +372,16 @@ impl Metrics {
     pub fn fs_event_filtered(&self, f: trapd_detection::fs_heuristics::FsFiltered) {
         let mut map = self.fs_filtered.lock().unwrap_or_else(|e| e.into_inner());
         let n = map.entry((f.reason, f.class, f.action)).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+
+    /// An event that was built, and so holds a sequence number, but is withheld
+    /// on purpose: a shadow-rule finding or a second report merged into the
+    /// first. Shares the filter map so the backend can explain the sequence gap
+    /// without counting it as loss.
+    pub fn event_withheld(&self, w: Withheld) {
+        let mut map = self.fs_filtered.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.entry(w.key()).or_insert(0);
         *n = n.saturating_add(1);
     }
 
@@ -1014,6 +1045,19 @@ mod tests {
         // Idempotent.
         m.add_collector_mode(CollectorMode::ProcPolling);
         assert_eq!(m.collector_mode(), CollectorMode::Hybrid);
+    }
+
+    #[test]
+    fn withheld_numbered_events_are_reported_beside_filtered_ones() {
+        let m = Metrics::new();
+        m.event_withheld(Withheld::ShadowRule);
+        m.event_withheld(Withheld::MergedReport);
+        m.event_withheld(Withheld::MergedReport);
+        let snap = m.snapshot();
+        let filtered = &snap.fs_events_filtered_by_reason;
+        assert_eq!(filtered["shadow_rule:detection:detected"], 1);
+        assert_eq!(filtered["merged_report:process:create"], 2);
+        assert_eq!(snap.collector_events_dropped_total, 0, "not a loss");
     }
 
     #[test]

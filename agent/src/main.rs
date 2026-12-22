@@ -408,14 +408,7 @@ async fn main() -> Result<()> {
 
     // agent_config.json diverged from the signed snapshot (already rewritten).
     if let Some(finding) = config_cache_finding {
-        let _ = tx.try_send(schema::AgentEvent::new(
-            agent_id.clone(),
-            hostname.clone(),
-            schema::EventClass::Detection,
-            schema::EventAction::Detected,
-            schema::Severity::Low,
-            schema::EventData::Detection(Box::new(finding)),
-        ));
+        pipeline::emit_startup_finding(&tx, &agent_id, &hostname, schema::Severity::Low, finding);
     }
 
     // A start after a kill/crash/power loss is worth one low-severity signal.
@@ -432,15 +425,15 @@ async fn main() -> Result<()> {
             &exe,
             &selfprotect::binary_integrity::hash_store_path(),
             |finding| {
-                tx.try_send(schema::AgentEvent::new(
+                let event = schema::AgentEvent::new(
                     agent_id.clone(),
                     hostname.clone(),
                     schema::EventClass::Detection,
                     schema::EventAction::Detected,
                     schema::Severity::Medium,
                     schema::EventData::Detection(Box::new(finding)),
-                ))
-                .is_ok()
+                );
+                pipeline::try_emit(&tx, event, "binary_identity")
             },
         );
     }
@@ -938,6 +931,8 @@ pub(crate) async fn consume_batch_with(
             | detection::sensor_policy::Disposition::Suppressed
                 if event.validation.is_some() => {}
             detection::sensor_policy::Disposition::Shadow(rule) => {
+                telemetry::metrics::metrics()
+                    .event_withheld(telemetry::metrics::Withheld::ShadowRule);
                 // Shadow rules are counted, never emitted or acted on. The
                 // first few matches per rule and heartbeat are also written
                 // to the local log so a false-positive review can see what
@@ -1535,6 +1530,11 @@ mod tests {
             "shadow finding must not reach prevention"
         );
         assert_eq!(spool.lock().unwrap().len(), 0, "and must not be spooled");
+        // It took a sequence number, so the discard must be explainable.
+        let filtered = telemetry::metrics::metrics()
+            .snapshot()
+            .fs_events_filtered_by_reason;
+        assert!(filtered["shadow_rule:detection:detected"] >= 1);
 
         // Restart forensics hand findings over with a durable receipt. A
         // finding discarded by policy resolves it, so the sender neither

@@ -199,6 +199,12 @@ fn complete_from(held: &mut ProcessCreateData, extra: &ProcessCreateData) {
     }
 }
 
+/// The second report is gone as an event of its own but took a sequence number.
+fn count_merged() {
+    use crate::telemetry::metrics::{metrics, Withheld};
+    metrics().event_withheld(Withheld::MergedReport);
+}
+
 impl ProcessCreateMerger {
     pub fn new() -> Self {
         Self::default()
@@ -310,6 +316,8 @@ impl ProcessCreateMerger {
             .map(|(i, _)| i)
             .collect();
         if let [pos] = candidates[..] {
+            // Either branch below turns two reports into one event.
+            count_merged();
             let held_is_audit =
                 create_of(&self.held[pos].event).is_some_and(|h| h.process_start_time.is_none());
             if precise && held_is_audit {
@@ -366,6 +374,7 @@ impl ProcessCreateMerger {
                 generations == 1 || (generations == 0 && audit_only)
             };
             if duplicate {
+                count_merged();
                 return;
             }
         }
@@ -527,6 +536,30 @@ mod tests {
         let out = m.process(vec![precise(7, "cmd /c dir")], t0);
         assert_eq!(creates(&out).len(), 1);
         assert!(m.process(vec![audit(7, "cmd /c dir")], t0).is_empty());
+    }
+
+    #[test]
+    fn every_merged_report_is_counted_as_withheld() {
+        let merged = || {
+            crate::telemetry::metrics::metrics()
+                .snapshot()
+                .fs_events_filtered_by_reason
+                .get("merged_report:process:create")
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut m = ProcessCreateMerger::new();
+        let t = Instant::now();
+        let before = merged();
+        // Forwarded, then reported again: the second one is dropped.
+        let out = m.process(vec![precise(77_001, "a.exe"), precise(77_001, "a.exe")], t);
+        assert_eq!(out.len(), 1);
+        assert!(merged() > before);
+        // Held without a command line, then completed by a second report.
+        let before = merged();
+        let out = m.process(vec![precise(77_002, ""), precise(77_002, "b.exe")], t);
+        assert_eq!(out.len(), 1);
+        assert!(merged() > before);
     }
 
     #[test]

@@ -106,7 +106,9 @@ struct PipelineCounters {
     dropped_total: u64,
     dropped_by_reason: BTreeMap<String, u64>,
     /// Generic file events withheld on purpose (noise class or repeat inside
-    /// the coalescing window), keyed `reason:class:action`. Not loss.
+    /// the coalescing window), keyed `reason:class:action`. Not loss. Also
+    /// holds the numbered events withheld on purpose, see
+    /// [`crate::telemetry::metrics::Withheld`].
     filtered_by_reason: BTreeMap<String, u64>,
     /// Detection/prevention events lost to queue overflow (subset of dropped).
     priority_evicted: u64,
