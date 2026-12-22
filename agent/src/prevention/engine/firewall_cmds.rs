@@ -6,13 +6,21 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::prevention::audit::AuditRecord;
+use crate::prevention::ioc_authorization::Provenance;
 use crate::prevention::network;
 use crate::prevention::policy::{IocRule, PolicyStore};
 use crate::schema::{EventAction, Severity};
 #[cfg(windows)]
 use {crate::prevention::network::Backend, std::time::Duration};
 
+use super::dispatch::blocking;
 use super::Engine;
+
+/// One spelling per blocked target: `a.b.c.d` and `a.b.c.d/32` are the same, and
+/// so are `10.0.0.5/8` and `10.0.0.0/8`.
+fn target_key(target: &str) -> String {
+    network::canonical_target(target).map_or_else(|| target.to_string(), |net| net.to_string())
+}
 
 impl Engine {
     /// Recover persistent Windows deadlines before consuming new responses.
@@ -79,6 +87,11 @@ impl Engine {
         };
         if success {
             blocked.insert(ip.to_string());
+            self.release_ioc_block(ip);
+            self.block_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(target_key(ip), cmd_id.to_string());
         }
         drop(blocked);
         self.audit.record(
@@ -104,15 +117,26 @@ impl Engine {
         if let (true, Some(ttl)) = (success, ttl_secs) {
             let backend = self.cfg.net_backend;
             let blocked = Arc::clone(&self.blocked);
+            let commands = Arc::clone(&self.block_commands);
             let ip_owned = ip.to_string();
             let audit = self.audit.clone();
             let cmd_id = cmd_id.to_string();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
-                if let Err(e) = network::unblock_ip(backend, &ip_owned) {
+                let key = target_key(&ip_owned);
+                let mut blocked = blocked.lock().await;
+                {
+                    // The block now belongs to a later command, or is gone.
+                    let mut commands = commands.lock().unwrap_or_else(|p| p.into_inner());
+                    if commands.get(&key) != Some(&cmd_id) {
+                        return;
+                    }
+                    commands.remove(&key);
+                }
+                if let Err(e) = blocking(|| network::unblock_ip(backend, &ip_owned)) {
                     warn!(ip = %ip_owned, error = %e, "TTL unblock failed");
                 } else {
-                    blocked.lock().await.remove(&ip_owned);
+                    blocked.retain(|b| target_key(b) != key);
                     audit.record(
                         AuditRecord::ok(
                             EventAction::IpUnblocked,
@@ -136,7 +160,13 @@ impl Engine {
             Err(e) => (false, format!("unblock failed: {e:#}")),
         };
         if success {
-            blocked.remove(ip);
+            let key = target_key(ip);
+            blocked.retain(|b| target_key(b) != key);
+            self.block_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            self.release_ioc_block(ip);
             #[cfg(windows)]
             if let Ok(target) = network::canonical_windows_target(ip) {
                 blocked.retain(|key| {
@@ -158,11 +188,25 @@ impl Engine {
         );
     }
 
-    pub(super) async fn cmd_update_policy(&self, rules: Vec<IocRule>, cmd_id: &str) {
+    /// Replace the rule set. The signed `issued_at` starts the blocking
+    /// authorization; the command names no origin for its hashes, so they count
+    /// as untrusted. Drops the new policy no longer supports are lifted.
+    pub(super) async fn cmd_update_policy(
+        &self,
+        rules: Vec<IocRule>,
+        issued_at: chrono::DateTime<chrono::Utc>,
+        cmd_id: &str,
+    ) {
         let count = rules.len();
+        let provenance = Provenance {
+            trusted_origin: false,
+            authorized_from: Some(issued_at),
+        };
         match PolicyStore::from_rules(rules) {
             Ok(store) => {
-                self.policy.replace(store);
+                self.policy.replace(store.with_provenance(provenance));
+                self.signed_policy_seen
+                    .store(true, std::sync::atomic::Ordering::Release);
                 self.sync_kernel_prevention().await;
                 info!(rules = count, "IoC policy reloaded from backend");
                 self.audit.record(
@@ -176,6 +220,7 @@ impl Engine {
                     .command_id(cmd_id)
                     .details(json!({ "rule_count": count })),
                 );
+                self.reconcile_ioc_policy().await;
             }
             Err(e) => {
                 self.audit.record(

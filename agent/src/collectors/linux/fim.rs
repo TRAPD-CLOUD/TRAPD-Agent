@@ -321,6 +321,12 @@ impl Collector for FimCollector {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            // Hot-disable: stop instead of scanning on, so the heartbeat's
+            // policy state matches what the loop does.
+            if !self.cfg.read().map(|c| c.fim_enabled).unwrap_or(true) {
+                info!("FIM disabled by config — stopping file-integrity monitoring");
+                return Ok(());
+            }
 
             // Hashing a large tree can take a while — keep it off the async
             // executor's worker so other tasks aren't starved.

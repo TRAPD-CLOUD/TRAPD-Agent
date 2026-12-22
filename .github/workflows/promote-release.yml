@@ -140,6 +140,48 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - name: Require a valid compatibility attestation (TRAPD B-0027 D4.1)
+        # Fails closed before the stable pointer moves: the release must carry
+        # a compat-attestation.json signed with the pinned release key under
+        # the "trapd/compat/v1" context and bound to this tag, version and the
+        # exact release-statements.ndjson. The backend re-checks the full proof.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PINNED_PUBKEY: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PINNED_PUBKEY}" ]; then
+            echo "::error::vars.TRAPD_HOSTED_RELEASE_PUBKEY is not set"
+            exit 1
+          fi
+          work="${RUNNER_TEMP}/compat"
+          mkdir -p "${work}"
+          if ! gh release download "${TAG}" -R "${REPO}" -D "${work}" \
+               -p compat-attestation.json -p release-statements.ndjson; then
+            echo "::error::${TAG} has no compatibility attestation - promotion blocked"
+            exit 1
+          fi
+          if [ ! -s "${work}/compat-attestation.json" ] || [ ! -s "${work}/release-statements.ndjson" ]; then
+            echo "::error::${TAG} has no compatibility attestation - promotion blocked"
+            exit 1
+          fi
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "${PINNED_PUBKEY}" | base64 -d; } > "${work}/pub.der"
+          att="${work}/compat-attestation.json"
+          [ "$(jq -r .context "${att}")" = "trapd/compat/v1" ] || { echo "::error::wrong attestation context"; exit 1; }
+          { printf 'trapd/compat/v1\n'; jq -j .payload "${att}"; } > "${work}/msg"
+          jq -j .signature "${att}" | base64 -d > "${work}/sig"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "${work}/pub.der" -rawin \
+            -in "${work}/msg" -sigfile "${work}/sig" >/dev/null \
+            || { echo "::error::compatibility attestation does not verify against the pinned release key"; exit 1; }
+          payload="$(jq -r .payload "${att}")"
+          manifest_sha="$(sha256sum "${work}/release-statements.ndjson" | cut -d' ' -f1)"
+          jq -e --arg tag "${TAG}" --arg v "${TAG#v}" --arg m "${manifest_sha}" \
+            '.release_id == $tag and .version == $v and .manifest_sha256 == $m
+             and .proof.status == "compatible" and .proof.candidate == $v' <<<"${payload}" >/dev/null \
+            || { echo "::error::compatibility attestation does not match ${TAG} - promotion blocked"; exit 1; }
+          echo "compatibility attestation for ${TAG} verifies."
+
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
@@ -180,7 +222,11 @@ jobs:
             echo "::notice::backend promotion skipped (not configured)"
             exit 0
           fi
-          body="$(jq -cn --arg version "${TAG#v}" '{version: $version}')"
+          work="${RUNNER_TEMP}/compat"
+          body="$(jq -cn --arg version "${TAG#v}" \
+            --slurpfile att "${work}/compat-attestation.json" \
+            --rawfile manifest "${work}/release-statements.ndjson" \
+            '{version: $version, compat: {attestation: $att[0], manifest: $manifest}}')"
           code="$(curl -sS --proto '=https' --max-time 30 -o /dev/null -w '%{http_code}' -X POST "${TRAPD_BACKEND_URL%/}/api/v1/agent-releases/promote" \
             -H "Authorization: Bearer ${TRAPD_RELEASE_PUBLISH_TOKEN}" \
             -H "Content-Type: application/json" \

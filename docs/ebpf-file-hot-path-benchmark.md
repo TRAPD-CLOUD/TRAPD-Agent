@@ -31,6 +31,7 @@ run the script with each object, several times, on the same host. The
 difference in `raw_sys_enter` ns/run (and in eBPF ns/op) is the cost of the
 change. `bpf_stats_enabled` itself adds a little per run, the same for both.
 
-CI runs the script once in the `ebpf` job, on the GitHub runner's kernel, as
-an informational step that never fails the job. Runner timings are noisy, so
+CI runs the script once in the `ebpf` job of the weekly scheduled and of
+manually started CI runs (not on pull requests), on the GitHub runner's
+kernel, as an informational step that never fails the job. Runner timings are noisy, so
 treat them as an order of magnitude, not a gate.

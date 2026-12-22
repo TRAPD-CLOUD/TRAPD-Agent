@@ -6,7 +6,15 @@ on:
     branches: [main]
     paths-ignore: ['docs/**', '**/*.md', 'LICENSE']
   pull_request:
+    # ready_for_review: draft pull requests skip every job (job `changes`),
+    # so the first full run starts when the draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore: ['docs/**', '**/*.md', 'LICENSE']
+  # Weekly full run on main: refreshes the build caches when a new stable Rust
+  # changes their keys (main pushes of an already tested tree skip all jobs),
+  # picks up new RustSec advisories and runs the informational eBPF benchmark.
+  schedule:
+    - cron: '17 3 * * 1'
   workflow_dispatch:
 
 # Read-only token. actions: read lets the optional SignPath step in
@@ -22,7 +30,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Decides what this run needs (scripts/ci-plan.sh): nothing for a draft pull
+  # request or for a main push whose tree a green full run already tested (the
+  # merged pull request); pull requests skip the Rust jobs when only tooling
+  # outside every Rust build changed, and the trapd-sig jobs when trapd-sig,
+  # xtask and the ceremony scripts are untouched. Main pushes, scheduled and
+  # manual runs are never path-filtered. Any doubt means a full run.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      rust: ${{ steps.plan.outputs.rust }}
+      sig: ${{ steps.plan.outputs.sig }}
+      bench: ${{ steps.plan.outputs.bench }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci-plan.sh
+          sparse-checkout-cone-mode: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft || false }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: bash scripts/ci-plan.sh
+
   telemetry-fuzz:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -49,6 +89,8 @@ jobs:
           done
 
   windows-msi:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     uses: ./.github/workflows/windows-package.yml
 
   # Builds the Debian package from dummy binaries and installs / upgrades /
@@ -57,6 +99,8 @@ jobs:
   # independent implementation (OpenSSL >= 3.5 from Debian trixie; the
   # ubuntu-latest system OpenSSL is 3.0 and has no ML-DSA).
   sig-differential:
+    needs: changes
+    if: needs.changes.outputs.sig == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container: rust:1-trixie
@@ -71,6 +115,8 @@ jobs:
         run: cargo test -p trapd-sig --lib differential_tests -- --nocapture
 
   deb-package:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -80,6 +126,7 @@ jobs:
       - run: python3 deploy/embed-release-verifier.py --check
       - run: python3 deploy/test-release-verification.py
       - run: python3 scripts/test-release-cdn.py
+      - run: python3 scripts/test-compat-proof.py
 
   # RustSec advisory scan of Cargo.lock. cargo-audit (not cargo-deny): we only
   # need the advisory check, it needs no config file, and a prebuilt binary
@@ -88,6 +135,8 @@ jobs:
   # without blocking, so an upstream advisory on a transitive crate does not
   # silently turn every unrelated PR red.
   audit:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -99,6 +148,8 @@ jobs:
       - run: cargo audit --file Cargo.lock
 
   build:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -123,6 +174,29 @@ jobs:
         env:
           TRAPD_AGENT_BIN: ${{ github.workspace }}/target/release/trapd-agent
         run: bash agent/tests/native_linux_validation.sh docker
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: trapd-agent-linux-x86_64
+          path: target/release/trapd-agent
+
+  # Second half of the Linux checks, on its own runner in parallel with
+  # `build`: none of these steps needs the agent binary `build` produces.
+  # shared-key restores the dependency cache that `build` saves on main, so
+  # this job does not compile the dependency tree from scratch; it saves
+  # nothing itself (the cache entry belongs to `build`).
+  build-extras:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build
+          save-if: false
       # The optional YARA feature compiles a vendored libyara (needs libcrypto
       # headers for its hash module); build and test it so it cannot rot.
       - name: YARA feature (file + process-memory scanning)
@@ -153,7 +227,7 @@ jobs:
             python3 deploy/test-release-verification.py ReleaseVerificationV2
 
       # Telemetry-pipeline acceptance gate. The unit and integration suites
-      # above already cover the loss-transparency contract (stable event ids,
+      # in `build` already cover the loss-transparency contract (stable event ids,
       # journal checksums, torn-tail vs. corruption, partial/duplicate
       # acknowledgement, drop attribution, parser fuzzing), so a regression
       # there fails the build. This step additionally runs the *load* tests,
@@ -169,18 +243,14 @@ jobs:
             every_record_in_a_large_journal_validates \
             large_command_lines_do_not_break_framing
 
-      - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: trapd-agent-linux-x86_64
-          path: target/release/trapd-agent
-
   # The shipped Linux binary, built like release.yml does: glibc 2.28 floor,
   # only glibc/libgcc as shared libraries, smoke-tested on every supported
   # distribution.
   # Root ceremony path against OpenSSL 3.5 (alpine:3.22): OpenSSL-made
   # SLH-DSA-SHAKE-192s + Ed25519 root signatures must verify in trapd-sig.
   slh-dsa-openssl:
+    needs: changes
+    if: needs.changes.outputs.sig == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -195,6 +265,8 @@ jobs:
         run: deploy/ci/slh-dsa-openssl-crosscheck.sh target/debug/xtask
 
   linux-portable:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -215,6 +287,8 @@ jobs:
   # (the same recipe the release workflow uses), so a change that breaks the
   # Windows build is caught on every push/PR, not at tag time.
   windows:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -247,6 +321,8 @@ jobs:
   # through CI green and only surface at release/load time. This job compiles
   # the eBPF crate on every push/PR so such breakage is caught and blocking.
   ebpf:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -318,10 +394,23 @@ jobs:
         run: |
           bash agent/tests/native_linux_honeytokens.sh inode
           bash agent/tests/native_linux_honeytokens.sh fallback
+      # The recording release.yml feeds into the compatibility gate (TRAPD
+      # B-0027 D1): fails if a scenario cannot run or its events are missing.
+      - name: Record compatibility events
+        run: |
+          bash agent/tests/compat_events_linux.sh target/release/trapd-agent \
+            target/bpfel-unknown-none/release/trapd-agent-exec compat-events-linux.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-events-linux
+          path: compat-events-linux.json
+          retention-days: 7
+          if-no-files-found: error
       # Informational, never fails the job (issue #306): eBPF time per program
       # on a file write workload. Compare against main with the same script,
       # see docs/ebpf-file-hot-path-benchmark.md.
       - name: File hot-path eBPF cost (informational)
+        if: needs.changes.outputs.bench == 'true'
         continue-on-error: true
         timeout-minutes: 5
         run: |
@@ -333,7 +422,13 @@ jobs:
   # ci-gate accepts a release whose tagged tree has such a record, so a merge
   # commit with the PR's tested tree needs no second CI round.
   tested-tree:
-    needs: [telemetry-fuzz, windows-msi, sig-differential, deb-package, audit, build, slh-dsa-openssl, linux-portable, windows, ebpf]
+    needs: [changes, telemetry-fuzz, windows-msi, sig-differential, deb-package, audit, build, build-extras, slh-dsa-openssl, linux-portable, windows, ebpf]
+    # Runs after path-filtered (skipped) jobs too, but records the tree only
+    # when every job ran and passed: release.yml's ci-gate must never accept a
+    # tree on the strength of a partial run.
+    if: >-
+      always() && needs.changes.outputs.run == 'true'
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -344,7 +439,8 @@ jobs:
           tree="$(git rev-parse 'HEAD^{tree}')"
           echo "tree=${tree}" >> "$GITHUB_OUTPUT"
           printf '%s %s\n' "$(git rev-parse HEAD)" "${tree}" > tested-tree.txt
-      - uses: actions/upload-artifact@v4
+      - if: ${{ !contains(needs.*.result, 'skipped') }}
+        uses: actions/upload-artifact@v4
         with:
           name: ci-tested-tree-${{ steps.tree.outputs.tree }}
           path: tested-tree.txt

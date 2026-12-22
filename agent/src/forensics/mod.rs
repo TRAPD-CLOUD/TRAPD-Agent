@@ -122,12 +122,13 @@ impl snapshot::SnapshotProc for RealProc {
             crate::telemetry::limits::MAX_CMDLINE_BYTES,
         )
         .ok()?;
-        let s: String = raw
+        let args: Vec<_> = raw
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
             .map(|p| String::from_utf8_lossy(p))
-            .collect::<Vec<_>>()
-            .join(" ");
+            .collect();
+        let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        let s = trapd_schema::redact_unix::args(&args).join(" ");
         (!s.is_empty()).then_some(s)
     }
     fn open_fds(&self, pid: i32) -> (Vec<String>, usize) {

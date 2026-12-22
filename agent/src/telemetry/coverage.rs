@@ -166,6 +166,12 @@ pub struct Coverage {
     /// kernel built without loadable modules.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub ebpf_telemetry_programs: BTreeMap<String, bool>,
+    /// Block rules of the IoC policy that block (`enforced`) and that only
+    /// monitor because their blocking authorization expired or cannot be
+    /// proven (`monitor_only`). Empty without block rules. Describes the
+    /// policy, not whether prevention is enabled.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ioc_block_rules: BTreeMap<String, u64>,
     /// Collectors that exited with an error and are being restarted (or are
     /// waiting out their backoff). Their telemetry is missing meanwhile.
     #[serde(skip_serializing_if = "Vec::is_empty")]

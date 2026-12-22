@@ -7,7 +7,8 @@
 //!      IoC-rule hits.
 //!   2. **Post-exec enforcement** — on every `ExecEventData` we evaluate the
 //!      current `PolicyStore`.  A `Block` match means the process is killed
-//!      *immediately*; an `Alert` match emits an event but lets it run.
+//!      *immediately*; an `Alert` match emits an event but lets it run. A
+//!      `Block` rule whose authorization is not proven arrives as `Alert`.
 //!
 //! Real-time kernel-side blocking (before execve completes) is handled
 //! separately by the eBPF program in `trapd-agent-ebpf/src/process_block.rs`
@@ -24,6 +25,7 @@ use tracing::{debug, info, warn};
 use crate::schema::{EventAction, ExecEventData, Severity};
 
 use super::audit::{AuditEmitter, AuditRecord};
+use super::ioc_authorization::TimeTrust;
 use super::policy::{Match, PolicyHandle, RuleAction};
 
 // Control primitives live in `trapd-response`; call sites keep `process::kill_observed`.
@@ -105,6 +107,7 @@ pub fn exec_from_create(create: &crate::schema::ProcessCreateData) -> ExecEventD
 pub fn enforce_exec(
     exec: &ExecEventData,
     policy: &PolicyHandle,
+    time: TimeTrust,
     audit: &AuditEmitter,
 ) -> Option<String> {
     let (needs_hash, needs_parent) = {
@@ -134,17 +137,20 @@ pub fn enforce_exec(
         None
     };
 
-    let m: Option<Match> =
-        policy
-            .read()
-            .match_exec(&exec.exe, &exec.comm, parent.as_deref(), sha.as_deref());
+    let m: Option<Match> = policy.read().match_exec(
+        &exec.exe,
+        &exec.comm,
+        parent.as_deref(),
+        sha.as_deref(),
+        time,
+    );
 
     let m = m?;
     if parent.is_none() {
         parent = parent_comm(exec);
     }
 
-    let details = serde_json::json!({
+    let mut details = serde_json::json!({
         "pid":     exec.pid,
         "ppid":    exec.ppid,
         "uid":     exec.uid,
@@ -154,6 +160,9 @@ pub fn enforce_exec(
         "sha256":  sha,
         "parent_comm": parent,
     });
+    if let Some(why) = m.withheld {
+        details["block_withheld"] = why.code().into();
+    }
 
     match m.action {
         RuleAction::Block => {
@@ -187,17 +196,27 @@ pub fn enforce_exec(
         }
         RuleAction::Alert => {
             debug!(pid = exec.pid, exe = %exec.exe, rule = %m.rule_id, "exec alert (no block)");
-            audit.record(
-                AuditRecord::ok(
-                    EventAction::ProcessBlocked,
-                    Severity::Medium,
-                    "process_alert",
-                    exec.pid.to_string(),
-                    m.reason.clone(),
-                )
-                .rule_id(m.rule_id.clone())
-                .details(details),
-            );
+            // A withheld block left a known-bad process running: as severe as
+            // the block it replaces, and never labelled as one.
+            let (action, severity) = match m.withheld {
+                Some(_) => (EventAction::Detected, Severity::High),
+                None => (EventAction::ProcessBlocked, Severity::Medium),
+            };
+            let record = AuditRecord::ok(
+                action,
+                severity,
+                "process_alert",
+                exec.pid.to_string(),
+                m.reason.clone(),
+            )
+            .rule_id(m.rule_id.clone())
+            .details(details);
+            if m.withheld.is_some() {
+                // Every exec is a new process, so the executable stands for it.
+                audit.record_withheld(format!("exec|{}|{}", m.rule_id, exec.exe), record);
+            } else {
+                audit.record(record);
+            }
             None
         }
     }
@@ -241,6 +260,34 @@ mod tests {
     }
 
     #[test]
+    fn repeated_withheld_execs_are_reported_once() {
+        let rules = serde_json::from_value(serde_json::json!([
+            { "type": "sha256", "id": "hash", "value": "ab".repeat(32), "action": "block" },
+        ]))
+        .unwrap();
+        let policy = PolicyHandle::new(PolicyStore::from_rules(rules).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let audit = AuditEmitter::new(tx, "agent".into(), "host".into());
+        let mut exec = ExecEventData {
+            exe: "/tmp/bad".into(),
+            exe_sha256: Some("ab".repeat(32)),
+            ..Default::default()
+        };
+        for pid in 0..50 {
+            exec.pid = i32::MAX - pid;
+            assert_eq!(
+                enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit),
+                None
+            );
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        exec.exe = "/tmp/other".into();
+        enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
     fn comm_only_policy_does_not_hash_executables() {
         let policy = PolicyHandle::new(
             PolicyStore::from_rules(vec![IocRule::Comm {
@@ -261,7 +308,7 @@ mod tests {
                 .into_owned(),
             ..Default::default()
         };
-        enforce_exec(&exec, &policy, &audit);
+        enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit);
         match rx.try_recv().expect("comm rule should audit").data {
             crate::schema::EventData::Prevention(data) => assert!(
                 data.details["sha256"].is_null(),
@@ -289,7 +336,7 @@ mod tests {
             exe_sha256: Some("ab".repeat(32)),
             ..Default::default()
         };
-        assert!(enforce_exec(&exec, &policy, &audit).is_none());
+        assert!(enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit).is_none());
         let event = rx
             .try_recv()
             .expect("collected SHA256 must still match the policy");
@@ -299,6 +346,73 @@ mod tests {
                 assert_eq!(data.rule_id.as_deref(), Some("hash-alert"));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    /// A hash rule kills only where its blocking authorization does not depend
+    /// on time or is proven; otherwise the match is reported and nothing more.
+    #[cfg(unix)]
+    #[test]
+    fn a_hash_block_needs_a_trusted_origin_or_proven_time() {
+        use super::super::ioc_authorization::Provenance;
+        let hash = "ab".repeat(32);
+        let issued = chrono::Utc::now();
+        let day = |n| TimeTrust::Proven {
+            effective_now: issued + chrono::Duration::days(n),
+        };
+        for (trusted_origin, time, withheld) in [
+            (true, TimeTrust::Uncertain, None),
+            (false, day(1), None),
+            (false, TimeTrust::Uncertain, Some("time_uncertain")),
+            (false, day(31), Some("ioc_expired")),
+        ] {
+            let rule = IocRule::Sha256 {
+                id: "hash".into(),
+                value: hash.clone(),
+                action: RuleAction::Block,
+            };
+            let store = PolicyStore::from_rules(vec![rule]).unwrap();
+            let policy = PolicyHandle::new(store.with_provenance(Provenance {
+                trusted_origin,
+                authorized_from: Some(issued),
+            }));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let audit = AuditEmitter::new(tx, "agent".into(), "host".into());
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            let exec = ExecEventData {
+                pid,
+                comm: "sleep".into(),
+                exe: "/bin/sleep".into(),
+                exe_sha256: Some(hash.clone()),
+                process_start_time: trapd_platform::procstart::process_start_time(pid),
+                ..Default::default()
+            };
+            let killed = enforce_exec(&exec, &policy, time, &audit).is_some();
+            let alive = child.try_wait().unwrap().is_none();
+            let _ = child.kill();
+            let status = child.wait().unwrap();
+            assert_eq!(killed, withheld.is_none());
+            let event = rx.try_recv().expect("every match is reported");
+            let crate::schema::EventData::Prevention(data) = event.data else {
+                panic!("prevention event");
+            };
+            match withheld {
+                None => {
+                    assert!(!status.success());
+                    assert_eq!(data.kind, "process_block");
+                }
+                Some(code) => {
+                    assert!(alive, "a withheld block must not kill");
+                    assert_eq!(data.kind, "process_alert");
+                    assert_eq!(data.details["block_withheld"], code);
+                    assert!(matches!(event.action, EventAction::Detected));
+                    assert!(matches!(event.severity, Severity::High));
+                }
+            }
         }
     }
 
@@ -320,7 +434,12 @@ mod tests {
             exe_sha256: Some(format!("sha256:{}", "CD".repeat(32))),
             ..Default::default()
         };
-        enforce_exec(&exec_from_create(&create), &policy, &audit);
+        enforce_exec(
+            &exec_from_create(&create),
+            &policy,
+            TimeTrust::Uncertain,
+            &audit,
+        );
         match rx.try_recv().expect("prefixed digest must match").data {
             crate::schema::EventData::Prevention(data) => {
                 assert_eq!(data.rule_id.as_deref(), Some("hash-alert"))
@@ -368,7 +487,7 @@ mod windows_tests {
         };
         for generation in [None, Some(0), Some(parent_start + 1)] {
             exec.parent_start_time = generation;
-            assert!(enforce_exec(&exec, &policy, &audit).is_none());
+            assert!(enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit).is_none());
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "unproven parent must not cause a child kill"
@@ -377,7 +496,7 @@ mod windows_tests {
         }
         exec.parent_start_time = Some(parent_start);
         assert_eq!(
-            enforce_exec(&exec, &policy, &audit).as_deref(),
+            enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit).as_deref(),
             Some("bound-parent")
         );
         child.wait().unwrap();
@@ -418,7 +537,7 @@ mod windows_tests {
         };
         let exec = exec_from_create(&create);
         assert_eq!(
-            enforce_exec(&exec, &policy, &audit).as_deref(),
+            enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit).as_deref(),
             Some("block-ping")
         );
         assert!(child.wait().is_ok(), "the child must have been terminated");
@@ -458,7 +577,7 @@ mod windows_tests {
             process_start_time: stale_start,
             ..Default::default()
         });
-        enforce_exec(&exec, &policy, &audit);
+        enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit);
         assert!(
             child.try_wait().unwrap().is_none(),
             "bystander must survive"

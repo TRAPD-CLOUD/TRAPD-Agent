@@ -8,6 +8,11 @@
 //! Both sources merge into a single in-memory `PolicyStore` behind an
 //! `Arc<RwLock<…>>`.  Matchers are designed to be cheap enough to evaluate on
 //! every exec/connect/dns event in the hot path.
+//!
+//! A `Block` rule blocks only while [`crate::ioc_authorization`] allows it.
+//! Every matcher takes the agent's [`TimeTrust`] and reports a rule that may
+//! not block as `Alert` with [`Match::withheld`] set, so no caller can act on
+//! an indicator without that check.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -19,6 +24,10 @@ use globset::GlobMatcher;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+
+use crate::ioc_authorization::{
+    authorize_block, IndicatorKind, MonitorReason, Provenance, TimeTrust,
+};
 
 /// What to do when a rule matches.  `Block` triggers the active response
 /// (kill / drop / quarantine); `Alert` only emits an event.
@@ -111,14 +120,80 @@ impl IocRule {
             | IocRule::Domain { action, .. } => *action,
         }
     }
+
+    /// The indicator type whose blocking authorization can expire. `None` for
+    /// policy rules (process name, path, parent/child, port), which do not age.
+    pub fn indicator(&self) -> Option<IndicatorKind> {
+        match self {
+            IocRule::Sha256 { .. } => Some(IndicatorKind::FileHash),
+            IocRule::Ip { .. } | IocRule::Cidr { .. } => Some(IndicatorKind::Address),
+            IocRule::Domain { .. } => Some(IndicatorKind::Domain),
+            IocRule::PathGlob { .. }
+            | IocRule::Comm { .. }
+            | IocRule::ParentChild { .. }
+            | IocRule::Port { .. } => None,
+        }
+    }
 }
 
 /// A matched rule plus a human-readable explanation.
 #[derive(Debug, Clone)]
 pub struct Match {
     pub rule_id: String,
+    /// What to do now, after the blocking authorization was checked.
     pub action: RuleAction,
     pub reason: String,
+    /// Set when the rule says `Block` but only monitors.
+    pub withheld: Option<MonitorReason>,
+    /// The rule is an indicator, whose blocking authorization can expire (see
+    /// [`IocRule::indicator`]).
+    pub indicator: bool,
+}
+
+impl Match {
+    fn new(rule_id: &str, action: RuleAction, reason: String) -> Self {
+        Self {
+            rule_id: rule_id.to_string(),
+            action,
+            reason,
+            withheld: None,
+            indicator: false,
+        }
+    }
+
+    /// Mark the match as one of an indicator and turn a block that is not
+    /// authorized into an alert that says so.
+    fn authorize(mut self, authorization: Result<(), MonitorReason>) -> Self {
+        self.indicator = true;
+        if let (RuleAction::Block, Err(why)) = (self.action, authorization) {
+            self.action = RuleAction::Alert;
+            self.reason = format!("{}; block not enforced: {}", self.reason, why.describe());
+            self.withheld = Some(why);
+        }
+        self
+    }
+
+    fn rank(&self) -> u8 {
+        match (self.action, self.withheld) {
+            (RuleAction::Block, _) => 2,
+            (RuleAction::Alert, Some(_)) => 1,
+            (RuleAction::Alert, None) => 0,
+        }
+    }
+}
+
+/// How many `Block` rules of a policy block right now and how many only
+/// monitor, by reason code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockSummary {
+    pub enforced: usize,
+    pub monitor_only: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl BlockSummary {
+    pub fn monitored(&self) -> usize {
+        self.monitor_only.values().sum()
+    }
 }
 
 /// Snapshot of the in-memory rule index.  Designed for read-mostly access:
@@ -139,9 +214,12 @@ pub struct PolicyStore {
     /// and `\` separates path components. Fixed when the store is built, so
     /// rules authored for Linux keep their exact-match behaviour there.
     windows: bool,
+    provenance: Provenance,
 }
 
 impl PolicyStore {
+    /// Build a store of unknown origin: its time-limited indicators and hashes
+    /// block only with proven time. See [`PolicyStore::with_provenance`].
     pub fn from_rules(rules: Vec<IocRule>) -> Result<Self> {
         Self::from_rules_for(rules, cfg!(windows))
     }
@@ -158,6 +236,42 @@ impl PolicyStore {
         }
         store.raw = rules;
         Ok(store)
+    }
+
+    pub fn with_provenance(mut self, provenance: Provenance) -> Self {
+        self.provenance = provenance;
+        self
+    }
+
+    fn authorization(&self, kind: IndicatorKind, time: TimeTrust) -> Result<(), MonitorReason> {
+        authorize_block(kind, self.provenance, time)
+    }
+
+    fn may_block(&self, rule: &IocRule, time: TimeTrust) -> Result<(), MonitorReason> {
+        rule.indicator()
+            .map_or(Ok(()), |kind| self.authorization(kind, time))
+    }
+
+    /// The `Block` rules that may block right now (for block lists that are
+    /// applied without a per-event match, such as the kernel maps).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn enforceable_block_rules(&self, time: TimeTrust) -> Vec<IocRule> {
+        self.raw
+            .iter()
+            .filter(|r| r.action() == RuleAction::Block && self.may_block(r, time).is_ok())
+            .cloned()
+            .collect()
+    }
+
+    pub fn block_summary(&self, time: TimeTrust) -> BlockSummary {
+        let mut summary = BlockSummary::default();
+        for rule in self.raw.iter().filter(|r| r.action() == RuleAction::Block) {
+            match self.may_block(rule, time) {
+                Ok(()) => summary.enforced += 1,
+                Err(why) => *summary.monitor_only.entry(why.code()).or_default() += 1,
+            }
+        }
+        summary
     }
 
     fn index(&mut self, r: &IocRule) -> Result<()> {
@@ -218,8 +332,6 @@ impl PolicyStore {
         }
     }
 
-    /// Used by the Linux LSM loader.
-    #[cfg_attr(windows, allow(dead_code))]
     pub fn rules(&self) -> &[IocRule] {
         &self.raw
     }
@@ -243,13 +355,14 @@ impl PolicyStore {
     }
 
     /// Match a process exec event.  Returns the highest-severity match
-    /// (`Block` wins over `Alert`).
+    /// (`Block` wins over a withheld block, which wins over `Alert`).
     pub fn match_exec(
         &self,
         exe_path: &str,
         comm: &str,
         parent_comm: Option<&str>,
         sha256_hex: Option<&str>,
+        time: TimeTrust,
     ) -> Option<Match> {
         let mut best: Option<Match> = None;
 
@@ -257,25 +370,15 @@ impl PolicyStore {
             if let Some((id, action)) = self.sha256.get(&h.to_ascii_lowercase()) {
                 best = upgrade(
                     best,
-                    Match {
-                        rule_id: id.clone(),
-                        action: *action,
-                        reason: format!("SHA256 match: {h}"),
-                    },
+                    Match::new(id, *action, format!("SHA256 match: {h}"))
+                        .authorize(self.authorization(IndicatorKind::FileHash, time)),
                 );
             }
         }
 
         let comm_key = self.fold(comm);
         if let Some((id, action)) = self.comm_rules.get(&comm_key) {
-            best = upgrade(
-                best,
-                Match {
-                    rule_id: id.clone(),
-                    action: *action,
-                    reason: format!("comm match: {comm}"),
-                },
-            );
+            best = upgrade(best, Match::new(id, *action, format!("comm match: {comm}")));
         }
 
         let path_key = if self.windows {
@@ -287,11 +390,11 @@ impl PolicyStore {
             if glob.is_match(path_key.as_ref()) {
                 best = upgrade(
                     best,
-                    Match {
-                        rule_id: id.clone(),
-                        action: *action,
-                        reason: format!("path glob {} matched {}", glob.glob().glob(), exe_path),
-                    },
+                    Match::new(
+                        id,
+                        *action,
+                        format!("path glob {} matched {}", glob.glob().glob(), exe_path),
+                    ),
                 );
             }
         }
@@ -302,11 +405,7 @@ impl PolicyStore {
                 if *p == parent_key && *c == child_key {
                     best = upgrade(
                         best,
-                        Match {
-                            rule_id: id.clone(),
-                            action: *action,
-                            reason: format!("parent/child pair {parent}/{comm}"),
-                        },
+                        Match::new(id, *action, format!("parent/child pair {parent}/{comm}")),
                     );
                 }
             }
@@ -316,18 +415,22 @@ impl PolicyStore {
     }
 
     /// Match a network destination.
-    #[allow(dead_code)]
-    pub fn match_network(&self, addr: IpAddr, port: u16) -> Option<Match> {
-        self.match_network_inner(addr, Some(port))
+    pub fn match_network(&self, addr: IpAddr, port: u16, time: TimeTrust) -> Option<Match> {
+        self.match_network_inner(addr, Some(port), time)
     }
 
     /// Match an address against `Ip`/`Cidr` rules only, ignoring `Port` rules
     /// (for the remote peer of an inbound connection, whose port is its own).
-    pub fn match_network_address(&self, addr: IpAddr) -> Option<Match> {
-        self.match_network_inner(addr, None)
+    pub fn match_network_address(&self, addr: IpAddr, time: TimeTrust) -> Option<Match> {
+        self.match_network_inner(addr, None, time)
     }
 
-    fn match_network_inner(&self, addr: IpAddr, port: Option<u16>) -> Option<Match> {
+    fn match_network_inner(
+        &self,
+        addr: IpAddr,
+        port: Option<u16>,
+        time: TimeTrust,
+    ) -> Option<Match> {
         // A dual-stack socket reports an IPv4 peer as `::ffff:a.b.c.d`; rules
         // are indexed in the same canonical form, so both spellings match.
         let addr = canonical_ip(addr);
@@ -336,11 +439,8 @@ impl PolicyStore {
             if *ip == addr {
                 best = upgrade(
                     best,
-                    Match {
-                        rule_id: id.clone(),
-                        action: *action,
-                        reason: format!("IP match: {addr}"),
-                    },
+                    Match::new(id, *action, format!("IP match: {addr}"))
+                        .authorize(self.authorization(IndicatorKind::Address, time)),
                 );
             }
         }
@@ -348,39 +448,27 @@ impl PolicyStore {
             if cidr.contains(&addr) {
                 best = upgrade(
                     best,
-                    Match {
-                        rule_id: id.clone(),
-                        action: *action,
-                        reason: format!("CIDR match: {addr} ∈ {cidr}"),
-                    },
+                    Match::new(id, *action, format!("CIDR match: {addr} ∈ {cidr}"))
+                        .authorize(self.authorization(IndicatorKind::Address, time)),
                 );
             }
         }
         for (id, p, action) in &self.ports {
             if Some(*p) == port {
-                best = upgrade(
-                    best,
-                    Match {
-                        rule_id: id.clone(),
-                        action: *action,
-                        reason: format!("port match: {p}"),
-                    },
-                );
+                best = upgrade(best, Match::new(id, *action, format!("port match: {p}")));
             }
         }
         best
     }
 
     /// Match a DNS query name (case-insensitive exact match).
-    #[allow(dead_code)]
-    pub fn match_domain(&self, qname: &str) -> Option<Match> {
+    pub fn match_domain(&self, qname: &str, time: TimeTrust) -> Option<Match> {
         let q = qname.to_ascii_lowercase();
         if let Some((id, action)) = self.domains.get(&q) {
-            Some(Match {
-                rule_id: id.clone(),
-                action: *action,
-                reason: format!("domain match: {q}"),
-            })
+            Some(
+                Match::new(id, *action, format!("domain match: {q}"))
+                    .authorize(self.authorization(IndicatorKind::Domain, time)),
+            )
         } else {
             None
         }
@@ -402,7 +490,6 @@ fn index_exact(
     }
 }
 
-/// `Block` outranks `Alert`; otherwise keep the first match.
 /// Map an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to plain IPv4.
 pub fn canonical_ip(addr: IpAddr) -> IpAddr {
     match addr {
@@ -424,16 +511,11 @@ fn canonical_net(net: IpNet) -> IpNet {
     }
 }
 
+/// Keep the match with the stronger outcome, the first one on a tie.
 fn upgrade(current: Option<Match>, new: Match) -> Option<Match> {
     match current {
-        None => Some(new),
-        Some(c) => {
-            if c.action == RuleAction::Block || new.action != RuleAction::Block {
-                Some(c)
-            } else {
-                Some(new)
-            }
-        }
+        Some(c) if c.rank() >= new.rank() => Some(c),
+        _ => Some(new),
     }
 }
 
@@ -472,6 +554,10 @@ struct PolicyFile {
 /// Load `/etc/trapd/policy.json` if present.  Missing file is **not** an
 /// error: prevention starts with an empty rule set and waits for backend
 /// commands.
+///
+/// The file is managed by the operator on the host, so its hashes count as
+/// trusted and keep blocking without an expiry (B-0026 D9, B-0029 D9). It
+/// carries no signed start time: its addresses and domains monitor only.
 pub fn load_local_policy(path: &Path) -> Result<PolicyStore> {
     if !path.exists() {
         info!(path = %path.display(), "no local IoC policy file — starting empty");
@@ -481,7 +567,10 @@ pub fn load_local_policy(path: &Path) -> Result<PolicyStore> {
     let file: PolicyFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid JSON in {}", path.display()))?;
     let n = file.rules.len();
-    let store = PolicyStore::from_rules(file.rules)?;
+    let store = PolicyStore::from_rules(file.rules)?.with_provenance(Provenance {
+        trusted_origin: true,
+        authorized_from: None,
+    });
     info!(path = %path.display(), rules = n, "Local IoC policy loaded");
     Ok(store)
 }
@@ -489,6 +578,151 @@ pub fn load_local_policy(path: &Path) -> Result<PolicyStore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Duration, Utc};
+
+    /// Matching itself does not depend on time; the tests that do say so.
+    const T: TimeTrust = TimeTrust::Uncertain;
+
+    fn issued() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+    fn after(age: Duration) -> TimeTrust {
+        TimeTrust::Proven {
+            effective_now: issued() + age,
+        }
+    }
+    const HASH: &str = "abababababababababababababababababababababababababababababababab";
+
+    /// One block rule of every type, each matched by its own input.
+    fn every_block_rule(provenance: Provenance) -> PolicyStore {
+        let file: PolicyFile = serde_json::from_value(serde_json::json!({ "rules": [
+            { "type": "sha256", "id": "hash", "value": HASH, "action": "block" },
+            { "type": "path_glob", "id": "path", "value": "/tmp/evil", "action": "block" },
+            { "type": "comm", "id": "comm", "value": "miner", "action": "block" },
+            { "type": "parent_child", "id": "pair", "parent": "word", "child": "sh", "action": "block" },
+            { "type": "ip", "id": "ip", "value": "203.0.113.7", "action": "block" },
+            { "type": "cidr", "id": "cidr", "value": "198.51.100.0/24", "action": "block" },
+            { "type": "port", "id": "port", "value": 4444, "action": "block" },
+            { "type": "domain", "id": "domain", "value": "evil.example", "action": "block" },
+        ]}))
+        .unwrap();
+        PolicyStore::from_rules(file.rules)
+            .unwrap()
+            .with_provenance(provenance)
+    }
+
+    /// Rule ids that block at `time`, after checking that every rule matches.
+    fn blocking(store: &PolicyStore, time: TimeTrust) -> Vec<String> {
+        let neutral: IpAddr = "192.0.2.1".parse().unwrap();
+        [
+            store.match_exec("/x", "x", None, Some(HASH), time),
+            store.match_exec("/tmp/evil", "x", None, None, time),
+            store.match_exec("/x", "miner", None, None, time),
+            store.match_exec("/x", "sh", Some("word"), None, time),
+            store.match_network("203.0.113.7".parse().unwrap(), 443, time),
+            store.match_network("198.51.100.9".parse().unwrap(), 443, time),
+            store.match_network(neutral, 4444, time),
+            store.match_domain("evil.example", time),
+        ]
+        .into_iter()
+        .map(|m| m.expect("a rule that may not block still matches"))
+        .inspect(|m| assert_eq!(m.withheld.is_some(), m.action == RuleAction::Alert))
+        .filter(|m| m.action == RuleAction::Block)
+        .map(|m| m.rule_id)
+        .collect()
+    }
+
+    const POLICY_RULES: [&str; 4] = ["path", "comm", "pair", "port"];
+
+    #[test]
+    fn a_time_uncertain_agent_blocks_on_no_time_limited_indicator() {
+        let signed = Provenance {
+            trusted_origin: false,
+            authorized_from: Some(Utc::now()),
+        };
+        let store = every_block_rule(signed);
+        assert_eq!(blocking(&store, TimeTrust::Uncertain), POLICY_RULES);
+        assert_eq!(
+            store.block_summary(TimeTrust::Uncertain),
+            BlockSummary {
+                enforced: 4,
+                monitor_only: [("time_uncertain", 4)].into(),
+            }
+        );
+        let ids: Vec<_> = store
+            .enforceable_block_rules(TimeTrust::Uncertain)
+            .iter()
+            .map(|r| r.id().to_string())
+            .collect();
+        assert_eq!(ids, POLICY_RULES);
+    }
+
+    #[test]
+    fn an_expired_indicator_monitors_and_policy_rules_keep_blocking() {
+        let store = every_block_rule(Provenance {
+            trusted_origin: false,
+            authorized_from: Some(issued()),
+        });
+        let all = [
+            "hash", "path", "comm", "pair", "ip", "cidr", "port", "domain",
+        ];
+        assert_eq!(blocking(&store, after(Duration::hours(23))), all);
+        let hash_and_domain = ["hash", "path", "comm", "pair", "port", "domain"];
+        assert_eq!(
+            blocking(&store, after(Duration::hours(24))),
+            hash_and_domain
+        );
+        let hash_only = ["hash", "path", "comm", "pair", "port"];
+        assert_eq!(blocking(&store, after(Duration::days(7))), hash_only);
+        assert_eq!(blocking(&store, after(Duration::days(30))), POLICY_RULES);
+        let m = store
+            .match_domain("evil.example", after(Duration::days(7)))
+            .unwrap();
+        assert_eq!(m.withheld, Some(MonitorReason::Expired));
+        assert!(m.reason.contains("expired"), "{}", m.reason);
+    }
+
+    #[test]
+    fn a_withheld_block_never_hides_a_rule_that_still_blocks() {
+        let rules = serde_json::from_value::<Vec<IocRule>>(serde_json::json!([
+            { "type": "ip", "id": "watch", "value": "203.0.113.7", "action": "alert" },
+            { "type": "cidr", "id": "stale", "value": "203.0.113.0/24", "action": "block" },
+            { "type": "port", "id": "port", "value": 4444, "action": "block" },
+        ]))
+        .unwrap();
+        let store = PolicyStore::from_rules(rules).unwrap();
+        let addr = "203.0.113.7".parse().unwrap();
+        let blocked = store.match_network(addr, 4444, T).unwrap();
+        assert_eq!(
+            (blocked.rule_id.as_str(), blocked.action),
+            ("port", RuleAction::Block)
+        );
+        // Without it, the withheld block is reported rather than the plain alert.
+        let withheld = store.match_network(addr, 443, T).unwrap();
+        assert_eq!(withheld.rule_id, "stale");
+        assert_eq!(withheld.action, RuleAction::Alert);
+        assert_eq!(withheld.withheld, Some(MonitorReason::TimeUncertain));
+    }
+
+    #[test]
+    fn the_local_policy_file_keeps_its_hash_blocks_and_old_or_newer_files_parse() {
+        let path = std::env::temp_dir().join(format!("trapd-policy-{}.json", uuid::Uuid::new_v4()));
+        // A file from before this change, plus fields this version does not know.
+        let file = serde_json::json!({ "schema": 9, "rules": [
+            { "type": "sha256", "id": "hash", "value": HASH, "action": "block", "origin": "x" },
+            { "type": "ip", "id": "ip", "value": "203.0.113.7", "action": "block" },
+        ]});
+        std::fs::write(&path, file.to_string()).unwrap();
+        let store = load_local_policy(&path);
+        std::fs::remove_file(&path).unwrap();
+        let store = store.unwrap();
+        let hash = store.match_exec("/x", "x", None, Some(HASH), T).unwrap();
+        assert_eq!(hash.action, RuleAction::Block);
+        let ip = store
+            .match_network("203.0.113.7".parse().unwrap(), 443, T)
+            .unwrap();
+        assert_eq!(ip.action, RuleAction::Alert);
+    }
 
     #[test]
     fn ipv4_mapped_destinations_match_ipv4_rules_and_vice_versa() {
@@ -517,7 +751,7 @@ mod tests {
         .unwrap();
         let hit = |a: &str| {
             store
-                .match_network(a.parse().unwrap(), 443)
+                .match_network(a.parse().unwrap(), 443, T)
                 .map(|m| m.rule_id)
         };
         assert_eq!(hit("::ffff:203.0.113.7").as_deref(), Some("ip"));
@@ -545,10 +779,10 @@ mod tests {
         ])
         .unwrap();
         let other: IpAddr = "198.51.100.1".parse().unwrap();
-        assert_eq!(store.match_network(other, 4444).unwrap().rule_id, "port");
-        assert!(store.match_network_address(other).is_none());
+        assert_eq!(store.match_network(other, 4444, T).unwrap().rule_id, "port");
+        assert!(store.match_network_address(other, T).is_none());
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        assert_eq!(store.match_network_address(ip).unwrap().rule_id, "ip");
+        assert_eq!(store.match_network_address(ip, T).unwrap().rule_id, "ip");
     }
 
     #[test]
@@ -573,14 +807,14 @@ mod tests {
         .unwrap();
         for (matched, id) in [
             (
-                store.match_exec("/bin/other", "other", None, Some("abc123")),
+                store.match_exec("/bin/other", "other", None, Some("abc123"), T),
                 "hash-alert",
             ),
             (
-                store.match_exec("/bin/bash", "bash", None, None),
+                store.match_exec("/bin/bash", "bash", None, None, T),
                 "comm-alert",
             ),
-            (store.match_domain("evil.example"), "domain-alert"),
+            (store.match_domain("evil.example", T), "domain-alert"),
         ] {
             let matched = matched.unwrap();
             assert_eq!(matched.action, RuleAction::Alert);
@@ -622,7 +856,9 @@ mod tests {
             },
         ])
         .unwrap();
-        let matched = store.match_exec("/bin/bash", "bash", None, None).unwrap();
+        let matched = store
+            .match_exec("/bin/bash", "bash", None, None, T)
+            .unwrap();
         assert_eq!(matched.action, RuleAction::Block);
         assert_eq!(matched.rule_id, "block");
     }
@@ -652,7 +888,7 @@ mod tests {
         )
         .unwrap();
         let by_comm = store
-            .match_exec("C:\\Windows\\x.exe", "POWERSHELL.EXE", None, None)
+            .match_exec("C:\\Windows\\x.exe", "POWERSHELL.EXE", None, None, T)
             .unwrap();
         assert_eq!(by_comm.rule_id, "comm");
         let by_path = store
@@ -661,6 +897,7 @@ mod tests {
                 "payload.exe",
                 None,
                 None,
+                T,
             )
             .unwrap();
         assert_eq!(by_path.rule_id, "path");
@@ -670,6 +907,7 @@ mod tests {
                 "CMD.EXE",
                 Some("winword.exe"),
                 None,
+                T,
             )
             .unwrap();
         assert_eq!(by_pair.rule_id, "pair");
@@ -693,8 +931,12 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(store.match_exec("/bin/x", "BASH", None, None).is_none());
-        assert!(store.match_exec("/TMP/a/b.sh", "x", None, None).is_none());
-        assert!(store.match_exec("/tmp/a/b.sh", "x", None, None).is_some());
+        assert!(store.match_exec("/bin/x", "BASH", None, None, T).is_none());
+        assert!(store
+            .match_exec("/TMP/a/b.sh", "x", None, None, T)
+            .is_none());
+        assert!(store
+            .match_exec("/tmp/a/b.sh", "x", None, None, T)
+            .is_some());
     }
 }

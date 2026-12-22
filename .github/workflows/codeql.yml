@@ -1,0 +1,47 @@
+name: CodeQL
+# Replaces GitHub's CodeQL default setup, which analysed every push to every
+# pull request (8-10 min per run). Same languages and query suite; runs on
+# main, weekly, and on pull requests that change analysed code. The default
+# setup must stay disabled in the repository settings, or uploads conflict.
+on:
+  push:
+    branches: [main]
+    paths: ['**/*.rs', '**/Cargo.toml', '**/Cargo.lock', '**/*.py', '.github/workflows/**', '.github/actions/**']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ['**/*.rs', '**/Cargo.toml', '**/Cargo.lock', '**/*.py', '.github/workflows/**', '.github/actions/**']
+  schedule:
+    - cron: '41 4 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    # Draft pull requests are analysed once they are marked ready.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python, rust]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

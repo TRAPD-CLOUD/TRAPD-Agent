@@ -398,7 +398,9 @@ fn bound_source(data: &mut LogEventData) -> anyhow::Result<()> {
 }
 
 fn preflight(event: &AgentEvent) -> anyhow::Result<()> {
-    let record = crate::pipeline::journal::JournalRecord::new(u64::MAX, event.clone());
+    // Measured with this build's provenance, as the spool will write it.
+    let mut record = crate::pipeline::journal::JournalRecord::new(u64::MAX, event.clone());
+    record.prov = Some(crate::pipeline::journal::Provenance::current());
     anyhow::ensure!(
         crate::pipeline::journal::encode(&record)?.len()
             <= crate::telemetry::limits::MAX_EVENT_BYTES,

@@ -121,6 +121,10 @@ RTR commands `run_script`, `collect_file`, `list_directory`,
   LSASS and protected processes are refused for memory collection.
 - Linux containment uses nftables (iptables fallback); Windows uses the native
   firewall API. The backend and allowlisted addresses stay reachable.
+- IoC block rules on addresses and domains currently report instead of blocking,
+  because the agent cannot prove the current time yet. Hash rules in the local
+  policy file and process rules still block. See
+  `docs/ioc-blocking-authorization.md`.
 - Quarantine: Linux moves the file, `chmod 000`, `chattr +i`; Windows moves it
   into a SYSTEM-owned protected location and restores owner and DACL.
 - Automatic response to host findings is **off by default**

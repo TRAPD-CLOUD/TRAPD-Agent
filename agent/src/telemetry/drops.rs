@@ -43,8 +43,16 @@ pub enum DropReason {
     BackendRejected,
     /// A journal record carried a schema/format version this build cannot read.
     UnsupportedEventVersion,
-    /// A local rate limiter shed the event to protect downstream stages.
+    /// A local rate limiter shed the event to protect downstream stages. The
+    /// shed input never became an event, so it holds no sequence number.
     RateLimitApplied,
+    /// An identical exec was folded into a repeat count under pressure
+    /// ([`crate::pipeline::exec_repeat`]). The event was already built, so
+    /// unlike [`Self::RateLimitApplied`] it leaves a sequence gap.
+    ExecRepeatFolded,
+    /// The prevention queue was full and missed its copy of an event. The event
+    /// itself is still delivered, so this leaves no sequence gap.
+    PreventionQueueFull,
     /// Catch-all so an unattributed failure is still counted.  Any sustained
     /// non-zero value here warrants a bug report.
     InternalError,
@@ -53,7 +61,7 @@ pub enum DropReason {
 impl DropReason {
     /// Every variant, in discriminant order.  Used to render per-reason
     /// breakdowns and to size the metric array.
-    pub const ALL: [DropReason; 11] = [
+    pub const ALL: [DropReason; 13] = [
         DropReason::KernelRingbufferFull,
         DropReason::UserspaceChannelFull,
         DropReason::EventTooLarge,
@@ -64,6 +72,8 @@ impl DropReason {
         DropReason::BackendRejected,
         DropReason::UnsupportedEventVersion,
         DropReason::RateLimitApplied,
+        DropReason::ExecRepeatFolded,
+        DropReason::PreventionQueueFull,
         DropReason::InternalError,
     ];
 
@@ -83,6 +93,8 @@ impl DropReason {
             DropReason::BackendRejected => "backend_rejected",
             DropReason::UnsupportedEventVersion => "unsupported_event_version",
             DropReason::RateLimitApplied => "rate_limit_applied",
+            DropReason::ExecRepeatFolded => "exec_repeat_folded",
+            DropReason::PreventionQueueFull => "prevention_queue_full",
             DropReason::InternalError => "internal_error",
         }
     }
@@ -140,6 +152,8 @@ mod tests {
             "backend_rejected",
             "unsupported_event_version",
             "rate_limit_applied",
+            "exec_repeat_folded",
+            "prevention_queue_full",
             "internal_error",
         ] {
             assert!(

@@ -16,11 +16,12 @@
 
 // `commands` (signed-envelope verification) and `policy` (IoC rule model) are
 // platform-neutral: the signed-config channel reuses them on every OS.
-pub use trapd_command::{commands, policy};
+pub use trapd_command::{commands, ioc_authorization, policy};
 
 pub mod audit;
 pub mod command_puller;
 pub mod engine;
+pub mod ioc_blocks;
 pub mod lsm_loader;
 pub mod process;
 pub mod result_outbox;
@@ -29,6 +30,7 @@ pub mod rtr;
 pub mod runtime;
 pub mod software;
 pub mod usernotify;
+mod withheld;
 
 // OS response primitives (process control, quarantine, firewall backends,
 // isolation state, pure auto-response decisions) live in `trapd-response`.
@@ -61,6 +63,13 @@ pub fn command_pubkey_path() -> PathBuf {
 /// Local boot-time IoC policy file (optional).
 pub fn local_policy_path() -> PathBuf {
     crate::paths::config_dir().join("policy.json")
+}
+
+/// What the agent can prove about the current time. Nothing yet: the signed
+/// time response (B-0041 D5) does not exist, so time-limited indicators only
+/// monitor. The proof belongs here once the agent verifies one.
+pub fn current_time_trust() -> ioc_authorization::TimeTrust {
+    ioc_authorization::TimeTrust::Uncertain
 }
 
 /// Ensure the on-disk state hierarchy exists.  Best-effort; logs but never

@@ -2149,6 +2149,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "trapd-platform",
  "trapd-schema",
  "uuid",
  "yara",
@@ -2197,6 +2198,7 @@ dependencies = [
 name = "trapd-schema"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "serde",
  "serde_json",

@@ -258,7 +258,7 @@ fn keys(data: &EventData) -> Option<Keys> {
             Some(e.ppid),
             e.parent_start_time,
         ),
-        EventData::ProcessTerminate(e) => k(Some(e.pid), None, None, None),
+        EventData::ProcessTerminate(e) => k(Some(e.pid), e.process_start_time, None, None),
         EventData::FileOpen(e) => k(Some(e.pid), e.process_start_time, None, None),
         EventData::NetworkConnection(e) => k(e.pid, e.process_start_time, None, None),
         EventData::DnsResolution(e) => k(e.pid, e.process_start_time, None, None),
@@ -409,6 +409,35 @@ mod tests {
             Severity::Info,
             EventData::ProcessExec(Box::new(data)),
         )
+    }
+
+    fn terminate(pid: i32, start: Option<u64>) -> AgentEvent {
+        AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            EventClass::Process,
+            EventAction::Terminate,
+            Severity::Info,
+            EventData::ProcessTerminate(trapd_schema::ProcessTerminateData {
+                pid,
+                name: "sh".into(),
+                process_start_time: start,
+            }),
+        )
+    }
+
+    #[test]
+    fn a_stop_with_a_start_time_is_matched_by_generation() {
+        let _g = guard();
+        assert!(arm(Uuid::new_v4(), "lnx.exec.revshell_dev_tcp", 0));
+        assert!(add_child(100, 5000));
+        let mut ours = terminate(100, Some(5000));
+        stamp(&mut ours);
+        assert!(ours.validation.is_some());
+        // The PID alone would match while our child is unreaped.
+        let mut other = terminate(100, Some(4000));
+        stamp(&mut other);
+        assert!(other.validation.is_none(), "an earlier holder of the PID");
     }
 
     fn guard() -> std::sync::MutexGuard<'static, ()> {

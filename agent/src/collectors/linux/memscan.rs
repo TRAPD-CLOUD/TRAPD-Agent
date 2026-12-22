@@ -397,11 +397,25 @@ fn replaced_image_finding(region: &MapRegion) -> MemFinding {
 /// of one per process and library. The path is the identity here: the hash of
 /// the image changes with the very upgrade that causes the finding.
 pub fn replaced_image_dedup_key(image: Option<&str>, comm: &str) -> String {
+    deleted_exec_dedup_key("replaced", image, comm)
+}
+
+/// Backend fold key for a genuinely deleted-on-disk execution (the on-disk file
+/// is gone, not an upgrade-replaced system binary): one per image, so a burst
+/// of short-lived processes that all exec the same deleted file (a dropper that
+/// unlinks itself, a test harness) folds into one signal instead of one per
+/// pid. Kept distinct from the `replaced` key so an upgrade's restart-pending
+/// context never merges with a real fileless execution.
+pub fn deleted_image_dedup_key(image: Option<&str>, comm: &str) -> String {
+    deleted_exec_dedup_key("deleted", image, comm)
+}
+
+fn deleted_exec_dedup_key(kind: &str, image: Option<&str>, comm: &str) -> String {
     let identity = match image {
         Some(path) => format!("path:{}", path.trim_end_matches(" (deleted)")),
         None => format!("comm:{comm}"),
     };
-    let mut key = format!("memory.deleted_exec:replaced:{identity}");
+    let mut key = format!("memory.deleted_exec:{kind}:{identity}");
     // Paths and comm are process-influenced: bound the key.
     if key.len() > 256 {
         key.truncate(key.floor_char_boundary(255));
@@ -417,8 +431,10 @@ enum Fold {
     None,
     /// Anonymous executable memory, per image and mapping kind.
     AnonExec { writable: bool },
-    /// Code replaced on disk, per program.
+    /// Code replaced on disk by an upgrade, per program.
     ReplacedImage,
+    /// Execution from a genuinely deleted on-disk image, per image.
+    DeletedImage,
 }
 
 // ── Collector ────────────────────────────────────────────────────────────────
@@ -563,6 +579,7 @@ impl Collector for MemScanCollector {
         };
         if !enabled {
             info!("memscan: disabled by config");
+            crate::telemetry::detectors::set_policy_enabled("memscan", false);
             return Ok(());
         }
 
@@ -582,12 +599,13 @@ impl Collector for MemScanCollector {
             ticker.tick().await;
 
             // Re-check the toggle so a hot config reload can switch us off.
-            if !self
+            let enabled = self
                 .cfg
                 .read()
                 .map(|c| c.memory_scan_enabled)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            crate::telemetry::detectors::set_policy_enabled("memscan", enabled);
+            if !enabled {
                 continue;
             }
 
@@ -744,6 +762,8 @@ impl MemScanCollector {
                         }
                     } else if replaced {
                         Fold::ReplacedImage
+                    } else if f.rule_id == "memory.deleted_exec" {
+                        Fold::DeletedImage
                     } else {
                         Fold::None
                     };
@@ -857,6 +877,9 @@ impl MemScanCollector {
                     }
                     Fold::ReplacedImage => {
                         finding.dedup_key = Some(replaced_image_dedup_key(image, &comm));
+                    }
+                    Fold::DeletedImage => {
+                        finding.dedup_key = Some(deleted_image_dedup_key(image, &comm));
                     }
                     Fold::None => {}
                 }
@@ -1406,6 +1429,17 @@ mod tests {
         );
         let long = format!("/usr/{}", "é".repeat(300));
         assert!(replaced_image_dedup_key(Some(&long), "x").len() <= 260);
+
+        // A genuinely deleted image folds per image too, but never shares a key
+        // with the upgrade-replaced context: the prefixes differ.
+        assert_eq!(
+            deleted_image_dedup_key(Some("/tmp/dropper (deleted)"), "dropper"),
+            "memory.deleted_exec:deleted:path:/tmp/dropper"
+        );
+        assert_ne!(
+            deleted_image_dedup_key(Some("/usr/sbin/cupsd"), "cupsd"),
+            replaced_image_dedup_key(Some("/usr/sbin/cupsd"), "cupsd")
+        );
     }
 
     #[test]

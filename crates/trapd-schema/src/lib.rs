@@ -3,10 +3,13 @@ pub mod limits;
 pub mod ocsf;
 mod origin;
 pub mod redact;
+pub mod redact_blob;
+pub mod redact_ps;
+pub mod redact_unix;
 pub mod runtime;
 pub use enrichment::{Enrichment, EnrichmentError, EnrichmentStatus};
 pub use limits::Truncation;
-pub use origin::EventOrigin;
+pub use origin::{EventOrigin, BOOT_SCOPE_AGENT_PROCESS};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -493,6 +496,11 @@ pub struct LogicalParent {
 pub struct ProcessTerminateData {
     pub pid: i32,
     pub name: String,
+    /// Start time of the process that exited, in the unit of
+    /// [`ProcessCreateData::process_start_time`]. Absent when it is not known;
+    /// the exit time is never put here. Absent on events from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1075,8 +1083,9 @@ pub struct ModuleLoadData {
     /// Windows: image of the process that loaded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_exe: Option<String>,
-    /// Start time of the loading process (`/proc/<pid>/stat` field 22), so the
-    /// load stays attributable after PID reuse. Linux user-space `.so` loads.
+    /// Start time of the loading process, in the unit of
+    /// [`ProcessCreateData::process_start_time`], so the load stays
+    /// attributable after PID reuse. User-space loads only (`.so`, `.dll`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
     /// Windows driver loads: `sha256:<hex>` of the image file, read after the
@@ -1344,6 +1353,23 @@ pub struct DetectionData {
     pub first_seen: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<DateTime<Utc>>,
+    /// What the agent's own policy decided (B-0026 D4). Absent means the
+    /// finding was forwarded normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<DetectionDisposition>,
+    /// Revision of the signed agent config whose policy set `disposition`
+    /// (today its `issued_at`). Absent when no signed config was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+}
+
+/// Decision of the agent's local policy about a finding (B-0026 D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetectionDisposition {
+    /// An alert suppression matched: shipped as a context signal and as
+    /// evidence, never as an alert. Says nothing about prevention.
+    Suppressed,
 }
 
 /// Whether a finding may raise an alert on its own.
@@ -1640,6 +1666,11 @@ pub struct MemoryAnomalyData {
     pub pid: i32,
     pub region: String,
     pub perms: String,
+    /// Start time of the process, in the unit of
+    /// [`ProcessCreateData::process_start_time`]; absent when the mappings
+    /// could not be tied to one process generation, and on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 /// Canonical log record produced by the generic log collector.

@@ -44,6 +44,27 @@ pub(super) fn clamp_unattributed_isolation(
     decision
 }
 
+/// A detection on an indicator carries neither the origin nor the start of the
+/// indicator's blocking authorization, so it cannot authorize a kill,
+/// quarantine or isolation (B-0029 D10): it is reported only.
+pub(super) fn clamp_unverified_ioc(
+    rule_id: &str,
+    category: &str,
+    decision: response::Decision,
+) -> response::Decision {
+    let ioc = category.eq_ignore_ascii_case("ioc") || rule_id.starts_with("ioc.");
+    if !ioc || matches!(decision.action, AutoAction::None | AutoAction::Alert) {
+        return decision;
+    }
+    response::Decision {
+        action: AutoAction::Alert,
+        reason: format!(
+            "{}; action withheld: the indicator's blocking authorization cannot be verified",
+            decision.reason
+        ),
+    }
+}
+
 impl Engine {
     /// Auto-respond to a generic local detection (config-gated, off by default).
     pub(super) async fn auto_respond_detection(&self, event: &AgentEvent, det: &DetectionData) {
@@ -145,6 +166,7 @@ impl Engine {
             &targets,
         );
         let decision = clamp_unattributed_isolation(category, &targets, decision);
+        let decision = clamp_unverified_ioc(rule_id, category, decision);
         if matches!(decision.action, AutoAction::None) {
             return;
         }

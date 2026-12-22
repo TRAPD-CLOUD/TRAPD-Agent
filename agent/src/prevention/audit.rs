@@ -23,6 +23,8 @@ pub struct AuditEmitter {
     tx: Sender<AgentEvent>,
     agent_id: String,
     hostname: String,
+    /// Shared by all clones, so every enforcement path counts repeats together.
+    withheld: std::sync::Arc<std::sync::Mutex<super::withheld::WithheldReports>>,
     #[cfg(windows)]
     user_notifications: Option<std::sync::Arc<std::sync::RwLock<crate::config::AgentConfig>>>,
 }
@@ -33,6 +35,7 @@ impl AuditEmitter {
             tx,
             agent_id,
             hostname,
+            withheld: Default::default(),
             #[cfg(windows)]
             user_notifications: None,
         }
@@ -158,9 +161,27 @@ impl AuditEmitter {
 
         if let Some(slot) = slot {
             slot.send(event);
-        } else if let Err(e) = self.tx.try_send(event) {
-            warn!(kind, error = %e, "prevention audit event dropped");
+        } else if !crate::pipeline::try_emit(&self.tx, event, "prevention_audit") {
+            warn!(kind, "prevention audit event dropped");
         }
+    }
+
+    /// Record a match whose block was withheld. The first one per `key` is
+    /// always sent, repeats are counted (see [`super::withheld`]).
+    pub(super) fn record_withheld(&self, key: String, record: AuditRecord) {
+        let now = std::time::Instant::now();
+        let reports = self.withheld_reports().admit(key, record, now);
+        reports.into_iter().for_each(|r| self.record(r));
+    }
+
+    /// Report the counts of withheld matches that did not occur again.
+    pub(super) fn flush_withheld(&self, now: std::time::Instant) {
+        let reports = self.withheld_reports().flush(now);
+        reports.into_iter().for_each(|r| self.record(r));
+    }
+
+    fn withheld_reports(&self) -> std::sync::MutexGuard<'_, super::withheld::WithheldReports> {
+        self.withheld.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Audit a signed command that was refused before or instead of running:
@@ -196,7 +217,7 @@ impl AuditEmitter {
 /// One prevention audit event, field for field what the backend receives.
 /// Built with a constructor ([`AuditRecord::ok`] / [`AuditRecord::failed`]) and
 /// the optional-field setters, so no call site depends on argument order.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AuditRecord {
     action: EventAction,
     severity: Severity,
@@ -278,5 +299,27 @@ impl AuditRecord {
     pub fn details(mut self, details: Value) -> Self {
         self.details = details;
         self
+    }
+
+    /// Add how many equal matches went unreported since the last report.
+    pub(super) fn suppressed_repeats(mut self, repeats: u64) -> Self {
+        if repeats > 0 {
+            self.details["suppressed_repeats"] = repeats.into();
+        }
+        self
+    }
+
+    /// Turn a reported match into the report of its `repeats`.
+    pub(super) fn summarize_repeats(mut self, repeats: u64, seconds: u64) -> Self {
+        self.reason = format!(
+            "{repeats} more match(es) within {seconds} s of: {}",
+            self.reason
+        );
+        self.suppressed_repeats(repeats)
+    }
+
+    #[cfg(test)]
+    pub(super) fn detail(&self, key: &str) -> Option<&Value> {
+        self.details.get(key)
     }
 }

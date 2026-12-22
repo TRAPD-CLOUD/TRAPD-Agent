@@ -17,7 +17,9 @@ use std::sync::{OnceLock, RwLock};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use trapd_schema::{AgentEvent, DetectionData, DetectionMode, EventData, Severity};
+use trapd_schema::{
+    AgentEvent, DetectionData, DetectionDisposition, DetectionMode, EventData, Severity,
+};
 
 use crate::honeytoken_policy;
 use crate::legacy_config::{SuppressionAction, SuppressionRule};
@@ -62,24 +64,46 @@ fn override_for(rule_id: &str) -> Option<DetectionMode> {
     overrides().read().ok()?.get(rule_id).copied()
 }
 
-fn suppressions() -> &'static RwLock<Vec<SuppressionRule>> {
-    static SUPPRESSIONS: OnceLock<RwLock<Vec<SuppressionRule>>> = OnceLock::new();
+/// The signed suppressions together with the revision of the config that
+/// carried them, swapped as one so a finding never names the wrong revision.
+#[derive(Default)]
+struct Suppressions {
+    rules: Vec<SuppressionRule>,
+    policy_version: Option<String>,
+}
+
+fn suppressions() -> &'static RwLock<Suppressions> {
+    static SUPPRESSIONS: OnceLock<RwLock<Suppressions>> = OnceLock::new();
     SUPPRESSIONS.get_or_init(Default::default)
 }
 
-/// Replace the operator's signed suppressions (`detection_suppressions`). They
-/// must apply to host findings before local auto-response, because the backend
-/// cannot undo an action the agent already took.
-pub fn set_suppressions(rules: &[SuppressionRule]) {
-    if let Ok(mut list) = suppressions().write() {
-        *list = rules.to_vec();
+/// Upper bound for the policy version stamped on a finding (the backend keeps
+/// at most 64 characters).
+const MAX_POLICY_VERSION_CHARS: usize = 64;
+
+/// Replace the operator's signed suppressions (`detection_suppressions`) and
+/// the revision of the config they came from (`None` without a signed
+/// config). They must apply to host findings before local auto-response,
+/// because the backend cannot undo an action the agent already took.
+pub fn set_suppressions(rules: &[SuppressionRule], policy_version: Option<&str>) {
+    if let Ok(mut current) = suppressions().write() {
+        *current = Suppressions {
+            rules: rules.to_vec(),
+            policy_version: policy_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.chars().take(MAX_POLICY_VERSION_CHARS).collect()),
+        };
     }
 }
 
 /// What to do with a classified event.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Disposition {
-    /// A drop suppression matched: counted, not emitted, not acted on.
+    /// An alert suppression (`drop`) matched. The finding is shipped as a
+    /// context signal marked `disposition: suppressed` with the policy
+    /// version (B-0026 D4), but never handed to local prevention: that keeps
+    /// the auto-response effect the policy had before it was shipped.
     Suppressed,
     /// Persist, ship and let prevention see it.
     Forward,
@@ -180,13 +204,20 @@ fn step_down(s: Severity) -> Severity {
     }
 }
 
-/// Apply the first matching signed suppression. Returns `true` when the finding
-/// is to be dropped.
-fn apply_suppression(severity: &mut Severity, at: DateTime<Utc>, d: &mut DetectionData) -> bool {
-    let Ok(list) = suppressions().read() else {
+/// Apply the first matching signed suppression. Returns `true` when an alert
+/// suppression (`drop`) matched; the finding is then a marked context signal.
+/// `mark` is `false` for validation-marked findings, which reach the backend's
+/// validation lane unchanged so it can evaluate the suppression itself.
+fn apply_suppression(
+    severity: &mut Severity,
+    at: DateTime<Utc>,
+    d: &mut DetectionData,
+    mark: bool,
+) -> bool {
+    let Ok(current) = suppressions().read() else {
         return false;
     };
-    let Some(rule) = list.iter().find(|r| suppression_matches(r, d, at)) else {
+    let Some(rule) = current.rules.iter().find(|r| suppression_matches(r, d, at)) else {
         return false;
     };
     let action = if rule.action == SuppressionAction::Drop
@@ -198,8 +229,19 @@ fn apply_suppression(severity: &mut Severity, at: DateTime<Utc>, d: &mut Detecti
     } else {
         rule.action
     };
+    let suppressed = action == SuppressionAction::Drop;
+    if suppressed && !mark {
+        return true;
+    }
     match action {
-        SuppressionAction::Drop => return true,
+        // Alert suppression: never an alert, kept as context and evidence.
+        SuppressionAction::Drop => {
+            d.mode = Some(DetectionMode::Signal);
+            *severity = (*severity).min(Severity::Low);
+            d.severity_reasons.push("signal:suppressed".into());
+            d.disposition = Some(DetectionDisposition::Suppressed);
+            d.policy_version = current.policy_version.clone();
+        }
         SuppressionAction::SignalOnly => {
             d.mode = Some(DetectionMode::Signal);
             *severity = (*severity).min(Severity::Low);
@@ -220,7 +262,7 @@ fn apply_suppression(severity: &mut Severity, at: DateTime<Utc>, d: &mut Detecti
     } else if d.evidence.is_null() {
         d.evidence = serde_json::json!({ "suppression_id": rule.id });
     }
-    false
+    suppressed
 }
 
 fn suppression_matches(r: &SuppressionRule, d: &DetectionData, at: DateTime<Utc>) -> bool {
@@ -365,12 +407,16 @@ pub fn classify(event: &mut AgentEvent) -> Disposition {
             data.assessment_reasons = outcome.reasons;
         }
         EventData::Detection(d) => {
+            // Only the policy below may mark a finding; a collector cannot.
+            d.disposition = None;
+            d.policy_version = None;
             let emitted = event.severity;
             event.severity = classify_detection(emitted, d);
             if d.mode == Some(DetectionMode::Shadow) {
                 return Disposition::Shadow(d.rule_id.clone());
             }
-            if apply_suppression(&mut event.severity, event.timestamp, d) {
+            let mark = event.validation.is_none();
+            if apply_suppression(&mut event.severity, event.timestamp, d, mark) {
                 return Disposition::Suppressed;
             }
         }
@@ -535,16 +581,62 @@ mod tests {
     /// them and uses rule ids no other test classifies.
     #[test]
     fn signed_suppressions_apply_before_local_response() {
-        set_suppressions(&[
-            suppression(SuppressionAction::Drop, "yara_mem.*"),
-            suppression(
-                SuppressionAction::SignalOnly,
-                "selfprotect.etw_session_stopped",
-            ),
-            suppression(SuppressionAction::Drop, "deception.*"),
-        ]);
+        set_suppressions(
+            &[
+                suppression(SuppressionAction::Drop, "yara_mem.*"),
+                suppression(
+                    SuppressionAction::SignalOnly,
+                    "selfprotect.etw_session_stopped",
+                ),
+                suppression(SuppressionAction::Drop, "deception.*"),
+            ],
+            Some("2026-12-20T10:00:00Z"),
+        );
         let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
         assert_eq!(classify(&mut e), Disposition::Suppressed);
+        // Alert suppression keeps the finding as a marked context signal.
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.disposition, Some(DetectionDisposition::Suppressed));
+        assert_eq!(d.policy_version.as_deref(), Some("2026-12-20T10:00:00Z"));
+        assert_eq!(d.mode, Some(DetectionMode::Signal));
+        assert!(
+            e.severity <= Severity::Low,
+            "a suppressed finding never alerts"
+        );
+        assert_eq!(d.evidence["suppression_id"], "s1");
+        let wire = serde_json::to_value(&e).unwrap();
+        assert_eq!(wire["data"]["disposition"], "suppressed");
+        assert_eq!(wire["data"]["policy_version"], "2026-12-20T10:00:00Z");
+
+        // A validation run sees its findings unmarked (its own lane decides).
+        let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
+        e.validation = Some(trapd_schema::ValidationMark {
+            run_id: uuid::Uuid::nil(),
+            scenario: "sim.memory".into(),
+            step: 0,
+        });
+        assert_eq!(classify(&mut e), Disposition::Suppressed);
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.disposition, None);
+        assert_eq!(d.policy_version, None);
+
+        // Other actions and non-matching findings are never marked, and a
+        // collector cannot pre-set the mark.
+        let mut e = finding("selfprotect.etw_session_stopped", 90, Severity::High);
+        if let EventData::Detection(d) = &mut e.data {
+            d.disposition = Some(DetectionDisposition::Suppressed);
+            d.policy_version = Some("forged".into());
+        }
+        assert_eq!(classify(&mut e), Disposition::Forward);
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.disposition, None);
+        assert_eq!(d.policy_version, None);
 
         let mut e = finding("selfprotect.etw_session_stopped", 90, Severity::High);
         assert_eq!(classify(&mut e), Disposition::Forward);
@@ -559,7 +651,48 @@ mod tests {
         assert_eq!(classify(&mut e), Disposition::Forward);
         assert!(e.severity < Severity::Critical);
 
-        set_suppressions(&[]);
+        // deception findings are downgraded, never marked suppressed
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.disposition, None);
+
+        // Without a signed config there is no version; overlong ones are cut.
+        set_suppressions(&[suppression(SuppressionAction::Drop, "yara_mem.*")], None);
+        let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
+        assert_eq!(classify(&mut e), Disposition::Suppressed);
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.disposition, Some(DetectionDisposition::Suppressed));
+        assert_eq!(d.policy_version, None);
+        assert!(!serde_json::to_value(&e).unwrap()["data"]
+            .as_object()
+            .unwrap()
+            .contains_key("policy_version"));
+        let long = "v".repeat(500);
+        set_suppressions(
+            &[suppression(SuppressionAction::Drop, "yara_mem.*")],
+            Some(&long),
+        );
+        let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
+        classify(&mut e);
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.policy_version.as_deref().map(str::len), Some(64));
+        set_suppressions(
+            &[suppression(SuppressionAction::Drop, "yara_mem.*")],
+            Some("  "),
+        );
+        let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
+        classify(&mut e);
+        let EventData::Detection(d) = &e.data else {
+            unreachable!()
+        };
+        assert_eq!(d.policy_version, None, "blank is no version");
+
+        set_suppressions(&[], None);
         let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
         assert_eq!(classify(&mut e), Disposition::Forward, "cleared");
     }

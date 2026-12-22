@@ -5,6 +5,9 @@ impl trapd_schema::runtime::Runtime for HostRuntime {
     fn boot_id(&self) -> String {
         crate::telemetry::identity::boot_id().to_string()
     }
+    fn boot_id_is_host_boot(&self) -> bool {
+        crate::telemetry::identity::boot_id_is_host_boot()
+    }
     fn monotonic_ns(&self) -> u64 {
         crate::telemetry::identity::monotonic_ns()
     }
@@ -74,7 +77,13 @@ mod process {
         let mut truncated = raw.len() > MAX_CMDLINE_BYTES;
         raw.truncate(MAX_CMDLINE_BYTES);
         let mut joined = String::with_capacity(raw.len());
-        for arg in raw.split(|&byte| byte == 0).filter(|arg| !arg.is_empty()) {
+        let args: Vec<_> = raw
+            .split(|&byte| byte == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(String::from_utf8_lossy)
+            .collect();
+        let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+        for arg in trapd_schema::redact_unix::args(&args) {
             if !joined.is_empty() {
                 if joined.len() == MAX_CMDLINE_BYTES {
                     truncated = true;
@@ -82,7 +91,6 @@ mod process {
                 }
                 joined.push(' ');
             }
-            let arg = String::from_utf8_lossy(arg);
             let remaining = MAX_CMDLINE_BYTES - joined.len();
             if arg.len() > remaining {
                 joined.push_str(&arg[..arg.floor_char_boundary(remaining)]);
@@ -117,6 +125,15 @@ mod process {
                 Some("one two three")
             );
             assert_eq!(bounded_cmdline(&b"\0"[..]), None);
+        }
+
+        #[test]
+        fn accessor_command_lines_carry_no_credentials() {
+            // Synthetic placeholder value only (TRAPD-Agent#401).
+            assert_eq!(
+                bounded_cmdline(&b"psql\0--password=Syn7hetic\0db\0"[..]).as_deref(),
+                Some("psql --password=***redacted*** db")
+            );
         }
     }
 }
