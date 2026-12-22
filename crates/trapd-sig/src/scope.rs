@@ -122,6 +122,16 @@ pub(crate) fn check_scope(
             field(&scope.tenant_id, &id.tenant_id, strict, "tenant")?;
             field(&scope.project_id, &id.project_id, false, "project")
         }
+        ScopeRule::AgentAnyProject => {
+            field(&scope.cell, &id.cell, strict, "cell")?;
+            field(&scope.tenant_id, &id.tenant_id, strict, "tenant")?;
+            field(&scope.project_id, &id.project_id, false, "project")?;
+            match &scope.target {
+                Target::Agent(a) if *a == id.agent_id => Ok(()),
+                Target::Agent(_) => Err(Error::ScopeMismatch("agent")),
+                _ => Err(Error::ScopeMismatch("target kind")),
+            }
+        }
         ScopeRule::Agent | ScopeRule::AgentOrGroup => {
             field(&scope.cell, &id.cell, strict, "cell")?;
             field(&scope.tenant_id, &id.tenant_id, strict, "tenant")?;
