@@ -345,6 +345,11 @@ fn refusal(o: CommandOutcome) -> String {
     }
 }
 
+/// Looked up by action id alone: a fresh nonce matches no entry.
+fn action_consumed(record: &TrustRecord, id: Uuid) -> bool {
+    record.is_consumed(&Uuid::new_v4().simple().to_string(), Some(id))
+}
+
 fn runs(o: CommandOutcome) -> bool {
     matches!(o, CommandOutcome::Execute { .. })
 }
@@ -1020,7 +1025,7 @@ fn a_failing_replacement_is_never_a_confirmation_or_a_second_execution() {
             s.store.replace = fault;
             assert!(matches!(s.handle(cmd.request()).answer, Answer::Failed(_)));
             assert_eq!(s.record().unwrap().counter, counter);
-            assert_eq!(host.stored().is_consumed("", Some(cmd.id)), on_disk);
+            assert_eq!(action_consumed(&host.stored(), cmd.id), on_disk);
             s.store.replace = real;
             if restart {
                 drop(s);
@@ -1058,7 +1063,7 @@ fn a_record_held_open_by_another_program_fails_closed() {
         .unwrap();
     assert!(matches!(s.handle(cmd.request()).answer, Answer::Failed(_)));
     drop(held);
-    assert!(!host.stored().is_consumed("", Some(cmd.id)));
+    assert!(!action_consumed(&host.stored(), cmd.id));
     assert!(runs(command(&mut s, cmd.request())));
     refusal(command(&mut s, cmd.request()));
 }
@@ -1116,7 +1121,7 @@ fn a_killed_writer_never_loses_a_confirmed_consumption() {
         confirmed.extend(ids(usize::MAX).into_iter().filter(|l| l.len() == 36));
         let record = host.stored();
         for id in &confirmed {
-            assert!(record.is_consumed("", Some(id.parse().unwrap())), "{id}");
+            assert!(action_consumed(&record, id.parse().unwrap()), "{id}");
         }
         assert_eq!(record.counter, 1 + record.consumed.len() as u64);
     }
