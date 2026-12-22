@@ -979,6 +979,7 @@ fn committed_state() -> Result<Option<Option<ReplayState>>> {
     let crate::trust::StoredConfig::Committed {
         config,
         watermark_only,
+        other_identity,
         revision,
     } = crate::trust::stored_config()?
     else {
@@ -989,15 +990,23 @@ fn committed_state() -> Result<Option<Option<ReplayState>>> {
         .transpose()
         .context("committed config cannot be read by this agent version")?;
     note_revision_label(revision);
+    let foreign_cache = config.is_none() && !watermark_only && other_identity;
     Ok(Some(
-        (config.is_some() || watermark_only).then_some(ReplayState { config }),
+        (config.is_some() || watermark_only || foreign_cache).then_some(ReplayState {
+            config,
+            foreign_cache,
+        }),
     ))
 }
 
 /// What the replay state says about the config to start with.
 struct ReplayState {
-    /// Absent only in the original timestamp-only record.
+    /// Absent only in the original timestamp-only record and with
+    /// `foreign_cache`.
     config: Option<AgentConfig>,
+    /// Enrolled again and nothing committed yet: `agent_config.json` belongs to
+    /// the former identity. It neither counts nor keeps the agent from starting.
+    foreign_cache: bool,
 }
 
 fn load_persisted_from(watermark_path: &Path, cache_path: &Path) -> Result<AgentConfig> {
@@ -1013,6 +1022,7 @@ fn read_replay_state(path: &Path) -> Result<Option<ReplayState>> {
             note_applied_revision(record.issued_at);
             Ok(Some(ReplayState {
                 config: record.config,
+                foreign_cache: false,
             }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1023,9 +1033,18 @@ fn read_replay_state(path: &Path) -> Result<Option<ReplayState>> {
 /// [`load_persisted_from`] once the replay state has been read.
 fn config_from_state(state: Option<ReplayState>, cache_path: &Path) -> Result<AgentConfig> {
     let has_watermark = match state {
-        Some(ReplayState { config: Some(cfg) }) => {
+        Some(ReplayState {
+            config: Some(cfg), ..
+        }) => {
             info!("Loaded last-known-good config from atomic replay state");
             return Ok(cfg);
+        }
+        Some(ReplayState {
+            foreign_cache: true,
+            ..
+        }) => {
+            info!("No config committed for this identity yet; starting with defaults");
+            return Ok(AgentConfig::default());
         }
         Some(_) => true,
         None => false,
@@ -1095,7 +1114,9 @@ fn repair_cache(
     cache_path: &Path,
 ) -> Result<(AgentConfig, Option<(CacheDivergence, bool)>)> {
     let cfg = match state {
-        Some(ReplayState { config: Some(cfg) }) => cfg,
+        Some(ReplayState {
+            config: Some(cfg), ..
+        }) => cfg,
         state => return Ok((config_from_state(state, cache_path)?, None)),
     };
     info!("Loaded last-known-good config from atomic replay state");
@@ -1540,6 +1561,48 @@ mod trust_record_tests {
         assert!(host.state().join("config_issued_at.json").exists());
         assert!(apply(&mut p, wire), "repeat of the applied config");
         assert_eq!(std::fs::read_dir(host.trust()).unwrap().count(), 0);
+    }
+
+    /// The former identity's record and `agent_config.json` stay on the host.
+    #[test]
+    fn an_agent_enrolled_again_starts_although_the_old_cache_is_there() {
+        let host = TestHost::new();
+        host.up();
+        let cache = host.state().join("agent_config.json");
+        let mut p = puller(&host);
+        assert!(apply(&mut p, config_wire(61, Some(7), None)));
+        assert!(cache.exists());
+        let own = trapd_command::trust::store::record_path(&host.trust(), AGENT);
+        let start = || {
+            let (cfg, divergence) = repair_cache(committed_state().unwrap().unwrap(), &cache)?;
+            assert!(divergence.is_none(), "no false tamper finding");
+            anyhow::Ok(cfg.config_poll_interval_secs)
+        };
+        assert_eq!(start().unwrap(), 61);
+        // What the host looks like to a new identity, before and after the
+        // helper created its record.
+        let former = trapd_command::trust::store::record_path(&host.trust(), "former");
+        std::fs::rename(&own, former).unwrap();
+        let default = AgentConfig::default().config_poll_interval_secs;
+        assert_ne!(default, 61);
+        assert_eq!(start().unwrap(), default);
+        host.up();
+        crate::trust::init();
+        assert!(own.exists());
+        assert_eq!(start().unwrap(), default);
+        assert!(apply(&mut p, config_wire(62, Some(1), None)));
+        assert_eq!(start().unwrap(), 62);
+    }
+
+    /// Without a former identity a cache nobody vouches for is still refused.
+    #[test]
+    fn a_cache_without_any_replay_state_is_no_config() {
+        let host = TestHost::new();
+        host.up();
+        crate::trust::init();
+        let cache = host.state().join("agent_config.json");
+        std::fs::write(&cache, b"{}").unwrap();
+        assert!(repair_cache(committed_state().unwrap().unwrap(), &cache).is_err());
     }
 
     #[test]

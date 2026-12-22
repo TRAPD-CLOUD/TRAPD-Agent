@@ -867,7 +867,9 @@ install -d -m 0700 -o root -g root /var/lib/trapd-trust
 # ── Enable services ───────────────────────────────────────────────────────────
 systemctl daemon-reload
 # Before the agent, so that it finds the socket at its first start.
-systemctl enable --now trapd-trust.socket
+# Never fatal: without it the agent runs without signed policy statements.
+systemctl enable --now trapd-trust.socket \
+    || echo "WARNING: trapd-trust.socket did not start; check 'systemctl status trapd-trust.socket'." >&2
 systemctl enable --now trapd-agent trapd-guard
 systemctl enable --now trapd-agent-update.path
 # The signed in-agent channel owns automatic rollout. Never enable the legacy

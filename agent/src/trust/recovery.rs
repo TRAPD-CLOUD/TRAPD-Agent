@@ -156,12 +156,7 @@ struct Note {
 }
 
 fn notes_dir() -> PathBuf {
-    #[cfg(test)]
-    return super::trust_dir()
-        .with_file_name("state")
-        .join("recoveries");
-    #[cfg(not(test))]
-    crate::paths::state_dir().join("recoveries")
+    super::state_dir().join("recoveries")
 }
 
 /// Record how a consumed recovery ended, then close it. If this fails the entry

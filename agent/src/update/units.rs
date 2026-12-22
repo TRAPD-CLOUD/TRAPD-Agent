@@ -122,6 +122,37 @@ pub fn deception_dropin() -> String {
     DECEPTION_DROPIN.to_owned()
 }
 
+/// Whether `path` is a managed unit file exactly as this binary ships it: a
+/// plain file with one name that only root can change. The tamper watcher uses
+/// it to tell the unit repair and package upgrades from a manipulation.
+pub fn is_shipped(path: &Path, layout: Layout) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let expected = match name {
+        APPLY_SERVICE => apply_service(layout),
+        APPLY_PATH => apply_path(),
+        TRUST_SERVICE => trust_service(layout),
+        TRUST_SOCKET => trust_socket(),
+        _ => return false,
+    };
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(file) = crate::paths::open_bounded_regular(path, expected.len() as u64) else {
+        return false;
+    };
+    let protected = file.metadata().is_ok_and(|m| {
+        m.uid() == nix::unistd::geteuid().as_raw() && m.mode() & 0o022 == 0 && m.nlink() == 1
+    });
+    let mut found = Vec::new();
+    protected
+        && file
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut found)
+            .is_ok()
+        && found == expected.as_bytes()
+}
+
 /// Directive lines only: comments, blank lines and surrounding whitespace do
 /// not count, so a unit written by `install.sh` (other comments) is current.
 pub fn directives(text: &str) -> Vec<&str> {

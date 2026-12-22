@@ -126,7 +126,10 @@ mod linux {
             "this agent is not enrolled"
         );
         let Some(held) = Exclusive::acquire()? else {
-            bail!("another trapdctl recovery is running; try again when it has finished");
+            bail!(
+                "the recovery lock is held. If no other trapdctl is running, the agent holds it: \
+                 stop it with `systemctl stop trapd-guard trapd-agent`, then run this again"
+            );
         };
         for id in recovery::settle_open(&held)? {
             eprintln!(

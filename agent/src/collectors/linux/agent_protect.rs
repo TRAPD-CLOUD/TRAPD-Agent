@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, AgentTamperData, EventAction, EventClass, EventData, Severity};
+use crate::update::units;
 
 /// Directories whose contents are made immutable with `chattr +i` at startup.
 const IMMUTABLE_FILES: &[&str] = &[
@@ -237,6 +238,13 @@ pub(crate) fn watch_plan(l: &Layout) -> BTreeMap<PathBuf, DirRule> {
         add_all(&mut plan, home, Scope::Always);
     }
     plan
+}
+
+/// The unit repair and package upgrades put unit files into place with a rename
+/// from another process. That is expected if the file now is exactly the one
+/// compiled into this agent; edits, attribute changes and removals never are.
+fn is_own_unit_install(path: &Path, action: &str, layout: Option<units::Layout>) -> bool {
+    action == "create" && layout.is_some_and(|l| units::is_shipped(path, l))
 }
 
 /// Map an inotify mask to the tamper vocabulary the backend already receives
@@ -503,6 +511,7 @@ fn run_protect_sync(
         }
     };
     let plan = watch_plan(&layout);
+    let unit_layout = layout.binary.as_deref().and_then(units::Layout::from_exe);
     let mut wd_map: HashMap<inotify::WatchDescriptor, PathBuf> = HashMap::new();
     arm(&inotify, &plan, &mut wd_map);
 
@@ -624,6 +633,10 @@ fn run_protect_sync(
                 continue;
             }
             if crate::paths::was_self_written(&path, crate::paths::SELF_WRITE_WINDOW) {
+                continue;
+            }
+            if is_own_unit_install(&path, action, unit_layout) {
+                info!(path = %path.display(), "unit file now is the one this agent ships");
                 continue;
             }
             let now = Instant::now();
@@ -891,6 +904,43 @@ mod tests {
             },
         );
         assert!(judge_rotated(p, seen));
+    }
+
+    #[test]
+    fn only_an_unchanged_shipped_unit_put_into_place_is_expected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("trapd-units-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let deb = Some(units::Layout::Deb);
+        let expected = |path: &Path, action| is_own_unit_install(path, action, deb);
+        let service = dir.join(units::TRUST_SERVICE);
+        let content = units::trust_service(units::Layout::Deb);
+        crate::paths::write_atomic(&service, content.as_bytes(), 0o644).unwrap();
+        assert!(expected(&service, "create"));
+        for action in ["modify", "chmod", "delete"] {
+            assert!(!expected(&service, action), "{action}");
+        }
+        assert!(!is_own_unit_install(&service, "create", None));
+        let script = Some(units::Layout::Script);
+        assert!(!is_own_unit_install(&service, "create", script));
+        // Others may write to it later without a new name appearing.
+        std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(!expected(&service, "create"));
+        std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&service, dir.join("second-name")).unwrap();
+        assert!(!expected(&service, "create"));
+        std::fs::rename(&service, dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &service).unwrap();
+        assert!(!expected(&service, "create"));
+        // One added line, and a unit under another managed name.
+        std::fs::remove_file(&service).unwrap();
+        let evil = format!("{content}\n[Service]\nExecStartPre=/tmp/x\n");
+        crate::paths::write_atomic(&service, evil.as_bytes(), 0o644).unwrap();
+        assert!(!expected(&service, "create"));
+        let agent = dir.join("trapd-agent.service");
+        crate::paths::write_atomic(&agent, content.as_bytes(), 0o644).unwrap();
+        assert!(!expected(&agent, "create"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

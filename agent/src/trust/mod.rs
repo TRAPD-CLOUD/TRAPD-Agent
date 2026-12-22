@@ -70,6 +70,13 @@ fn trust_dir() -> std::path::PathBuf {
     crate::update::trust_state::trust_state_dir()
 }
 
+fn state_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    return trust_dir().with_file_name("state");
+    #[cfg(not(test))]
+    crate::paths::state_dir().to_path_buf()
+}
+
 /// Who decided a request.
 pub enum Decided<A, L> {
     Record(A),
@@ -108,6 +115,9 @@ fn with_known<R>(read: impl FnOnce(&Known) -> R) -> Option<R> {
 static GATE: Mutex<()> = Mutex::new(());
 const WANT_TIME_INTERVAL_MS: u64 = 4_000;
 static WANT_TIME: Notify = Notify::const_new();
+/// Left in the state directory by a process that is not the agent.
+const TIME_REQUEST_FILE: &str = "time_wanted";
+const TIME_REQUEST_POLL: Duration = Duration::from_secs(5);
 
 /// Result of trying to reach the service.
 enum Reached {
@@ -254,6 +264,9 @@ pub enum StoredConfig {
         config: Option<serde_json::Value>,
         /// Ordering state without a config: only the oldest migrated files.
         watermark_only: bool,
+        /// The host knew another identity before, so files outside the record
+        /// may be left over from that one.
+        other_identity: bool,
         revision: Option<String>,
     },
 }
@@ -264,7 +277,9 @@ pub fn stored_config() -> Result<StoredConfig> {
     }
     let record = stored_record()?;
     let record = record.as_ref();
+    let own = usize::from(record.is_some());
     Ok(StoredConfig::Committed {
+        other_identity: store::identities(&trust_dir())? > own,
         config: record.and_then(|r| r.config().cloned()),
         watermark_only: record
             .is_some_and(|r| r.legacy.as_ref().is_some_and(|l| l.config.is_none())),
@@ -393,8 +408,34 @@ pub fn want_time() {
     }
 }
 
+/// Returns when a command here, or a maintenance command in another process,
+/// waits for a newer signed time.
 pub async fn time_wanted() {
-    WANT_TIME.notified().await;
+    loop {
+        tokio::select! {
+            _ = WANT_TIME.notified() => return,
+            _ = tokio::time::sleep(TIME_REQUEST_POLL) => {}
+        }
+        if take_time_request() {
+            return;
+        }
+    }
+}
+
+/// Removing the request takes it, so one request is one heartbeat.
+fn take_time_request() -> bool {
+    std::fs::remove_file(state_dir().join(TIME_REQUEST_FILE)).is_ok()
+}
+
+/// Asks the running agent for a heartbeat from another root process. An empty
+/// file, because the agent's own state directory is the one place both can
+/// write. It carries no trust: the answer is a signed time in the record.
+fn request_time_from_agent() {
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        // Never follows or opens what is already there.
+        .create_new(true)
+        .open(state_dir().join(TIME_REQUEST_FILE));
 }
 
 // ── Time and mode for the rest of the agent ─────────────────────────────────
@@ -497,9 +538,13 @@ fn check_token_until(iat: i64, exp: i64, ends_protection: bool, wait: Duration) 
         if std::time::Instant::now() >= deadline {
             bail!("rejected_time_uncertain");
         }
-        // Only the agent process has a heartbeat; another process just waits
-        // (on Windows its question over the pipe starts one).
+        // Only the agent process has a heartbeat. On Linux this is another
+        // process, which has to ask for one: the regular interval can be longer
+        // than this wait. On Windows the question over the pipe starts one.
         want_time();
+        if cfg!(unix) {
+            request_time_from_agent();
+        }
         std::thread::sleep(Duration::from_millis(500).min(wait));
     }
 }

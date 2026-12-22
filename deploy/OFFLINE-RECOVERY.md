@@ -108,5 +108,8 @@ prevention event with `details.source = offline_recovery` once it is online.
 - Windows and macOS: `trapdctl` refuses; there is no protected trust record yet.
 - Delivery of a recovery over the network.
 - A compromised agent running as root can replace the open challenge, which
-  forces you to start over. It cannot create or apply an answer.
+  forces you to start over, or hold the lock that keeps two recoveries apart, so
+  that `trapdctl` stops with "the recovery lock is held". It cannot create or
+  apply an answer. Stop it first and start it again afterwards:
+  `sudo systemctl stop trapd-guard trapd-agent`.
 - Restoring a disk snapshot also restores the trust record (B-0041).

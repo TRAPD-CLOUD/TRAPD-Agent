@@ -203,6 +203,29 @@ fn maintenance_tokens_need_signed_time_once_a_statement_was_accepted() {
     assert_eq!(e.to_string(), "rejected_time_uncertain");
 }
 
+/// The heartbeat interval can be longer than the wait for a signed time, so a
+/// maintenance command has to make the agent send one.
+#[cfg(unix)]
+#[test]
+fn a_waiting_maintenance_command_asks_the_agent_for_a_heartbeat() {
+    let host = TestHost::new();
+    host.up();
+    let now = Utc::now().timestamp();
+    let check = || check_token_until(now, now + 900, true, Duration::from_millis(1));
+    check().unwrap();
+    assert!(!take_time_request(), "nothing to wait for");
+    accept_statement();
+    assert!(check().is_err());
+    assert!(take_time_request());
+    assert!(!take_time_request(), "one request, one heartbeat");
+    // Nothing is written through a planted link.
+    let target = host.state().join("target");
+    std::os::unix::fs::symlink(&target, host.state().join(TIME_REQUEST_FILE)).unwrap();
+    request_time_from_agent();
+    assert!(!target.exists());
+    assert!(take_time_request());
+}
+
 #[cfg(target_os = "linux")]
 mod socket {
     use std::io::Write;

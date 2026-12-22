@@ -248,7 +248,7 @@ accepted:
 - Request body: `HeartbeatPayload`.
 - Cadence: `heartbeat_interval_secs` (default 30, floored at 5); the first beat happens immediately at startup.
 - Any non-2xx is logged and ignored by the agent.
-- Response (optional JSON, at most 32 KiB): `signed_time`, an envelope in context `trapd/time/v1` that answers the `time_nonce` of this very request. A command that waits for a newer signed time triggers an extra heartbeat, at most every 4 seconds.
+- Response (optional JSON, at most 32 KiB): `signed_time`, an envelope in context `trapd/time/v1` that answers the `time_nonce` of this very request. A command that waits for a newer signed time triggers an extra heartbeat, at most every 4 seconds. On Linux a maintenance command, which is another process, asks for it with the empty file `<state>/time_wanted`; the agent looks every 5 seconds and removes it.
 
 ### `GET /api/v1/agents/{agent_id}/config`
 
