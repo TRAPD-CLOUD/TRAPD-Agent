@@ -314,11 +314,15 @@ mod tests {
         const AT_CLKTCK: u64 = 17;
         let auxv = std::fs::read("/proc/self/auxv").unwrap();
         let words: Vec<u64> = auxv
-            .chunks_exact(8) // both supported architectures are 64-bit
-            .map(|w| u64::from_ne_bytes(w.try_into().unwrap()))
+            .as_chunks::<8>() // both supported architectures are 64-bit
+            .0
+            .iter()
+            .map(|w| u64::from_ne_bytes(*w))
             .collect();
         let reported = words
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|entry| entry[0] == AT_CLKTCK)
             .map(|entry| entry[1]);
         assert!(reported.is_some());
