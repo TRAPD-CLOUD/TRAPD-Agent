@@ -520,7 +520,10 @@ exit time:
   reads the same creation time, because then its holder is the process that
   stopped. Otherwise the field is absent.
 - Poller: the start time read while the process lived; for a reused PID that of
-  the previous occupant. Absent when it could not be read.
+  the previous occupant. Absent when it could not be read or falls outside the
+  start second listed for the process, because the PID may have changed hands.
+  Name and start time come from two calls, so a PID reused between them within
+  milliseconds can pair the old name with the new start time.
 - A stop waiting behind a held create (`pipeline::process_merge`) is attached
   only to the generation it names.
 
@@ -541,7 +544,8 @@ survives agent restart, update and rollback, and `boot_id_scope` is absent.
   (`PrefetchParameters\BootId`) is equal *and* the boot start time agrees within
   2 s, so a stuck or reset counter does not join two boots. A missing, corrupt,
   oversized or unknown-version file, or another boot, gives a new UUID.
-- When a marker is unreadable or the file cannot be written, `boot_id` falls back
+- When a marker is unreadable, the boot start lies before 2026 (a clock that lost
+  its time starts every boot alike) or the file cannot be written, `boot_id` falls back
   to the marked per-process one. Every doubt loses a correlation; none may
   invent one.
 - Only the agent writes the file. The guard and CLI verbs read it.

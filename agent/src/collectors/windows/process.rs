@@ -28,7 +28,7 @@ use tracing::info;
 use crate::collectors::process_baseline::{
     build_baseline, emit_baseline, EMIT_BATCH, EMIT_PAUSE, MAX_BASELINE_PROCESSES,
 };
-use crate::collectors::windows_process_diff::{replaced, terminated, Snapshot};
+use crate::collectors::windows_process_diff::{precise_start, replaced, terminated, Snapshot};
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventAction, EventClass, EventData, ProcessCreateData, Severity};
 use crate::telemetry::image_hash::{self, HashOutcome};
@@ -39,8 +39,11 @@ use crate::telemetry::{Enrichment, EnrichmentError};
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The precise start time read for `pid` on an earlier poll, if that was the
-/// same process: a reused PID has a different start second. A failed read
-/// (`None`) is retried rather than cached.
+/// same process. The start second is enough to tell: `sysinfo` keeps a handle
+/// on every process it lists, and Windows does not reuse a PID while one is
+/// open, so an equal entry of two consecutive polls cannot be a successor. A
+/// failed read (`None`), which is also what a process without a handle gets, is
+/// retried rather than cached.
 fn reuse_start(
     starts: &HashMap<i32, (u64, Option<u64>)>,
     pid: i32,
@@ -172,7 +175,7 @@ impl Collector for ProcessCollector {
                     let pid = pid.as_u32() as i32;
                     let coarse = p.start_time();
                     let precise = reuse_start(&self.starts, pid, coarse).unwrap_or_else(|| {
-                        crate::telemetry::identity::process_start_time(pid).filter(|t| *t > 0)
+                        precise_start(crate::telemetry::identity::process_start_time(pid), coarse)
                     });
                     starts.insert(pid, (coarse, precise));
                     (pid, (p.name().to_string(), precise))

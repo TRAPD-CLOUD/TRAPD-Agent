@@ -8,6 +8,15 @@ use crate::schema::ProcessTerminateData;
 /// pid → (name, creation FILETIME when it could be read).
 pub type Snapshot = HashMap<i32, (String, Option<u64>)>;
 
+/// A creation FILETIME read by PID, if it belongs to the process `sysinfo`
+/// lists with start second `coarse` (Unix). The two are read one after the
+/// other, so another process may hold the PID by then; its time is not used.
+/// `sysinfo` reports 0 for a process it could not open.
+pub fn precise_start(filetime: Option<u64>, coarse: u64) -> Option<u64> {
+    const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+    filetime.filter(|t| (t / 10_000_000).checked_sub(UNIX_EPOCH_SECONDS) == Some(coarse))
+}
+
 /// Both polls read a precise start time and they differ: the PID now holds a
 /// different process. A missing start time does not prove a reuse.
 pub fn replaced(before: Option<u64>, after: Option<u64>) -> bool {
@@ -51,6 +60,20 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_precise_start_must_fall_into_the_listed_second() {
+        let second = 1_797_552_005; // 2026-12-17
+        let first = (second + 11_644_473_600) * 10_000_000;
+        for t in [first, first + 7_556_179, first + 9_999_999] {
+            assert_eq!(precise_start(Some(t), second), Some(t));
+        }
+        for t in [first - 1, first + 10_000_000, 0, 1, u64::MAX] {
+            assert_eq!(precise_start(Some(t), second), None, "{t}");
+        }
+        assert_eq!(precise_start(None, second), None);
+        assert_eq!(precise_start(Some(first), 0), None, "not opened");
     }
 
     #[test]

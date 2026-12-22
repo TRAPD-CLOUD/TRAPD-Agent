@@ -38,11 +38,18 @@ const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 4096;
 /// How long a starting agent waits for another one that is minting right now.
 const LOCK_ATTEMPTS: u32 = 20;
-const LOCK_RETRY: Duration = Duration::from_millis(50);
+/// Replacing the file can fail for a moment while a scanner or a reader has it
+/// open. Together with the lock this delays the start by little over a second.
+const PERSIST_ATTEMPTS: u32 = 4;
+const RETRY_PAUSE: Duration = Duration::from_millis(50);
 /// Allowed difference between two readings of one boot's start time, in
 /// FILETIME ticks (2 s). The probes compared whole seconds, and no host boots
 /// twice within this.
 const BOOT_TIME_TOLERANCE: u64 = 20_000_000;
+/// 2026-01-01 as FILETIME, before this file format existed. A host that booted
+/// earlier has a clock that lost its time: every such boot starts at the same
+/// firmware default, so the start time could not tell two of them apart.
+const EARLIEST_BOOT: u64 = 134_116_992_000_000_000;
 
 /// Whether the persisted identity is used when `TRAPD_PERSISTED_BOOT_ID` is not
 /// set. Off until TRAPD#669 has validated the method on hardware (standby,
@@ -74,7 +81,7 @@ impl OsBoot {
     pub fn new(counter: Option<u32>, started: Option<u64>) -> Option<Self> {
         Some(Self {
             counter: counter.filter(|c| *c > 0)?,
-            started: started.filter(|t| i64::try_from(*t).is_ok_and(|t| t > 0))?,
+            started: started.filter(|t| *t >= EARLIEST_BOOT && i64::try_from(*t).is_ok())?,
         })
     }
 
@@ -131,6 +138,19 @@ pub fn resolve(dir: &Path, now: Option<OsBoot>, access: Access) -> Option<String
     Some(id.to_string())
 }
 
+/// Tries `op` until it succeeds, at most `attempts` times.
+fn retry(attempts: u32, mut op: impl FnMut() -> bool) -> bool {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_PAUSE);
+        }
+        if op() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Two agents starting together (the service and a console run) must end up
 /// with one UUID, so minting happens under a lock and looks again first. A UUID
 /// that did not reach the disk is not returned: the next agent process of this
@@ -142,17 +162,14 @@ fn mint(dir: &Path, now: OsBoot) -> Option<Uuid> {
         .write(true)
         .open(dir.join(LOCK_FILE))
         .ok()?;
-    let mut attempt = 0;
     // Released when `lock` is closed, also if the process dies.
-    while lock.try_lock().is_err() {
-        attempt += 1;
-        if attempt >= LOCK_ATTEMPTS {
-            return None;
-        }
-        std::thread::sleep(LOCK_RETRY);
-    }
+    let locked = retry(LOCK_ATTEMPTS, || lock.try_lock().is_ok());
+    // Also without the lock: its holder may have written the record by now.
     if let Some(id) = known_id(Record::load(dir).as_ref(), &now) {
         return Some(id);
+    }
+    if !locked {
+        return None;
     }
     let record = Record {
         version: VERSION,
@@ -160,11 +177,17 @@ fn mint(dir: &Path, now: OsBoot) -> Option<Uuid> {
         boot: now,
     };
     let bytes = serde_json::to_vec(&record).ok()?;
-    if let Err(error) = crate::paths::write_atomic(&dir.join(FILE), &bytes, 0o600) {
-        tracing::warn!(error = %format!("{error:#}"), "cannot persist the boot identity");
+    let mut failure = None;
+    let persisted = retry(PERSIST_ATTEMPTS, || {
+        failure = crate::paths::write_atomic(&dir.join(FILE), &bytes, 0o600).err();
+        failure.is_none() && Record::load(dir).as_ref() == Some(&record)
+    });
+    if !persisted {
+        let error = failure.map_or("it reads back differently".into(), |e| format!("{e:#}"));
+        tracing::warn!(%error, "cannot persist the boot identity");
         return None;
     }
-    (Record::load(dir)? == record).then_some(record.boot_id)
+    Some(record.boot_id)
 }
 
 /// Prefetcher boot counter, also the marker of `selfprotect::posture::clock`.
@@ -374,9 +397,13 @@ mod tests {
             (Some(0), Some(T)),
             (Some(22), Some(0)),
             (Some(22), Some(u64::MAX)),
+            // Clock without battery: 1980-01-01 and just before the limit.
+            (Some(22), Some(119_600_064_000_000_000)),
+            (Some(22), Some(EARLIEST_BOOT - 1)),
         ] {
             assert_eq!(OsBoot::new(counter, started), None);
         }
+        assert!(boot(22, EARLIEST_BOOT).is_some());
         let dir = TempDir::new();
         assert_eq!(mint_in(dir.path(), None), None);
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
@@ -435,6 +462,30 @@ mod tests {
         assert_eq!(mint_in(dir.path(), boot(22, T)), None);
         drop(lock);
         assert!(mint_in(dir.path(), boot(22, T)).is_some());
+    }
+
+    #[test]
+    fn a_record_written_while_waiting_for_the_lock_is_used() {
+        let dir = TempDir::new();
+        let id = mint_in(dir.path(), boot(22, T)).unwrap();
+        let lock = std::fs::File::create(dir.path().join(LOCK_FILE)).unwrap();
+        lock.lock().unwrap();
+        let waited = |now: Option<OsBoot>| mint(dir.path(), now.unwrap()).map(|id| id.to_string());
+        assert_eq!(waited(boot(22, T)), Some(id));
+        // The record of another boot is still none.
+        assert_eq!(waited(boot(23, T + 9_000_000_000)), None);
+    }
+
+    #[test]
+    fn a_retry_ends_with_the_first_success_or_the_last_attempt() {
+        for (succeeds_at, attempts, done) in [(1, 1, true), (3, 3, true), (9, 4, false)] {
+            let mut calls = 0;
+            let result = retry(4, || {
+                calls += 1;
+                calls == succeeds_at
+            });
+            assert_eq!((calls, result), (attempts, done));
+        }
     }
 
     #[cfg(unix)]
