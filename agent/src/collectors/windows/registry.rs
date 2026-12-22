@@ -2,7 +2,8 @@
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegGetValueW,
     RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RRF_NOEXPAND,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
 };
 
 /// Which hive a read targets.
@@ -381,6 +382,32 @@ pub fn delete_value(path: &str, name: &str, view: u32) -> Result<(), u32> {
 /// when missing (an existing key keeps its security descriptor). `view` is a
 /// `KEY_WOW64_*` flag. Returns the Win32 status on failure.
 pub fn set_string(path: &str, name: &str, value: &str, view: u32) -> Result<(), u32> {
+    let hive = Hive::LocalMachine;
+    write_string(hive, path, name, value, view, REG_OPTION_NON_VOLATILE)
+}
+
+/// An identifier that lives exactly as long as the running kernel: a random
+/// value in a volatile key, created on first use. Such a key is gone after a
+/// full shutdown or restart but survives hibernation and fast startup, which
+/// is also how `GetTickCount64` behaves. `None` when it cannot be stored.
+pub fn volatile_id(hive: Hive, path: &str, name: &str) -> Option<String> {
+    let read = || string_in(hive, path, name, RRF_SUBKEY_WOW6464KEY);
+    if let Some(id) = read() {
+        return Some(id);
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    write_string(hive, path, name, &id, KEY_WOW64_64KEY, REG_OPTION_VOLATILE).ok()?;
+    read()
+}
+
+fn write_string(
+    hive: Hive,
+    path: &str,
+    name: &str,
+    value: &str,
+    view: u32,
+    options: u32,
+) -> Result<(), u32> {
     let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
@@ -389,11 +416,11 @@ pub fn set_string(path: &str, name: &str, value: &str, view: u32) -> Result<(), 
     // data length is the byte size of the terminated UTF-16 buffer.
     unsafe {
         let status = RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
+            hive.key(),
             path.as_ptr(),
             0,
             std::ptr::null_mut(),
-            REG_OPTION_NON_VOLATILE,
+            options,
             KEY_SET_VALUE | view,
             std::ptr::null(),
             &mut key,
@@ -425,5 +452,27 @@ mod value_budget_tests {
     fn aggregate_limit_applies_even_when_each_value_fits() {
         assert!(super::value_fits(2 * 1024 * 1024 - 1, 1));
         assert!(!super::value_fits(2 * 1024 * 1024, 1));
+    }
+}
+
+#[cfg(test)]
+mod volatile_tests {
+    use super::*;
+    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+
+    #[test]
+    fn a_volatile_id_is_stable_and_its_key_cannot_hold_permanent_children() {
+        let path = format!("Software\\trapd-test-{}", uuid::Uuid::new_v4());
+        let hive = Hive::CurrentUser;
+        let first = volatile_id(hive, &path, "Id").expect("an id");
+        assert_eq!(first.len(), 32);
+        assert_eq!(volatile_id(hive, &path, "Id").as_ref(), Some(&first));
+        // ERROR_CHILD_MUST_BE_VOLATILE: only a volatile parent answers this.
+        let child = format!("{path}\\child");
+        let options = REG_OPTION_NON_VOLATILE;
+        assert_eq!(write_string(hive, &child, "x", "y", 0, options), Err(1021));
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: terminated string; deletes only the key created above.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr()) };
     }
 }

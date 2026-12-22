@@ -4,7 +4,7 @@
 //!
 //! | file | contexts |
 //! |---|---|
-//! | `<config>/command_signing.pub` | command, config, update directive |
+//! | `<config>/command_signing.pub` | command, config, update directive, signed time |
 //! | `<release dir>/release_signing.pub` | release statement |
 //! | `<release dir>/maintenance_signing.pub` | maintenance token |
 //!
@@ -67,6 +67,14 @@ static HYBRID_READY: OnceLock<bool> = OnceLock::new();
 const EPOCH_FILE: &str = crate::update::trust_state::SIG_POLICY_EPOCH_FILE;
 const COMMAND_MLDSA: &str = "command_signing.mldsa65.pub";
 const MAINTENANCE_MLDSA: &str = "maintenance_signing.mldsa65.pub";
+
+/// What the pinned command key signs, on its own or as a hybrid pair.
+const CONTROL_KEY_CONTEXTS: [Context; 4] = [
+    Context::Command,
+    Context::Config,
+    Context::UpdateDirective,
+    Context::Time,
+];
 
 /// True when the installed verifier trusts hybrid keys for every control
 /// context (reported as `sig_hybrid` in the heartbeat).
@@ -195,6 +203,19 @@ pub fn get_or_init_persisted() -> Option<Arc<Verifier>> {
     })
 }
 
+/// A verifier from the keys pinned right now, for the trust service: it must
+/// not depend on what this process installed at its start.
+pub(crate) fn build_from_pins(agent_id: &str, project_id: &str) -> Result<Verifier> {
+    build(
+        agent_id,
+        project_id,
+        &crate::prevention::command_pubkey_path(),
+        &crate::update::release_key_dir(),
+        &EpochFiles::open(),
+    )
+    .map(|(verifier, _)| verifier)
+}
+
 fn read_ed25519(path: &Path) -> Result<Option<Vec<u8>>> {
     read_raw_key(path, SigAlg::Ed25519)
 }
@@ -218,10 +239,7 @@ pub(crate) fn build(
 ) -> Result<(Verifier, bool)> {
     let command = read_ed25519(command_key)?
         .with_context(|| format!("command key {} missing", command_key.display()))?;
-    let mut keys: Vec<(Vec<u8>, Vec<Context>)> = vec![(
-        command,
-        vec![Context::Command, Context::Config, Context::UpdateDirective],
-    )];
+    let mut keys: Vec<(Vec<u8>, Vec<Context>)> = vec![(command, CONTROL_KEY_CONTEXTS.to_vec())];
     let optional: [(PathBuf, Context); 2] = [
         (release_dir.join("release_signing.pub"), Context::Release),
         (
@@ -263,7 +281,7 @@ pub(crate) fn build(
         (
             command_key.with_file_name(COMMAND_MLDSA),
             Some(&keys[0].0),
-            vec![Context::Command, Context::Config, Context::UpdateDirective],
+            CONTROL_KEY_CONTEXTS.to_vec(),
         ),
         (
             release_dir.join(MAINTENANCE_MLDSA),

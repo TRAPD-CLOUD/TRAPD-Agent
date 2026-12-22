@@ -144,6 +144,19 @@ impl ResultOutbox {
         Ok(())
     }
 
+    /// Report a command that a previous run was allowed to execute and never
+    /// finished. No effect if this outbox already knows it.
+    pub fn record_interrupted(&self, command_id: Uuid, kind: &str) -> Result<()> {
+        self.begin(command_id, kind)?;
+        self.set_outcome(
+            command_id,
+            ResultStatus::InterruptedUnknown,
+            INTERRUPTED_REASON,
+            &Value::Null,
+        );
+        Ok(())
+    }
+
     /// Record the first result of a started command. Later calls are ignored.
     pub fn finish(&self, command_id: Uuid, success: bool, reason: &str, details: &Value) {
         self.set_outcome(
@@ -277,6 +290,32 @@ mod tests {
         // and stays so on disk
         let again = ResultOutbox::load(&path).unwrap();
         assert_eq!(again.pending(), pending);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_command_is_reported_once_and_never_overwrites_a_result() {
+        let path = temp_path();
+        let outbox = ResultOutbox::load(&path).unwrap();
+        // Crash between consumption and the intent: the outbox knows nothing.
+        let unknown = Uuid::new_v4();
+        outbox.record_interrupted(unknown, "kill_pid").unwrap();
+        outbox.record_interrupted(unknown, "kill_pid").unwrap();
+        // Crash after the result, before the trust record was closed.
+        let done = Uuid::new_v4();
+        outbox.begin(done, "block_ip").unwrap();
+        outbox.finish(done, true, "blocked", &Value::Null);
+        outbox.record_interrupted(done, "block_ip").unwrap();
+        let status: Vec<_> = ResultOutbox::load(&path)
+            .unwrap()
+            .pending()
+            .into_iter()
+            .map(|e| e.outcome.unwrap().status)
+            .collect();
+        assert_eq!(
+            status,
+            vec![ResultStatus::InterruptedUnknown, ResultStatus::Succeeded]
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

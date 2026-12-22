@@ -37,7 +37,7 @@ expect_mode /var/log/trapd "700 root:root"
 expect_mode /usr/lib/systemd/system/trapd-agent.service "644 root:root"
 expect_mode /usr/lib/systemd/system/trapd-guard.service "644 root:root"
 check "no setuid/setgid or world-writable file in the package" \
-    bash -c '! dpkg -L trapd-agent | while read -r p; do [ -f "$p" ] && stat -c "%a" "$p"; done | grep -Eq "^[0-7]{4}$|[2367]$"'
+    bash -c '! dpkg -L trapd-agent | while read -r p; do [ -f "$p" ] && stat -L -c "%a" "$p"; done | grep -Eq "^[0-7]{4}$|[2367]$"'
 check "agent.env points at the baked backend and has no token" \
     bash -c 'grep -qx "TRAPD_BACKEND_URL=https://api.example.test" /etc/trapd/agent.env && ! grep -q TRAPD_ENROLL_TOKEN /etc/trapd/agent.env'
 check "baseline matches the installed binary" \
@@ -54,7 +54,7 @@ check "both units keep the shared runtime directory" \
 check "apply unit runs /usr/bin and may write /usr/bin" \
     bash -c 'grep -qx "ExecStart=/usr/bin/trapd-agent --apply-update" /usr/lib/systemd/system/trapd-agent-update.service && grep -q "^ReadWritePaths=/usr/bin " /usr/lib/systemd/system/trapd-agent-update.service'
 check "no active /usr/local/bin reference in any unit" \
-    bash -c '! grep -hv "^[[:space:]]*#" /usr/lib/systemd/system/trapd-agent*.service /usr/lib/systemd/system/trapd-guard.service /usr/lib/systemd/system/trapd-agent-update.path | grep -q /usr/local/bin'
+    bash -c '! grep -hv "^[[:space:]]*#" /usr/lib/systemd/system/trapd-agent*.service /usr/lib/systemd/system/trapd-guard.service /usr/lib/systemd/system/trapd-agent-update.path /usr/lib/systemd/system/trapd-trust.service | grep -q /usr/local/bin'
 check "logrotate conffile registered" bash -c 'dpkg-query -W -f="\${Conffiles}" trapd-agent | grep -q /etc/logrotate.d/trapd'
 check "postinst printed the pairing hint" grep -q 'pairing.txt' /tmp/install1.log
 
@@ -91,6 +91,7 @@ check "upgrade preserves the release verification key" test -f /etc/trapd-releas
 check "daemon-reload called" grep -qx 'daemon-reload' /tmp/systemctl.log
 check "units enabled" grep -qx 'enable trapd-agent.service trapd-guard.service trapd-agent-update.path' /tmp/systemctl.log
 check "agent restarted on upgrade" grep -qx 'try-restart trapd-agent.service' /tmp/systemctl.log
+check "trust socket enabled and started before the agent" bash -c 'grep -qx "enable trapd-trust.socket" /tmp/systemctl.log && [ "$(grep -nx "start trapd-trust.socket" /tmp/systemctl.log | cut -d: -f1)" -lt "$(grep -nx "try-restart trapd-agent.service" /tmp/systemctl.log | cut -d: -f1)" ]'
 check "guard started on upgrade (older packages had none)" grep -qx 'start trapd-guard.service' /tmp/systemctl.log
 check "operator edit still there after upgrade" grep -qx '# local edit' /etc/trapd/agent.env
 
@@ -100,6 +101,7 @@ echo EXPIRED-CODE > /var/lib/trapd/pairing.txt
 : > /tmp/systemctl.log
 PATH="$STUB:$PATH" dpkg -r trapd-agent >/dev/null 2>&1 && ok "remove succeeds" || fail "remove"
 check "guard, agent and path unit stopped (guard first)" grep -qx 'stop trapd-agent-update.path trapd-guard.service trapd-agent.service' /tmp/systemctl.log
+check "trust socket and helper stopped and disabled" bash -c 'grep -qx "stop trapd-trust.socket trapd-trust.service" /tmp/systemctl.log && grep -qx "disable trapd-trust.socket" /tmp/systemctl.log'
 check "units disabled" grep -qx 'disable trapd-agent.service trapd-guard.service trapd-agent-update.path' /tmp/systemctl.log
 check "binary removed" bash -c '[ ! -e /usr/bin/trapd-agent ]'
 check ".prev/.new leftovers removed" \
@@ -202,6 +204,7 @@ chmod +x "$STUB/curl"
 PATH="$STUB:$PATH" bash /work/install.sh >/tmp/script-install.log 2>&1 \
     && ok "full script reinstall succeeds" || { fail "script reinstall"; cat /tmp/script-install.log; }
 check "script replaces the binary" cmp /work/assets/trapd-agent-linux-x86_64 /usr/local/bin/trapd-agent
+check "script links trapdctl" test "$(readlink /usr/local/bin/trapdctl)" = trapd-agent
 check "script refreshes binary baseline" \
     bash -c '[ "$(cat /etc/trapd/binary.sha256)" = "sha256:$(sha256sum /usr/local/bin/trapd-agent | cut -d" " -f1)" ]'
 check "script removes prior self-update signature" test ! -e /etc/trapd/binary.sig
@@ -251,9 +254,10 @@ echo "== migration from install.sh to the package"
 # terminal: an unmodified install.sh logrotate file must not cause a prompt.
 check "install.sh left its logrotate file" test -f /etc/logrotate.d/trapd
 cp /etc/logrotate.d/trapd /tmp/script-logrotate
-rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapd-update \
+rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapdctl /usr/local/bin/trapd-update \
       /etc/systemd/system/trapd-agent.service /etc/systemd/system/trapd-guard.service \
       /etc/systemd/system/trapd-agent-update.service /etc/systemd/system/trapd-agent-update.path \
+      /etc/systemd/system/trapd-trust.service /etc/systemd/system/trapd-trust.socket \
       /etc/systemd/system/trapd-update.service /etc/systemd/system/trapd-update.timer
 PATH="$STUB:$PATH" dpkg -i "$V1" </dev/null >/tmp/migrate.log 2>&1 \
     && ok "dpkg -i after the hint succeeds non-interactively" || { fail "migration dpkg -i"; cat /tmp/migrate.log; }

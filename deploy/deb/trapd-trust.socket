@@ -1,0 +1,18 @@
+# Local socket of the policy trust helper. systemd owns it, so there is always
+# one and nobody else can take its place; the first connection starts the
+# service. It lives in the trust directory because the agent cannot write there;
+# /run may stay writable for it even under ProtectSystem=strict. Debian package copy; install.sh writes the same unit inline and the
+# self-repair (agent/src/update/units.rs) installs it on older hosts.
+[Unit]
+Description=TRAPD Agent policy trust socket
+
+[Socket]
+ListenStream=/var/lib/trapd-trust/helper.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

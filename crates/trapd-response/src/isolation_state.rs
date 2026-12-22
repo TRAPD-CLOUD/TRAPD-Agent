@@ -7,6 +7,7 @@
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,84 @@ fn clear(path: &Path) -> Result<()> {
     }
 }
 
+/// How long a change waits for another one, which runs a few firewall commands.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Serialises changes of the isolation between processes: `trapdctl` can lift
+/// it while the agent is starting and restoring it. Neither containment nor its
+/// release depends on the lock: without it the change goes ahead, logged.
+fn exclusive(path: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(path.with_extension("lock")) {
+        Ok(file) => file,
+        Err(error) => {
+            warn!(%error, "isolation changes are not serialised");
+            return None;
+        }
+    };
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                warn!(%error, "isolation changes are not serialised");
+                return None;
+            }
+        }
+    }
+}
+
+/// Apply the recorded isolation again after a restart. Reads the record under
+/// the lock, so an isolation released in the meantime is not brought back.
+/// Returns what was applied, or `None` if nothing is recorded.
+pub fn reapply(
+    path: &Path,
+    apply: impl Fn(&[IpAddr]) -> Result<()>,
+) -> Result<Option<IsolationState>> {
+    let _lock = exclusive(path);
+    let Some(recorded) = load(path)? else {
+        return Ok(None);
+    };
+    apply(&recorded.resolved)?;
+    Ok(Some(recorded))
+}
+
+/// Replace the allowlist of an isolation that is still the recorded one; does
+/// nothing if it was released or changed in the meantime.
+pub fn refresh(
+    path: &Path,
+    recorded: &IsolationState,
+    resolved: Vec<IpAddr>,
+    apply: impl Fn(&[IpAddr]) -> Result<()>,
+) -> Result<()> {
+    let _lock = exclusive(path);
+    if resolved == recorded.resolved || load(path)?.as_ref() != Some(recorded) {
+        return Ok(());
+    }
+    if let Err(error) = apply(&resolved) {
+        return match apply(&recorded.resolved) {
+            Ok(()) => Err(error),
+            Err(failed) => Err(error.context(format!("rollback failed: {failed:#}"))),
+        };
+    }
+    save(
+        path,
+        &IsolationState {
+            requested: recorded.requested.clone(),
+            resolved,
+        },
+    )
+}
+
 /// Apply isolation and record it. Returns whether the record was stored: a
 /// storage failure must not delay containment, so the caller reports it instead.
 /// A failed apply returns to the earlier state and never releases a host that
@@ -74,6 +153,7 @@ pub fn isolate(
     apply: impl Fn(&[IpAddr]) -> Result<()>,
     lift: impl Fn() -> Result<()>,
 ) -> Result<bool> {
+    let _lock = exclusive(path);
     let previous = load(path);
     let held_before = matches!(previous, Ok(None)).then(held);
     let persisted = match save(path, state) {
@@ -106,6 +186,7 @@ pub fn isolate(
 
 /// Lift isolation, then forget it. If lifting fails the record stays.
 pub fn release(path: &Path, lift: impl Fn() -> Result<()>) -> Result<()> {
+    let _lock = exclusive(path);
     lift()?;
     clear(path)
 }
@@ -135,6 +216,59 @@ mod tests {
         assert_eq!(load(&path).unwrap(), Some(wanted));
         release(&path, || Ok(())).unwrap();
         assert_eq!(load(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn a_release_during_start_is_not_undone() {
+        let path = temp();
+        let wanted = state("10.0.0.1");
+        isolate(&path, &wanted, || Ok(false), |_| Ok(()), || Ok(())).unwrap();
+        assert_eq!(reapply(&path, |_| Ok(())).unwrap(), Some(wanted));
+        assert!(reapply(&path, |_| Err(anyhow!("nft failed"))).is_err());
+        // A release that has started is waited for, then nothing is applied.
+        std::thread::scope(|s| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let releasing = path.clone();
+            s.spawn(move || {
+                release(&releasing, || {
+                    started.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            wait.recv().unwrap();
+            let applied = reapply(&path, |_| panic!("a released host was isolated again"));
+            assert_eq!(applied.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_refresh_changes_only_the_isolation_it_was_made_for() {
+        let path = temp();
+        let (old, new) = (state("10.0.0.1"), state("10.0.0.2"));
+        let applied = RefCell::new(Vec::new());
+        let apply = |ips: &[IpAddr]| {
+            applied.borrow_mut().push(ips.to_vec());
+            Ok(())
+        };
+        refresh(&path, &old, new.resolved.clone(), apply).unwrap();
+        assert!(applied.borrow().is_empty(), "released");
+        save(&path, &old).unwrap();
+        refresh(&path, &old, new.resolved.clone(), apply).unwrap();
+        assert_eq!(applied.take(), std::slice::from_ref(&new.resolved));
+        assert_eq!(load(&path).unwrap().unwrap().resolved, new.resolved);
+        // A failure keeps the recorded allowlist.
+        let now = load(&path).unwrap().unwrap();
+        let fails = |ips: &[IpAddr]| {
+            if ips == old.resolved {
+                Err(anyhow!("nft failed"))
+            } else {
+                Ok(())
+            }
+        };
+        assert!(refresh(&path, &now, old.resolved.clone(), fails).is_err());
+        assert_eq!(load(&path).unwrap(), Some(now));
     }
 
     #[test]

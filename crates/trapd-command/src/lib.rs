@@ -7,3 +7,4 @@
 pub mod commands;
 pub mod ioc_authorization;
 pub mod policy;
+pub mod trust;

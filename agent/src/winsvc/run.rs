@@ -352,6 +352,12 @@ pub(super) async fn run_agent(
         "TRAPD Agent started (windows)"
     );
 
+    crate::trust::windows::start();
+    crate::trust::init();
+    crate::detection::sensor_policy::set_clock(|| {
+        let now = crate::trust::now();
+        (now.effective, now.uncertain)
+    });
     let (persisted_config, config_cache_finding) = config::load_persisted_and_repair_cache()?;
     let agent_config: Arc<RwLock<AgentConfig>> = Arc::new(RwLock::new(persisted_config));
     // Pins from the last verified signed config apply before the first connection.

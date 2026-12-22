@@ -36,6 +36,9 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/selfprotect/acl_policy.rs` / `acl_guard.rs`: self-protection WP2/WP3. `acl_policy` (portable, unit-tested) holds the expected SDDL for the service (`SERVICE_DACL_SDDL`, legacy variant), the service and agent registry keys, the directories and the add-only request dir, an SDDL reader and the drift comparison, plus the findings `selfprotect.service_acl_changed` and `selfprotect.service_registry_changed` (high, T1562.001). `acl_guard` (Windows) checks and re-applies them at start and every 10 min, watches `Services\trapd-agent` and its `Security` subkey with `RegNotifyChangeKeyValue`, and implements the MSI verbs `acl apply` / `acl legacy`. `TRAPD_LEGACY_ACLS=1` (MSI) installs the previous ACLs and writes `HKLM\SOFTWARE\TRAPD\Agent\LegacyAcls=1`, which switches the DACL drift check off. Every descriptor carries an `OWNER RIGHTS` ACE (objects created by SYSTEM are owned by Administrators, whose implicit WRITE_DAC would otherwise defeat the DACL). Detection, not prevention: take-ownership / SeDebugPrivilege still bypass.
 - `agent/src/collectors/registry_watch.rs` + `registry_notify.rs` + `registry_writer.rs` (pure) and `windows/{regwatch,regnotify,regwriter}.rs`: Windows registry persistence sensor. `registry_watch` holds the watch table (`SPECS`: Run keys, services, IFEO, Winlogon, AppInit, Defender, per-user COM servers, UAC shell handlers, scheduled tasks), snapshot, diff, persisted baseline and the per-category storm budget (40 events / 60 s, the rest as one `storm` summary); `registry_notify` wakes the 10 s poll early through `RegNotifyChangeKeyValue`. `registry_writer` + `windows/regwriter.rs` add the writing process and short-lived values from an own ETW session `TRAPD-Agent-Registry` on Microsoft-Windows-Kernel-Registry (keywords SetValueKey, DeleteValueKey, CreateKey, OpenKey) plus Kernel-Process starts/stops for writers that exit early. The callback parses the raw payload, follows key objects to names (at most 8192, cleared when full or when the session loses events) and keeps only writes to watched values; those wait in a queue of at most 2048, limited to 20/s (burst 200), and each poll reconciles them with the diff (`plan_with_writers`). The session stops itself after 5000 lost events and is retried after 15 minutes. Switch: `registry_writer_etw_enabled` in the signed config (and `etw_enabled`). State and counters: coverage `registry_writer_sensor` (`etw|off|unavailable|shed`) and `registry_writer_counters`. Event ids, field names and keyword masks are checked against the published manifest only; behaviour and CPU cost are **not verified on a Windows host**, see the module notes in `registry_writer.rs`.
 - `agent/src/collectors/file_artifact.rs` (pure) + `windows/etw.rs` (`EtwFileActorCollector`): dump and hive files by content (G17, issue #305). The file-actor Kernel-File session (own session `TRAPD-Agent-File`, enabled only with `TRAPD_ETW_FILE_ACTOR=1`) queues every file it sees created/overwritten or written by a process other than System (pid > 4) on a drive-letter path (no UNC, named pipes or unmapped devices); after 2 s without a further write (at most 10 s after the first, or at once on handle cleanup) the first 8 bytes are read (share read/write/delete, reparse points not followed, offline/cloud placeholders skipped), at most 50 files per second, at most 512 pending (overflow counted as `state_capacity_dropped`). `MDMP` with version `0xA793` and `regf` become a `filesystem`/`create` event with `content_kind` `minidump`/`registry_hive`, whatever the name or path, with the writer as `actor` (`pid`, `process_start_time`, `exe`; evidence `kernel`), once per path and kind per 10 min. Rules on these events live in the backend. Timing against `MiniDumpWriteDump`/`RegSaveKey`, delivery of Cleanup records under the session's keywords and the CPU cost are **not verified on a Windows host**; a file deleted within the settle window is missed.
+- `crates/trapd-sig/src/policy_trust.rs`: types, content hash and pure decisions of policy statements, command bindings, signed time and recovery. `tests/policy-trust-vectors.json` is shared with the backend.
+- `crates/trapd-command/src/trust/`: the policy trust record (`record`, atomic `store`), the signed lower time bound (`time`) and the service that decides on both (`service`, `protocol`). Platform neutral.
+- `agent/src/trust/`: where that service runs: `helper.rs` (Linux root helper and its client), `owner.rs` + `windows.rs` (in-process owner and status pipe on Windows, gated off), `host.rs` (keys, clocks, config format), `installation_root.rs` (pin of the recovery root, Linux), `recovery.rs` (runs and reports offline recoveries, Linux), `mod.rs` (what the rest of the agent calls).
 - `agent/src/transport/mod.rs`: event ingest transport.
 - `agent/src/output/mod.rs`: local stdout/file NDJSON output.
 - `agent/src/http/mod.rs`: shared HTTP client, TLS pinning, mTLS, timeouts.
@@ -62,6 +65,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 ## Filesystem Layout
 
 - State dir: default `/var/lib/trapd`, override `TRAPD_STATE_DIR`; contains `device_id`, `credentials.json`, nonces (`command_nonces.json`), `config_issued_at.json` (signed-config `issued_at` high-water mark, `0600`), `agent_config.json` (last verified config, kept across restarts, `0600`), baselines, `honeytokens.json` (deployed-honeytoken register, `0600`), `log_offsets.json` (log-collector inode/offset/journal-cursor store, `0600`), `spool/queue.journal` (persistent event queue, `0600`, dir `0700`), `telemetry.json` (diagnostics report, `0600`), `validation/` (detection validation: `journal.json` crash journal of the running run, `outbox.json` undelivered run reports, `schedule.json` last scheduled run; files `0600`).
+- Trust dir (Linux): `/var/lib/trapd-trust` (`0700` root), read-only for the agent. Besides the update chain's floors it holds the policy trust record `policy-trust-<id>.json`, written only by `trapd-agent trust-helper` (see *Policy trust record*). Once a record exists, `config_issued_at.json` and `command_nonces.json` in the state dir decide nothing.
 - Config dir: default `/etc/trapd`, override `TRAPD_CONFIG_DIR`; contains `agent.env`, `policy.json`, `ca.crt`, `agent.crt`, `agent.key`, `command_signing.pub`.
 - Log dir: default `/var/log/trapd`, override `TRAPD_LOG_DIR`; contains `events.ndjson`.
 - State dir is hardened to `0700`; credentials are atomically written as `0600`.
@@ -247,6 +251,7 @@ accepted:
 - Cadence: `heartbeat_interval_secs` (default 30, floored at 5); the first beat happens immediately at startup.
 - Any non-2xx is logged and ignored by the agent.
 - `detectors` (ADR B-0030 D4, `agent/src/telemetry/detectors.rs`, always present): `catalog_version`, `build`, `detectors[]` (`id`, `capability`, `state` = `enabled|disabled_by_policy|disabled_fault|throttled|shed`, optional `cause`, `counters` `starts`/`faults`) and `capabilities{}` (`state` = `running|degraded|unavailable|disabled_by_policy`, `affected_detectors`). Built from collector lifecycle (supervisor/spawn macro/SensorSupervisor), the live config through `POLICY_GATES`/`FEATURE_GATES` (a new switch that silences a still-running loop goes there), coverage sensor labels, failed event-log channels and eBPF programs, failed and stalled components. Tests fail when a production `impl Collector` is missing from `capability_of` or its `run()` is called outside the registration points. Additive; the backend schema strips it until it reads it. No applied policy revision yet (#612 has no agent-side revision).
+- Response (optional JSON, at most 32 KiB): `signed_time`, an envelope in context `trapd/time/v1` that answers the `time_nonce` of this very request. A command that waits for a newer signed time triggers an extra heartbeat, at most every 4 seconds. On Linux a maintenance command, which is another process, asks for it with the empty file `<state>/time_wanted`; the agent looks every 5 seconds and removes it.
 
 ### `GET /api/v1/agents/{agent_id}/config`
 
@@ -256,6 +261,7 @@ accepted:
 - The config is security-critical (it toggles `prevention_enabled`, the `auto_response_*` switches, `fim_paths`, `honeytoken_response`, `isolation_allowlist_ips`), so it is signed and verified exactly like a response command — the two channels share one verify routine (`load_verifying_key` / `verify_canonical` in `trapd-command` `commands.rs`). The agent **rejects any unsigned/invalid/mis-addressed/rolled-back config** and keeps its last-known-good config.
 - Signature: base64 Ed25519 over `canonical_json(ConfigEnvelope)`, verified with the same raw 32-byte key as commands (`<config>/command_signing.pub`).
 - Envelope is rejected when: signature invalid, `agent_id` is not this agent, `issued_at` is more than 5 minutes in the future, or `issued_at` is not strictly greater than the last applied config's (replay/rollback protection). The high-water mark is persisted to `<state>/config_issued_at.json`, so rollback is refused across restarts too.
+- With a policy trust record these rules move into it, and a v2 config may carry a `policy` statement; see *Policy trust record*.
 - The `ETag` is cached **only after a config is successfully verified+applied**, so a rejected (unsigned/tampered) payload is re-fetched and re-evaluated rather than masked behind a later `304`.
 - Poll cadence: `config_poll_interval_secs` (default 60, floored at 10); the first pull happens immediately at startup. The accepted config is persisted to `<state>/agent_config.json` and reloaded on the next start, so the agent keeps working from last-known-good when the backend is unreachable.
 - The agent now **requires** the body to be a signed `SignedConfig` envelope —
@@ -270,7 +276,7 @@ accepted:
 - Poll cadence: `command_poll_interval_secs`, minimum 2 seconds.
 - Every command must verify against raw 32-byte Ed25519 public key `<config>/command_signing.pub`.
 - Signature input is canonical JSON serialization of `CommandEnvelope`.
-- Accepted command nonces are stored in `<state>/command_nonces.json`; replayed nonces are rejected.
+- Accepted command nonces are stored in `<state>/command_nonces.json`; replayed nonces are rejected. With a policy trust record the nonces live there instead.
 
 ### `POST /api/v1/agents/{agent_id}/validation/runs`
 
@@ -322,6 +328,49 @@ Detection validation ("Proven Coverage", spec TRAPD
 - Fields annotated with `skip_serializing_if = "Option::is_none"` are omitted when null.
 - `serde_json::Value` fields using `skip_serializing_if = "serde_json::Value::is_null"` are omitted when null/default.
 
+## Policy trust record
+
+B-0041; wire contract: `docs/architecture/policy-trust-wire-contract.md` in the
+backend repo. One file per agent identity holds the accepted policy revision
+with its content, membership epoch, trust generation, consumed commands, the
+open time challenge, the time bound and a counter. Every change is one atomic,
+fsynced replacement. An unreadable record is an error, never "empty".
+
+- **Owner.** `trapd-trust.service` (root, no network, no capabilities), started
+  by `trapd-trust.socket` (`/var/lib/trapd-trust/helper.sock`, `0600` root). The agent sends
+  the received message; the helper verifies the signature itself, decides,
+  commits and only then answers. No answer means: not applied, not executed.
+- **Which rules apply** follows from the record alone. No record and no helper:
+  the previous behaviour with the replay files in the state dir. A record and
+  no helper: every config and command is refused. First contact copies the old
+  replay files into the record, once.
+- **After the first accepted statement** configs without a statement and
+  commands without a matching `binding` are refused. Commands live at most 24 h,
+  destructive ones 15 min; destructive and time-critical ones also need a signed
+  time newer than their issue time, else `rejected_time_uncertain`. The same holds
+  for maintenance tokens. De-isolation and other releases need no signed time.
+- **Offline recovery** (contract §7, runbook `deploy/OFFLINE-RECOVERY.md`):
+  `trapdctl recovery challenge|apply` (`agent/src/trapdctl.rs`, a link to this
+  binary, also `trapd-agent ctl`). The helper verifies against the pinned
+  installation root and consumes challenge and authorisation in one commit, with
+  a raised generation in the same commit. `trapdctl` then runs a de-isolation
+  through `isolation_state::release`. An entry left open by a crash is reported
+  as interrupted and never run again. The root is
+  `/var/lib/trapd-trust/installation-root.json`, copied once from
+  `/etc/trapd-release/`; without it every recovery is refused. `trapdctl` runs as
+  root outside the sandbox: it must not read `agent.env` or judge a file itself.
+- **Uncertain time** (boot, clock jump, stale signed time): suppressions with an
+  end date count as expired. Findings that only surface for that reason raise an
+  alert but never reach prevention (`Disposition::AlertOnly`).
+- **Interrupted commands.** A command consumed but not finished before a crash is
+  reported as `interrupted_unknown` at the next start and never run again.
+- **Windows** has the same record, owned by the agent service itself, but it is
+  switched off until its VM acceptance passed (`WINDOWS_TRUST_VERIFIED_ON_VM` in
+  `agent/src/trust/mod.rs`, a constant). Until then it advertises no statements
+  and keeps the previous behaviour. Design, limits and acceptance:
+  `deploy/README-windows.md`, *Policy trust record*.
+- `agent/tests/trust_helper.rs` runs the real helper (needs root).
+
 ## Core Event Schema
 
 ### `AgentEvent`
@@ -337,9 +386,15 @@ Detection validation ("Proven Coverage", spec TRAPD
   "severity": "info|low|medium|high|critical",
   "origin": "EventOrigin, optional",
   "validation": "{run_id, scenario, step}, optional: only on telemetry of a detection-validation scenario",
+  "membership_epoch": "integer >= 1, optional: epoch of the policy held at capture",
   "data": "EventData"
 }
 ```
+
+`membership_epoch` is stamped once, in `AgentEvent::new`, and stays with the
+event in the spool: an event captured before an epoch change is delivered with
+the old epoch. It is absent while the agent holds no policy statement. In OCSF
+it is `unmapped.trapd.membership_epoch`.
 
 `event_id` is assigned **once**, when the event is created, and is never
 regenerated — not on retry, not on queue recovery, not across an agent restart.
@@ -1326,6 +1381,14 @@ Do not substitute `dropped_total`: it includes pre-queue losses and corrupt or
 unsupported journal records that were never successfully replayed. Live
 snapshots read independent counters, so a single heartbeat is not an atomic
 balance check. Compare counters within the same `agent_last_restart` cohort.
+
+Policy trust fields (absent on installs without a working trust helper):
+
+- `policy_statement: 1`: this install can honour signed policy statements.
+- `trust_state`: `{control_epoch, revision, content_sha256, membership_epoch,
+  trust_generation, counter, conflict?}` of the accepted statement.
+- `time_nonce`: single-use request for a signed time, only after the first
+  accepted statement.
 
 ### `Metrics`
 

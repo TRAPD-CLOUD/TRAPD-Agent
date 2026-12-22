@@ -58,6 +58,10 @@ pub struct AlertState {
     /// this field existed; `read_state` replaces and persists it.
     #[serde(default)]
     pub event_id: Uuid,
+    /// Membership epoch at detection; the event may only be built after a
+    /// later start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_epoch: Option<u64>,
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -112,19 +116,20 @@ pub fn next_state(
     failures: u32,
     now: DateTime<Utc>,
 ) -> AlertState {
-    let (detected_at, event_id) = match existing {
-        Some(s) if s.hash == hash && s.delivered_at.is_none() && !s.event_id.is_nil() => {
-            (s.detected_at, s.event_id)
-        }
-        Some(s) if s.hash == hash && s.delivered_at.is_none() => (s.detected_at, Uuid::new_v4()),
-        _ => (now, Uuid::new_v4()),
-    };
+    let pending = existing.filter(|s| s.hash == hash && s.delivered_at.is_none());
     AlertState {
         hash: hash.to_string(),
-        detected_at,
+        detected_at: pending.map_or(now, |s| s.detected_at),
         failures,
         delivered_at: None,
-        event_id,
+        event_id: pending
+            .map(|s| s.event_id)
+            .filter(|id| !id.is_nil())
+            .unwrap_or_else(Uuid::new_v4),
+        membership_epoch: match pending {
+            Some(s) => s.membership_epoch,
+            None => trapd_schema::runtime::membership_epoch(),
+        },
     }
 }
 
@@ -164,6 +169,7 @@ pub fn event(state: &AlertState, agent_id: &str, hostname: &str) -> AgentEvent {
     );
     event.timestamp = state.detected_at;
     event.event_id = state.event_id;
+    event.membership_epoch = state.membership_epoch;
     event
 }
 
@@ -326,6 +332,7 @@ mod tests {
             failures: 1,
             delivered_at: Some(now),
             event_id: Uuid::new_v4(),
+            membership_epoch: None,
         };
         assert!(attempt_due(Some(&s), H2, now));
     }
@@ -339,6 +346,7 @@ mod tests {
             failures: 3,
             delivered_at: Some(at),
             event_id: Uuid::new_v4(),
+            membership_epoch: None,
         };
         assert!(!attempt_due(
             Some(&s),

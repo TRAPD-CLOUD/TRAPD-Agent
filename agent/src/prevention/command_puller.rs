@@ -27,7 +27,9 @@ use tracing::{debug, warn};
 use crate::schema::{EventAction, Severity};
 
 use super::audit::{AuditEmitter, AuditRecord};
-use super::commands::{CommandEnvelope, Verdict, Verifier, WireCommand};
+use super::commands::{CommandEnvelope, Rejection, Verdict, Verifier, WireCommand};
+use crate::trust::Decided;
+use trapd_command::trust::protocol::CommandOutcome;
 
 /// Number of consecutive failed polls before the puller emits a tamper-evident
 /// audit event that the command channel may be severed.
@@ -40,6 +42,9 @@ const POLL_FAILURE_ALERT_THRESHOLD: u32 = 5;
 const MAX_COMMAND_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 const LONG_POLL_WAIT_SECS: u64 = 25;
+/// How long a batch waits for a signed time newer than its commands.
+const SIGNED_TIME_WAIT: Duration = Duration::from_secs(15);
+const SIGNED_TIME_POLL: Duration = Duration::from_secs(1);
 /// Request timeout for a held poll: the hold plus slack for the round trip. The
 /// shared control client's 30 s would sit too close to the 25 s hold.
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(LONG_POLL_WAIT_SECS + 15);
@@ -226,6 +231,9 @@ impl CommandPuller {
             return PollOutcome::Empty;
         }
 
+        // One wait for the whole batch, so a silent time channel cannot hold
+        // back the commands behind it again and again.
+        let time_deadline = Instant::now() + SIGNED_TIME_WAIT;
         for decoded in commands {
             let cmd = match decoded {
                 Decoded::Command(cmd) => *cmd,
@@ -241,7 +249,7 @@ impl CommandPuller {
                     continue;
                 }
             };
-            match self.verifier.verify_wire(&cmd) {
+            match self.consume(&cmd, time_deadline).await {
                 Verdict::Ok(envelope) => {
                     debug!(command_id = %envelope.command_id, "command verified");
                     if self.out.send(envelope).await.is_err() {
@@ -265,11 +273,164 @@ impl CommandPuller {
         }
         PollOutcome::Delivered
     }
+
+    /// Verify and consume one command. Where the trust record exists it
+    /// decides, and nothing is returned for execution before it confirmed that
+    /// the consumption is durable. A command that needs a newer signed time
+    /// waits for the next heartbeat, which this requests at once.
+    async fn consume(&self, cmd: &WireCommand, time_deadline: Instant) -> Verdict {
+        loop {
+            let last_try = Instant::now() >= time_deadline;
+            let decided =
+                crate::trust::consume_command(cmd, last_try, || self.verifier.verify_wire(cmd));
+            let reject = |reason, command_id| Verdict::Rejected(Rejection { reason, command_id });
+            return match decided {
+                Ok(Decided::Legacy(verdict)) => verdict,
+                Ok(Decided::Record(CommandOutcome::Execute { now })) => {
+                    let now = chrono::DateTime::from_timestamp(now, 0).unwrap_or_default();
+                    match self.verifier.authenticate_at(cmd, now) {
+                        Ok(envelope) => Verdict::Ok(envelope),
+                        Err(rejection) => Verdict::Rejected(rejection),
+                    }
+                }
+                Ok(Decided::Record(CommandOutcome::Refused { reason, command_id })) => {
+                    reject(reason, command_id)
+                }
+                Ok(Decided::Record(CommandOutcome::NeedsTime {})) => {
+                    crate::trust::want_time();
+                    tokio::time::sleep(SIGNED_TIME_POLL).await;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(error = %e, "command not consumed");
+                    reject("cannot persist replay protection".into(), None)
+                }
+            };
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::test_support::{
+        command_wire, config_wire, signed_time, verifier, write_pubkey, TestHost, AGENT,
+    };
+
+    fn puller(host: &TestHost) -> CommandPuller {
+        let key = write_pubkey(&host.root);
+        let nonces = host.state().join("command_nonces.json");
+        let verifier = Verifier::new(&key, AGENT.into(), &nonces)
+            .unwrap()
+            .with_v2(Arc::new(self::verifier()));
+        let (audit, _) = tokio::sync::mpsc::channel(8);
+        let (out, _) = tokio::sync::mpsc::channel(8);
+        CommandPuller {
+            client: crate::http::BackendClient::for_tests(),
+            url: String::new(),
+            tokens: crate::identity::SessionTokens::fixed("t"),
+            verifier: Arc::new(verifier),
+            audit: AuditEmitter::new(audit, AGENT.into(), "h".into()),
+            out,
+            interval: INTERVAL,
+        }
+    }
+
+    fn accept_statement() {
+        let done = crate::trust::admit_config(config_wire(60, Some(7), None), || ()).unwrap();
+        assert!(matches!(done, Decided::Record(_)));
+    }
+
+    fn wire(kind: serde_json::Value, bound: bool) -> (uuid::Uuid, WireCommand) {
+        let (id, wire) = command_wire(kind, bound);
+        (id, serde_json::from_value(wire).unwrap())
+    }
+
+    fn rejected(verdict: Verdict) -> String {
+        match verdict {
+            Verdict::Rejected(r) => r.reason,
+            Verdict::Ok(_) => panic!("accepted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_runs_once_and_only_after_the_record_confirmed_it() {
+        let host = TestHost::new();
+        host.up();
+        let p = puller(&host);
+        let list = serde_json::json!({"kind":"list_directory","path":"/etc"});
+        let (id, cmd) = wire(list.clone(), false);
+        let now = Instant::now();
+        assert!(matches!(p.consume(&cmd, now).await, Verdict::Ok(e) if e.command_id == id));
+        rejected(p.consume(&cmd, now).await);
+        assert!(
+            !host.state().join("command_nonces.json").exists(),
+            "the old store is no longer used"
+        );
+        // Committed but not confirmed, and not reachable at all.
+        let (lost, cmd) = wire(list.clone(), false);
+        host.loses_answers();
+        rejected(p.consume(&cmd, now).await);
+        host.up();
+        rejected(p.consume(&cmd, now).await);
+        host.down();
+        rejected(p.consume(&wire(list, false).1, now).await);
+        // After a restart both consumed commands are open, i.e. interrupted.
+        host.up();
+        let open: Vec<_> = crate::trust::open_commands()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.command_id)
+            .collect();
+        assert_eq!(open.len(), 2);
+        assert!(open.contains(&id) && open.contains(&lost));
+        crate::trust::finish_command(id, false);
+        crate::trust::finish_command(lost, true);
+        assert!(crate::trust::open_commands().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_destructive_command_waits_for_signed_time_and_is_refused_without() {
+        let host = TestHost::new();
+        host.up();
+        accept_statement();
+        let p = puller(&host);
+        let kill = serde_json::json!({"kind":"kill_pid","pid":4242});
+        assert_eq!(
+            rejected(p.consume(&wire(kill.clone(), true).1, Instant::now()).await),
+            "rejected_time_uncertain"
+        );
+        assert_eq!(
+            rejected(
+                p.consume(&wire(kill.clone(), false).1, Instant::now())
+                    .await
+            ),
+            "rejected_binding_missing"
+        );
+        let (id, cmd) = wire(kill, true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (verdict, ()) = tokio::join!(p.consume(&cmd, deadline), async {
+            // The heartbeat that the waiting command asks for.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let nonce = crate::trust::beat().time_nonce.unwrap();
+            let time = signed_time(&nonce, chrono::Utc::now().timestamp() + 2);
+            let body = serde_json::json!({ "signed_time": time });
+            crate::trust::accept_signed_time(&serde_json::to_vec(&body).unwrap());
+        });
+        assert!(matches!(verdict, Verdict::Ok(e) if e.command_id == id));
+    }
+
+    #[tokio::test]
+    async fn without_a_record_or_helper_the_old_nonce_store_is_used() {
+        let host = TestHost::new();
+        host.down();
+        let p = puller(&host);
+        let (id, cmd) = wire(serde_json::json!({"kind":"kill_pid","pid":4242}), false);
+        let now = Instant::now();
+        assert!(matches!(p.consume(&cmd, now).await, Verdict::Ok(e) if e.command_id == id));
+        rejected(p.consume(&cmd, now).await);
+        assert!(host.state().join("command_nonces.json").exists());
+    }
 
     const INTERVAL: Duration = Duration::from_secs(10);
 

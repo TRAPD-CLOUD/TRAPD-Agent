@@ -457,7 +457,8 @@ all three bundles were signed (`vars.TRAPD_PUBLISH_V2_BUNDLES=true`).
    unit (and the agent if the drop-in changed), re-checks, and only then
    starts the apply helper again under the new unit. Any error stops the
    repair, keeps the running binary, and leaves the staged offer for the next
-   trigger. Only `trapd-agent-update.service`, `trapd-agent-update.path` and
+   trigger. Only `trapd-agent-update.service`, `trapd-agent-update.path`,
+   `trapd-trust.service`, `trapd-trust.socket` (both created if missing) and
    an existing `/etc/systemd/system/trapd-agent.service.d/deception.conf` are
    managed; a unit loaded from outside `/etc/systemd/system`,
    `/usr/lib/systemd/system` or `/lib/systemd/system` makes the helper fail
@@ -469,6 +470,11 @@ all three bundles were signed (`vars.TRAPD_PUBLISH_V2_BUNDLES=true`).
    `systemctl cat trapd-agent-update.service | grep StateDirectory=trapd-trust`
    and `journalctl -u trapd-agent-unit-repair`. A v2 update records the
    delegation epoch and release policy epoch in the trust state.
+   The policy trust helper needs its socket: `systemctl is-active
+   trapd-trust.socket`. Without it an agent does not advertise policy
+   statements; one that already accepted a statement refuses signed changes.
+   Never roll such a host back to a release without the helper: that release
+   does not know the record and would fall back to the old replay files.
 3. Release N+1 sets `BUILD_RELEASE_EPOCH = 1`, and new delegations carry
    `--release-policy-epoch 1`. From then on, v1 blobs are refused (no downgrade
    to v1 signatures).

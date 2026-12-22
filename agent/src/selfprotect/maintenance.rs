@@ -484,6 +484,10 @@ pub(crate) fn authorize(
             return Err(e.into());
         }
     };
+    // The local clock alone cannot show that a token is still current.
+    let ends_protection = matches!(purpose, Purpose::Stop | Purpose::Uninstall);
+    crate::trust::check_maintenance_token(claims.iat, claims.exp, ends_protection)
+        .inspect_err(|e| warn!(error = %e, "maintenance token rejected"))?;
     store.claim(&claims, now).inspect_err(|e| {
         warn!(error = %e, "maintenance token not accepted");
     })?;

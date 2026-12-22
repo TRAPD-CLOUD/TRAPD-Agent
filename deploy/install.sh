@@ -433,6 +433,7 @@ install -d -m 0755 -o root -g root "$RELEASE_KEY_DIR"
 install -m 0644 -o root -g root "$RELEASE_STAGE/release-key.raw" "$RELEASE_KEY_FILE"
 install -m 0755 "$RELEASE_STAGE/$BINARY_NAME" "${INSTALL_BIN}.new"
 mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN"
+ln -sfn trapd-agent "$(dirname "$INSTALL_BIN")/trapdctl"
 install -d -m 0755 "$EBPF_INSTALL_DIR"
 install -m 0644 "$RELEASE_STAGE/$EBPF_BINARY_NAME" "$EBPF_INSTALL_BIN"
 command -v restorecon &>/dev/null && restorecon -F "$INSTALL_BIN" "$EBPF_INSTALL_BIN" || true
@@ -772,6 +773,71 @@ Unit=trapd-agent-update.service
 WantedBy=multi-user.target
 EOF
 
+# ── Policy trust helper ──────────────────────────────────────────────────────
+# The only writer of the policy trust record in /var/lib/trapd-trust. systemd
+# owns the socket and starts the helper for the agent's first request.
+TRUST_SERVICE_FILE="/etc/systemd/system/trapd-trust.service"
+TRUST_SOCKET_FILE="/etc/systemd/system/trapd-trust.socket"
+
+cat > "$TRUST_SERVICE_FILE" <<'EOF'
+[Unit]
+Description=TRAPD Agent policy trust helper
+Requires=trapd-trust.socket
+After=trapd-trust.socket
+# Every command and config waits for this service. A start limit would turn a
+# few quick restarts into a lasting outage.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/trapd-agent trust-helper
+Environment=TRAPD_STATE_DIR=/var/lib/trapd
+Environment=TRAPD_CONFIG_DIR=/etc/trapd
+Environment=TRAPD_LOG_DIR=/var/log/trapd
+Environment=RUST_LOG=info
+UMask=0077
+StateDirectory=trapd-trust
+StateDirectoryMode=0700
+# Everything else, the agent's own state included, is read-only.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+NoNewPrivileges=true
+MemoryDenyWriteExecute=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+ProtectClock=true
+ProtectHostname=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+EOF
+
+cat > "$TRUST_SOCKET_FILE" <<'EOF'
+[Unit]
+Description=TRAPD Agent policy trust socket
+
+[Socket]
+ListenStream=/var/lib/trapd-trust/helper.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+EOF
+
 # ── Logrotate config ──────────────────────────────────────────────────────────
 cat > "$LOGROTATE_FILE" <<'EOF'
 /var/log/trapd/events.ndjson {
@@ -800,6 +866,10 @@ install -d -m 0700 -o root -g root /var/lib/trapd-trust
 
 # ── Enable services ───────────────────────────────────────────────────────────
 systemctl daemon-reload
+# Before the agent, so that it finds the socket at its first start.
+# Never fatal: without it the agent runs without signed policy statements.
+systemctl enable --now trapd-trust.socket \
+    || echo "WARNING: trapd-trust.socket did not start; check 'systemctl status trapd-trust.socket'." >&2
 systemctl enable --now trapd-agent trapd-guard
 systemctl enable --now trapd-agent-update.path
 # The signed in-agent channel owns automatic rollout. Never enable the legacy

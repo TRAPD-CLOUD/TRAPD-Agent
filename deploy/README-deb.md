@@ -60,6 +60,7 @@ to check the systemd code paths. It does not start the agent.
 | Path | Notes |
 |---|---|
 | `/usr/bin/trapd-agent` | FHS location. The signed updater replaces `std::env::current_exe()`, i.e. exactly this file, so no `/usr/local/bin` is involved. |
+| `/usr/bin/trapdctl` | link to `trapd-agent`; offline recovery, see `OFFLINE-RECOVERY.md`. |
 | `/usr/lib/trapd-agent/trapd-agent-exec` | eBPF object, the updater's default target. |
 | `/usr/lib/systemd/system/trapd-agent.service` | `deploy/trapd-agent.service` with the binary path rewritten (asserted at build time). |
 | `/usr/lib/systemd/system/trapd-agent-update.{path,service}` | `deploy/deb/` copies of the units `install.sh` writes inline, with `/usr/bin` in `ReadWritePaths`. |
@@ -119,6 +120,10 @@ Interaction between dpkg and the self-update:
   trapd-agent` restores it. Upgrades are never gated. A root user can still
   bypass a package script; the honest promise is that an unauthorized stop or
   removal is reported (`selfprotect.service_stop_requested`), not prevented.
+  Once the agent has accepted a signed policy statement, the token may live at
+  most 15 minutes and the running agent must reach the backend: the removal
+  waits up to 90 seconds for a signed time and is otherwise refused with
+  `rejected_time_uncertain`.
 - **purge**: deletes `/var/lib/trapd`, `/var/log/trapd`, `/etc/trapd` and
   `/etc/trapd-release`. **This removes the device credentials and the mTLS key;
   the device has to pair again.** Symlinked data directories are unlinked, never followed.

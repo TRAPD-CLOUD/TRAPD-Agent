@@ -39,6 +39,7 @@ mod envelope;
 mod epoch;
 mod error;
 mod policy;
+pub mod policy_trust;
 mod scope;
 mod sign;
 mod trust;

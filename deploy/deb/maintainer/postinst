@@ -84,7 +84,10 @@ configure)
         systemctl daemon-reload || warn "systemctl daemon-reload failed"
         systemctl enable trapd-agent.service trapd-guard.service trapd-agent-update.path >/dev/null 2>&1 \
             || warn "could not enable trapd-agent units"
+        systemctl enable trapd-trust.socket >/dev/null 2>&1 || warn "could not enable trapd-trust.socket"
         if start_allowed; then
+            # Before the agent, so that it finds the socket at its start.
+            systemctl start trapd-trust.socket || warn "could not start trapd-trust.socket"
             if [ -n "$2" ]; then
                 # Upgrade/reinstall: run the new binary. Claim the restart as a
                 # planned upgrade first (short-lived marker; the backend accepts it

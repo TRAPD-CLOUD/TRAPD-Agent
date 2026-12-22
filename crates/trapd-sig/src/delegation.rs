@@ -4,7 +4,7 @@
 //! root set (SLH-DSA-SHAKE-192s AND Ed25519, pinned in the agent binary)
 //!  └─ delegation  (context trapd/delegation/v1, signed by a root key)
 //!      ├─ release key     (role release:     trapd/release/v1)
-//!      ├─ control key     (role control:     cmd, config, update directive)
+//!      ├─ control key     (role control:     cmd, config, update directive, time)
 //!      └─ maintenance key (role maintenance: trapd/maint/v1)
 //! ```
 //!
@@ -69,7 +69,12 @@ impl Role {
     pub const fn contexts(self) -> &'static [Context] {
         match self {
             Role::Release => &[Context::Release],
-            Role::Control => &[Context::Command, Context::Config, Context::UpdateDirective],
+            Role::Control => &[
+                Context::Command,
+                Context::Config,
+                Context::UpdateDirective,
+                Context::Time,
+            ],
             Role::Maintenance => &[Context::Maintenance],
         }
     }
@@ -92,7 +97,7 @@ impl PublicKeyPart {
     }
 }
 
-fn decode_parts(parts: &[PublicKeyPart]) -> Result<Vec<(SigAlg, Vec<u8>)>, Error> {
+pub(crate) fn decode_parts(parts: &[PublicKeyPart]) -> Result<Vec<(SigAlg, Vec<u8>)>, Error> {
     parts
         .iter()
         .map(|p| {
@@ -156,7 +161,11 @@ impl RootSet {
             if algs != ROOT_ALGS.into_iter().collect() || parts.len() != ROOT_ALGS.len() {
                 return Err(Error::Key("root key must be SLH-DSA-SHAKE-192s + Ed25519"));
             }
-            let key = TrustedKey::new(parts, [Context::Delegation], None)?;
+            let key = TrustedKey::new(
+                parts,
+                [Context::Delegation, Context::RecoveryDelegation],
+                None,
+            )?;
             if set.trust.get(key.key_id()).is_some() {
                 return Err(Error::Key("duplicate root key"));
             }
@@ -205,6 +214,10 @@ impl RootSet {
         self.key_ids.is_empty()
     }
 
+    pub(crate) fn trust_store(&self) -> &TrustStore {
+        &self.trust
+    }
+
     /// Key ids of the root keys (`k1-…`), the fingerprints published for
     /// customers.
     pub fn key_ids(&self) -> &[String] {
@@ -235,7 +248,7 @@ impl VerifiedDelegation {
     }
 }
 
-fn root_policy() -> VerifierPolicy {
+pub(crate) fn root_policy() -> VerifierPolicy {
     VerifierPolicy::hybrid(0)
 }
 

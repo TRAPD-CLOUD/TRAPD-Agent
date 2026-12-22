@@ -97,6 +97,8 @@ pub async fn ping_guard(ping: &Ping, timeout: Duration) -> Result<(Pong, Option<
 }
 
 pub use imp::Listener;
+#[cfg(windows)]
+pub use imp::{connect_named, PIPE_SDDL};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -198,8 +200,8 @@ mod imp {
     pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
     const ERROR_PIPE_BUSY: i32 = 231;
 
-    fn create_instance(first: bool) -> io::Result<NamedPipeServer> {
-        let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(Some(0)).collect();
+    fn create_instance(name: &str, sddl: &str, first: bool) -> io::Result<NamedPipeServer> {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `sddl` is NUL-terminated; on success `descriptor` is a
         // LocalAlloc'd buffer freed below after the pipe copied it.
@@ -226,7 +228,7 @@ mod imp {
         // SAFETY: `attributes` points at a valid descriptor for the duration of the call.
         let result = unsafe {
             options.create_with_security_attributes_raw(
-                PIPE_NAME,
+                name,
                 (&mut attributes as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
             )
         };
@@ -236,13 +238,22 @@ mod imp {
     }
 
     pub struct Listener {
+        name: &'static str,
+        sddl: &'static str,
         next: NamedPipeServer,
     }
 
     impl Listener {
         pub fn bind() -> io::Result<Self> {
+            Self::bind_named(PIPE_NAME, PIPE_SDDL)
+        }
+
+        /// Another local channel with the same guarantees (`trust::windows`).
+        pub fn bind_named(name: &'static str, sddl: &'static str) -> io::Result<Self> {
             Ok(Self {
-                next: create_instance(true)?,
+                name,
+                sddl,
+                next: create_instance(name, sddl, true)?,
             })
         }
 
@@ -250,7 +261,7 @@ mod imp {
         /// connected one with the client's OS-reported pid.
         pub async fn accept(&mut self) -> io::Result<(NamedPipeServer, Option<u32>)> {
             self.next.connect().await?;
-            let fresh = create_instance(false)?;
+            let fresh = create_instance(self.name, self.sddl, false)?;
             let connected = std::mem::replace(&mut self.next, fresh);
             let mut pid = 0u32;
             use std::os::windows::io::AsRawHandle;
@@ -261,8 +272,12 @@ mod imp {
     }
 
     pub async fn connect() -> io::Result<(NamedPipeClient, Option<u32>)> {
+        connect_named(PIPE_NAME).await
+    }
+
+    pub async fn connect_named(name: &str) -> io::Result<(NamedPipeClient, Option<u32>)> {
         let client = loop {
-            match ClientOptions::new().open(PIPE_NAME) {
+            match ClientOptions::new().open(name) {
                 Ok(c) => break c,
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

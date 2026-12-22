@@ -17,12 +17,20 @@ pub const MAX_CONFIG_PROTECTED_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
 pub const MAX_COMMAND_PROTECTED_BYTES: usize = 2 * 1024 * 1024;
 
 /// The control channels the operator's online keys sign (phase 5).
-pub const CONTROL_CONTEXTS: [Context; 4] = [
+pub const CONTROL_CONTEXTS: [Context; 5] = [
     Context::Command,
     Context::Config,
     Context::UpdateDirective,
     Context::Maintenance,
+    Context::Time,
 ];
+
+/// Whether `c` follows the control-channel algorithm floor. Recovery messages
+/// are signed by a delegated key instead of a pinned one, but raising the
+/// control epoch must not leave them as an Ed25519-only way in.
+fn follows_control_floor(c: Context) -> bool {
+    CONTROL_CONTEXTS.contains(&c) || c == Context::Recovery
+}
 
 /// The epoch at which agents require hybrid signatures on [`CONTROL_CONTEXTS`]
 /// ([`VerifierPolicy::hybrid_control`]). Off unless the control plane
@@ -49,6 +57,10 @@ pub enum ScopeRule {
     Tenant,
     /// Not tenant-scoped at all (release statements, delegations).
     Global,
+    /// Exactly this agent; the project is optional and only compared when both
+    /// sides name one. For recovery: the challenge an offline operator signs
+    /// binds installation, tenant and agent, not the current project.
+    AgentAnyProject,
 }
 
 /// Verification rules for one [`Context`].
@@ -80,10 +92,11 @@ pub struct VerifierPolicy {
 
 fn rule_for(c: Context) -> ScopeRule {
     match c {
-        Context::Command | Context::Maintenance => ScopeRule::Agent,
+        Context::Command | Context::Maintenance | Context::Time => ScopeRule::Agent,
+        Context::Recovery => ScopeRule::AgentAnyProject,
         Context::Config | Context::UpdateDirective => ScopeRule::AgentOrGroup,
         Context::Audit => ScopeRule::Tenant,
-        Context::Release | Context::Delegation => ScopeRule::Global,
+        Context::Release | Context::Delegation | Context::RecoveryDelegation => ScopeRule::Global,
     }
 }
 
@@ -93,6 +106,10 @@ fn ttl_for(c: Context) -> Option<i64> {
         // short-lived. Configs/updates/releases are guarded by watermarks.
         Context::Maintenance => Some(3600),
         Context::Command => Some(24 * 3600),
+        Context::Recovery => Some(crate::policy_trust::MAX_RECOVERY_LIFETIME_SECS),
+        Context::RecoveryDelegation => {
+            Some(crate::policy_trust::MAX_RECOVERY_DELEGATION_LIFETIME_SECS)
+        }
         _ => None,
     }
 }
@@ -133,19 +150,21 @@ impl VerifierPolicy {
     /// Ed25519. Legacy v1 is refused.
     pub fn hybrid(epoch: u64) -> Self {
         Self::with(epoch, false, |c| match c {
-            Context::Delegation => vec![SigAlg::SlhDsaShake192s, SigAlg::Ed25519],
+            Context::Delegation | Context::RecoveryDelegation => {
+                vec![SigAlg::SlhDsaShake192s, SigAlg::Ed25519]
+            }
             _ => vec![SigAlg::Ed25519, SigAlg::MlDsa65],
         })
     }
 
     /// Control-channel hybrid policy (plan phase 5.3): commands, configs,
-    /// update directives and maintenance tokens need Ed25519 **and**
-    /// ML-DSA-65 and legacy v1 is refused; every other context keeps the
+    /// update directives, maintenance tokens, signed time and recovery messages
+    /// need Ed25519 **and** ML-DSA-65 and legacy v1 is refused; every other context keeps the
     /// [`Self::production_default`] rules, so release and delegation
     /// verification (phase 4) are not changed by switching this on.
     pub fn hybrid_control(epoch: u64) -> Self {
         Self::with(epoch, false, |c| {
-            if CONTROL_CONTEXTS.contains(&c) {
+            if follows_control_floor(c) {
                 vec![SigAlg::Ed25519, SigAlg::MlDsa65]
             } else {
                 vec![SigAlg::Ed25519]
@@ -169,7 +188,7 @@ mod tests {
         assert!(!p.accept_legacy_v1);
         for c in Context::ALL {
             let got = &p.context(c).unwrap().required_algs;
-            if CONTROL_CONTEXTS.contains(&c) {
+            if follows_control_floor(c) {
                 assert_eq!(
                     got,
                     &[SigAlg::Ed25519, SigAlg::MlDsa65].into_iter().collect()
@@ -183,5 +202,35 @@ mod tests {
                 base.context(c).unwrap().max_protected_bytes
             );
         }
+    }
+
+    #[test]
+    fn new_contexts_have_their_own_rules_and_old_ones_are_unchanged() {
+        let p = VerifierPolicy::production_default();
+        let rule = |c| {
+            let cp = p.context(c).unwrap();
+            (cp.scope, cp.max_ttl_secs)
+        };
+        // Unchanged since phase 5.
+        assert_eq!(rule(Context::Command), (ScopeRule::Agent, Some(86_400)));
+        assert_eq!(rule(Context::Config), (ScopeRule::AgentOrGroup, None));
+        assert_eq!(
+            rule(Context::UpdateDirective),
+            (ScopeRule::AgentOrGroup, None)
+        );
+        assert_eq!(rule(Context::Maintenance), (ScopeRule::Agent, Some(3600)));
+        assert_eq!(rule(Context::Release), (ScopeRule::Global, None));
+        assert_eq!(rule(Context::Delegation), (ScopeRule::Global, None));
+        assert_eq!(rule(Context::Audit), (ScopeRule::Tenant, None));
+        // Policy trust (B-0041).
+        assert_eq!(rule(Context::Time), (ScopeRule::Agent, None));
+        assert_eq!(
+            rule(Context::Recovery),
+            (ScopeRule::AgentAnyProject, Some(900))
+        );
+        assert_eq!(
+            rule(Context::RecoveryDelegation),
+            (ScopeRule::Global, Some(90 * 86_400))
+        );
     }
 }

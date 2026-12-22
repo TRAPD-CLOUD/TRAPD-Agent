@@ -97,6 +97,15 @@ pub fn set_suppressions(rules: &[SuppressionRule], policy_version: Option<&str>)
     }
 }
 
+/// Time for the expiry of suppressions: a trusted lower bound and whether time
+/// is uncertain. Set once at start; without it the event's own time counts.
+type SuppressionClock = fn() -> (DateTime<Utc>, bool);
+static CLOCK: OnceLock<SuppressionClock> = OnceLock::new();
+
+pub fn set_clock(clock: SuppressionClock) {
+    let _ = CLOCK.set(clock);
+}
+
 /// What to do with a classified event.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Disposition {
@@ -107,6 +116,12 @@ pub enum Disposition {
     Suppressed,
     /// Persist, ship and let prevention see it.
     Forward,
+    /// Persist and ship, but prevention must not see it: a time-limited
+    /// suppression still covered the finding when it was made and only counts
+    /// as expired because time is uncertain or moved on since. Losing an
+    /// exception may raise an alert; prevention acts again only on evidence
+    /// from after the expiry (B-0041 D6).
+    AlertOnly,
     /// The rule runs in shadow mode: count it, never emit or act on it.
     Shadow(String),
 }
@@ -204,8 +219,9 @@ fn step_down(s: Severity) -> Severity {
     }
 }
 
-/// Apply the first matching signed suppression. Returns `true` when an alert
-/// suppression (`drop`) matched; the finding is then a marked context signal.
+/// Apply the first matching signed suppression. [`Disposition::Suppressed`]
+/// when an alert suppression (`drop`) matched; the finding is then a marked
+/// context signal.
 /// `mark` is `false` for validation-marked findings, which reach the backend's
 /// validation lane unchanged so it can evaluate the suppression itself.
 fn apply_suppression(
@@ -213,12 +229,33 @@ fn apply_suppression(
     at: DateTime<Utc>,
     d: &mut DetectionData,
     mark: bool,
-) -> bool {
+    clock: Option<(DateTime<Utc>, bool)>,
+) -> Disposition {
     let Ok(current) = suppressions().read() else {
-        return false;
+        return Disposition::Forward;
     };
-    let Some(rule) = current.rules.iter().find(|r| suppression_matches(r, d, at)) else {
-        return false;
+    // The event's own timestamp comes from the wall clock and cannot keep an
+    // exception alive that trusted time says is over, or cannot confirm.
+    let over =
+        |expires: DateTime<Utc>| clock.is_some_and(|(now, uncertain)| uncertain || expires <= now);
+    let mut lost_exception = false;
+    let mut matching = None;
+    for r in &current.rules {
+        if suppression_matches(r, d, at) {
+            if r.expires_at.is_some_and(over) {
+                lost_exception = true;
+                continue;
+            }
+            matching = Some(r);
+            break;
+        }
+    }
+    let Some(rule) = matching else {
+        return if lost_exception {
+            Disposition::AlertOnly
+        } else {
+            Disposition::Forward
+        };
     };
     let action = if rule.action == SuppressionAction::Drop
         && UNDROPPABLE_PREFIXES
@@ -231,7 +268,7 @@ fn apply_suppression(
     };
     let suppressed = action == SuppressionAction::Drop;
     if suppressed && !mark {
-        return true;
+        return Disposition::Suppressed;
     }
     match action {
         // Alert suppression: never an alert, kept as context and evidence.
@@ -262,7 +299,13 @@ fn apply_suppression(
     } else if d.evidence.is_null() {
         d.evidence = serde_json::json!({ "suppression_id": rule.id });
     }
-    suppressed
+    if suppressed {
+        Disposition::Suppressed
+    } else if lost_exception {
+        Disposition::AlertOnly
+    } else {
+        Disposition::Forward
+    }
 }
 
 fn suppression_matches(r: &SuppressionRule, d: &DetectionData, at: DateTime<Utc>) -> bool {
@@ -416,9 +459,8 @@ pub fn classify(event: &mut AgentEvent) -> Disposition {
                 return Disposition::Shadow(d.rule_id.clone());
             }
             let mark = event.validation.is_none();
-            if apply_suppression(&mut event.severity, event.timestamp, d, mark) {
-                return Disposition::Suppressed;
-            }
+            let clock = CLOCK.get().map(|clock| clock());
+            return apply_suppression(&mut event.severity, event.timestamp, d, mark, clock);
         }
         _ => {}
     }
@@ -691,6 +733,31 @@ mod tests {
             unreachable!()
         };
         assert_eq!(d.policy_version, None, "blank is no version");
+
+        // Expiry against trusted time (B-0041 D6).
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        let judge = |expires_at, clock| {
+            let mut rule = suppression(SuppressionAction::Drop, "yara_mem.*");
+            rule.expires_at = expires_at;
+            set_suppressions(&[rule], None);
+            let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);
+            let EventData::Detection(d) = &mut e.data else {
+                unreachable!()
+            };
+            apply_suppression(&mut e.severity, now, d, true, clock)
+        };
+        let valid = Some(now + hour);
+        assert_eq!(judge(valid, None), Disposition::Suppressed);
+        assert_eq!(judge(valid, Some((now, false))), Disposition::Suppressed);
+        // A lost exception alerts but never lets prevention act ...
+        assert_eq!(judge(valid, Some((now, true))), Disposition::AlertOnly);
+        let late = Some((now + hour, false));
+        assert_eq!(judge(valid, late), Disposition::AlertOnly);
+        // ... evidence from after the expiry does.
+        assert_eq!(judge(Some(now), late), Disposition::Forward);
+        // Without an end date there is nothing to expire.
+        assert_eq!(judge(None, Some((now, true))), Disposition::Suppressed);
 
         set_suppressions(&[], None);
         let mut e = finding("yara_mem.injected_marker", 90, Severity::Critical);

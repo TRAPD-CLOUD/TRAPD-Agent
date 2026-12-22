@@ -2133,6 +2133,7 @@ dependencies = [
  "ipnet",
  "serde",
  "serde_json",
+ "sha2",
  "tracing",
  "trapd-platform",
  "trapd-sig",

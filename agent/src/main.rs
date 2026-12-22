@@ -33,6 +33,8 @@ mod selfprotect;
 mod sigv2;
 mod telemetry;
 mod transport;
+mod trapdctl;
+mod trust;
 mod update;
 mod validation;
 #[cfg(windows)]
@@ -72,6 +74,9 @@ use transport::Transport;
 #[cfg(windows)]
 fn main() -> Result<()> {
     validate_arguments(std::env::args_os())?;
+    if let Some(args) = trapdctl::requested(std::env::args()) {
+        std::process::exit(trapdctl::run(&args));
+    }
     // One-shot toast helper in the user's session: runs none of the agent.
     if std::env::args().nth(1).as_deref() == Some(prevention::usernotify::NOTIFY_FLAG) {
         return prevention::usernotify::run_helper(std::env::args().nth(2).as_deref());
@@ -86,6 +91,11 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     validate_arguments(std::env::args_os())?;
+    // `trapdctl …` or `trapd-agent ctl …`: the administrator's local tool. Runs
+    // none of the agent and opens no network connection.
+    if let Some(args) = trapdctl::requested(std::env::args()) {
+        std::process::exit(trapdctl::run(&args));
+    }
     detection_host::initialize();
     // reqwest has no bundled provider: install aws-lc-rs before any client.
     http::install_default_provider();
@@ -120,6 +130,13 @@ async fn main() -> Result<()> {
     if subcommand == Some("guard") {
         paths::init_state_dir()?;
         return selfprotect::guard::run::run_until_signal().await;
+    }
+
+    // `trapd-agent trust-helper` — root service behind `trapd-trust.socket`,
+    // the only writer of the policy trust record. It reads the agent's state
+    // directory but never prepares or changes it.
+    if subcommand == Some("trust-helper") {
+        return trust::helper::run();
     }
 
     // `trapd-agent --apply-update` — helper started by the root-owned
@@ -247,6 +264,9 @@ async fn main() -> Result<()> {
     selfprotect::kernel_hardening::audit();
     selfprotect::process_integrity::linux::harden();
 
+    // Before the first event, which may be the tamper report below.
+    trust::init();
+
     if let Err(e) = selfprotect::binary_integrity::check() {
         error!("{e:#}");
         // One bounded, best-effort report (rate limited); else kept pending.
@@ -356,6 +376,12 @@ async fn main() -> Result<()> {
         "TRAPD Agent started"
     );
 
+    trust::init();
+    detection::sensor_policy::set_clock(|| {
+        let now = trust::now();
+        (now.effective, now.uncertain)
+    });
+
     // Start from the last verified config on disk (defaults on first run), so a
     // restart keeps the real configuration even though the signed-config channel
     // re-serves it with an already-accepted (and thus replay-rejected) issued_at.
@@ -416,6 +442,10 @@ async fn main() -> Result<()> {
     // What the guard (or this process, about the guard) recorded while no agent
     // was shipping events; later ones are picked up by the link itself.
     selfprotect::guard::agent_link::attach(tx.clone(), agent_id.clone(), hostname.clone());
+
+    // Recoveries an administrator ran with `trapdctl`, also while no agent ran.
+    #[cfg(target_os = "linux")]
+    trust::recovery::spawn_reporter(tx.clone(), agent_id.clone(), hostname.clone());
 
     // agent_config.json diverged from the signed snapshot (already rewritten).
     if let Some(finding) = config_cache_finding {
@@ -931,8 +961,10 @@ pub(crate) async fn consume_batch_with(
         }
         // The only place a validation mark is set (or a forged one stripped).
         validation::registry::stamp(&mut event);
-        // An alert-suppressed finding is shipped but kept from prevention.
-        let mut alert_suppressed = false;
+        // An alert-suppressed finding, or one that is only visible because an
+        // exception lapsed with uncertain time, is shipped but kept from
+        // prevention.
+        let mut keep_from_prevention = false;
         // Findings the host raises itself carry the mode and severity that
         // local auto-response acts on (and the backend recomputes).
         match detection::sensor_policy::classify(&mut event) {
@@ -940,6 +972,12 @@ pub(crate) async fn consume_batch_with(
                 if is_uncatalogued(&event) {
                     telemetry::metrics::metrics().detection_uncatalogued();
                 }
+            }
+            detection::sensor_policy::Disposition::AlertOnly => {
+                if is_uncatalogued(&event) {
+                    telemetry::metrics::metrics().detection_uncatalogued();
+                }
+                keep_from_prevention = true;
             }
             // A validation run must see its own findings at the backend, which
             // evaluates shadow and suppression in its validation lane (the
@@ -974,7 +1012,7 @@ pub(crate) async fn consume_batch_with(
             detection::sensor_policy::Disposition::Suppressed => {
                 let bytes = serde_json::to_vec(&event).map_or(0, |b| b.len() as u64);
                 telemetry::metrics::metrics().detection_suppressed(bytes);
-                alert_suppressed = true;
+                keep_from_prevention = true;
             }
         }
         // Forwarding to prevention is best-effort — a stalled enforcement
@@ -982,7 +1020,7 @@ pub(crate) async fn consume_batch_with(
         // counted rather than swallowed.
         let teed_already = tee == PreventionTee::ExceptProcessCreate
             && matches!(event.data, schema::EventData::ProcessCreate(_));
-        if let (Some(p), false) = (prev_tx, teed_already || alert_suppressed) {
+        if let (Some(p), false) = (prev_tx, teed_already || keep_from_prevention) {
             pipeline::try_tee(p, event.clone(), "prevention_tee");
             telemetry::metrics::metrics()
                 .set_detection_queue_depth(p.max_capacity().saturating_sub(p.capacity()) as u64);

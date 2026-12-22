@@ -80,6 +80,16 @@ struct HeartbeatPayload {
     /// the console can tell capable agents apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     validation: Option<crate::validation::service::Status>,
+    /// `1` when this install can honour signed policy statements, i.e. its
+    /// protected trust record works (B-0041).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_statement: Option<u8>,
+    /// The accepted policy and trust counters; absent before the first one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_state: Option<trapd_command::trust::protocol::TrustReport>,
+    /// Asks for a signed time (`signed_time` in the response); single use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_nonce: Option<String>,
 }
 
 /// Process-local event accounting; recovered records belong to the previous
@@ -345,7 +355,11 @@ impl Heartbeat {
                 .map(|c| c.heartbeat_interval_secs)
                 .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_SECS)
                 .max(5);
-            tokio::time::sleep(Duration::from_secs(secs)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                // A command waits for a signed time newer than its issue.
+                _ = crate::trust::time_wanted() => {}
+            }
         }
     }
 
@@ -383,6 +397,7 @@ impl Heartbeat {
             return false;
         }
         let life = lifecycle::begin_process();
+        let trust = crate::trust::beat();
         let coverage = crate::telemetry::coverage::snapshot();
         let detectors = {
             let cfg = self.config.read().ok();
@@ -409,6 +424,9 @@ impl Heartbeat {
             shadow_hits: crate::telemetry::coverage::take_shadow_hits(),
             platform_posture: crate::selfprotect::posture::heartbeat_report(),
             validation: crate::validation::service::heartbeat_status(),
+            policy_statement: trust.capable.then_some(1),
+            trust_state: trust.report,
+            time_nonce: trust.time_nonce,
         };
         let bearer = self.tokens.current().await;
         match self
@@ -422,12 +440,17 @@ impl Heartbeat {
             Ok(resp) if resp.status().is_success() => {
                 debug!("Heartbeat sent successfully");
                 crate::update::confirm_healthy();
-                if let Some(echo) = &self.echo {
+                if self.echo.is_some() || payload.time_nonce.is_some() {
                     // Bounded read: an oversized (or chunked) body is abandoned, not buffered.
                     if let Ok(body) =
                         crate::http::bounded_body(resp, echo::MAX_RESPONSE_BYTES).await
                     {
-                        echo.handle(&body);
+                        if payload.time_nonce.is_some() {
+                            crate::trust::accept_signed_time(&body);
+                        }
+                        if let Some(echo) = &self.echo {
+                            echo.handle(&body);
+                        }
                     }
                 }
                 return true;
@@ -712,6 +735,9 @@ mod tests {
                 shadow_hits: Default::default(),
                 platform_posture: None,
                 validation: None,
+                policy_statement: None,
+                trust_state: None,
+                time_nonce: None,
             })
             .unwrap()
         }

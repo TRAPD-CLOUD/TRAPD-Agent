@@ -6,6 +6,9 @@
 //! apply helper, the control-epoch request needs a second `PathChanged=` and the
 //! honeytoken drop-in must keep `/var/lib/trapd-trust` read-only for the agent.
 //!
+//! The policy trust helper (`trapd-trust.socket` / `.service`) is newer than
+//! many installs, so the repair also creates its units and starts the socket.
+//!
 //! The expected unit content is compiled into this binary (`include_str!` of the
 //! checked-in units), so it is covered by the signed release statement / bundle
 //! of the binary, and nothing the agent can write (state dir, `agent.env`,
@@ -36,12 +39,16 @@ use tracing::{info, warn};
 
 pub const APPLY_SERVICE: &str = "trapd-agent-update.service";
 pub const APPLY_PATH: &str = "trapd-agent-update.path";
+pub const TRUST_SERVICE: &str = "trapd-trust.service";
+pub const TRUST_SOCKET: &str = "trapd-trust.socket";
 pub const AGENT_SERVICE: &str = "trapd-agent.service";
 /// Name of the transient unit that runs `--repair-units`.
 pub const REPAIR_UNIT: &str = "trapd-agent-unit-repair";
 
 const DEB_APPLY_SERVICE: &str = include_str!("../../../deploy/deb/trapd-agent-update.service");
 const DEB_APPLY_PATH: &str = include_str!("../../../deploy/deb/trapd-agent-update.path");
+const DEB_TRUST_SERVICE: &str = include_str!("../../../deploy/deb/trapd-trust.service");
+const DEB_TRUST_SOCKET: &str = include_str!("../../../deploy/deb/trapd-trust.socket");
 const DECEPTION_DROPIN: &str = include_str!("../../../deploy/trapd-agent-deception.conf");
 
 /// Only drop-in the repair manages; written by `install.sh` with
@@ -92,12 +99,58 @@ pub fn apply_service(layout: Layout) -> String {
     }
 }
 
+/// Expected content of the trust helper unit, derived like [`apply_service`].
+pub fn trust_service(layout: Layout) -> String {
+    match layout {
+        Layout::Deb => DEB_TRUST_SERVICE.to_owned(),
+        Layout::Script => DEB_TRUST_SERVICE.replace(
+            "ExecStart=/usr/bin/trapd-agent trust-helper",
+            "ExecStart=/usr/local/bin/trapd-agent trust-helper",
+        ),
+    }
+}
+
+pub fn trust_socket() -> String {
+    DEB_TRUST_SOCKET.to_owned()
+}
+
 pub fn apply_path() -> String {
     DEB_APPLY_PATH.to_owned()
 }
 
 pub fn deception_dropin() -> String {
     DECEPTION_DROPIN.to_owned()
+}
+
+/// Whether `path` is a managed unit file exactly as this binary ships it: a
+/// plain file with one name that only root can change. The tamper watcher uses
+/// it to tell the unit repair and package upgrades from a manipulation.
+pub fn is_shipped(path: &Path, layout: Layout) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let expected = match name {
+        APPLY_SERVICE => apply_service(layout),
+        APPLY_PATH => apply_path(),
+        TRUST_SERVICE => trust_service(layout),
+        TRUST_SOCKET => trust_socket(),
+        _ => return false,
+    };
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(file) = crate::paths::open_bounded_regular(path, expected.len() as u64) else {
+        return false;
+    };
+    let protected = file.metadata().is_ok_and(|m| {
+        m.uid() == nix::unistd::geteuid().as_raw() && m.mode() & 0o022 == 0 && m.nlink() == 1
+    });
+    let mut found = Vec::new();
+    protected
+        && file
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut found)
+            .is_ok()
+        && found == expected.as_bytes()
 }
 
 /// Directive lines only: comments, blank lines and surrounding whitespace do
@@ -116,6 +169,8 @@ pub trait UnitManager {
     fn daemon_reload(&self) -> Result<()>;
     fn restart(&self, unit: &str) -> Result<()>;
     fn try_restart(&self, unit: &str) -> Result<()>;
+    /// Enable for the next boot and start now.
+    fn enable_now(&self, unit: &str) -> Result<()>;
     /// `active` or `activating` (or a state change in flight).
     fn is_busy(&self, unit: &str) -> bool;
     fn start_no_block(&self, unit: &str) -> Result<()>;
@@ -203,6 +258,7 @@ impl Host<'_> {
 /// Which managed files differ from the compiled content.
 pub fn stale(host: &Host<'_>) -> Result<Plan> {
     let mut plan = Plan::default();
+    let mut unit_dir = None;
     for (unit, expected) in [
         (APPLY_SERVICE, apply_service(host.layout)),
         (APPLY_PATH, apply_path()),
@@ -213,12 +269,35 @@ pub fn stale(host: &Host<'_>) -> Result<Plan> {
             continue;
         };
         let path = host.checked_fragment(unit, &fragment)?;
+        if unit == APPLY_SERVICE {
+            unit_dir = path.parent().map(Path::to_path_buf);
+        }
         if host.differs(&path, &expected)? {
             plan.files.push(StaleFile {
                 path,
                 content: expected,
                 restarts_agent: false,
             });
+        }
+    }
+    // Older installs do not have the trust helper at all. It goes next to the
+    // apply service, which shows that this host is managed and where.
+    if let Some(unit_dir) = unit_dir {
+        for (unit, expected) in [
+            (TRUST_SERVICE, trust_service(host.layout)),
+            (TRUST_SOCKET, trust_socket()),
+        ] {
+            let path = match host.systemd.fragment_path(unit)? {
+                Some(fragment) => host.checked_fragment(unit, &fragment)?,
+                None => unit_dir.join(unit),
+            };
+            if host.differs(&path, &expected)? {
+                plan.files.push(StaleFile {
+                    path,
+                    content: expected,
+                    restarts_agent: false,
+                });
+            }
         }
     }
     let dropin = Path::new(DECEPTION_DROPIN_PATH);
@@ -297,6 +376,14 @@ pub fn repair(host: &Host<'_>) -> Result<Repaired> {
         {
             host.systemd.restart(APPLY_PATH)?;
         }
+        if plan
+            .files
+            .iter()
+            .any(|f| f.path.file_name().and_then(|n| n.to_str()) == Some(TRUST_SOCKET))
+        {
+            // No-op while it is not running yet; see `ensure_trust_socket`.
+            host.systemd.try_restart(TRUST_SOCKET)?;
+        }
         if plan.files.iter().any(|f| f.restarts_agent) {
             host.systemd.try_restart(AGENT_SERVICE)?;
             agent_restarted = true;
@@ -310,6 +397,25 @@ pub fn repair(host: &Host<'_>) -> Result<Repaired> {
         files: plan.files.into_iter().map(|f| f.path).collect(),
         agent_restarted,
     })
+}
+
+/// Bring up the trust socket on a managed host whose units are current. Not
+/// part of [`stale`]: a socket that will not start must not block the signed
+/// update that could fix it. The agent then stays without the new formats, or
+/// refuses signed changes if it already has a trust record.
+pub fn ensure_trust_socket(systemd: &dyn UnitManager) {
+    match systemd.fragment_path(TRUST_SOCKET) {
+        Ok(Some(_)) if !systemd.is_busy(TRUST_SOCKET) => {}
+        Ok(_) => return,
+        Err(e) => {
+            warn!(error = %e, "units: cannot query the trust socket");
+            return;
+        }
+    }
+    match systemd.enable_now(TRUST_SOCKET) {
+        Ok(()) => info!("units: trust socket enabled"),
+        Err(e) => warn!(error = %e, "units: cannot start the trust socket"),
+    }
 }
 
 /// After a successful repair: let the helper that requested it exit, then run
@@ -365,6 +471,9 @@ impl UnitManager for Systemctl {
     }
     fn try_restart(&self, unit: &str) -> Result<()> {
         systemctl_ok(&["try-restart", "--no-block", unit])
+    }
+    fn enable_now(&self, unit: &str) -> Result<()> {
+        systemctl_ok(&["enable", "--now", unit])
     }
     fn is_busy(&self, unit: &str) -> bool {
         systemctl(&["is-active", unit])
@@ -496,6 +605,10 @@ mod tests {
             self.calls.borrow_mut().push(format!("try-restart {unit}"));
             Ok(())
         }
+        fn enable_now(&self, unit: &str) -> Result<()> {
+            self.calls.borrow_mut().push(format!("enable {unit}"));
+            Ok(())
+        }
         fn is_busy(&self, _unit: &str) -> bool {
             let mut n = self.busy_polls.borrow_mut();
             if *n > 0 {
@@ -584,6 +697,16 @@ mod tests {
             directives(&deception_dropin()),
             directives(&heredoc("DECEPTION_DROPIN_FILE"))
         );
+        let trust = trust_service(Layout::Script);
+        assert!(!trust.contains("=/usr/bin/"), "{trust}");
+        assert_eq!(
+            directives(&trust),
+            directives(&heredoc("TRUST_SERVICE_FILE"))
+        );
+        assert_eq!(
+            directives(&trust_socket()),
+            directives(&heredoc("TRUST_SOCKET_FILE"))
+        );
     }
 
     #[test]
@@ -594,6 +717,9 @@ mod tests {
             &heredoc("APPLY_PATH_FILE"),
             Some(&heredoc("DECEPTION_DROPIN_FILE")),
         );
+        let units = root.0.join("etc/systemd/system");
+        std::fs::write(units.join(TRUST_SERVICE), heredoc("TRUST_SERVICE_FILE")).unwrap();
+        std::fs::write(units.join(TRUST_SOCKET), heredoc("TRUST_SOCKET_FILE")).unwrap();
         let trust = root.0.join("trust");
         ensure_trust_dir(&trust).unwrap();
         let host = Host {
@@ -617,7 +743,7 @@ mod tests {
             systemd: &fake,
         };
         let plan = stale(&host).unwrap();
-        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.files.len(), 4);
         assert!(plan.trust_dir_missing);
 
         let done = repair(&host).unwrap();
@@ -637,7 +763,20 @@ mod tests {
         );
         assert_eq!(
             *fake.calls.borrow(),
-            vec!["daemon-reload".to_owned(), format!("restart {APPLY_PATH}")]
+            vec![
+                "daemon-reload".to_owned(),
+                format!("restart {APPLY_PATH}"),
+                format!("try-restart {TRUST_SOCKET}")
+            ]
+        );
+        let units = root.0.join("usr/lib/systemd/system");
+        assert_eq!(
+            std::fs::read_to_string(units.join(TRUST_SERVICE)).unwrap(),
+            trust_service(Layout::Deb)
+        );
+        assert_eq!(
+            std::fs::read_to_string(units.join(TRUST_SOCKET)).unwrap(),
+            trust_socket()
         );
         assert!(stale(&host).unwrap().is_current());
 
@@ -660,6 +799,9 @@ mod tests {
             layout: Layout::Script,
             systemd: &fake,
         };
+        let units = root.0.join("etc/systemd/system");
+        std::fs::write(units.join(TRUST_SERVICE), trust_service(Layout::Script)).unwrap();
+        std::fs::write(units.join(TRUST_SOCKET), trust_socket()).unwrap();
         let done = repair(&host).unwrap();
         assert_eq!(done.files, vec![PathBuf::from(DECEPTION_DROPIN_PATH)]);
         assert!(done.agent_restarted);
@@ -750,6 +892,64 @@ mod tests {
         assert!(!trust_dir_ok(&loose));
         ensure_trust_dir(&loose).unwrap();
         assert!(trust_dir_ok(&loose));
+    }
+
+    #[test]
+    fn trust_socket_is_started_once_and_only_where_installed() {
+        let mut fake = Fake::default();
+        ensure_trust_socket(&fake);
+        assert!(fake.calls.borrow().is_empty(), "unknown to systemd");
+        fake.fragments
+            .insert(TRUST_SOCKET, PathBuf::from("/etc/systemd/system/x"));
+        ensure_trust_socket(&fake);
+        assert_eq!(*fake.calls.borrow(), vec![format!("enable {TRUST_SOCKET}")]);
+        *fake.busy_polls.borrow_mut() = 1;
+        ensure_trust_socket(&fake);
+        assert_eq!(fake.calls.borrow().len(), 1, "already listening");
+    }
+
+    #[test]
+    fn trust_units_confine_the_helper_and_keep_the_agent_out() {
+        let service = trust_service(Layout::Deb);
+        let service = directives(&service);
+        for line in [
+            "StateDirectory=trapd-trust",
+            "StateDirectoryMode=0700",
+            "ProtectSystem=strict",
+            "PrivateNetwork=true",
+            "CapabilityBoundingSet=",
+            "NoNewPrivileges=true",
+            "StartLimitIntervalSec=0",
+        ] {
+            assert!(service.contains(&line), "{line}");
+        }
+        assert!(!service.iter().any(|l| l.starts_with("ReadWritePaths")));
+        assert!(directives(&trust_socket()).contains(&"SocketMode=0600"));
+        // The socket is where the agent cannot replace it.
+        assert!(
+            directives(&trust_socket()).contains(&"ListenStream=/var/lib/trapd-trust/helper.sock")
+        );
+        // The agent and guard units: read-only root, no write path that covers
+        // the trust directory.
+        for unit in [
+            include_str!("../../../deploy/trapd-agent.service"),
+            include_str!("../../../deploy/trapd-guard.service"),
+        ] {
+            let lines = directives(unit);
+            assert!(lines.contains(&"ProtectSystem=strict"));
+            for line in lines.iter().filter(|l| l.starts_with("ReadWritePaths=")) {
+                for path in line["ReadWritePaths=".len()..].split_whitespace() {
+                    let path = path.trim_start_matches(['-', '+']);
+                    assert!(
+                        !Path::new("/var/lib/trapd-trust").starts_with(path),
+                        "{path}"
+                    );
+                }
+            }
+            assert!(!lines
+                .iter()
+                .any(|l| l.starts_with("StateDirectory=") && l.contains("trapd-trust")));
+        }
     }
 
     #[test]

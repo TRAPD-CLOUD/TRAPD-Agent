@@ -308,7 +308,7 @@ pub struct Rejection {
 ///
 /// v2 is tried first; the shapes cannot be confused (v2 has
 /// `v`/`key_id`/`protected`/`sigs` and rejects unknown fields).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WireCommand {
     V2(trapd_sig::SignedEnvelope),
@@ -340,7 +340,8 @@ impl WireCommand {
 pub struct Verifier {
     key: VerifyingKey,
     agent_id: String,
-    nonces: Arc<Mutex<NonceStore>>,
+    /// `None`: replay protection is not this verifier's job.
+    nonces: Option<Arc<Mutex<NonceStore>>>,
     /// Envelope-v2 verifier (trust store + policy + identity). `None` means
     /// v2 commands are refused and only v1 is processed.
     v2: Option<Arc<trapd_sig::Verifier>>,
@@ -394,7 +395,7 @@ impl Verifier {
         Ok(Self {
             key,
             agent_id,
-            nonces,
+            nonces: Some(nonces),
             v2: None,
         })
     }
@@ -406,50 +407,33 @@ impl Verifier {
         self
     }
 
-    /// Verify a command in either wire format.
-    pub fn verify_wire(&self, cmd: &WireCommand) -> Verdict {
-        match cmd {
-            WireCommand::V1(c) => {
-                if self
-                    .v2
-                    .as_ref()
-                    .is_some_and(|v| !v.policy().accept_legacy_v1)
-                {
-                    return Verdict::Rejected(Rejection {
-                        reason: "legacy v1 command refused by signature policy".into(),
-                        command_id: None,
-                    });
-                }
-                self.verify(c)
-            }
-            WireCommand::V2(env) => self.verify_v2(env, Utc::now()),
-        }
+    /// A verifier without its own replay store, for hosts whose replay state
+    /// lives in the protected trust record ([`crate::trust`]). It only
+    /// authenticates; [`Self::verify_wire`] refuses every command.
+    pub fn without_replay_store(pubkey_path: &Path, agent_id: String) -> Result<Self> {
+        Ok(Self {
+            key: load_verifying_key(pubkey_path)?,
+            agent_id,
+            nonces: None,
+            v2: None,
+        })
     }
 
-    fn verify_v2(&self, env: &trapd_sig::SignedEnvelope, now: DateTime<Utc>) -> Verdict {
-        let reject = |reason: String| {
-            Verdict::Rejected(Rejection {
-                reason,
-                command_id: None,
-            })
-        };
-        let Some(v2) = &self.v2 else {
-            return reject("v2 command but no v2 verifier is configured".into());
-        };
-        let verified = match v2.verify(env, trapd_sig::Context::Command, now.timestamp()) {
-            Ok(v) => v,
-            Err(e) => return reject(format!("v2 command rejected: {e}")),
-        };
-        let envelope: CommandEnvelope = match verified.payload_as() {
-            Ok(e) => e,
-            Err(e) => return reject(format!("v2 command payload: {e}")),
-        };
-        // The signed scope already addressed this agent; the inner envelope
-        // must name the same agent so the two can never disagree.
-        if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
-            return reject("v2 command scope and envelope name different agents".into());
-        }
-        self.check_envelope(&envelope, now)
+    /// Signature, recipient and validity window at `now`, without consuming
+    /// the command.
+    pub fn authenticate_at(
+        &self,
+        cmd: &WireCommand,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<CommandEnvelope, Rejection> {
+        let authentic = authenticate(&self.key, self.v2.as_deref(), &self.agent_id, cmd, now)?;
+        check_window(&authentic.envelope, now)?;
+        Ok(authentic.envelope)
+    }
+
+    /// Verify a command in either wire format.
+    pub fn verify_wire(&self, cmd: &WireCommand) -> Verdict {
+        self.consume_at(cmd, Utc::now())
     }
 
     /// Verify a `SignedCommand` end-to-end.  Failure reasons are returned so
@@ -459,59 +443,36 @@ impl Verifier {
     }
 
     fn verify_at(&self, cmd: &SignedCommand, now: DateTime<Utc>) -> Verdict {
-        let reject = |reason, command_id| Verdict::Rejected(Rejection { reason, command_id });
-        // Signature check (canonical-JSON, re-serialised) is shared with the
-        // remote-config channel via `verify_canonical`.
-        if let Err(reason) = verify_canonical(&self.key, &cmd.envelope, &cmd.signature) {
-            return reject(reason, None);
+        match authenticate_v1(&self.key, &self.agent_id, cmd) {
+            Ok(authentic) => self.check_envelope(&authentic.envelope, now),
+            Err(rejection) => Verdict::Rejected(rejection),
         }
-        // v2 enforces the lifetime through the signed policy; v1 has only the
-        // envelope. Without a cap a long-lived v1 command stays replayable for
-        // as long as the nonce store forgets it. The signer never issues more.
-        let lifetime = cmd.envelope.expires_at - cmd.envelope.issued_at;
-        if lifetime > chrono::Duration::seconds(MAX_V1_COMMAND_TTL_SECS) {
-            return reject(
-                format!(
-                    "command lifetime {}s exceeds {MAX_V1_COMMAND_TTL_SECS}s",
-                    lifetime.num_seconds()
-                ),
-                // Correlate only commands addressed to this agent.
-                (cmd.envelope.agent_id == self.agent_id).then_some(cmd.envelope.command_id),
-            );
-        }
-        self.check_envelope(&cmd.envelope, now)
     }
 
-    /// Checks shared by v1 and v2 once the signature is authentic: recipient,
-    /// freshness and single use.
+    fn consume_at(&self, cmd: &WireCommand, now: DateTime<Utc>) -> Verdict {
+        match authenticate(&self.key, self.v2.as_deref(), &self.agent_id, cmd, now) {
+            Ok(authentic) => self.check_envelope(&authentic.envelope, now),
+            Err(rejection) => Verdict::Rejected(rejection),
+        }
+    }
+
+    /// Checks shared by v1 and v2 once the signature is authentic: freshness
+    /// and single use.
     fn check_envelope(&self, envelope: &CommandEnvelope, now: DateTime<Utc>) -> Verdict {
         let reject = |reason, command_id| Verdict::Rejected(Rejection { reason, command_id });
-        if envelope.agent_id != self.agent_id {
-            return reject("command addressed to another agent".into(), None);
+        if let Err(rejection) = check_window(envelope, now) {
+            return Verdict::Rejected(rejection);
         }
-
-        if envelope.expires_at < now {
-            return reject(
-                format!("command expired at {} (now {})", envelope.expires_at, now),
-                Some(envelope.command_id),
-            );
-        }
-        if envelope.issued_at > now + chrono::Duration::minutes(5) {
-            return reject(
-                format!("command issued in the future ({})", envelope.issued_at),
-                Some(envelope.command_id),
-            );
-        }
+        let Some(nonces) = &self.nonces else {
+            return reject("command replay state is held elsewhere".into(), None);
+        };
 
         // Recover from a poisoned lock instead of panicking: the nonce store
         // only records already-seen nonces, so it stays internally consistent
         // even if another thread panicked while holding the guard. Crashing the
         // command path here would let an attacker who can provoke a panic in a
         // neighbouring thread disable the self-defence command/response channel.
-        let mut store = self
-            .nonces
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut store = nonces.lock().unwrap_or_else(|poison| poison.into_inner());
         match store.try_insert(
             envelope.command_id,
             envelope.nonce,
@@ -533,24 +494,162 @@ impl Verifier {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct NonceRecord {
-    // Older records carried only the nonce. Preserve its original replay protection.
-    #[serde(default)]
-    command_id: Option<Uuid>,
-    nonce: Uuid,
-    expires_at: DateTime<Utc>,
+/// A command whose signature, recipient and maximum lifetime were checked.
+#[derive(Debug, Clone)]
+pub struct AuthenticCommand {
+    pub envelope: CommandEnvelope,
+    /// `binding` of a v2 payload, unparsed (B-0041; v1 cannot carry one).
+    pub binding: Option<serde_json::Value>,
+    /// Latest issue time the envelope and the payload state, Unix seconds.
+    pub issued_at: i64,
+    /// Longest lifetime the envelope or the payload claims, seconds.
+    pub lifetime_secs: i64,
 }
 
-/// Longest lifetime a v1 command may carry: the backend signer's cap (24 h).
-const MAX_V1_COMMAND_TTL_SECS: i64 = 24 * 3600;
+fn refuse<T>(reason: impl Into<String>) -> std::result::Result<T, Rejection> {
+    Err(Rejection {
+        reason: reason.into(),
+        command_id: None,
+    })
+}
+
+/// Authenticate a command in either wire format and check that it addresses
+/// `agent_id`. Touches no state.
+pub fn authenticate(
+    key: &VerifyingKey,
+    v2: Option<&trapd_sig::Verifier>,
+    agent_id: &str,
+    cmd: &WireCommand,
+    now: DateTime<Utc>,
+) -> std::result::Result<AuthenticCommand, Rejection> {
+    match cmd {
+        WireCommand::V1(c) => {
+            if v2.is_some_and(|v| !v.policy().accept_legacy_v1) {
+                return refuse("legacy v1 command refused by signature policy");
+            }
+            authenticate_v1(key, agent_id, c)
+        }
+        WireCommand::V2(env) => {
+            let Some(v2) = v2 else {
+                return refuse("v2 command but no v2 verifier is configured");
+            };
+            authenticate_v2(v2, agent_id, env, now)
+        }
+    }
+}
+
+fn authenticate_v2(
+    v2: &trapd_sig::Verifier,
+    agent_id: &str,
+    env: &trapd_sig::SignedEnvelope,
+    now: DateTime<Utc>,
+) -> std::result::Result<AuthenticCommand, Rejection> {
+    let verified = match v2.verify(env, trapd_sig::Context::Command, now.timestamp()) {
+        Ok(v) => v,
+        Err(e) => return refuse(format!("v2 command rejected: {e}")),
+    };
+    let envelope: CommandEnvelope = match verified.payload_as() {
+        Ok(e) => e,
+        Err(e) => return refuse(format!("v2 command payload: {e}")),
+    };
+    // The signed scope already addressed this agent; the inner envelope
+    // must name the same agent so the two can never disagree.
+    if verified.scope.target != trapd_sig::Target::Agent(envelope.agent_id.clone()) {
+        return refuse("v2 command scope and envelope name different agents");
+    }
+    if envelope.agent_id != agent_id {
+        return refuse("command addressed to another agent");
+    }
+    let lifetime = (envelope.expires_at - envelope.issued_at).num_seconds();
+    Ok(AuthenticCommand {
+        binding: verified.payload.get("binding").cloned(),
+        issued_at: verified.issued_at.max(envelope.issued_at.timestamp()),
+        lifetime_secs: verified
+            .expires_at
+            .map_or(lifetime, |e| lifetime.max(e - verified.issued_at)),
+        envelope,
+    })
+}
+
+fn authenticate_v1(
+    key: &VerifyingKey,
+    agent_id: &str,
+    cmd: &SignedCommand,
+) -> std::result::Result<AuthenticCommand, Rejection> {
+    // Signature check (canonical-JSON, re-serialised) is shared with the
+    // remote-config channel via `verify_canonical`.
+    if let Err(reason) = verify_canonical(key, &cmd.envelope, &cmd.signature) {
+        return refuse(reason);
+    }
+    // v2 enforces the lifetime through the signed policy; v1 has only the
+    // envelope. Without a cap a long-lived v1 command stays replayable for
+    // as long as the nonce store forgets it. The signer never issues more.
+    let lifetime = cmd.envelope.expires_at - cmd.envelope.issued_at;
+    if lifetime > chrono::Duration::seconds(MAX_COMMAND_TTL_SECS) {
+        return Err(Rejection {
+            reason: format!(
+                "command lifetime {}s exceeds {MAX_COMMAND_TTL_SECS}s",
+                lifetime.num_seconds()
+            ),
+            // Correlate only commands addressed to this agent.
+            command_id: (cmd.envelope.agent_id == agent_id).then_some(cmd.envelope.command_id),
+        });
+    }
+    if cmd.envelope.agent_id != agent_id {
+        return refuse("command addressed to another agent");
+    }
+    Ok(AuthenticCommand {
+        envelope: cmd.envelope.clone(),
+        binding: None,
+        issued_at: cmd.envelope.issued_at.timestamp(),
+        lifetime_secs: lifetime.num_seconds(),
+    })
+}
+
+/// Expiry and future check of an authentic command.
+pub fn check_window(
+    envelope: &CommandEnvelope,
+    now: DateTime<Utc>,
+) -> std::result::Result<(), Rejection> {
+    let reject = |reason| {
+        Err(Rejection {
+            reason,
+            command_id: Some(envelope.command_id),
+        })
+    };
+    if envelope.expires_at < now {
+        return reject(format!(
+            "command expired at {} (now {})",
+            envelope.expires_at, now
+        ));
+    }
+    if envelope.issued_at > now + chrono::Duration::minutes(5) {
+        return reject(format!(
+            "command issued in the future ({})",
+            envelope.issued_at
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct NonceRecord {
+    // Older records carried only the nonce. Preserve its original replay protection.
+    #[serde(default)]
+    pub(crate) command_id: Option<Uuid>,
+    pub(crate) nonce: Uuid,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+/// Longest lifetime any command may carry: the backend signer's cap (24 h).
+pub(crate) const MAX_COMMAND_TTL_SECS: i64 = 24 * 3600;
 
 /// Nonce records kept regardless of their expiry. Pruning by expiry alone
 /// trusts the wall clock: whoever can step it forward once (NTP spoofing, a
 /// local time change) drops the records, steps it back and replays a captured
 /// command that is still inside its window. Commands are rare, so keeping the
 /// most recent ones costs little and makes that need this many newer commands.
-const MIN_RETAINED_NONCES: usize = 1024;
+pub(crate) const MIN_RETAINED_NONCES: usize = 1024;
 
 /// The records to keep before adding a new one: every unexpired record, plus
 /// the most recent expired ones up to [`MIN_RETAINED_NONCES`] in total.
@@ -1043,14 +1142,17 @@ mod cross_lang_tests {
         // instead of panicking itself.
         let (v, p, n) = verifier();
         let poisoned = std::panic::catch_unwind({
-            let nonces = Arc::clone(&v.nonces);
+            let nonces = Arc::clone(v.nonces.as_ref().unwrap());
             move || {
                 let _guard = nonces.lock().unwrap();
                 panic!("intentional panic to poison the nonce store");
             }
         });
         assert!(poisoned.is_err(), "the closure was expected to panic");
-        assert!(v.nonces.is_poisoned(), "nonce store should now be poisoned");
+        assert!(
+            v.nonces.as_ref().unwrap().is_poisoned(),
+            "nonce store should now be poisoned"
+        );
 
         let cmd: SignedCommand =
             serde_json::from_str(&format!(r#"{{"envelope":{ENV1},"signature":"{SIG1}"}}"#))

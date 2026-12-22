@@ -32,10 +32,21 @@ pub enum Context {
     Delegation,
     #[serde(rename = "trapd/audit/v1")]
     Audit,
+    /// Signed time lower bound answering one agent request (B-0041 D5).
+    #[serde(rename = "trapd/time/v1")]
+    Time,
+    /// One recovery action for one agent, signed by a delegated agent
+    /// recovery key (B-0041 D8).
+    #[serde(rename = "trapd/recovery/v1")]
+    Recovery,
+    /// Delegation of an agent recovery key, signed by the installation root
+    /// (B-0020, B-0041 D9).
+    #[serde(rename = "trapd/recovery-delegation/v1")]
+    RecoveryDelegation,
 }
 
 impl Context {
-    pub const ALL: [Context; 7] = [
+    pub const ALL: [Context; 10] = [
         Context::Command,
         Context::Config,
         Context::UpdateDirective,
@@ -43,6 +54,9 @@ impl Context {
         Context::Release,
         Context::Delegation,
         Context::Audit,
+        Context::Time,
+        Context::Recovery,
+        Context::RecoveryDelegation,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -54,6 +68,9 @@ impl Context {
             Context::Release => "trapd/release/v1",
             Context::Delegation => "trapd/delegation/v1",
             Context::Audit => "trapd/audit/v1",
+            Context::Time => "trapd/time/v1",
+            Context::Recovery => "trapd/recovery/v1",
+            Context::RecoveryDelegation => "trapd/recovery-delegation/v1",
         }
     }
 }
