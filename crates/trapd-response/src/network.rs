@@ -140,8 +140,11 @@ pub fn block_ip(backend: Backend, target: &str) -> Result<String> {
             if !run_output(opt, &["-C", "OUTPUT", "-j", IPT_CHAIN]).ok() {
                 run(opt, &["-I", "OUTPUT", "1", "-j", IPT_CHAIN])?;
             }
-            run(opt, &["-A", IPT_CHAIN, "-d", target, "-j", "DROP"])?;
-            info!(target, tool = opt, "iptables drop rule added");
+            // `iptables` would add a second copy, which one `-D` leaves behind.
+            if iptables_copies(opt, &parsed.as_net()).unwrap_or(0) == 0 {
+                run(opt, &["-A", IPT_CHAIN, "-d", target, "-j", "DROP"])?;
+                info!(target, tool = opt, "iptables drop rule added");
+            }
             Ok(format!("{opt}:{target}"))
         }
         #[cfg(windows)]
@@ -182,40 +185,24 @@ pub fn unblock_ip(backend: Backend, target: &str) -> Result<()> {
     let parsed = parse_ip_or_cidr(target)?;
     match backend {
         Backend::Nft => {
-            let (family, addr) = match parsed {
-                NetTarget::Ip(IpAddr::V4(a)) => ("ip", a.to_string()),
-                NetTarget::Ip(IpAddr::V6(a)) => ("ip6", a.to_string()),
-                NetTarget::Cidr(IpNet::V4(n)) => ("ip", n.to_string()),
-                NetTarget::Cidr(IpNet::V6(n)) => ("ip6", n.to_string()),
-            };
-            // nft doesn't support delete-by-criteria; we look up handles.
-            let listing = run_output(
-                "nft",
-                &["-a", "list", "chain", NFT_FAMILY, NFT_TABLE, NFT_BLOCK],
+            // nft doesn't support delete-by-criteria; we look up handles. Targets
+            // are compared as networks: nft lists `a.b.c.d/32` as `a.b.c.d` and
+            // `10.0.0.5/8` as `10.0.0.0/8`.
+            let net = parsed.as_net();
+            let handles = nft_block_handles(&net)?;
+            for handle in &handles {
+                run(
+                    "nft",
+                    &[
+                        "delete", "rule", NFT_FAMILY, NFT_TABLE, NFT_BLOCK, "handle", handle,
+                    ],
+                )?;
+            }
+            let removed = handles.len();
+            anyhow::ensure!(
+                removed == 0 || nft_block_handles(&net)?.is_empty(),
+                "{target} is still dropped by {NFT_BLOCK}"
             );
-            if !listing.ok() {
-                bail!("cannot list nft chain {NFT_BLOCK}");
-            }
-            let text = String::from_utf8_lossy(&listing.stdout);
-            let needle = format!("{family} daddr {addr} ");
-            let mut removed = 0;
-            for line in text.lines() {
-                if line.contains(&needle) {
-                    if let Some(idx) = line.find("# handle ") {
-                        let handle = line[idx + "# handle ".len()..].trim();
-                        if !handle.is_empty() {
-                            run(
-                                "nft",
-                                &[
-                                    "delete", "rule", NFT_FAMILY, NFT_TABLE, NFT_BLOCK, "handle",
-                                    handle,
-                                ],
-                            )?;
-                            removed += 1;
-                        }
-                    }
-                }
-            }
             if removed == 0 {
                 warn!(target, "no matching nft rule to unblock");
             } else {
@@ -228,14 +215,182 @@ pub fn unblock_ip(backend: Backend, target: &str) -> Result<()> {
                 NetTarget::Ip(IpAddr::V4(_)) | NetTarget::Cidr(IpNet::V4(_)) => "iptables",
                 NetTarget::Ip(IpAddr::V6(_)) | NetTarget::Cidr(IpNet::V6(_)) => "ip6tables",
             };
-            run(opt, &["-D", IPT_CHAIN, "-d", target, "-j", "DROP"])?;
-            info!(target, tool = opt, "iptables drop rule removed");
+            let delete = ["-D", IPT_CHAIN, "-d", target, "-j", "DROP"];
+            run(opt, &delete)?;
+            // One call deletes one copy, and earlier versions added several.
+            let net = parsed.as_net();
+            for _ in 0..iptables_copies(opt, &net)? {
+                run(opt, &delete)?;
+            }
+            anyhow::ensure!(
+                iptables_copies(opt, &net)? == 0,
+                "{target} is still dropped by {IPT_CHAIN}"
+            );
+            info!(target, tool = opt, "iptables drop rules removed");
             Ok(())
         }
         #[cfg(windows)]
         Backend::WindowsFirewall => crate::winfirewall::unblock(&parsed.as_net()),
         Backend::None => bail!("no firewall backend"),
     }
+}
+
+/// Handles of the nft drop rules for exactly `net`.
+fn nft_block_handles(net: &IpNet) -> Result<Vec<String>> {
+    let listing = run_output(
+        "nft",
+        &["-a", "list", "chain", NFT_FAMILY, NFT_TABLE, NFT_BLOCK],
+    );
+    anyhow::ensure!(listing.ok(), "cannot list nft chain {NFT_BLOCK}");
+    let net = net.trunc();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter(|line| rule_targets(line.as_bytes(), "daddr").contains(&net))
+        .map(|line| {
+            line.split_once("# handle ")
+                .map(|(_, handle)| handle.trim().to_string())
+                .filter(|handle| !handle.is_empty())
+                .with_context(|| format!("nft rule for {net} has no handle"))
+        })
+        .collect()
+}
+
+/// Copies of the drop rule for `net` in the `tool` block chain.
+fn iptables_copies(tool: &str, net: &IpNet) -> Result<usize> {
+    let listing = run_output(tool, &["-S", IPT_CHAIN]);
+    anyhow::ensure!(listing.ok(), "cannot list firewall chain {IPT_CHAIN}");
+    let net = net.trunc();
+    Ok(rule_targets(&listing.stdout, "-d")
+        .iter()
+        .filter(|target| **target == net)
+        .count())
+}
+
+/// Addresses and networks the agent's block rules drop right now.
+#[derive(Debug, Default)]
+pub struct InstalledBlocks {
+    /// Permanent blocks.
+    pub targets: std::collections::BTreeSet<IpNet>,
+    /// Blocks with a stored deadline, or whose deadline cannot be read (Windows
+    /// only). They belong to a command and expire on their own.
+    pub expiring: std::collections::BTreeSet<IpNet>,
+    /// Which address families could be read. A target of the other family may
+    /// be installed although `targets` lacks it.
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+impl InstalledBlocks {
+    /// Whether a block of exactly `addr` is installed, permanent or expiring.
+    /// `None` when its address family could not be read.
+    pub fn holds(&self, addr: IpAddr) -> Option<bool> {
+        let net = IpNet::from(addr);
+        let held = self.targets.contains(&net) || self.expiring.contains(&net);
+        (held || self.readable(addr)).then_some(held)
+    }
+
+    /// The single addresses among the permanent targets.
+    pub fn hosts(&self) -> std::collections::BTreeSet<IpAddr> {
+        self.targets
+            .iter()
+            .filter(|net| net.prefix_len() == net.max_prefix_len())
+            .map(|net| net.addr())
+            .collect()
+    }
+
+    /// Whether the family of `addr` could be read.
+    pub fn readable(&self, addr: IpAddr) -> bool {
+        if addr.is_ipv4() {
+            self.ipv4
+        } else {
+            self.ipv6
+        }
+    }
+}
+
+/// The address `target` names when it is a single one (`a.b.c.d` or `/32`).
+pub fn host_address(target: &str) -> Option<IpAddr> {
+    match parse_ip_or_cidr(target).ok()? {
+        NetTarget::Ip(ip) => Some(ip),
+        NetTarget::Cidr(net) => (net.prefix_len() == net.max_prefix_len()).then(|| net.addr()),
+    }
+}
+
+/// The network a target names, without host bits: the one spelling under which
+/// the firewalls list it.
+pub fn canonical_target(target: &str) -> Option<IpNet> {
+    Some(parse_ip_or_cidr(target).ok()?.as_net().trunc())
+}
+
+/// Read the installed block rules.
+pub fn installed_blocks(backend: Backend) -> Result<InstalledBlocks> {
+    match backend {
+        Backend::Nft => {
+            let listing = run_output(
+                "nft",
+                &["-a", "list", "chain", NFT_FAMILY, NFT_TABLE, NFT_BLOCK],
+            );
+            anyhow::ensure!(listing.ok(), "cannot list nft chain {NFT_BLOCK}");
+            Ok(InstalledBlocks {
+                targets: rule_targets(&listing.stdout, "daddr").into_iter().collect(),
+                expiring: Default::default(),
+                ipv4: true,
+                ipv6: true,
+            })
+        }
+        Backend::Iptables => {
+            let mut found = InstalledBlocks::default();
+            for (tool, v4) in [("iptables", true), ("ip6tables", false)] {
+                let listing = run_output(tool, &["-S", IPT_CHAIN]);
+                if !listing.ok() {
+                    continue;
+                }
+                if v4 {
+                    found.ipv4 = true;
+                } else {
+                    found.ipv6 = true;
+                }
+                found.targets.extend(
+                    rule_targets(&listing.stdout, "-d")
+                        .into_iter()
+                        .filter(|n| n.addr().is_ipv4() == v4),
+                );
+            }
+            anyhow::ensure!(
+                found.ipv4 || found.ipv6,
+                "cannot list firewall chain {IPT_CHAIN}"
+            );
+            Ok(found)
+        }
+        #[cfg(windows)]
+        Backend::WindowsFirewall => {
+            let (targets, expiring) = crate::winfirewall::installed_blocks()?;
+            Ok(InstalledBlocks {
+                targets,
+                expiring,
+                ipv4: true,
+                ipv6: true,
+            })
+        }
+        Backend::None => bail!("no firewall backend"),
+    }
+}
+
+/// Destinations of the drop rules in an `nft -a list` or `iptables -S` listing:
+/// the word after `marker`.
+fn rule_targets(listing: &[u8], marker: &str) -> Vec<IpNet> {
+    String::from_utf8_lossy(listing)
+        .lines()
+        .filter(|line| lists_a_drop_rule(line.as_bytes()))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.find(|word| *word == marker)?;
+            match parse_ip_or_cidr(words.next()?).ok()? {
+                NetTarget::Ip(ip) => Some(IpNet::from(ip)),
+                NetTarget::Cidr(net) => Some(net.trunc()),
+            }
+        })
+        .collect()
 }
 
 /// Inbound and forwarded isolation (F7): the output hook alone leaves
@@ -460,7 +615,6 @@ enum NetTarget {
     Cidr(IpNet),
 }
 
-#[cfg(windows)]
 impl NetTarget {
     fn as_net(&self) -> IpNet {
         match self {
@@ -596,11 +750,11 @@ pub mod test_support {
         calls: Vec<(String, Vec<String>)>,
         fail_v6: bool,
         jumps: std::collections::HashSet<(String, String)>,
-        /// `-S <chain>` output the mock returns.
+        /// `-S <chain>` and `nft -a list` output the mock returns.
         listing: String,
     }
     pub fn listing(args: &[&str]) -> Vec<u8> {
-        if args.first() != Some(&"-S") {
+        if !matches!(args.first(), Some(&"-S" | &"-a")) {
             return Vec::new();
         }
         FIREWALL.with(|f| {
@@ -618,6 +772,33 @@ pub mod test_support {
                     .push((bin.into(), args.iter().map(|s| s.to_string()).collect()));
                 if f.fail_v6 && bin == "ip6tables" {
                     return false;
+                }
+                // Block rules show up in the listing until they are deleted.
+                if let [op @ ("-A" | "-D"), chain @ super::IPT_CHAIN, "-d", target, ..] = args {
+                    if target.contains(':') == (bin == "ip6tables") {
+                        let bits = if target.contains(':') { 128 } else { 32 };
+                        let target = match target.contains('/') {
+                            true => target.to_string(),
+                            false => format!("{target}/{bits}"),
+                        };
+                        let rule = format!("-A {chain} -d {target} -j DROP\n");
+                        if *op == "-A" {
+                            f.listing.push_str(&rule);
+                        } else if f.listing.contains(&rule) {
+                            f.listing = f.listing.replacen(&rule, "", 1);
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+                if let ["delete", "rule", .., "handle", handle] = args {
+                    let end = format!("# handle {handle}");
+                    f.listing = f
+                        .listing
+                        .lines()
+                        .filter(|line| !line.ends_with(&end))
+                        .map(|line| format!("{line}\n"))
+                        .collect();
                 }
                 if matches!(args.get(1), Some(&"OUTPUT" | &"INPUT" | &"FORWARD")) {
                     let key = (
@@ -660,7 +841,7 @@ pub mod test_support {
     pub fn recorded_calls() -> Vec<(String, Vec<String>)> {
         FIREWALL.with(|f| f.borrow().as_ref().unwrap().calls.clone())
     }
-    /// Set the `-S <chain>` output the mock returns.
+    /// Set the rule listing the mock returns.
     pub fn set_listing(listing: &str) {
         FIREWALL.with(|f| f.borrow_mut().as_mut().unwrap().listing = listing.into());
     }
@@ -687,6 +868,111 @@ mod tests {
         ));
         assert!(!lists_a_drop_rule(b"-N TRAPD_ISOLATE\n"));
     }
+    #[test]
+    fn installed_blocks_are_read_from_both_listings() {
+        let nets = |list: &[&str]| -> std::collections::BTreeSet<IpNet> {
+            list.iter().map(|n| n.parse().unwrap()).collect()
+        };
+        setup(false);
+        set_listing(
+            "table inet trapd {\n\tchain block { # handle 1\n\t\ttype filter hook output priority -200; policy accept;\n\t\tip daddr 203.0.113.7 counter packets 3 bytes 180 drop # handle 4\n\t\tip daddr 198.51.100.0/24 counter packets 0 bytes 0 drop # handle 5\n\t\tip6 daddr 2001:db8::1 counter packets 0 bytes 0 drop # handle 6\n\t}\n}\n",
+        );
+        let nft = installed_blocks(Backend::Nft).unwrap();
+        assert!(nft.ipv4 && nft.ipv6);
+        assert_eq!(
+            nft.targets,
+            nets(&["203.0.113.7/32", "198.51.100.0/24", "2001:db8::1/128"])
+        );
+
+        let iptables = "-N TRAPD_BLOCK\n-A TRAPD_BLOCK -d 203.0.113.7/32 -j DROP\n-A TRAPD_BLOCK -d 2001:db8::1/128 -j DROP\n-A TRAPD_BLOCK -d 192.0.2.1/32 -j ACCEPT\n";
+        setup(false);
+        set_listing(iptables);
+        let both = installed_blocks(Backend::Iptables).unwrap();
+        assert!(both.ipv4 && both.ipv6);
+        assert_eq!(both.targets, nets(&["203.0.113.7/32", "2001:db8::1/128"]));
+        assert_eq!(both.hosts().len(), 2);
+        assert_eq!(
+            nft.hosts(),
+            both.hosts(),
+            "a network is not a single address"
+        );
+        assert_eq!(host_address("203.0.113.7/32"), host_address("203.0.113.7"));
+        assert_eq!(host_address("203.0.113.0/24"), None);
+
+        // An unreadable IPv6 table is not an empty one.
+        setup(true);
+        set_listing(iptables);
+        let v4_only = installed_blocks(Backend::Iptables).unwrap();
+        assert!(v4_only.ipv4 && !v4_only.ipv6);
+        assert!(!v4_only.readable("2001:db8::1".parse().unwrap()));
+        assert_eq!(v4_only.targets, nets(&["203.0.113.7/32"]));
+        assert!(installed_blocks(Backend::None).is_err());
+        assert_eq!(v4_only.holds("203.0.113.7".parse().unwrap()), Some(true));
+        assert_eq!(v4_only.holds("203.0.113.8".parse().unwrap()), Some(false));
+        assert_eq!(v4_only.holds("2001:db8::1".parse().unwrap()), None);
+        // A block with a deadline is held, but not a permanent one.
+        let expiring = InstalledBlocks {
+            expiring: nets(&["203.0.113.9/32"]),
+            ipv4: true,
+            ipv6: true,
+            ..Default::default()
+        };
+        assert_eq!(expiring.holds("203.0.113.9".parse().unwrap()), Some(true));
+        assert!(expiring.hosts().is_empty());
+    }
+
+    #[test]
+    fn nft_unblock_matches_every_spelling_of_a_target() {
+        let listing = "\t\tip daddr 203.0.113.7 counter packets 3 bytes 180 drop # handle 4\n\t\tip daddr 203.0.113.7 counter packets 0 bytes 0 drop # handle 14\n\t\tip daddr 203.0.113.70 counter packets 0 bytes 0 drop # handle 5\n\t\tip daddr 10.0.0.0/8 counter packets 0 bytes 0 drop # handle 6\n\t\tip6 daddr 2001:db8::1 counter packets 0 bytes 0 drop # handle 7\n";
+        for (target, handles) in [
+            ("203.0.113.7/32", vec!["4", "14"]),
+            ("203.0.113.7", vec!["4", "14"]),
+            ("10.0.0.5/8", vec!["6"]),
+            ("2001:db8::1/128", vec!["7"]),
+            ("203.0.113.0/24", vec![]),
+        ] {
+            setup(false);
+            set_listing(listing);
+            unblock_ip(Backend::Nft, target).unwrap();
+            let deleted: Vec<String> = recorded_calls()
+                .into_iter()
+                .filter(|(_, args)| args[0] == "delete")
+                .map(|(_, args)| args.last().unwrap().clone())
+                .collect();
+            assert_eq!(deleted, handles, "{target}");
+        }
+        assert_eq!(
+            canonical_target("10.0.0.5/8"),
+            canonical_target("10.0.0.0/8")
+        );
+        assert_eq!(
+            canonical_target("203.0.113.7/32"),
+            canonical_target("203.0.113.7")
+        );
+        assert_eq!(canonical_target("nonsense"), None);
+    }
+
+    #[test]
+    fn iptables_keeps_one_copy_of_a_block_and_removes_every_copy() {
+        let copies = |target: &str| {
+            iptables_copies("iptables", &parse_ip_or_cidr(target).unwrap().as_net()).unwrap()
+        };
+        setup(false);
+        for target in ["203.0.113.7", "203.0.113.7/32", "198.51.100.0/24"] {
+            block_ip(Backend::Iptables, target).unwrap();
+        }
+        assert_eq!(copies("203.0.113.7"), 1);
+        unblock_ip(Backend::Iptables, "203.0.113.7").unwrap();
+        assert_eq!(copies("203.0.113.7"), 0);
+        assert_eq!(copies("198.51.100.0/24"), 1);
+
+        // Copies an earlier version left behind go too.
+        set_listing(&"-A TRAPD_BLOCK -d 203.0.113.7/32 -j DROP\n".repeat(3));
+        unblock_ip(Backend::Iptables, "203.0.113.7").unwrap();
+        assert_eq!(copies("203.0.113.7"), 0);
+        assert!(unblock_ip(Backend::Iptables, "203.0.113.7").is_err());
+    }
+
     #[test]
     fn iptables_isolates_both_families_and_preserves_allowlists() {
         setup(false);

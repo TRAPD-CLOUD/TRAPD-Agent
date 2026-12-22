@@ -28,11 +28,9 @@ use tracing::info;
 use crate::collectors::process_baseline::{
     build_baseline, emit_baseline, EMIT_BATCH, EMIT_PAUSE, MAX_BASELINE_PROCESSES,
 };
+use crate::collectors::windows_process_diff::{precise_start, replaced, terminated, Snapshot};
 use crate::collectors::Collector;
-use crate::schema::{
-    AgentEvent, EventAction, EventClass, EventData, ProcessCreateData, ProcessTerminateData,
-    Severity,
-};
+use crate::schema::{AgentEvent, EventAction, EventClass, EventData, ProcessCreateData, Severity};
 use crate::telemetry::image_hash::{self, HashOutcome};
 use crate::telemetry::limits::{truncate_str, MAX_CMDLINE_BYTES};
 use crate::telemetry::{Enrichment, EnrichmentError};
@@ -41,8 +39,11 @@ use crate::telemetry::{Enrichment, EnrichmentError};
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The precise start time read for `pid` on an earlier poll, if that was the
-/// same process: a reused PID has a different start second. A failed read
-/// (`None`) is retried rather than cached.
+/// same process. The start second is enough to tell: `sysinfo` keeps a handle
+/// on every process it lists, and Windows does not reuse a PID while one is
+/// open, so an equal entry of two consecutive polls cannot be a successor. A
+/// failed read (`None`), which is also what a process without a handle gets, is
+/// retried rather than cached.
 fn reuse_start(
     starts: &HashMap<i32, (u64, Option<u64>)>,
     pid: i32,
@@ -52,12 +53,6 @@ fn reuse_start(
         Some((c, Some(t))) if *c == coarse => Some(Some(*t)),
         _ => None,
     }
-}
-
-/// Both polls read a precise start time and they differ: the PID now holds a
-/// different process. A missing start time does not prove a reuse.
-fn replaced(before: Option<u64>, after: Option<u64>) -> bool {
-    matches!((before, after), (Some(a), Some(b)) if a != b)
 }
 
 fn refresh_kind() -> ProcessRefreshKind {
@@ -82,8 +77,8 @@ pub struct ProcessCollector {
     initialized: bool,
     /// Whether the already-running baseline was emitted by this instance.
     baseline_emitted: bool,
-    /// pid → name of every process seen in the previous poll.
-    known: HashMap<i32, (String, Option<u64>)>,
+    /// Every process seen in the previous poll.
+    known: Snapshot,
     /// pid → (sysinfo start second, precise start time), so the precise time
     /// is read once per process instead of with an `OpenProcess` per poll.
     starts: HashMap<i32, (u64, Option<u64>)>,
@@ -103,11 +98,7 @@ impl ProcessCollector {
     /// Process data for the start-up baseline. Unlike the live path it does
     /// not hash images: the baseline is lineage for the backend, and hashing
     /// thousands of images at start would be a startup I/O spike.
-    fn baseline_data(
-        &self,
-        pid: i32,
-        current: &HashMap<i32, (String, Option<u64>)>,
-    ) -> Option<ProcessCreateData> {
+    fn baseline_data(&self, pid: i32, current: &Snapshot) -> Option<ProcessCreateData> {
         let spid = Pid::from_u32(pid as u32);
         let proc_ = self.sys.process(spid)?;
         let mut notes = Enrichment::new();
@@ -176,15 +167,16 @@ impl Collector for ProcessCollector {
             self.sys.refresh_processes_specifics(refresh_kind());
 
             let mut starts = HashMap::with_capacity(self.starts.len());
-            let current: HashMap<i32, (String, Option<u64>)> = self
+            let current: Snapshot = self
                 .sys
                 .processes()
                 .iter()
                 .map(|(pid, p)| {
                     let pid = pid.as_u32() as i32;
                     let coarse = p.start_time();
-                    let precise = reuse_start(&self.starts, pid, coarse)
-                        .unwrap_or_else(|| crate::telemetry::identity::process_start_time(pid));
+                    let precise = reuse_start(&self.starts, pid, coarse).unwrap_or_else(|| {
+                        precise_start(crate::telemetry::identity::process_start_time(pid), coarse)
+                    });
                     starts.insert(pid, (coarse, precise));
                     (pid, (p.name().to_string(), precise))
                 })
@@ -234,26 +226,17 @@ impl Collector for ProcessCollector {
 
             // A recycled PID terminates its previous occupant before creating
             // the replacement. Missing start times do not prove a reuse.
-            for (pid, (name, before)) in &self.known {
-                let gone = match current.get(pid) {
-                    None => true,
-                    Some((_, after)) => replaced(*before, *after),
-                };
-                if gone {
-                    let event = AgentEvent::new(
-                        agent_id.clone(),
-                        hostname.clone(),
-                        EventClass::Process,
-                        EventAction::Terminate,
-                        Severity::Info,
-                        EventData::ProcessTerminate(ProcessTerminateData {
-                            pid: *pid,
-                            name: name.clone(),
-                        }),
-                    );
-                    if tx.send(event).await.is_err() {
-                        return Ok(());
-                    }
+            for data in terminated(&self.known, &current) {
+                let event = AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    EventClass::Process,
+                    EventAction::Terminate,
+                    Severity::Info,
+                    EventData::ProcessTerminate(data),
+                );
+                if tx.send(event).await.is_err() {
+                    return Ok(());
                 }
             }
 

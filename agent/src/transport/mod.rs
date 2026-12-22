@@ -1354,6 +1354,45 @@ mod tests {
         assert!(encode_event_batch(&batch, true, one.len() - 1).is_err());
     }
 
+    /// #400: a finding marked `suppressed` by the agent's alert suppression
+    /// reaches the ingest endpoint with its disposition and policy version,
+    /// in the legacy and the OCSF wire format alike.
+    #[tokio::test]
+    async fn a_suppressed_detection_is_uploaded_with_disposition_and_policy_version() {
+        let finding = AgentEvent::new(
+            "agent".into(),
+            "host".into(),
+            EventClass::Detection,
+            EventAction::Detected,
+            Severity::Low,
+            EventData::Detection(Box::new(crate::schema::DetectionData {
+                rule_id: "memory.memfd_exec".into(),
+                mode: Some(crate::schema::DetectionMode::Signal),
+                disposition: Some(crate::schema::DetectionDisposition::Suppressed),
+                policy_version: Some("2026-12-20T10:00:00Z".into()),
+                ..Default::default()
+            })),
+        );
+        let (url, backend) = mock_backend(vec![http("202 Accepted", "")]).await;
+        let t = transport_for(url, 0);
+        t.buffer.lock().unwrap().push(finding).unwrap();
+        assert_eq!(flush_ready(&t).await, FlushOutcome::Delivered);
+        let seen = backend.await.unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(body.len(), 1);
+        assert_eq!(body[0]["class"], "detection");
+        assert_eq!(body[0]["data"]["disposition"], "suppressed");
+        assert_eq!(body[0]["data"]["policy_version"], "2026-12-20T10:00:00Z");
+        assert_eq!(body[0]["data"]["mode"], "signal");
+
+        let ocsf = trapd_schema::ocsf::to_ocsf(&body[0]).unwrap();
+        assert_eq!(trapd_schema::ocsf::from_ocsf(&ocsf).unwrap(), body[0]);
+        assert_eq!(
+            ocsf["unmapped"]["trapd"]["data"]["disposition"],
+            "suppressed"
+        );
+    }
+
     #[tokio::test]
     async fn older_gateway_after_negotiation_retries_legacy_without_loss() {
         let (url, backend) = mock_backend(vec![

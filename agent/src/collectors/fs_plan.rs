@@ -182,23 +182,35 @@ pub fn is_security_critical(normalised_path: &str) -> bool {
         || normalised_path.contains("\\programdata\\trapd\\")
 }
 
-/// Low-value write amplification (editor/Office lock files, caches, partial
-/// downloads).
-pub fn is_noisy(normalised_path: &str) -> bool {
+/// Noise class of a low-value write-amplification path (editor/Office lock
+/// files, caches, partial downloads), or `None`. Events on these paths are
+/// dropped but counted per class (TRAPD-Agent#399).
+pub fn noisy_class(normalised_path: &str) -> Option<&'static str> {
     let name = normalised_path
         .rsplit('\\')
         .next()
         .unwrap_or(normalised_path);
-    name.starts_with("~$")
-        || name.ends_with(".tmp")
-        || name.ends_with(".swp")
-        || name.ends_with('~')
-        || name.ends_with(".crdownload")
-        || name.ends_with(".part")
-        || matches!(name, "thumbs.db" | "desktop.ini")
-        || normalised_path.contains("\\appdata\\local\\microsoft\\")
-        || normalised_path.contains("\\appdata\\local\\google\\")
-        || normalised_path.contains("\\appdata\\local\\packages\\")
+    if name.starts_with("~$") {
+        Some("office_lock")
+    } else if name.ends_with(".tmp") {
+        Some("tmp")
+    } else if name.ends_with(".swp") {
+        Some("swap")
+    } else if name.ends_with('~') {
+        Some("backup")
+    } else if name.ends_with(".crdownload") || name.ends_with(".part") {
+        Some("partial_download")
+    } else if matches!(name, "thumbs.db" | "desktop.ini") {
+        Some("shell_metadata")
+    } else if normalised_path.contains("\\appdata\\local\\microsoft\\") {
+        Some("appdata_local_microsoft")
+    } else if normalised_path.contains("\\appdata\\local\\google\\") {
+        Some("appdata_local_google")
+    } else if normalised_path.contains("\\appdata\\local\\packages\\") {
+        Some("appdata_local_packages")
+    } else {
+        None
+    }
 }
 
 pub struct Planner {
@@ -293,17 +305,18 @@ impl Planner {
                 Change::Deleted | Change::RenamedFrom => "delete",
                 Change::Modified | Change::Attrib => "modify",
             };
-            if !self.coalescer.suppress(
+            match self.coalescer.suppress(
                 &norm,
                 key,
                 is_security_critical(&norm),
-                is_noisy(&norm),
+                noisy_class(&norm),
                 now,
             ) {
-                out.push(Action::Generic {
+                Some(filtered) => crate::telemetry::metrics::metrics().fs_event_filtered(filtered),
+                None => out.push(Action::Generic {
                     path: path.to_string(),
                     change,
-                });
+                }),
             }
         }
         out
@@ -325,6 +338,34 @@ mod tests {
 
     fn plan(p: &mut Planner, c: Change, path: &str, t: Instant) -> Vec<Action> {
         p.plan(c, path, t)
+    }
+
+    #[test]
+    fn noisy_paths_report_their_class() {
+        // TRAPD-Agent#399: staging and download locations are filtered as
+        // noise, so each drop must name its class to be counted.
+        for (path, class) in [
+            (
+                "c:\\users\\a\\downloads\\tool.exe.crdownload",
+                "partial_download",
+            ),
+            ("c:\\users\\a\\downloads\\tool.zip.part", "partial_download"),
+            ("c:\\users\\a\\documents\\x.tmp", "tmp"),
+            ("c:\\users\\a\\documents\\~$report.docx", "office_lock"),
+            ("c:\\users\\a\\pictures\\thumbs.db", "shell_metadata"),
+            (
+                "c:\\users\\a\\appdata\\local\\microsoft\\edge\\x.dat",
+                "appdata_local_microsoft",
+            ),
+        ] {
+            assert_eq!(noisy_class(path), Some(class), "{path}");
+        }
+        // AppData\Local\Temp is not a noise class: forwarded.
+        assert_eq!(
+            noisy_class("c:\\users\\a\\appdata\\local\\temp\\stage.ps1"),
+            None
+        );
+        assert_eq!(noisy_class("c:\\users\\a\\documents\\report.docx"), None);
     }
 
     #[test]

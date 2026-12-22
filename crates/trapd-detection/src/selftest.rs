@@ -24,15 +24,11 @@ struct Pending {
     observed: bool,
 }
 
-/// The start time of process `pid` in clock ticks since boot (Linux: field 22 of `/proc/<pid>/stat`).
+/// The start time of process `pid` as the sensors report it (Linux: clock ticks since boot).
 /// `None` when the process does not exist or the platform cannot tell.
 #[cfg(target_os = "linux")]
 pub fn process_start_time(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name is in parentheses and may contain spaces and parentheses: the fields
-    // after the LAST ')' are fixed. starttime is field 22 overall, i.e. index 19 after "state".
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(19)?.parse().ok()
+    trapd_platform::procstart::process_start_time(pid)
 }
 
 #[cfg(not(target_os = "linux"))]

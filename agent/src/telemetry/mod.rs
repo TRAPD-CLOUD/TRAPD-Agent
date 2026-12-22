@@ -35,7 +35,10 @@
 // so dead code elsewhere in the agent is still reported.
 #![allow(dead_code)]
 
+#[cfg(any(target_os = "windows", test))]
+pub mod boot_session;
 pub mod coverage;
+pub mod detectors;
 pub mod diagnostics;
 pub mod drops;
 pub mod enrichment;

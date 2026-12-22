@@ -89,9 +89,12 @@ fn same_generation(
     start_ns: u64,
     before: Option<u64>,
     after: Option<u64>,
-    ns_per_tick: u64,
+    ns_per_tick: Option<u64>,
 ) -> bool {
-    start_ns > 0 && before.is_some() && before == after && before == Some(start_ns / ns_per_tick)
+    start_ns > 0
+        && before.is_some()
+        && before == after
+        && before == ns_per_tick.map(|tick| start_ns / tick)
 }
 
 struct RecentExecs {
@@ -154,11 +157,17 @@ fn lookup(pid: i32) -> Option<ExecSnapshot> {
     table().lock().ok()?.lookup(pid, Instant::now())
 }
 
-/// `/proc` field 22 counts in these units since boot.
-fn ns_per_tick() -> u64 {
-    // SAFETY: sysconf has no preconditions.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    1_000_000_000 / u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100)
+/// `/proc` field 22 counts in these units since boot. `None` when the system
+/// does not say, or for a `USER_HZ` that does not divide a second evenly (none
+/// of the supported architectures): kernel times then have no tick value.
+fn ns_per_tick() -> Option<u64> {
+    whole_ns_per_tick(trapd_platform::procstart::start_time_units_per_second()?)
+}
+
+fn whole_ns_per_tick(ticks_per_second: u64) -> Option<u64> {
+    1_000_000_000_u64
+        .is_multiple_of(ticks_per_second)
+        .then(|| 1_000_000_000 / ticks_per_second)
 }
 
 /// What `/proc/<pid>` said about a process, with the start time read before
@@ -214,7 +223,7 @@ fn identify_with(
     at_ns: u64,
     proc: ProcReads,
     record: Option<ExecSnapshot>,
-    ns_per_tick: u64,
+    ns_per_tick: Option<u64>,
 ) -> Identity {
     if start_ns == 0 || at_ns == 0 {
         return Identity::default();
@@ -275,14 +284,14 @@ fn identify_with(
 }
 
 /// `/proc` field 22 for a kernel task start time.
-pub fn start_ticks(start_ns: u64) -> u64 {
-    start_ns / ns_per_tick()
+pub fn start_ticks(start_ns: u64) -> Option<u64> {
+    Some(start_ns / ns_per_tick()?)
 }
 
 /// Whether a process whose `/proc` start time is `parent_ticks` can be the
 /// parent of one the kernel started at `child_start_ns`.
 pub fn can_be_parent(parent_ticks: u64, child_start_ns: u64) -> bool {
-    parent_ticks.saturating_mul(ns_per_tick()) <= child_start_ns
+    ns_per_tick().is_some_and(|tick| parent_ticks.saturating_mul(tick) <= child_start_ns)
 }
 
 /// `/proc` first; for the accessor, its exec record when the process is gone.
@@ -294,7 +303,7 @@ pub struct WithExecFallback<'a, P, L = fn(i32) -> Option<ExecSnapshot>> {
     accessor_start_ns: Option<u64>,
     /// Kernel monotonic time of the access.
     accessed_ns: Option<u64>,
-    ns_per_tick: u64,
+    ns_per_tick: Option<u64>,
     lookup: L,
 }
 
@@ -343,7 +352,7 @@ impl<P: ProcInfo, L: Fn(i32) -> Option<ExecSnapshot>> WithExecFallback<'_, P, L>
     fn recorded_parent(&self, snapshot: &ExecSnapshot) -> Option<i32> {
         let ppid = Some(snapshot.ppid).filter(|ppid| *ppid > 0)?;
         let parent_ticks = self.live.process_start_time(ppid)?;
-        (parent_ticks.saturating_mul(self.ns_per_tick) <= snapshot.start_ns).then_some(ppid)
+        (parent_ticks.saturating_mul(self.ns_per_tick?) <= snapshot.start_ns).then_some(ppid)
     }
 }
 
@@ -459,11 +468,12 @@ mod tests {
 
     #[test]
     fn proc_reads_count_only_for_the_generation_the_kernel_reported() {
-        let tick = 10_000_000;
+        let ns = 10_000_000;
+        let tick = Some(ns);
         let ticks = Some(START_TICKS);
         assert!(same_generation(START_NS, ticks, ticks, tick));
         // Anywhere within the tick is the same /proc value.
-        assert!(same_generation(START_NS + tick - 1, ticks, ticks, tick));
+        assert!(same_generation(START_NS + ns - 1, ticks, ticks, tick));
         // Gone before or after the reads, or another owner of the PID.
         assert!(!same_generation(START_NS, None, None, tick));
         assert!(!same_generation(START_NS, ticks, None, tick));
@@ -482,6 +492,19 @@ mod tests {
         ));
         // No start time from the kernel: nothing to compare with.
         assert!(!same_generation(0, Some(0), Some(0), tick));
+        // Unknown tick length: nothing to convert with.
+        assert!(!same_generation(START_NS, ticks, ticks, None));
+    }
+
+    #[test]
+    fn a_tick_length_is_derived_from_the_reported_rate_only() {
+        assert_eq!(whole_ns_per_tick(100), Some(10_000_000));
+        assert_eq!(whole_ns_per_tick(250), Some(4_000_000));
+        assert_eq!(whole_ns_per_tick(1000), Some(1_000_000));
+        // 1/1024 s is no whole number of ns; dividing by a rounded length
+        // would drift away from what /proc shows.
+        assert_eq!(whole_ns_per_tick(1024), None);
+        assert_eq!(whole_ns_per_tick(0), None);
     }
 
     #[test]
@@ -552,7 +575,7 @@ mod tests {
             accessor_comm,
             accessor_start_ns,
             accessed_ns: Some(ACCESS_NS),
-            ns_per_tick: 10_000_000,
+            ns_per_tick: Some(10_000_000),
             lookup: move |pid| records.iter().find(|r| r.0 == pid).map(|r| r.1.clone()),
         }
     }
@@ -634,7 +657,7 @@ mod tests {
         assert_eq!(proc.ppid(500), None);
     }
 
-    const TICK: u64 = 10_000_000;
+    const TICK: Option<u64> = Some(10_000_000);
 
     fn reads(ticks: Option<u64>, exe: &str, cmdline: &str, ppid: i32) -> ProcReads {
         ProcReads {
@@ -849,7 +872,7 @@ mod tests {
     fn a_record_of_another_generation_or_name_is_not_the_reader() {
         let gone = ProcReads::default();
         let mut other = snapshot(700, "perl", "perl x");
-        other.start_ns = START_NS + TICK;
+        other.start_ns = START_NS + 10_000_000;
         assert_eq!(
             identify_with("perl", START_NS, ACCESS_NS, gone.clone(), Some(other), TICK),
             Identity::default()

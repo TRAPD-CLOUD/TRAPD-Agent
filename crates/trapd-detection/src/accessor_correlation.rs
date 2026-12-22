@@ -284,33 +284,60 @@ pub const LAST_ACCESS_GRACE: Duration = Duration::from_secs(6);
 /// period only count when an accessor is known.
 pub const START_WARMUP: Duration = Duration::from_secs(30);
 
+/// At most one unattributed last-access signal per decoy in this window. A
+/// bare moved timestamp names no process, so repeating it adds nothing; real
+/// readers are named by the read-audit sensor or the process correlation.
+pub const UNATTRIBUTED_COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastAccessAction {
     /// Raise the detection now.
     Emit,
     /// An accessor may still show up in the process telemetry: look again.
     Wait,
-    /// Start-up artefact without an accessor: re-baseline, raise nothing.
+    /// Nothing to raise: re-baseline.
     Suppress,
+}
+
+/// What is known about one moved last-access timestamp.
+#[derive(Debug, Clone, Copy)]
+pub struct LastAccessObservation {
+    pub since_collector_start: Duration,
+    /// A recent process start named the decoy.
+    pub accessor_known: bool,
+    /// How long this move has been waiting for an accessor.
+    pub waited: Duration,
+    /// The decoy carries the read-audit SACL and "Audit File System" is on, so
+    /// every real open produces event 4663 with process and account.
+    pub read_audit_ready: bool,
+    /// Time since the last unattributed signal for this decoy, if any.
+    pub since_last_unattributed: Option<Duration>,
 }
 
 /// Decide what to do with a moved last-access timestamp.
 ///
-/// * accessor known: always emit (a process named the file);
-/// * during the start-up warm-up and no accessor: suppress (restart artefact);
+/// Deception products alert on an open that names a process (audit event or
+/// kernel callback), not on a bare timestamp: indexers, scanners, backup and
+/// shell previews move it too. So:
+///
+/// * accessor known: emit (a process named the file);
+/// * read audit ready, no accessor: suppress; a real open raises its own,
+///   attributed 4663 detection, so the timestamp adds only noise;
+/// * start-up warm-up, no accessor: suppress (restart artefact);
 /// * otherwise wait up to [`LAST_ACCESS_GRACE`] for the accessor, then emit
-///   the unattributed timestamp-only signal.
-pub fn last_access_action(
-    since_collector_start: Duration,
-    accessor_known: bool,
-    waited: Duration,
-) -> LastAccessAction {
-    if accessor_known {
+///   the unattributed signal at most once per [`UNATTRIBUTED_COOLDOWN`].
+pub fn last_access_action(o: LastAccessObservation) -> LastAccessAction {
+    if o.accessor_known {
         LastAccessAction::Emit
-    } else if since_collector_start < START_WARMUP {
+    } else if o.read_audit_ready || o.since_collector_start < START_WARMUP {
         LastAccessAction::Suppress
-    } else if waited < LAST_ACCESS_GRACE {
+    } else if o.waited < LAST_ACCESS_GRACE {
         LastAccessAction::Wait
+    } else if o
+        .since_last_unattributed
+        .is_some_and(|t| t < UNATTRIBUTED_COOLDOWN)
+    {
+        LastAccessAction::Suppress
     } else {
         LastAccessAction::Emit
     }
@@ -372,18 +399,30 @@ mod tests {
     #[test]
     fn last_access_is_suppressed_at_start_up_unless_an_accessor_is_known() {
         use LastAccessAction::*;
-        let early = Duration::from_secs(5);
-        let late = Duration::from_secs(300);
-        assert_eq!(last_access_action(early, false, Duration::ZERO), Suppress);
+        let obs = |start: u64, known: bool, waited: Duration| LastAccessObservation {
+            since_collector_start: Duration::from_secs(start),
+            accessor_known: known,
+            waited,
+            read_audit_ready: false,
+            since_last_unattributed: None,
+        };
+        let early = 5;
+        let late = 300;
         assert_eq!(
-            last_access_action(early, false, Duration::from_secs(60)),
+            last_access_action(obs(early, false, Duration::ZERO)),
             Suppress
         );
-        assert_eq!(last_access_action(early, true, Duration::ZERO), Emit);
-        // After warm-up an unattributed hit waits for the accessor, then fires.
-        assert_eq!(last_access_action(late, false, Duration::ZERO), Wait);
-        assert_eq!(last_access_action(late, false, LAST_ACCESS_GRACE), Emit);
-        assert_eq!(last_access_action(late, true, Duration::ZERO), Emit);
+        assert_eq!(
+            last_access_action(obs(early, false, Duration::from_secs(60))),
+            Suppress
+        );
+        assert_eq!(last_access_action(obs(early, true, Duration::ZERO)), Emit);
+        assert_eq!(last_access_action(obs(late, false, Duration::ZERO)), Wait);
+        assert_eq!(
+            last_access_action(obs(late, false, LAST_ACCESS_GRACE)),
+            Emit
+        );
+        assert_eq!(last_access_action(obs(late, true, Duration::ZERO)), Emit);
     }
 
     use super::*;
@@ -522,5 +561,43 @@ mod tests {
         let long = format!("{}{}", "é".repeat(2000), DECOY);
         r.record(&proc(70, 1, "p.exe", &long), t);
         assert!(r.entries[0].data.cmdline.len() <= MAX_CMDLINE);
+    }
+
+    #[test]
+    fn with_read_audit_an_unattributed_timestamp_is_never_raised() {
+        let o = LastAccessObservation {
+            since_collector_start: Duration::from_secs(3600),
+            accessor_known: false,
+            waited: LAST_ACCESS_GRACE * 10,
+            read_audit_ready: true,
+            since_last_unattributed: None,
+        };
+        assert_eq!(last_access_action(o), LastAccessAction::Suppress);
+        // A process that named the decoy still counts.
+        let named = LastAccessObservation {
+            accessor_known: true,
+            ..o
+        };
+        assert_eq!(last_access_action(named), LastAccessAction::Emit);
+    }
+
+    #[test]
+    fn an_unattributed_timestamp_is_raised_once_per_cooldown() {
+        let o = |since: Option<Duration>| LastAccessObservation {
+            since_collector_start: Duration::from_secs(3600),
+            accessor_known: false,
+            waited: LAST_ACCESS_GRACE,
+            read_audit_ready: false,
+            since_last_unattributed: since,
+        };
+        assert_eq!(last_access_action(o(None)), LastAccessAction::Emit);
+        assert_eq!(
+            last_access_action(o(Some(Duration::from_secs(600)))),
+            LastAccessAction::Suppress
+        );
+        assert_eq!(
+            last_access_action(o(Some(UNATTRIBUTED_COOLDOWN))),
+            LastAccessAction::Emit
+        );
     }
 }

@@ -14,6 +14,9 @@ impl trapd_schema::runtime::Runtime for Host {
     fn boot_id(&self) -> String {
         "host-boot".into()
     }
+    fn boot_id_is_host_boot(&self) -> bool {
+        true
+    }
     fn monotonic_ns(&self) -> u64 {
         1234
     }
@@ -34,6 +37,7 @@ fn host_clocks_metrics_and_sequence_are_shared() {
     let first = EventOrigin::new("collector");
     let second = EventOrigin::unsourced();
     assert_eq!(first.boot_id, "host-boot");
+    assert_eq!(first.boot_id_scope, None, "a host boot needs no mark");
     assert_eq!(first.monotonic_timestamp_ns, 1234);
     assert_eq!(second.sequence_number, first.sequence_number + 1);
     assert_eq!(

@@ -1,308 +1,326 @@
 [
- {
-  "id": "privesc.untracked_suid_exec",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0004 Privilege Escalation",
-  "technique": "T1548.001"
- },
- {
-  "id": "memory.memfd_exec",
-  "base": "critical",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1620"
- },
- {
-  "id": "memory.anon_exec",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1055"
- },
- {
-  "id": "memory.injected_pe",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1055.001"
- },
- {
-  "id": "memory.deleted_exec",
-  "base": "low",
-  "max": "medium",
-  "mode": "signal",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1620"
- },
- {
-  "id": "injection.ld_preload_runtime",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1574.006"
- },
- {
-  "id": "injection.ld_audit_runtime",
-  "base": "high",
-  "max": "critical",
-  "mode": "shadow",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1574.006"
- },
- {
-  "id": "deception.honeytoken_tamper",
-  "base": "critical",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1070"
- },
- {
-  "id": "ransomware.high_entropy",
-  "base": "low",
-  "max": "medium",
-  "mode": "signal",
-  "base_from_event": false,
-  "tactic": "TA0040 Impact",
-  "technique": "T1486"
- },
- {
-  "id": "selfprotect.etw_session_stopped",
-  "base": "high",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.006"
- },
- {
-  "id": "selfprotect.network_silenced",
-  "base": "high",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.004"
- },
- {
-  "id": "selfprotect.backend_redirected",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": true,
-  "tactic": "TA0006 Credential Access",
-  "technique": "T1557"
- },
- {
-  "id": "selfprotect.tls_pin_mismatch",
-  "base": "high",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0006 Credential Access",
-  "technique": "T1557"
- },
- {
-  "id": "selfprotect.backend_unreachable_selective",
-  "base": "medium",
-  "max": "medium",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.004"
- },
- {
-  "id": "selfprotect.service_stop_requested",
-  "base": "high",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.unclean_shutdown",
-  "base": "low",
-  "max": "medium",
-  "mode": "signal",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562"
- },
- {
-  "id": "selfprotect.config_state_tampered",
-  "base": "low",
-  "max": "medium",
-  "mode": "signal",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562"
- },
- {
-  "id": "selfprotect.audit_policy_changed",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.002"
- },
- {
-  "id": "selfprotect.binary_modified",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.code_patched",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.module_injected",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1055"
- },
- {
-  "id": "selfprotect.remote_thread",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1055"
- },
- {
-  "id": "selfprotect.debugger_attached",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.handle_access",
-  "base": "low",
-  "max": "medium",
-  "mode": "signal",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "rootkit.",
-  "base": "medium",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": true,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1014"
- },
- {
-  "id": "yara.",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": true,
-  "tactic": "TA0002 Execution",
-  "technique": "T1204"
- },
- {
-  "id": "yara_mem.",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": true,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1055"
- },
- {
-  "id": "selfprotect.backend_changed",
-  "base": "high",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.006"
- },
- {
-  "id": "selfprotect.binary_tampered",
-  "base": "high",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.binary_replaced_while_down",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.peer_binary_tampered",
-  "base": "critical",
-  "max": "critical",
-  "mode": "alert",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.peer_lost",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": true,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.platform_posture_changed",
-  "base": "medium",
-  "max": "high",
-  "mode": "alert",
-  "base_from_event": true,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- },
- {
-  "id": "selfprotect.time_jump",
-  "base": "medium",
-  "max": "medium",
-  "mode": "signal",
-  "base_from_event": false,
-  "tactic": "TA0005 Defense Evasion",
-  "technique": "T1562.001"
- }
+  {
+    "id": "privesc.untracked_suid_exec",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0004 Privilege Escalation",
+    "technique": "T1548.001"
+  },
+  {
+    "id": "memory.memfd_exec",
+    "base": "critical",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1620"
+  },
+  {
+    "id": "memory.anon_exec",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1055"
+  },
+  {
+    "id": "memory.injected_pe",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1055.001"
+  },
+  {
+    "id": "memory.deleted_exec",
+    "base": "low",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1620"
+  },
+  {
+    "id": "injection.ld_preload_runtime",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1574.006"
+  },
+  {
+    "id": "injection.ld_audit_runtime",
+    "base": "high",
+    "max": "critical",
+    "mode": "shadow",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1574.006"
+  },
+  {
+    "id": "deception.honeytoken_tamper",
+    "base": "critical",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1070"
+  },
+  {
+    "id": "ransomware.high_entropy",
+    "base": "low",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0040 Impact",
+    "technique": "T1486"
+  },
+  {
+    "id": "selfprotect.etw_session_stopped",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.006"
+  },
+  {
+    "id": "selfprotect.network_silenced",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.004"
+  },
+  {
+    "id": "selfprotect.backend_redirected",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": true,
+    "tactic": "TA0006 Credential Access",
+    "technique": "T1557"
+  },
+  {
+    "id": "selfprotect.tls_pin_mismatch",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0006 Credential Access",
+    "technique": "T1557"
+  },
+  {
+    "id": "selfprotect.backend_unreachable_selective",
+    "base": "medium",
+    "max": "medium",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.004"
+  },
+  {
+    "id": "selfprotect.service_stop_requested",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.unclean_shutdown",
+    "base": "low",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562"
+  },
+  {
+    "id": "selfprotect.config_state_tampered",
+    "base": "low",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562"
+  },
+  {
+    "id": "selfprotect.audit_policy_changed",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.002"
+  },
+  {
+    "id": "selfprotect.binary_modified",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.code_patched",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.module_injected",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1055"
+  },
+  {
+    "id": "selfprotect.remote_thread",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1055"
+  },
+  {
+    "id": "selfprotect.debugger_attached",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.handle_access",
+    "base": "low",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "rootkit.",
+    "base": "medium",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": true,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1014"
+  },
+  {
+    "id": "yara.",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": true,
+    "tactic": "TA0002 Execution",
+    "technique": "T1204"
+  },
+  {
+    "id": "yara_mem.",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": true,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1055"
+  },
+  {
+    "id": "selfprotect.backend_changed",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.006"
+  },
+  {
+    "id": "selfprotect.binary_tampered",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.binary_replaced_while_down",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.peer_binary_tampered",
+    "base": "critical",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.peer_lost",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": true,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.platform_posture_changed",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": true,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.time_jump",
+    "base": "medium",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "antiforensics.history_cleared",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1070.003"
+  },
+  {
+    "id": "persistence.shell_init_modified",
+    "base": "medium",
+    "max": "high",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0003 Persistence",
+    "technique": "T1546.004"
+  }
 ]

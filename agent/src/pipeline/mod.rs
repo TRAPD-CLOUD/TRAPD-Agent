@@ -25,6 +25,7 @@ pub mod logical_parent;
 pub mod process_merge;
 #[cfg(any(windows, test))]
 pub mod receipt;
+mod segments;
 pub mod spool;
 mod spool_seal;
 
@@ -78,7 +79,8 @@ pub fn create_pipeline() -> (mpsc::Sender<AgentEvent>, mpsc::Receiver<AgentEvent
 /// Queue a start-up self-protection finding (spool tamper, unclean shutdown, ...)
 /// as a detection event. Shared by the Linux and Windows runtimes so both emit
 /// the same wire event. Best effort: the channel is empty at start-up, and a
-/// full one only means the finding is dropped, never that start-up blocks.
+/// full one only means the finding is dropped (counted), never that start-up
+/// blocks.
 pub fn emit_startup_finding(
     tx: &mpsc::Sender<AgentEvent>,
     agent_id: &str,
@@ -86,14 +88,15 @@ pub fn emit_startup_finding(
     severity: trapd_schema::Severity,
     finding: trapd_schema::DetectionData,
 ) {
-    let _ = tx.try_send(AgentEvent::new(
+    let event = AgentEvent::new(
         agent_id.to_string(),
         hostname.to_string(),
         trapd_schema::EventClass::Detection,
         trapd_schema::EventAction::Detected,
         severity,
         trapd_schema::EventData::Detection(Box::new(finding)),
-    ));
+    );
+    try_emit(tx, event, "startup_finding");
 }
 
 /// Send an event, dropping it *with attribution* if the channel is full.
@@ -112,19 +115,19 @@ pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, mut event: AgentEvent, source: &s
     // a benign binary cannot crowd out the events it is meant to hide.
     let under_pressure = tx.capacity() <= tx.max_capacity() / 2;
     if exec_repeat::check_global(&mut event, under_pressure) == exec_repeat::Verdict::Fold {
-        metrics().event_dropped(DropReason::RateLimitApplied);
+        metrics().event_dropped(DropReason::ExecRepeatFolded);
         return true;
     }
     if is_bulk(&event) && tx.capacity() <= RESERVED_CRITICAL_SLOTS && !tx.is_closed() {
         metrics().event_dropped(DropReason::UserspaceChannelFull);
-        warn_throttled(source, &event);
+        warn_throttled(DropReason::UserspaceChannelFull, source, &event);
         return false;
     }
     match tx.try_send(event) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(ev)) => {
             metrics().event_dropped(DropReason::UserspaceChannelFull);
-            warn_throttled(source, &ev);
+            warn_throttled(DropReason::UserspaceChannelFull, source, &ev);
             false
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -258,13 +261,14 @@ pub fn is_security_sensitive_path(path: &str) -> bool {
 ///
 /// Same accounting as [`try_emit`] but without counting the event as newly
 /// received — it was already counted when it entered the pipeline, and counting
-/// it twice would make the received total meaningless.
+/// it twice would make the received total meaningless. A full queue loses only
+/// this copy, never the event, hence its own drop reason.
 pub fn try_tee(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent, source: &str) -> bool {
     match tx.try_send(event) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(ev)) => {
-            metrics().event_dropped(DropReason::UserspaceChannelFull);
-            warn_throttled(source, &ev);
+            metrics().event_dropped(DropReason::PreventionQueueFull);
+            warn_throttled(DropReason::PreventionQueueFull, source, &ev);
             false
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -288,14 +292,15 @@ pub fn accepted(event: &AgentEvent) {
 
 /// Log the first overflow and then roughly every 1000th, so a sustained stall
 /// does not turn the log into the next bottleneck.
-fn warn_throttled(source: &str, event: &AgentEvent) {
-    let dropped = metrics().drops_for(DropReason::UserspaceChannelFull);
+fn warn_throttled(reason: DropReason, source: &str, event: &AgentEvent) {
+    let dropped = metrics().drops_for(reason);
     if dropped == 1 || dropped.is_multiple_of(1_000) {
         warn!(
             source,
             dropped_total = dropped,
             event_id = %event.event_id,
-            "pipeline channel full — event dropped (userspace_channel_full)"
+            "pipeline channel full — event dropped ({})",
+            reason.as_str()
         );
     }
 }
@@ -307,8 +312,47 @@ mod tests;
 mod burst;
 
 #[cfg(test)]
-mod startup_finding_tests {
+mod accounting_tests {
     use super::*;
+
+    fn event(cmdline: &str) -> AgentEvent {
+        AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            trapd_schema::EventClass::Process,
+            trapd_schema::EventAction::Exec,
+            trapd_schema::Severity::Info,
+            trapd_schema::EventData::ProcessExec(Box::new(trapd_schema::ExecEventData {
+                exe: "/bin/true".into(),
+                cmdline: cmdline.into(),
+                ..Default::default()
+            })),
+        )
+    }
+
+    // The counters are process-wide and other tests move them too, so these
+    // assert a lower bound on the expected reason only.
+    #[test]
+    fn a_folded_exec_is_counted_under_its_own_reason() {
+        // Capacity 2, one slot taken: under pressure, but never full.
+        let (tx, _rx) = mpsc::channel(2);
+        tx.try_send(event("filler")).unwrap();
+        let before = metrics().drops_for(DropReason::ExecRepeatFolded);
+        for _ in 0..200 {
+            try_emit(&tx, event("fold-reason-test"), "test");
+        }
+        let folded = metrics().drops_for(DropReason::ExecRepeatFolded) - before;
+        assert!(folded >= 1, "identical execs under pressure are folded");
+    }
+
+    #[test]
+    fn a_missed_prevention_copy_is_not_counted_as_a_lost_event() {
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(try_tee(&tx, event("tee-1"), "test"));
+        let before = metrics().drops_for(DropReason::PreventionQueueFull);
+        assert!(!try_tee(&tx, event("tee-2"), "test"));
+        assert!(metrics().drops_for(DropReason::PreventionQueueFull) > before);
+    }
 
     #[test]
     fn startup_finding_is_queued_as_a_detection_with_the_given_severity() {

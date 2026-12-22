@@ -113,6 +113,7 @@ impl Collector for LogCollector {
 
             let sources = {
                 let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+                crate::telemetry::detectors::set_policy_enabled("LogCollector", cfg.logs_enabled);
                 catalogue::resolve(&cfg)
             };
             let desired: HashSet<String> = sources.iter().map(|s| s.name.clone()).collect();
