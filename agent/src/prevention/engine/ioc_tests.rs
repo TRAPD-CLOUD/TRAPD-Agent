@@ -714,6 +714,21 @@ mod firewall {
                 assert!(next(&mut rx).2.success);
             }
             assert_eq!(installed_blocks(backend).unwrap().targets, left);
+
+            // Every spelling of a target names the same rule.
+            for (blocked, unblocked) in [
+                ("192.0.2.44", "192.0.2.44/32"),
+                ("192.0.2.50/32", "192.0.2.50"),
+                ("10.0.0.5/8", "10.0.0.0/8"),
+                ("2001:db8::7/128", "2001:db8::7"),
+            ] {
+                engine.cmd_block_ip(blocked, None, "cmd").await;
+                engine.cmd_unblock_ip(unblocked, "cmd").await;
+                for _ in 0..2 {
+                    assert!(next(&mut rx).2.success, "{backend:?} {blocked}");
+                }
+                assert_eq!(installed_blocks(backend).unwrap().targets, left);
+            }
         }
     }
 }

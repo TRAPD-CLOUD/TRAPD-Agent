@@ -16,9 +16,10 @@ use {crate::prevention::network::Backend, std::time::Duration};
 use super::dispatch::blocking;
 use super::Engine;
 
-/// One spelling per blocked target: `a.b.c.d` and `a.b.c.d/32` are the same.
+/// One spelling per blocked target: `a.b.c.d` and `a.b.c.d/32` are the same, and
+/// so are `10.0.0.5/8` and `10.0.0.0/8`.
 fn target_key(target: &str) -> String {
-    network::host_address(target).map_or_else(|| target.to_string(), |addr| addr.to_string())
+    network::canonical_target(target).map_or_else(|| target.to_string(), |net| net.to_string())
 }
 
 impl Engine {

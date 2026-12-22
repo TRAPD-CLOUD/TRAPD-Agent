@@ -185,40 +185,24 @@ pub fn unblock_ip(backend: Backend, target: &str) -> Result<()> {
     let parsed = parse_ip_or_cidr(target)?;
     match backend {
         Backend::Nft => {
-            let (family, addr) = match parsed {
-                NetTarget::Ip(IpAddr::V4(a)) => ("ip", a.to_string()),
-                NetTarget::Ip(IpAddr::V6(a)) => ("ip6", a.to_string()),
-                NetTarget::Cidr(IpNet::V4(n)) => ("ip", n.to_string()),
-                NetTarget::Cidr(IpNet::V6(n)) => ("ip6", n.to_string()),
-            };
-            // nft doesn't support delete-by-criteria; we look up handles.
-            let listing = run_output(
-                "nft",
-                &["-a", "list", "chain", NFT_FAMILY, NFT_TABLE, NFT_BLOCK],
+            // nft doesn't support delete-by-criteria; we look up handles. Targets
+            // are compared as networks: nft lists `a.b.c.d/32` as `a.b.c.d` and
+            // `10.0.0.5/8` as `10.0.0.0/8`.
+            let net = parsed.as_net();
+            let handles = nft_block_handles(&net)?;
+            for handle in &handles {
+                run(
+                    "nft",
+                    &[
+                        "delete", "rule", NFT_FAMILY, NFT_TABLE, NFT_BLOCK, "handle", handle,
+                    ],
+                )?;
+            }
+            let removed = handles.len();
+            anyhow::ensure!(
+                removed == 0 || nft_block_handles(&net)?.is_empty(),
+                "{target} is still dropped by {NFT_BLOCK}"
             );
-            if !listing.ok() {
-                bail!("cannot list nft chain {NFT_BLOCK}");
-            }
-            let text = String::from_utf8_lossy(&listing.stdout);
-            let needle = format!("{family} daddr {addr} ");
-            let mut removed = 0;
-            for line in text.lines() {
-                if line.contains(&needle) {
-                    if let Some(idx) = line.find("# handle ") {
-                        let handle = line[idx + "# handle ".len()..].trim();
-                        if !handle.is_empty() {
-                            run(
-                                "nft",
-                                &[
-                                    "delete", "rule", NFT_FAMILY, NFT_TABLE, NFT_BLOCK, "handle",
-                                    handle,
-                                ],
-                            )?;
-                            removed += 1;
-                        }
-                    }
-                }
-            }
             if removed == 0 {
                 warn!(target, "no matching nft rule to unblock");
             } else {
@@ -249,6 +233,26 @@ pub fn unblock_ip(backend: Backend, target: &str) -> Result<()> {
         Backend::WindowsFirewall => crate::winfirewall::unblock(&parsed.as_net()),
         Backend::None => bail!("no firewall backend"),
     }
+}
+
+/// Handles of the nft drop rules for exactly `net`.
+fn nft_block_handles(net: &IpNet) -> Result<Vec<String>> {
+    let listing = run_output(
+        "nft",
+        &["-a", "list", "chain", NFT_FAMILY, NFT_TABLE, NFT_BLOCK],
+    );
+    anyhow::ensure!(listing.ok(), "cannot list nft chain {NFT_BLOCK}");
+    let net = net.trunc();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter(|line| rule_targets(line.as_bytes(), "daddr").contains(&net))
+        .map(|line| {
+            line.split_once("# handle ")
+                .map(|(_, handle)| handle.trim().to_string())
+                .filter(|handle| !handle.is_empty())
+                .with_context(|| format!("nft rule for {net} has no handle"))
+        })
+        .collect()
 }
 
 /// Copies of the drop rule for `net` in the `tool` block chain.
@@ -310,6 +314,12 @@ pub fn host_address(target: &str) -> Option<IpAddr> {
         NetTarget::Ip(ip) => Some(ip),
         NetTarget::Cidr(net) => (net.prefix_len() == net.max_prefix_len()).then(|| net.addr()),
     }
+}
+
+/// The network a target names, without host bits: the one spelling under which
+/// the firewalls list it.
+pub fn canonical_target(target: &str) -> Option<IpNet> {
+    Some(parse_ip_or_cidr(target).ok()?.as_net().trunc())
 }
 
 /// Read the installed block rules.
@@ -781,6 +791,15 @@ pub mod test_support {
                         }
                     }
                 }
+                if let ["delete", "rule", .., "handle", handle] = args {
+                    let end = format!("# handle {handle}");
+                    f.listing = f
+                        .listing
+                        .lines()
+                        .filter(|line| !line.ends_with(&end))
+                        .map(|line| format!("{line}\n"))
+                        .collect();
+                }
                 if matches!(args.get(1), Some(&"OUTPUT" | &"INPUT" | &"FORWARD")) {
                     let key = (
                         bin.to_string(),
@@ -900,6 +919,37 @@ mod tests {
         };
         assert_eq!(expiring.holds("203.0.113.9".parse().unwrap()), Some(true));
         assert!(expiring.hosts().is_empty());
+    }
+
+    #[test]
+    fn nft_unblock_matches_every_spelling_of_a_target() {
+        let listing = "\t\tip daddr 203.0.113.7 counter packets 3 bytes 180 drop # handle 4\n\t\tip daddr 203.0.113.7 counter packets 0 bytes 0 drop # handle 14\n\t\tip daddr 203.0.113.70 counter packets 0 bytes 0 drop # handle 5\n\t\tip daddr 10.0.0.0/8 counter packets 0 bytes 0 drop # handle 6\n\t\tip6 daddr 2001:db8::1 counter packets 0 bytes 0 drop # handle 7\n";
+        for (target, handles) in [
+            ("203.0.113.7/32", vec!["4", "14"]),
+            ("203.0.113.7", vec!["4", "14"]),
+            ("10.0.0.5/8", vec!["6"]),
+            ("2001:db8::1/128", vec!["7"]),
+            ("203.0.113.0/24", vec![]),
+        ] {
+            setup(false);
+            set_listing(listing);
+            unblock_ip(Backend::Nft, target).unwrap();
+            let deleted: Vec<String> = recorded_calls()
+                .into_iter()
+                .filter(|(_, args)| args[0] == "delete")
+                .map(|(_, args)| args.last().unwrap().clone())
+                .collect();
+            assert_eq!(deleted, handles, "{target}");
+        }
+        assert_eq!(
+            canonical_target("10.0.0.5/8"),
+            canonical_target("10.0.0.0/8")
+        );
+        assert_eq!(
+            canonical_target("203.0.113.7/32"),
+            canonical_target("203.0.113.7")
+        );
+        assert_eq!(canonical_target("nonsense"), None);
     }
 
     #[test]
