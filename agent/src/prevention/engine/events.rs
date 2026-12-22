@@ -1,4 +1,4 @@
-//! Event loop: tee'd telemetry drives enforcement and auto-response.
+//! Event loop: tee'd telemetry drives enforcement and local prevention.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,14 +115,13 @@ impl Engine {
                     EventData::HoneytokenAccess(data) => {
                         self.respond_honeytoken(data).await;
                     }
-                    // Policy-driven auto-response to the local detection stream
-                    // (opt-in; off by default). Honeytoken hits are handled
-                    // above by their own escalation, so they are not double-acted.
+                    // Local prevention for the released detector classes.
+                    // Honeytoken hits are handled above by their own escalation.
                     EventData::Detection(det) => {
-                        self.auto_respond_detection(&event, det).await;
+                        self.prevent_detection(&event, det).await;
                     }
                     EventData::RansomwareIndicator(r) => {
-                        self.auto_respond_ransomware(&event, r).await;
+                        self.prevent_ransomware(&event, r).await;
                     }
                     _ => {}
                 }

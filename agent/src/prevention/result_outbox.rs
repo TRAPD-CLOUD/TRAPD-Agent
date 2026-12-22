@@ -57,6 +57,29 @@ pub struct Entry {
     pub kind: String,
     pub started_at: DateTime<Utc>,
     pub outcome: Option<Outcome>,
+    /// Set for an action the agent decided on itself (TRAPD ADR B-0028 §8). The
+    /// record is then keyed by the action id and has its own endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalActionFacts>,
+}
+
+/// What the backend needs to place a local action: which finding caused it, what
+/// allowed it and what it was about.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalActionFacts {
+    pub detection_event_id: Uuid,
+    pub rule_id: String,
+    pub detector_class: String,
+    pub class_revision: u32,
+    pub pilot_id: Option<String>,
+    /// `<control epoch>.<revision>` of the config that permitted it.
+    pub policy_revision: Option<String>,
+    pub membership_epoch: Option<u64>,
+    /// The full process identity: a pid alone names nothing after a reboot.
+    pub boot_id: String,
+    pub pid: i32,
+    pub process_start_time: u64,
+    pub requested_at: DateTime<Utc>,
 }
 
 pub struct ResultOutbox {
@@ -119,9 +142,24 @@ impl ResultOutbox {
 
     /// Record the intent durably. A command must not run when this fails.
     pub fn begin(&self, command_id: Uuid, kind: &str) -> Result<()> {
+        self.open(command_id, kind, None).map(|_| ())
+    }
+
+    /// The same for a local action. `false`: this action was recorded before and
+    /// must not run again.
+    pub fn begin_local(
+        &self,
+        action_id: Uuid,
+        kind: &str,
+        facts: LocalActionFacts,
+    ) -> Result<bool> {
+        self.open(action_id, kind, Some(facts))
+    }
+
+    fn open(&self, command_id: Uuid, kind: &str, local: Option<LocalActionFacts>) -> Result<bool> {
         let mut entries = self.lock();
         if entries.iter().any(|e| e.command_id == command_id) {
-            return Ok(());
+            return Ok(false);
         }
         let mut next = entries.clone();
         if next.len() >= MAX_ENTRIES {
@@ -138,10 +176,11 @@ impl ResultOutbox {
             kind: kind.chars().take(64).collect(),
             started_at: Utc::now(),
             outcome: None,
+            local,
         });
         self.persist(&next).context("persist command intent")?;
         *entries = next;
-        Ok(())
+        Ok(true)
     }
 
     /// Report a command that a previous run was allowed to execute and never
@@ -367,6 +406,52 @@ mod tests {
             outbox.begin(Uuid::new_v4(), "kill_pid").is_err(),
             "only open intents left: refuse instead of losing one"
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn facts() -> LocalActionFacts {
+        LocalActionFacts {
+            detection_event_id: Uuid::new_v4(),
+            rule_id: "ransomware.mass_modification".into(),
+            detector_class: "ransomware".into(),
+            class_revision: 1,
+            pilot_id: None,
+            policy_revision: Some("1.2".into()),
+            membership_epoch: Some(1),
+            boot_id: "boot".into(),
+            pid: 4242,
+            process_start_time: 7,
+            requested_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_local_action_starts_once_and_a_crash_reports_it_as_unknown() {
+        let path = temp_path();
+        let id = Uuid::new_v4();
+        let outbox = ResultOutbox::load(&path).unwrap();
+        assert!(outbox.begin_local(id, "kill_process", facts()).unwrap());
+        assert!(!outbox.begin_local(id, "kill_process", facts()).unwrap());
+        drop(outbox);
+        let pending = ResultOutbox::load(&path).unwrap().pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].outcome.as_ref().unwrap().status,
+            ResultStatus::InterruptedUnknown
+        );
+        assert_eq!(pending[0].local.as_ref().unwrap().pid, 4242);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_from_before_local_actions_still_loads() {
+        let path = temp_path();
+        let outbox = ResultOutbox::load(&path).unwrap();
+        let id = Uuid::new_v4();
+        outbox.begin(id, "kill_pid").unwrap();
+        outbox.finish(id, true, "", &Value::Null);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("local"));
+        assert_eq!(ResultOutbox::load(&path).unwrap().pending().len(), 1);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

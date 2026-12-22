@@ -13,7 +13,6 @@
 //! running even when individual actions fail (e.g. `nft` missing on the box).
 
 mod action_log;
-mod auto_response;
 mod dispatch;
 pub(crate) use dispatch::blocking;
 mod events;
@@ -22,6 +21,7 @@ mod firewall_cmds;
 mod honeytoken;
 mod ioc_blocks;
 mod isolation;
+mod local_prevention;
 mod net_enforce;
 mod process_cmds;
 mod rtr;
@@ -32,21 +32,20 @@ use std::time::Instant;
 
 use tokio::sync::Notify;
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, LocalPreventionSetting};
 use crate::deception::HoneytokenStore;
 use crate::forensics::{self, FlightRecorder};
 
 use super::audit::AuditEmitter;
 use super::ioc_authorization::TimeTrust;
 use super::ioc_blocks::IocBlocks;
+use super::local_prevention::{Release, RELEASED};
 use super::lsm_loader::LsmHandle;
 use super::network::Backend;
 use super::policy::{BlockSummary, PolicyHandle};
 use super::result_outbox::ResultOutbox;
 
 // Items the unit tests reach through `super::`.
-#[cfg(test)]
-use self::auto_response::clamp_unattributed_isolation;
 #[cfg(test)]
 use self::events::creation_drives_exec_enforcement;
 #[cfg(test)]
@@ -69,7 +68,7 @@ use self::net_enforce::{
 /// (which would let a command take the self-defense agent down via its own channel).
 ///
 /// This is the single guard shared by both the auto-response path
-/// ([`Engine::execute_auto`]) and the command handlers, so a target rejected by one
+/// ([`Engine::run_local`]) and the command handlers, so a target rejected by one
 /// is rejected by the other (issue #59).
 fn is_valid_target_pid(pid: i32, own_pid: i32) -> bool {
     // PID 4 is the Windows `System` process, the analogue of init.
@@ -118,8 +117,10 @@ pub struct Engine {
     /// Bounded flight recorder of recent telemetry, pulled into a honeytoken
     /// response as the accessor session's pre-history (issue #32, point 5).
     recorder: Arc<FlightRecorder>,
-    /// Cooldown register for automated responses, keyed by rule and process generation.
-    auto_cooldown: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
+    /// Cooldown register for local actions, keyed by class, action and process.
+    local_cooldown: tokio::sync::Mutex<HashMap<String, Instant>>,
+    /// Combinations that passed the release gate; only tests use another list.
+    released: &'static [Release],
     /// Shared kick to the eBPF reconciler + health checker, pulsed right after a
     /// honeytoken deploy/revoke so arming and the on-disk verification run
     /// immediately instead of waiting for the next periodic tick. `None` in tests
@@ -127,7 +128,8 @@ pub struct Engine {
     reconcile_signal: Option<Arc<Notify>>,
     /// Owns the attached kernel program for the full prevention runtime.
     kernel_blocker: LsmHandle,
-    /// Durable record of each signed command's intent and result. `None` in tests.
+    /// Durable record of the intent and result of each signed command and each
+    /// local action. Without it no local action runs.
     result_outbox: Option<Arc<ResultOutbox>>,
 }
 
@@ -154,7 +156,8 @@ impl Engine {
             honeytokens,
             cfg_handle,
             recorder: Arc::new(FlightRecorder::new(forensics::recorder::DEFAULT_CAPACITY)),
-            auto_cooldown: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            local_cooldown: tokio::sync::Mutex::new(HashMap::new()),
+            released: RELEASED,
             reconcile_signal: None,
             result_outbox: None,
             kernel_blocker: LsmHandle::disabled(),
@@ -210,11 +213,7 @@ impl Engine {
                 poisoned: false,
                 prevention_enabled: c.prevention_enabled,
                 isolation_allowlist_ips: c.isolation_allowlist_ips.clone(),
-                auto_response_enabled: c.auto_response_enabled,
-                auto_response_action: c.auto_response_action.clone(),
-                auto_response_min_severity: c.auto_response_min_severity.clone(),
-                auto_response_min_confidence: c.auto_response_min_confidence,
-                auto_response_allowlist: c.auto_response_allowlist.clone(),
+                local_prevention: c.local_prevention.clone(),
                 rtr_enabled: c.rtr_enabled,
                 rtr_max_artifact_bytes: c.rtr_max_artifact_bytes,
                 honeytoken_response: c.honeytoken_response.clone(),
@@ -231,11 +230,7 @@ struct Settings {
     poisoned: bool,
     prevention_enabled: bool,
     isolation_allowlist_ips: Vec<String>,
-    auto_response_enabled: bool,
-    auto_response_action: String,
-    auto_response_min_severity: String,
-    auto_response_min_confidence: u8,
-    auto_response_allowlist: Vec<String>,
+    local_prevention: Vec<LocalPreventionSetting>,
     rtr_enabled: bool,
     rtr_max_artifact_bytes: u64,
     honeytoken_response: String,
@@ -250,11 +245,7 @@ impl Settings {
             poisoned: true,
             prevention_enabled: false,
             isolation_allowlist_ips: Vec::new(),
-            auto_response_enabled: false,
-            auto_response_action: String::new(),
-            auto_response_min_severity: String::new(),
-            auto_response_min_confidence: 0,
-            auto_response_allowlist: Vec::new(),
+            local_prevention: Vec::new(),
             rtr_enabled: false,
             rtr_max_artifact_bytes: 0,
             honeytoken_response: "alert".to_string(),
@@ -267,5 +258,7 @@ impl Settings {
 mod golden_tests;
 #[cfg(test)]
 mod ioc_tests;
+#[cfg(test)]
+mod local_prevention_tests;
 #[cfg(test)]
 mod tests;

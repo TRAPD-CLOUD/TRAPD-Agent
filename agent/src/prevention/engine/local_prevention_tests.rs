@@ -1,0 +1,330 @@
+//! The released combinations are injected here; the real list is empty and
+//! `trapd_response::local_prevention` tests that it stays so.
+use std::sync::Arc;
+
+use serde_json::json;
+use tokio::sync::mpsc::Receiver;
+
+use super::local_prevention::action_id;
+use super::tests::test_engine;
+#[cfg(any(target_os = "linux", windows))]
+use super::tests::ChildFixture;
+use super::Engine;
+use crate::config::{LocalPreventionPilot, LocalPreventionSetting};
+use crate::prevention::local_prevention::{LocalAction, Os, ProcessTarget, Release, CLASSES};
+use crate::prevention::result_outbox::{Entry, ResultOutbox, ResultStatus};
+use crate::schema::{
+    AgentEvent, DetectionData, DetectionMode, EventAction, EventClass, EventData, Severity,
+};
+
+const RULE: &str = "ransomware.mass_modification";
+const KILL: &[Release] = &[Release {
+    class: "ransomware",
+    revision: 1,
+    action: LocalAction::KillProcess,
+    os: Os::CURRENT,
+    pilot_only: false,
+}];
+const PILOT: &[Release] = &[Release {
+    pilot_only: true,
+    ..KILL[0]
+}];
+
+struct Fixture {
+    engine: Engine,
+    rx: Receiver<AgentEvent>,
+    outbox: Arc<ResultOutbox>,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn setting(mode: &str, actions: &[&str]) -> LocalPreventionSetting {
+    LocalPreventionSetting {
+        class: "ransomware".into(),
+        mode: mode.into(),
+        actions: actions.iter().map(|a| a.to_string()).collect(),
+        pilot: None,
+    }
+}
+
+fn fixture(released: &'static [Release], settings: Vec<LocalPreventionSetting>) -> Fixture {
+    let dir = std::env::temp_dir().join(format!("trapd-local-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let outbox = Arc::new(ResultOutbox::load(&dir.join("results.json")).unwrap());
+    let (engine, rx) = test_engine();
+    let mut engine = engine.with_result_outbox(Arc::clone(&outbox));
+    engine.released = released;
+    engine.cfg_handle.write().unwrap().local_prevention = settings;
+    Fixture {
+        engine,
+        rx,
+        outbox,
+        dir,
+    }
+}
+
+fn finding(rule: &str, mode: DetectionMode, pid: i32, start: Option<u64>) -> AgentEvent {
+    let mut evidence = json!({ "pid": pid });
+    if let Some(start) = start {
+        evidence["process_start_time"] = start.into();
+    }
+    AgentEvent::new(
+        "test-agent".into(),
+        "test-host".into(),
+        EventClass::Detection,
+        EventAction::Detected,
+        Severity::Critical,
+        EventData::Detection(Box::new(DetectionData {
+            rule_id: rule.into(),
+            category: "ransomware".into(),
+            confidence: 100,
+            mode: Some(mode),
+            evidence,
+            ..Default::default()
+        })),
+    )
+}
+
+impl Fixture {
+    async fn run(&self, event: &AgentEvent) {
+        let EventData::Detection(det) = &event.data else {
+            panic!("not a finding")
+        };
+        self.engine.prevent_detection(event, det).await;
+    }
+
+    fn records(&self) -> Vec<Entry> {
+        self.outbox.pending()
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn start_of(child: &ChildFixture) -> u64 {
+    crate::telemetry::identity::process_start_time(child.pid()).unwrap()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn a_released_kill_runs_once_and_keeps_a_full_record() {
+    let mut child = ChildFixture::new();
+    let mut f = fixture(KILL, vec![setting("prevent", &["kill_process"])]);
+    let event = finding(
+        RULE,
+        DetectionMode::Alert,
+        child.pid(),
+        Some(start_of(&child)),
+    );
+    f.run(&event).await;
+    f.run(&event).await;
+
+    let records = f.records();
+    assert_eq!(records.len(), 1);
+    let (entry, facts) = (&records[0], records[0].local.as_ref().unwrap());
+    let outcome = entry.outcome.as_ref().unwrap();
+    assert_eq!(
+        outcome.status,
+        ResultStatus::Succeeded,
+        "{}",
+        outcome.reason
+    );
+    assert_eq!(entry.kind, "kill_process");
+    assert_eq!(facts.detection_event_id, event.event_id);
+    assert_eq!((facts.pid, facts.rule_id.as_str()), (child.pid(), RULE));
+    assert!(!facts.boot_id.is_empty());
+    let EventData::Prevention(audit) = f.rx.try_recv().unwrap().data else {
+        panic!("audit")
+    };
+    assert_eq!(
+        (audit.kind.as_str(), audit.success),
+        ("local_prevention", true)
+    );
+    assert_eq!(audit.details["action_id"], json!(entry.command_id));
+    // Isolation is declared as well but was not permitted: reported, not done.
+    let EventData::Prevention(withheld) = f.rx.try_recv().unwrap().data else {
+        panic!("audit")
+    };
+    assert_eq!(withheld.details["withheld"], "not_permitted");
+    assert!(f.rx.try_recv().is_err());
+    child.0.wait().unwrap();
+}
+
+/// Everything that must leave the process alone although `prevent` is set.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn nothing_runs_when_any_condition_is_missing() {
+    let mut child = ChildFixture::new();
+    let start = start_of(&child);
+    let prevent = || vec![setting("prevent", &["kill_process"])];
+    let alert = |start| finding(RULE, DetectionMode::Alert, child.pid(), start);
+    let expired = LocalPreventionSetting {
+        pilot: Some(LocalPreventionPilot {
+            id: "p".into(),
+            expires_at: chrono::Utc::now().timestamp() - 1,
+        }),
+        ..prevent().remove(0)
+    };
+    let mut marked = alert(Some(start));
+    marked.validation = Some(trapd_schema::ValidationMark {
+        run_id: uuid::Uuid::new_v4(),
+        scenario: "lnx.x".into(),
+        step: 0,
+    });
+    let cases: Vec<(&str, &'static [Release], Vec<_>, AgentEvent)> = vec![
+        (
+            "the shipped list",
+            crate::prevention::local_prevention::RELEASED,
+            prevent(),
+            alert(Some(start)),
+        ),
+        ("no setting", KILL, vec![], alert(Some(start))),
+        (
+            "report only",
+            KILL,
+            vec![setting("report_only", &["kill_process"])],
+            alert(Some(start)),
+        ),
+        (
+            "a second, stricter setting",
+            KILL,
+            vec![prevent().remove(0), setting("report_only", &[])],
+            alert(Some(start)),
+        ),
+        (
+            "action not permitted",
+            KILL,
+            vec![setting("prevent", &["isolate_host", "kill"])],
+            alert(Some(start)),
+        ),
+        (
+            "released for pilots only",
+            PILOT,
+            prevent(),
+            alert(Some(start)),
+        ),
+        ("expired pilot", PILOT, vec![expired], alert(Some(start))),
+        ("unknown start time", KILL, prevent(), alert(None)),
+        (
+            "signal",
+            KILL,
+            prevent(),
+            finding(RULE, DetectionMode::Signal, child.pid(), Some(start)),
+        ),
+        (
+            "shadow",
+            KILL,
+            prevent(),
+            finding(RULE, DetectionMode::Shadow, child.pid(), Some(start)),
+        ),
+        ("validation run", KILL, prevent(), marked),
+        (
+            "archived record",
+            KILL,
+            prevent(),
+            alert(Some(start)).with_source("windows_eventlog:Security:4688"),
+        ),
+        (
+            "rule outside the classes",
+            KILL,
+            prevent(),
+            finding(
+                "ioc.process_hash",
+                DetectionMode::Alert,
+                child.pid(),
+                Some(start),
+            ),
+        ),
+    ];
+    for (name, released, settings, event) in cases {
+        let f = fixture(released, settings);
+        f.run(&event).await;
+        assert!(f.records().is_empty(), "{name}");
+    }
+
+    let own = std::process::id() as i32;
+    let f = fixture(KILL, prevent());
+    f.run(&finding(RULE, DetectionMode::Alert, own, Some(1)))
+        .await;
+    assert!(f.records().is_empty(), "the agent itself");
+
+    // The switch for every active response wins.
+    let f = fixture(KILL, prevent());
+    f.engine.cfg_handle.write().unwrap().prevention_enabled = false;
+    f.run(&alert(Some(start))).await;
+    assert!(f.records().is_empty(), "active response off");
+
+    // No durable record, no action.
+    let f = fixture(KILL, prevent());
+    std::fs::create_dir(f.dir.join("results.json")).unwrap();
+    f.run(&alert(Some(start))).await;
+    assert!(f.records().is_empty(), "record not writable");
+
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "the process survived"
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn a_reused_pid_is_a_failed_action_and_not_a_kill() {
+    let mut child = ChildFixture::new();
+    let f = fixture(KILL, vec![setting("prevent", &["kill_process"])]);
+    let stale = start_of(&child) + 1;
+    f.run(&finding(
+        RULE,
+        DetectionMode::Alert,
+        child.pid(),
+        Some(stale),
+    ))
+    .await;
+    assert_eq!(
+        f.records()[0].outcome.as_ref().unwrap().status,
+        ResultStatus::Failed
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn the_action_id_names_finding_action_and_process() {
+    let event = uuid::Uuid::new_v4();
+    let target = ProcessTarget {
+        pid: 42,
+        start_time: 7,
+    };
+    let id = |agent: &str, event, action, target| action_id(agent, event, action, target);
+    let base = id("a", event, LocalAction::KillProcess, target);
+    assert_eq!(base, id("a", event, LocalAction::KillProcess, target));
+    let reused = ProcessTarget {
+        start_time: 8,
+        ..target
+    };
+    for other in [
+        id("b", event, LocalAction::KillProcess, target),
+        id("a", uuid::Uuid::new_v4(), LocalAction::KillProcess, target),
+        id("a", event, LocalAction::IsolateHost, target),
+        id("a", event, LocalAction::KillProcess, reused),
+    ] {
+        assert_ne!(base, other);
+    }
+}
+
+/// A class that names a rule nobody raises would look protected and never act.
+#[test]
+fn every_rule_of_a_class_exists() {
+    let catalog = include_str!("../../../../crates/trapd-detection/rule-catalog.json");
+    let heuristics = include_str!("../../../../crates/trapd-detection/src/fs_heuristics.rs");
+    for rule in CLASSES.iter().flat_map(|c| c.rules) {
+        let indicator = rule
+            .strip_prefix("ransomware.")
+            .is_some_and(|i| heuristics.contains(&format!("\"{i}\"")));
+        assert!(
+            indicator || catalog.contains(&format!("\"id\": \"{rule}\"")),
+            "{rule}"
+        );
+    }
+}
