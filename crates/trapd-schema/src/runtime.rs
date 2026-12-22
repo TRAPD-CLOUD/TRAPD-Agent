@@ -19,6 +19,9 @@ pub fn run_id() -> &'static str {
 }
 pub trait Runtime: Send + Sync {
     fn boot_id(&self) -> String;
+    /// Whether [`Self::boot_id`] identifies the host's boot. `false` means it
+    /// was minted by this process and changes with every start.
+    fn boot_id_is_host_boot(&self) -> bool;
     fn monotonic_ns(&self) -> u64;
     fn enrichment_failure(&self) {}
     fn enrichment_truncation(&self) {}
@@ -32,6 +35,9 @@ struct DefaultRuntime {
 impl Runtime for DefaultRuntime {
     fn boot_id(&self) -> String {
         self.boot_id.clone()
+    }
+    fn boot_id_is_host_boot(&self) -> bool {
+        false
     }
     fn monotonic_ns(&self) -> u64 {
         self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64
@@ -108,6 +114,16 @@ mod tests {
         .unwrap();
         assert_eq!(o.run_id, None);
         assert!(!serde_json::to_string(&o).unwrap().contains("run_id"));
+    }
+
+    #[test]
+    fn a_boot_id_of_this_process_only_is_marked_as_such() {
+        // The default runtime mints a random id per process.
+        let o = EventOrigin::unsourced();
+        assert_eq!(
+            o.boot_id_scope.as_deref(),
+            Some(crate::BOOT_SCOPE_AGENT_PROCESS)
+        );
     }
 
     #[test]

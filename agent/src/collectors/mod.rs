@@ -194,6 +194,10 @@ pub mod etw_map;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_native;
 
+// Snapshot comparison of the Windows process poller (pure).
+#[cfg(any(target_os = "windows", test))]
+pub mod windows_process_diff;
+
 // Rendered Windows event (XML) to log record: pure, fuzzed
 // (`fuzz/fuzz_targets/eventlog_xml.rs`) and tested on every build host.
 #[cfg(any(target_os = "windows", test))]

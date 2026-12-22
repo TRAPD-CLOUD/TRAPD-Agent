@@ -283,6 +283,7 @@ fn emit_contract() {
             serde_json::to_value(trapd_schema::ProcessTerminateData {
                 pid: 123,
                 name: "worker".into(),
+                process_start_time: Some(42),
             })
             .unwrap(),
         ),
