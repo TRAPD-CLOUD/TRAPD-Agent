@@ -487,9 +487,10 @@ impl PendingChanges {
 }
 
 /// Name the one process the kernel saw perform the notified kind of change on
-/// the path around the time inotify reported it. Stamps carry pid, ids and
-/// comm only: nothing is read from `/proc` afterwards, because the pid may
-/// have been reused by then (no verified process generation).
+/// the path around the time inotify reported it. Stamps carry
+/// what the kernel recorded with the access (pid, start time, ids and comm):
+/// nothing is read from `/proc` afterwards, because the pid may have been
+/// reused by then.
 fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
     use crate::detection::file_actor::WriteOp;
     let EventData::Filesystem(d) = &mut event.data else {

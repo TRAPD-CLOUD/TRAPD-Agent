@@ -1665,6 +1665,11 @@ pub struct MemoryAnomalyData {
     pub pid: i32,
     pub region: String,
     pub perms: String,
+    /// Start time of the process, in the unit of
+    /// [`ProcessCreateData::process_start_time`]; absent when the mappings
+    /// could not be tied to one process generation, and on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 /// Canonical log record produced by the generic log collector.
