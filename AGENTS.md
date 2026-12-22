@@ -954,7 +954,7 @@ Security/Sysmon records can also report key operations and renames.
 }
 ```
 
-Known `kind` values include `process_block`, `network_isolate`, `network_deisolate`, `ip_block`, `ip_unblock`, `quarantine`, `restore`, `policy_update`, `command_rejected`, `command_accepted`, `honeytoken_deploy`, `honeytoken_revoke`, `honeytoken_response`, `process_freeze`, `process_thaw`, `deception_escalation`, `network_block`, `network_alert`, `process_alert`, `ioc_protection_state`. A rule match that may not block carries `details.block_withheld` (`time_uncertain`, `ioc_expired`, `ioc_start_unknown`).
+Known `kind` values include `process_block`, `network_isolate`, `network_deisolate`, `ip_block`, `ip_unblock`, `quarantine`, `restore`, `policy_update`, `command_rejected`, `command_accepted`, `honeytoken_deploy`, `honeytoken_revoke`, `honeytoken_response`, `process_freeze`, `process_thaw`, `deception_escalation`, `network_block`, `network_alert`, `process_alert`, `ioc_protection_state`, `ioc_block_record_damaged`. A rule match that may not block carries `details.block_withheld` (`time_uncertain`, `ioc_expired`, `ioc_start_unknown`); equal matches are reported once a minute with `details.suppressed_repeats`.
 
 ### `HoneytokenAccessData`
 

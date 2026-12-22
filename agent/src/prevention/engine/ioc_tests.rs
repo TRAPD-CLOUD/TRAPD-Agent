@@ -1,5 +1,8 @@
 //! IoC blocking authorization on every enforcement path (B-0029 D9/D10).
 
+// The firewall tests and what only they use need the mocked Linux tools.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -165,13 +168,14 @@ mod firewall {
         /// A record that has already dealt with blocks of earlier versions.
         fn checked(&self) -> IocBlocks {
             let mut blocks = self.load();
-            blocks.set_legacy_checked((true, true)).unwrap();
+            blocks.set_legacy((true, true), Vec::new()).unwrap();
             blocks
         }
     }
     impl Drop for Record {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("json.damaged"));
         }
     }
 
@@ -322,10 +326,12 @@ mod firewall {
         let first = first.with_ioc_blocks(record.load());
         first.reconcile_ioc_blocks().await;
         for target in [C2, "2001:db8::1"] {
-            let (action, _, data) = next(&mut rx);
+            let (action, severity, data) = next(&mut rx);
             assert!(matches!(action, EventAction::IpUnblocked));
+            assert!(matches!(severity, Severity::High));
             assert!(data.success, "{}", data.reason);
             assert_eq!(data.target, target);
+            assert!(data.reason.contains(target), "{}", data.reason);
             assert_eq!(data.details["cause"], "origin_unrecorded");
         }
         // Networks were only ever installed by a signed command.
@@ -435,6 +441,246 @@ mod firewall {
         assert!(drops().is_empty());
     }
 
+    const LISTED: &str = "-A TRAPD_BLOCK -d";
+
+    #[tokio::test]
+    async fn a_damaged_record_keeps_every_block_and_is_reported() {
+        test_support::setup(false);
+        test_support::set_listing(&format!("{LISTED} {C2}/32 -j DROP\n"));
+        let record = Record::new();
+        std::fs::write(&record.0, b"{broken").unwrap();
+        for restart in 0..2 {
+            let (engine, mut rx) = engine(Backend::Iptables);
+            let engine = engine.with_ioc_blocks(record.load());
+            for _ in 0..2 {
+                engine.reconcile_ioc_blocks().await;
+            }
+            assert_eq!(drops(), [format!("{C2}/32")]);
+            if restart == 0 {
+                let (_, severity, data) = next(&mut rx);
+                assert!(matches!(severity, Severity::High));
+                assert!(!data.success);
+                assert_eq!(data.kind, "ioc_block_record_damaged");
+                assert_eq!(data.details["kept"], json!([C2]));
+            }
+            assert!(rx.try_recv().is_err(), "reported once");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_unblock_removes_the_drop_of_a_rule_too() {
+        for ttl in [None, Some(1)] {
+            test_support::setup(false);
+            let (engine, mut rx) = engine(Backend::Iptables);
+            set_policy(&engine, network_rules());
+            engine
+                .enforce_network(&flow("192.0.2.44", 4444, None, None))
+                .await;
+            assert!(next(&mut rx).2.success);
+            engine.cmd_block_ip("192.0.2.44", ttl, "cmd").await;
+            assert!(next(&mut rx).2.success);
+            if ttl.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+            } else {
+                engine.cmd_unblock_ip("192.0.2.44/32", "cmd2").await;
+            }
+            assert!(next(&mut rx).2.success);
+            assert!(drops().is_empty(), "ttl {ttl:?}");
+            assert!(engine.blocked.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_deadline_does_not_remove_a_later_block() {
+        test_support::setup(false);
+        let (engine, _rx) = engine(Backend::Iptables);
+        engine.cmd_block_ip(C2, Some(1), "first").await;
+        engine.cmd_block_ip(C2, None, "second").await;
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert_eq!(drops(), [format!("{C2}/32")]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_firewall_refuses_an_automatic_drop() {
+        test_support::setup(true); // ip6tables fails
+        let (engine, mut rx) = engine(Backend::Iptables);
+        set_policy(&engine, network_rules());
+        engine
+            .enforce_network(&flow("2001:db8::44", 4444, None, None))
+            .await;
+        let (_, _, data) = next(&mut rx);
+        assert!(!data.success);
+        assert_eq!(data.details["block_refused"], "existing blocks unreadable");
+        assert!(engine.ioc_blocks().list().is_empty());
+        assert!(!test_support::called(
+            "ip6tables",
+            &["-A", "TRAPD_BLOCK", "-d", "2001:db8::44", "-j", "DROP"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_policy_drops_until_a_signed_policy_arrives() {
+        test_support::setup(false);
+        let record = Record::new();
+        let (mut before, _rx) = engine(Backend::Iptables);
+        before = before.with_ioc_blocks(record.checked());
+        before.time_trust = within_a_day;
+        before
+            .cmd_update_policy(rules(network_rules()), Utc::now(), "cmd")
+            .await;
+        before.enforce_network(&flow(C2, 443, None, None)).await;
+        before
+            .enforce_network(&flow("192.0.2.44", 4444, None, None))
+            .await;
+        assert_eq!(drops().len(), 2);
+
+        // Restart: the signed rules are gone, an old local file is in place.
+        let (after, mut rx) = engine(Backend::Iptables);
+        let after = after.with_ioc_blocks(record.load());
+        after.reconcile_ioc_blocks().await;
+        let (_, _, data) = next(&mut rx);
+        assert_eq!(data.target, C2, "an indicator needs proof");
+        assert_eq!(data.details["cause"], "policy_unavailable");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(drops(), ["192.0.2.44/32"]);
+
+        // The next signed policy decides.
+        after
+            .cmd_update_policy(rules(network_rules()), Utc::now(), "cmd")
+            .await;
+        assert_eq!(drops(), ["192.0.2.44/32"]);
+        after.cmd_update_policy(Vec::new(), Utc::now(), "cmd").await;
+        assert!(drops().is_empty());
+        let mut last = next(&mut rx).2;
+        while last.kind != "ip_unblock" {
+            last = next(&mut rx).2;
+        }
+        assert_eq!(last.details["cause"], "rule_revoked");
+    }
+
+    #[tokio::test]
+    async fn repeated_withheld_blocks_are_reported_once_with_a_count() {
+        test_support::setup(false);
+        let (engine, mut rx) = engine(Backend::Iptables);
+        set_policy(&engine, network_rules());
+        for _ in 0..500 {
+            engine
+                .enforce_network(&flow(C2, 443, Some(77), Some(1)))
+                .await;
+        }
+        assert_monitored(&mut rx, "time_uncertain");
+        assert!(rx.try_recv().is_err());
+        // Another process and another address are reported at once.
+        engine
+            .enforce_network(&flow(C2, 443, Some(78), Some(1)))
+            .await;
+        assert_monitored(&mut rx, "time_uncertain");
+        engine
+            .enforce_network(&flow("198.51.100.20", 443, Some(77), Some(1)))
+            .await;
+        assert_monitored(&mut rx, "time_uncertain");
+
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+        engine.audit.flush_withheld(later);
+        let (_, _, data) = next(&mut rx);
+        assert_eq!(data.target, C2);
+        assert_eq!(data.details["suppressed_repeats"], 499);
+        assert!(rx.try_recv().is_err());
+        // Blocks and plain alerts are never held back.
+        for _ in 0..2 {
+            engine
+                .enforce_network(&flow("192.0.2.44", 4444, None, None))
+                .await;
+            assert!(matches!(next(&mut rx).0, EventAction::IpBlocked));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ioc_detection_leaves_the_process_running() {
+        for (rule, category, killed) in [
+            ("ioc.process_hash", "ioc", false),
+            ("reverse_shell.dev_tcp", "reverse_shell", true),
+        ] {
+            let (engine, mut rx) = engine(Backend::None);
+            {
+                let mut config = engine.cfg_handle.write().unwrap();
+                config.auto_response_enabled = true;
+                config.auto_response_action = "kill".into();
+                config.auto_response_min_severity = "low".into();
+                config.auto_response_min_confidence = 0;
+                config.auto_response_allowlist = Vec::new();
+            }
+            let mut child = Child::new();
+            let detection: crate::schema::DetectionData = serde_json::from_value(json!({
+                "rule_id": rule,
+                "category": category,
+                "confidence": 95,
+                "subject": "/bin/sleep",
+                "title": "t",
+                "detail": "d",
+                "evidence": { "pid": child.pid(), "process_start_time": child.start() },
+            }))
+            .unwrap();
+            let event = AgentEvent::new(
+                "agent".into(),
+                "host".into(),
+                crate::schema::EventClass::Detection,
+                EventAction::Detected,
+                Severity::Critical,
+                EventData::Detection(Box::new(detection.clone())),
+            );
+            engine.auto_respond_detection(&event, &detection).await;
+            let (_, _, data) = next(&mut rx);
+            assert_eq!(data.kind, "auto_response");
+            assert_eq!(data.details["killed"], killed, "{rule}");
+            assert_eq!(data.reason.contains("withheld"), !killed, "{rule}");
+            if killed {
+                let _ = child.0.wait();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(child.alive());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_lift_does_not_reopen_the_check_of_earlier_blocks() {
+        test_support::setup(false);
+        // A bare `-d` rule the mock lists but cannot delete.
+        let stuck = format!("{LISTED} {C2} -j DROP\n");
+        test_support::set_listing(&stuck);
+        let record = Record::new();
+        let (first, mut rx) = engine(Backend::Iptables);
+        let first = first.with_ioc_blocks(record.load());
+        first.reconcile_ioc_blocks().await;
+        assert!(!next(&mut rx).2.success);
+        assert_eq!(record.load().legacy_checked(), (true, true));
+        first.cmd_block_ip("192.0.2.77", None, "cmd").await;
+        assert!(next(&mut rx).2.success);
+
+        // After a restart only the address found back then is tried again.
+        let (second, mut rx) = engine(Backend::Iptables);
+        let second = second.with_ioc_blocks(record.load());
+        second.reconcile_ioc_blocks().await;
+        let (_, _, data) = next(&mut rx);
+        assert_eq!(data.target, C2);
+        assert!(!data.success);
+        // Not reported and not tried again right away.
+        let calls = test_support::recorded_calls().len();
+        second.reconcile_ioc_blocks().await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            test_support::recorded_calls().len() - calls,
+            2,
+            "listing only"
+        );
+        assert_eq!(drops(), ["192.0.2.77/32", &format!("{C2}/32")]);
+
+        // An operator command takes the address over.
+        second.cmd_block_ip(C2, None, "cmd").await;
+        assert!(record.load().legacy().is_empty());
+    }
+
     /// The same life cycle against the real tools. Changes the firewall of its
     /// network namespace: run it with
     /// `unshare -n <test binary> native_linux_ioc_blocks --ignored`.
@@ -456,6 +702,18 @@ mod firewall {
             let left = installed_blocks(backend).unwrap().targets;
             assert_eq!(left.len(), 1, "{backend:?}: {left:?}");
             assert_eq!(record.load().legacy_checked(), (true, true));
+
+            // Rule drop, operator block, operator unblock: nothing stays.
+            set_policy(&engine, network_rules());
+            engine
+                .enforce_network(&flow("192.0.2.44", 4444, None, None))
+                .await;
+            engine.cmd_block_ip("192.0.2.44", None, "cmd").await;
+            engine.cmd_unblock_ip("192.0.2.44", "cmd").await;
+            for _ in 0..3 {
+                assert!(next(&mut rx).2.success);
+            }
+            assert_eq!(installed_blocks(backend).unwrap().targets, left);
         }
     }
 }

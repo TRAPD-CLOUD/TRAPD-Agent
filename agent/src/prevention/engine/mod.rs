@@ -91,6 +91,13 @@ pub struct Engine {
     /// Automatic (policy-match) IoC drops currently installed, capped at
     /// [`MAX_AUTO_IOC_BLOCKS`] (F3). Changed only while `blocked` is locked.
     ioc_blocks: std::sync::Mutex<IocBlocks>,
+    /// The `block_ip` command that last blocked a target, so the timer of an
+    /// earlier one with a deadline does not remove a later block. Changed only
+    /// while `blocked` is locked.
+    block_commands: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Whether a signed `update_policy` arrived since the start. The rules of
+    /// earlier ones are not stored and are unknown until then.
+    signed_policy_seen: std::sync::atomic::AtomicBool,
     /// Block rules that block or monitor, as last reported.
     ioc_protection: std::sync::Mutex<BlockSummary>,
     /// Source of the time proof time-limited indicators need to block.
@@ -137,6 +144,8 @@ impl Engine {
             cfg,
             blocked: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             ioc_blocks: std::sync::Mutex::new(IocBlocks::in_memory()),
+            block_commands: Arc::default(),
+            signed_policy_seen: std::sync::atomic::AtomicBool::new(false),
             ioc_protection: std::sync::Mutex::new(BlockSummary::default()),
             time_trust: super::current_time_trust,
             exec_events_seen: std::sync::atomic::AtomicBool::new(false),

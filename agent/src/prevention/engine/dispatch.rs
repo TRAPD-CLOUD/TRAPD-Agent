@@ -255,7 +255,7 @@ impl Engine {
 /// large dumps) without stalling a runtime worker. `block_in_place` rather than
 /// `spawn_blocking`: the command's result slot is a task-local and must stay
 /// visible. A current-thread runtime (tests) cannot hand its worker over.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn blocking<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),

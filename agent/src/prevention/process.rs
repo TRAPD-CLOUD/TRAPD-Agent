@@ -202,17 +202,21 @@ pub fn enforce_exec(
                 Some(_) => (EventAction::Detected, Severity::High),
                 None => (EventAction::ProcessBlocked, Severity::Medium),
             };
-            audit.record(
-                AuditRecord::ok(
-                    action,
-                    severity,
-                    "process_alert",
-                    exec.pid.to_string(),
-                    m.reason.clone(),
-                )
-                .rule_id(m.rule_id.clone())
-                .details(details),
-            );
+            let record = AuditRecord::ok(
+                action,
+                severity,
+                "process_alert",
+                exec.pid.to_string(),
+                m.reason.clone(),
+            )
+            .rule_id(m.rule_id.clone())
+            .details(details);
+            if m.withheld.is_some() {
+                // Every exec is a new process, so the executable stands for it.
+                audit.record_withheld(format!("exec|{}|{}", m.rule_id, exec.exe), record);
+            } else {
+                audit.record(record);
+            }
             None
         }
     }
@@ -253,6 +257,34 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("parent_start_time");
         let legacy: crate::schema::ProcessCreateData = serde_json::from_value(legacy).unwrap();
         assert_eq!(exec_from_create(&legacy).parent_start_time, None);
+    }
+
+    #[test]
+    fn repeated_withheld_execs_are_reported_once() {
+        let rules = serde_json::from_value(serde_json::json!([
+            { "type": "sha256", "id": "hash", "value": "ab".repeat(32), "action": "block" },
+        ]))
+        .unwrap();
+        let policy = PolicyHandle::new(PolicyStore::from_rules(rules).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let audit = AuditEmitter::new(tx, "agent".into(), "host".into());
+        let mut exec = ExecEventData {
+            exe: "/tmp/bad".into(),
+            exe_sha256: Some("ab".repeat(32)),
+            ..Default::default()
+        };
+        for pid in 0..50 {
+            exec.pid = i32::MAX - pid;
+            assert_eq!(
+                enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit),
+                None
+            );
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        exec.exe = "/tmp/other".into();
+        enforce_exec(&exec, &policy, TimeTrust::Uncertain, &audit);
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

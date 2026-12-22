@@ -145,6 +145,9 @@ pub struct Match {
     pub reason: String,
     /// Set when the rule says `Block` but only monitors.
     pub withheld: Option<MonitorReason>,
+    /// The rule is an indicator, whose blocking authorization can expire (see
+    /// [`IocRule::indicator`]).
+    pub indicator: bool,
 }
 
 impl Match {
@@ -154,11 +157,14 @@ impl Match {
             action,
             reason,
             withheld: None,
+            indicator: false,
         }
     }
 
-    /// Turn a block that is not authorized into an alert that says so.
+    /// Mark the match as one of an indicator and turn a block that is not
+    /// authorized into an alert that says so.
     fn authorize(mut self, authorization: Result<(), MonitorReason>) -> Self {
+        self.indicator = true;
         if let (RuleAction::Block, Err(why)) = (self.action, authorization) {
             self.action = RuleAction::Alert;
             self.reason = format!("{}; block not enforced: {}", self.reason, why.describe());

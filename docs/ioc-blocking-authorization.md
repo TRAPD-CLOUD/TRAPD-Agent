@@ -38,6 +38,10 @@ The durations are provisional defaults (`crates/trapd-command/src/ioc_authorizat
   `network_alert` or `process_alert`, and `details.block_withheld`:
   `time_uncertain`, `ioc_expired` or `ioc_start_unknown`. The reason says
   "block not enforced".
+- **Repeats:** the same rule, address and process (for files: rule and executable) is
+  reported once per minute. The first match is always reported at once.
+  `details.suppressed_repeats` counts the matches in between, in the next report or in
+  one of its own. A count of the last minute is lost when the agent stops.
 - **Protection state:** a `prevention` event of kind `ioc_protection_state` at start and
   on every change, with the number of rules that block and that only monitor.
 - **Heartbeat:** `coverage.ioc_block_rules` = `{"enforced": n, "monitor_only": m}`.
@@ -51,15 +55,44 @@ update and once a minute it matches the recorded evidence again and lifts drops 
 rule is gone or may no longer block. Each lift is an `ip_unblocked` event with
 `details.cause`.
 
+An automatic drop never replaces an operator's block. If the firewall cannot be read, the
+agent does not know whether there is one and installs no drop
+(`details.block_refused: existing blocks unreadable`).
+
+### After a restart
+
+The rules of a signed `update_policy` are kept in memory only. After a restart the local
+policy file applies until the next `update_policy` arrives. Until then:
+
+- Drops of a signed **port rule** stay. Missing information does not end a policy rule
+  (B-0041 D6). If no policy ever arrives, remove them with `unblock_ip`.
+- Drops of a signed **indicator** are lifted (`policy_unavailable`), because nothing
+  proves that it may still block.
+
+### First start after the update
+
+> **Decision for the product owner.** Lifting these blocks once follows from B-0029, but
+> it can also remove an operator's block. The alternative is to keep them all, including
+> outdated ones.
+
 Versions before this one recorded nothing. On the first start after the update the agent
 lifts every **single-address block without a deadline** in its own chain or rule group
-(`details.cause: origin_unrecorded`), because that is what a rule match installed.
+(`details.cause: origin_unrecorded`, severity `high`, address in the reason), because that
+is what a rule match installed. It lists these addresses once and only ever lifts those.
 A permanent single-address block set earlier by a `block_ip` command looks the same and
 is lifted too: **issue `block_ip` again if it is still needed.** Blocked networks, Windows
 blocks with a stored deadline and host isolation are not touched. Linux rules do not
 survive a reboot, so there this only concerns blocks set since the last one.
 
-A lift that fails is reported once and retried every minute.
+A lift that fails is reported once and retried after 1, 2, 4 ... up to 60 minutes.
+
+### Damaged record
+
+If `ioc_blocks.json` exists but cannot be read, the agent keeps **all** installed blocks,
+because it cannot tell an operator's from its own. It reports this once with severity
+`high` (kind `ioc_block_record_damaged`, with the kept addresses) and keeps a copy as
+`ioc_blocks.json.damaged`. These blocks are no longer lifted automatically: check them
+and remove outdated ones with `unblock_ip`.
 
 ## Limits
 

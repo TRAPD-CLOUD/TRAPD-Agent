@@ -954,6 +954,7 @@ async fn network_actions_never_kill_an_unknown_or_reused_generation() {
                     action: RuleAction::Block,
                     reason: "fixture".into(),
                     withheld: None,
+                    indicator: false,
                 },
                 "flow",
                 None,

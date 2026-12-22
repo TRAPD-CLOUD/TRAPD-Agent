@@ -11,6 +11,8 @@ use crate::prevention::process;
 use crate::prevention::runtime;
 use crate::schema::{DnsResolutionData, EventAction, NetworkConnectionData, Severity};
 
+use super::dispatch::blocking;
+use super::ioc_blocks::Holder;
 use super::{is_valid_target_pid, Engine};
 
 /// Ceiling on automatic IoC firewall drops. Every flow a local process opens
@@ -365,9 +367,24 @@ impl Engine {
                 let mut set = self.blocked.lock().await;
                 if set.contains(&key) {
                     blocked_now = true;
-                } else if self.holds_operator_block(addr) {
-                    // Not ours: recording it would lift it with the rule.
-                    blocked_now = true;
+                } else {
+                    // Subprocesses run under the lock: check, record and install
+                    // must not interleave with an operator command.
+                    match blocking(|| self.block_holder(addr)) {
+                        // Not ours: recording it would lift it with the rule.
+                        Holder::Operator { settled } => {
+                            blocked_now = true;
+                            if settled {
+                                set.insert(key.clone());
+                            }
+                        }
+                        // A new drop could replace a block of an operator.
+                        Holder::Unknown => drop_refused = Some("existing blocks unreadable"),
+                        Holder::Free => {}
+                    }
+                }
+                if blocked_now || drop_refused.is_some() {
+                    // Decided above.
                 } else if self.ioc_blocks().list().len() >= MAX_AUTO_IOC_BLOCKS {
                     drop_refused = Some("automatic block limit reached");
                 } else {
@@ -377,8 +394,14 @@ impl Engine {
                         port: (source == "flow").then_some(port),
                         qname: qname.map(str::to_string),
                         installed_at: chrono::Utc::now(),
+                        indicator: m.indicator,
+                        signed_policy: self
+                            .signed_policy_seen
+                            .load(std::sync::atomic::Ordering::Acquire),
                     });
-                    match recorded.and_then(|()| network::block_ip(self.cfg.net_backend, &key)) {
+                    match recorded
+                        .and_then(|()| blocking(|| network::block_ip(self.cfg.net_backend, &key)))
+                    {
                         Ok(handle) => {
                             info!(%addr, rule = %m.rule_id, %handle, "network IoC blocked");
                             set.insert(key);
@@ -424,35 +447,42 @@ impl Engine {
         // process was killed; an Alert always "succeeds" (it only records).
         let success = if block { blocked_now || killed } else { true };
 
-        self.audit.record(
-            AuditRecord::ok(
-                event_action,
-                severity,
-                kind,
-                addr.to_string(),
-                format!(
-                    "network IoC {} on {addr} ({}) — {}",
-                    if block { "block" } else { "alert" },
-                    m.rule_id,
-                    m.reason
-                ),
-            )
-            .success(success)
-            .rule_id(m.rule_id.clone())
-            .details(json!({
-                "addr": addr.to_string(),
-                "port": port,
-                "source": source,
-                "qname": qname,
-                "rule_id": m.rule_id,
-                "action": if block { "block" } else { "alert" },
-                "blocked": blocked_now,
-                "block_refused": drop_refused,
-                "block_withheld": m.withheld.map(|why| why.code()),
-                "killed": killed,
-                "target_pid": pid,
-                "process_start_time": process_start_time,
-            })),
-        );
+        let record = AuditRecord::ok(
+            event_action,
+            severity,
+            kind,
+            addr.to_string(),
+            format!(
+                "network IoC {} on {addr} ({}) — {}",
+                if block { "block" } else { "alert" },
+                m.rule_id,
+                m.reason
+            ),
+        )
+        .success(success)
+        .rule_id(m.rule_id.clone())
+        .details(json!({
+            "addr": addr.to_string(),
+            "port": port,
+            "source": source,
+            "qname": qname,
+            "rule_id": m.rule_id,
+            "action": if block { "block" } else { "alert" },
+            "blocked": blocked_now,
+            "block_refused": drop_refused,
+            "block_withheld": m.withheld.map(|why| why.code()),
+            "killed": killed,
+            "target_pid": pid,
+            "process_start_time": process_start_time,
+        }));
+        if m.withheld.is_some() {
+            let key = format!(
+                "net|{}|{addr}|{pid:?}|{process_start_time:?}|{qname:?}",
+                m.rule_id
+            );
+            self.audit.record_withheld(key, record);
+        } else {
+            self.audit.record(record);
+        }
     }
 }

@@ -30,6 +30,7 @@ pub mod rtr;
 pub mod runtime;
 pub mod software;
 pub mod usernotify;
+mod withheld;
 
 // OS response primitives (process control, quarantine, firewall backends,
 // isolation state, pure auto-response decisions) live in `trapd-response`.
