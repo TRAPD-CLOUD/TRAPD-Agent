@@ -249,6 +249,7 @@ impl Collector for ProcessCollector {
                         EventData::ProcessTerminate(ProcessTerminateData {
                             pid: *pid,
                             name: name.clone(),
+                            process_start_time: None,
                         }),
                     );
                     if tx.send(event).await.is_err() {

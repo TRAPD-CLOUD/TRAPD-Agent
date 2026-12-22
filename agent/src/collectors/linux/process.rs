@@ -498,7 +498,11 @@ impl Collector for ProcessCollector {
                     EventClass::Process,
                     EventAction::Terminate,
                     Severity::Info,
-                    EventData::ProcessTerminate(ProcessTerminateData { pid, name }),
+                    EventData::ProcessTerminate(ProcessTerminateData {
+                        pid,
+                        name,
+                        process_start_time: None,
+                    }),
                 );
                 if tx.send(event).await.is_err() {
                     return Ok(());

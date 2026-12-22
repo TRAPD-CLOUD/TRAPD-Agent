@@ -40,18 +40,39 @@ pub use trapd_schema::EventOrigin;
 /// will not compare equal.  The failure mode is a lost correlation, never a
 /// false one, which is the safe direction.
 pub fn boot_id() -> &'static str {
-    static BOOT_ID: OnceLock<String> = OnceLock::new();
-    BOOT_ID.get_or_init(|| {
+    &boot_identity().id
+}
+
+/// Whether [`boot_id`] identifies the host's boot rather than this process.
+pub fn boot_id_is_host_boot() -> bool {
+    boot_identity().host_boot
+}
+
+struct BootIdentity {
+    id: String,
+    /// `false` for the per-process fallback.
+    host_boot: bool,
+}
+
+fn boot_identity() -> &'static BootIdentity {
+    static BOOT: OnceLock<BootIdentity> = OnceLock::new();
+    BOOT.get_or_init(|| {
         #[cfg(target_os = "linux")]
         {
             if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
                 let t = s.trim();
                 if !t.is_empty() {
-                    return t.to_string();
+                    return BootIdentity {
+                        id: t.to_string(),
+                        host_boot: true,
+                    };
                 }
             }
         }
-        uuid::Uuid::new_v4().to_string()
+        BootIdentity {
+            id: uuid::Uuid::new_v4().to_string(),
+            host_boot: false,
+        }
     })
 }
 

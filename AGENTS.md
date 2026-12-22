@@ -351,6 +351,7 @@ events from older agents (and journals written by them) still parse.
 ```json
 {
   "boot_id": "string (system boot; stable across agent restarts, changes on reboot)",
+  "boot_id_scope": "\"agent_process\", optional (boot_id only covers this agent process; absent = host boot, or an older agent)",
   "sequence_number": "u64 (1-based, +1 per event within one agent run)",
   "monotonic_timestamp_ns": "u64 (CLOCK_MONOTONIC on Linux — same base as bpf_ktime_get_ns)",
   "source": "string, optional (producing collector, e.g. ebpf_exec)"
@@ -543,7 +544,8 @@ take a password on the command line are not recognised.
 ```json
 {
   "pid": "i32",
-  "name": "string"
+  "name": "string",
+  "process_start_time": "u64, optional (start, never exit, time of the process that exited)"
 }
 ```
 

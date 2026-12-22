@@ -268,7 +268,11 @@ pub fn process_stop(rec: &EtwRecord, devices: &DeviceMap) -> Option<ProcessTermi
         .str(&["ImageName", "ImageFileName"])
         .map(|p| basename(&device_to_dos(&p, devices)))
         .unwrap_or_default();
-    Some(ProcessTerminateData { pid, name })
+    Some(ProcessTerminateData {
+        pid,
+        name,
+        process_start_time: None,
+    })
 }
 
 /// Kernel-Process event 5 → (pid, loaded image path).

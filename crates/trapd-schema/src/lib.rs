@@ -9,7 +9,7 @@ pub mod redact_unix;
 pub mod runtime;
 pub use enrichment::{Enrichment, EnrichmentError, EnrichmentStatus};
 pub use limits::Truncation;
-pub use origin::EventOrigin;
+pub use origin::{EventOrigin, BOOT_SCOPE_AGENT_PROCESS};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -496,6 +496,11 @@ pub struct LogicalParent {
 pub struct ProcessTerminateData {
     pub pid: i32,
     pub name: String,
+    /// Start time of the process that exited, in the unit of
+    /// [`ProcessCreateData::process_start_time`]. Absent when it is not known;
+    /// the exit time is never put here. Absent on events from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -1441,6 +1441,7 @@ mod tests {
             schema::EventData::ProcessTerminate(schema::ProcessTerminateData {
                 pid: 7,
                 name: "x".into(),
+                process_start_time: None,
             }),
         );
         tee_process_creates(&[create.clone(), stop.clone()], Some(&tee_tx));

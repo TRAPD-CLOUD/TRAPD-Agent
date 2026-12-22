@@ -476,6 +476,7 @@ mod tests {
             EventData::ProcessTerminate(ProcessTerminateData {
                 pid,
                 name: "certutil.exe".into(),
+                process_start_time: None,
             }),
             EventAction::Terminate,
         )
@@ -745,6 +746,7 @@ mod tests {
             EventData::ProcessTerminate(ProcessTerminateData {
                 pid: 1,
                 name: "x".into(),
+                process_start_time: None,
             }),
             EventAction::Terminate,
         );
