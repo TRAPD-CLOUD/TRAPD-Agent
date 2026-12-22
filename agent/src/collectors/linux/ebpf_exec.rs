@@ -35,6 +35,7 @@ use aya::{
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
+use trapd_platform::procstart::{canonical_start_time, raw_start_time};
 
 use super::kernel_btf::{self, Field, FieldType};
 use crate::collectors::Collector;
@@ -332,13 +333,14 @@ pub(super) fn proc_ppid(pid: u32) -> Result<u32, EnrichmentError> {
 /// What `/proc` said about the parent of a process, in the order it was read.
 #[derive(Debug, Clone, Copy, Default)]
 struct ParentReads {
-    /// Start time of the child before the reads below.
+    /// Field 22 of the child's `stat` before the reads below, unconverted: it
+    /// tells a change of owner even where it has no canonical value.
     child_before: Option<u64>,
     ppid: Option<u32>,
     parent_start: Option<u64>,
     /// `ppid` read once more, after `parent_start`.
     ppid_again: Option<u32>,
-    /// Start time of the child after all of it.
+    /// `child_before` once more, after all of it.
     child_after: Option<u64>,
 }
 
@@ -347,19 +349,28 @@ impl ParentReads {
     /// its PID, and its start time.
     ///
     /// The PID counts unless `/proc` showed another owner of the child's PID.
+    /// Where `/proc` start times cannot be converted to host ticks (`to_host`),
+    /// they cannot be held against `child`; the PID then counts while its owner
+    /// did not change during the reads.
     /// The start time belongs to the process that PID meant when the parent
     /// was still there afterwards (a child whose parent exits is given another
     /// one, so an unchanged `ppid` says it had not), or when it is older than
     /// the child, which no later owner of the parent's PID can be. Otherwise
     /// it may be that of a later owner and stays unknown.
-    fn bind(self, child: Option<u64>) -> (Option<u32>, Option<u64>) {
-        let same_child = child.is_some()
-            && self.child_before == child
-            && (self.child_after.is_none() || self.child_after == child);
+    fn bind(
+        self,
+        child: Option<u64>,
+        to_host: impl Fn(u64) -> Option<u64>,
+    ) -> (Option<u32>, Option<u64>) {
+        let unchanged = self.child_after == self.child_before;
+        let same_child = self.child_before.is_some_and(|raw| match to_host(raw) {
+            Some(start) => child == Some(start) && (unchanged || self.child_after.is_none()),
+            None => unchanged,
+        });
         let Some(ppid) = self.ppid.filter(|_| same_child) else {
             return (None, None);
         };
-        let parent_still_there = self.child_after == child && self.ppid_again == Some(ppid);
+        let parent_still_there = unchanged && self.ppid_again == Some(ppid);
         let start = if parent_still_there {
             self.parent_start.filter(|start| *start > 0)
         } else {
@@ -688,13 +699,19 @@ impl EbpfExecCollector {
                 let start_of = crate::telemetry::identity::process_start_time;
                 let tail = bytes.get(std::mem::size_of::<RawExecEvent>()..);
                 let start_ns = super::recent_exec::tail_u64(tail, 0).unwrap_or(0);
-                let proc_start_before = start_of(pid as i32);
+                let raw_start_before = raw_start_time(pid as i32);
+                let proc_start_before = raw_start_before.and_then(canonical_start_time);
                 let process_start_time = (start_ns > 0)
                     .then(|| super::recent_exec::start_ticks(start_ns))
                     .flatten()
                     .or(proc_start_before);
                 if process_start_time.is_none() {
-                    notes.fail("process_start_time", EnrichmentError::ProcessExited);
+                    // Read but not convertible to host ticks, or gone.
+                    let reason = match raw_start_before {
+                        Some(_) => EnrichmentError::Unsupported,
+                        None => EnrichmentError::ProcessExited,
+                    };
+                    notes.fail("process_start_time", reason);
                 }
 
                 let ppid = proc_ppid(pid);
@@ -703,13 +720,13 @@ impl EbpfExecCollector {
                     _ => None,
                 };
                 let (bound_ppid, parent_start_time) = ParentReads {
-                    child_before: proc_start_before,
+                    child_before: raw_start_before,
                     ppid: ppid.ok(),
                     parent_start,
                     ppid_again: proc_ppid(pid).ok(),
-                    child_after: start_of(pid as i32),
+                    child_after: raw_start_time(pid as i32),
                 }
-                .bind(process_start_time);
+                .bind(process_start_time, canonical_start_time);
                 if bound_ppid.is_none() {
                     notes.fail("ppid", ppid.err().unwrap_or(EnrichmentError::ProcessExited));
                 }
@@ -908,12 +925,12 @@ mod parent_tests {
 
     #[test]
     fn a_parent_that_was_still_there_is_bound_even_within_the_same_tick() {
-        assert_eq!(STEADY.bind(Some(100)), (Some(7), Some(40)));
+        assert_eq!(STEADY.bind(Some(100), Some), (Some(7), Some(40)));
         let same_tick = ParentReads {
             parent_start: Some(100),
             ..STEADY
         };
-        assert_eq!(same_tick.bind(Some(100)), (Some(7), Some(100)));
+        assert_eq!(same_tick.bind(Some(100), Some), (Some(7), Some(100)));
     }
 
     #[test]
@@ -924,7 +941,7 @@ mod parent_tests {
             ppid_again: Some(1),
             ..STEADY
         };
-        assert_eq!(reused.bind(Some(100)), (Some(7), None));
+        assert_eq!(reused.bind(Some(100), Some), (Some(7), None));
         // The child is gone too, so nothing says the parent was still there:
         // only a start before the child's proves it.
         let gone = ParentReads {
@@ -932,13 +949,13 @@ mod parent_tests {
             child_after: None,
             ..STEADY
         };
-        assert_eq!(gone.bind(Some(100)), (Some(7), Some(40)));
+        assert_eq!(gone.bind(Some(100), Some), (Some(7), Some(40)));
         for start in [100, 180] {
             let unproven = ParentReads {
                 parent_start: Some(start),
                 ..gone
             };
-            assert_eq!(unproven.bind(Some(100)), (Some(7), None));
+            assert_eq!(unproven.bind(Some(100), Some), (Some(7), None));
         }
     }
 
@@ -956,10 +973,44 @@ mod parent_tests {
                 child_after: after,
                 ..STEADY
             };
-            assert_eq!(other.bind(Some(100)), (None, None), "{before:?} {after:?}");
+            assert_eq!(
+                other.bind(Some(100), Some),
+                (None, None),
+                "{before:?} {after:?}"
+            );
         }
         // Without any start time of the child there is nothing to compare.
-        assert_eq!(STEADY.bind(None), (None, None));
+        assert_eq!(STEADY.bind(None, Some), (None, None));
+    }
+
+    #[test]
+    fn a_live_process_keeps_its_parent_when_proc_ticks_have_no_host_value() {
+        // Time namespace with an offset that cannot be undone: /proc shows
+        // 5_100 for the child, the kernel reported 100 (or nothing).
+        let shifted = ParentReads {
+            child_before: Some(5_100),
+            child_after: Some(5_100),
+            parent_start: None,
+            ..STEADY
+        };
+        let unconvertible = |_| None;
+        for child in [Some(100), None] {
+            assert_eq!(shifted.bind(child, unconvertible), (Some(7), None));
+        }
+        // Another owner of the PID, or none: the reads prove nothing.
+        for after in [Some(6_000), None] {
+            let changed = ParentReads {
+                child_after: after,
+                ..shifted
+            };
+            assert_eq!(changed.bind(Some(100), unconvertible), (None, None));
+        }
+        let gone = ParentReads {
+            child_before: None,
+            child_after: None,
+            ..shifted
+        };
+        assert_eq!(gone.bind(Some(100), unconvertible), (None, None));
     }
 
     #[test]
@@ -968,23 +1019,24 @@ mod parent_tests {
             parent_start: None,
             ..STEADY
         };
-        assert_eq!(unreadable.bind(Some(100)), (Some(7), None));
+        assert_eq!(unreadable.bind(Some(100), Some), (Some(7), None));
         let none = ParentReads {
             ppid: Some(0),
             ppid_again: Some(0),
             ..STEADY
         };
-        assert_eq!(none.bind(Some(100)), (Some(0), None));
+        assert_eq!(none.bind(Some(100), Some), (Some(0), None));
         let no_ppid = ParentReads {
             ppid: None,
             ..STEADY
         };
-        assert_eq!(no_ppid.bind(Some(100)), (None, None));
+        assert_eq!(no_ppid.bind(Some(100), Some), (None, None));
     }
 
     #[test]
     fn a_live_child_of_this_process_is_bound_to_it() {
         use crate::telemetry::identity::process_start_time;
+        use trapd_platform::procstart::{canonical_start_time, raw_start_time};
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
@@ -993,13 +1045,13 @@ mod parent_tests {
         let ppid = super::proc_ppid(pid).ok();
         let own = process_start_time(std::process::id() as i32);
         let reads = ParentReads {
-            child_before: process_start_time(pid as i32),
+            child_before: raw_start_time(pid as i32),
             ppid,
             parent_start: own,
             ppid_again: super::proc_ppid(pid).ok(),
-            child_after: process_start_time(pid as i32),
+            child_after: raw_start_time(pid as i32),
         };
-        let bound = reads.bind(process_start_time(pid as i32));
+        let bound = reads.bind(process_start_time(pid as i32), canonical_start_time);
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(own.is_some());

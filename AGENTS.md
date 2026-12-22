@@ -453,8 +453,8 @@ took over its PID, and no start time when that was never read.
 
 An `exec` event takes `process_start_time` from the kernel's exec record and
 falls back to `/proc` only when the record has none. `ppid` is `0` with an
-`enrichment_errors.ppid` entry when `/proc` already showed another owner of the
-PID. `parent_start_time` is set when the parent provably still held `ppid`
+`enrichment_errors.ppid` entry when the process was gone or `/proc` already showed
+another owner of the PID. `parent_start_time` is set when the parent provably still held `ppid`
 after its start time was read, or is older than the child; otherwise it is
 absent.
 
@@ -464,7 +464,7 @@ its own offset once, from `/proc/self/ns/time` and `/proc/self/timens_offsets`,
 and subtracts it, so every start time is in the host's ticks and matches across
 sensors and agent runs. If the offset cannot be determined or is not a whole
 number of ticks, start times read from `/proc` are absent rather than wrong, and
-actions that need one are refused. Every reader of field 22 must therefore go
+actions that need one are refused; the heartbeat then says `unknown`. Every reader of field 22 must therefore go
 through `trapd_platform::procstart`. The namespace of the *observed* process does
 not matter. Containerised agents remain out of scope (ADR B-0025).
 
