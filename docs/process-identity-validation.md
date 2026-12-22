@@ -87,6 +87,10 @@ no BTF or the eBPF object is too old. The agent then has no kernel start time th
 | 5.14 (EL 9) | vendor kernel with backports | open |
 | 6.x (Ubuntu 22.04 / 24.04, Debian 12) | current distributions | open |
 
+Kernels 5.10 and EL 8's 4.18 have time namespaces but do not add the offset to
+the start times in `/proc`; 5.14 and 6.8 do. The agent measures this, so the
+checks with the agent inside a time namespace must run on both kinds.
+
 The agent is released for x86-64, where `USER_HZ` is fixed at 100 (as on arm64),
 so no VM can show another `CLK_TCK`. The conversion is covered
 by unit tests with other rates (`recent_exec.rs`, `procstart.rs`).

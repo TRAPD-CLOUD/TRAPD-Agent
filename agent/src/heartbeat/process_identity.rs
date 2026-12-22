@@ -115,7 +115,8 @@ mod tests {
         let own = Some("time:[4026532355]");
         let reported = |boottime: &str, hz| {
             let offsets = format!("monotonic 0 0\nboottime {boottime}\n");
-            let ns = procstart::resolve_time_namespace(own, own, Some(&offsets), hz);
+            let ns =
+                procstart::resolve_time_namespace(own, own, Some(&offsets), hz, |_| Some(true));
             ProcessIdentity::describe(false, hz, true, Some(ns)).time_namespace
         };
         assert_eq!(reported("5 0", Some(100)), "offset");

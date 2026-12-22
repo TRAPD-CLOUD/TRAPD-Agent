@@ -459,10 +459,12 @@ another owner of the PID. `parent_start_time` is set when the parent provably st
 after its start time was read, or is older than the child; otherwise it is
 absent.
 
-**Time namespaces.** `/proc` start times are shifted by the boot-time offset of
-the *reading* process's time namespace, eBPF ones are not. The agent determines
-its own offset once, from `/proc/self/ns/time` and `/proc/self/timens_offsets`,
-and subtracts it, so every start time is in the host's ticks and matches across
+**Time namespaces.** Newer kernels shift `/proc` start times by the boot-time
+offset of the *reading* process's time namespace; older ones that have time
+namespaces do not (seen on 5.10 and EL 8's 4.18). eBPF ones are never shifted.
+The agent determines its own offset once, from `/proc/self/ns/time` and
+`/proc/self/timens_offsets`, measures with a new thread whether the kernel adds
+it, and subtracts it only then, so every start time is in the host's ticks and matches across
 sensors and agent runs. If the offset cannot be determined or is not a whole
 number of ticks, start times read from `/proc` are absent rather than wrong, and
 actions that need one are refused; the heartbeat then says `unknown`. Every reader of field 22 must therefore go
@@ -1304,7 +1306,8 @@ block means an older agent.
 ```
 
 `time_namespace` is `offset` when start times from `/proc` were converted to host
-values, `unknown` when they could not be and are absent (see *Process
+values, `host` when they are host values already (also inside a time namespace
+whose offset the kernel does not add), `unknown` when they could not be and are absent (see *Process
 identity*), and `not_applicable` outside Linux.
 
 The heartbeat also carries `agent_uptime_seconds`, `agent_last_restart`,

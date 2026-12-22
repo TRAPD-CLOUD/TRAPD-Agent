@@ -5,15 +5,16 @@ use std::sync::OnceLock;
 
 /// The time namespace this process reads `/proc` from.
 ///
-/// The kernel adds the boot-time offset of the *reader's* time namespace to the
-/// start time it prints in `/proc/<pid>/stat`, while eBPF reads the plain host
-/// value. Without a correction the two sources of an agent in such a namespace
+/// Newer kernels add the boot-time offset of the *reader's* time namespace to
+/// the start time they print in `/proc/<pid>/stat`, while eBPF reads the plain
+/// host value. Older ones have time namespaces but print the host value (seen on
+/// 5.10 and EL 8's 4.18), so whether it is added is measured, not assumed. Without a correction the two sources of an agent in such a namespace
 /// name the same process differently, and its keys match those of no other
 /// agent run on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeNamespace {
     /// `/proc` shows host values: the initial namespace, a namespace without a
-    /// boot-time offset, or a kernel without time namespaces.
+    /// boot-time offset, or a kernel that does not add it.
     Host,
     /// `/proc` shows host values plus this many clock ticks.
     Offset(i64),
@@ -31,6 +32,9 @@ const INITIAL_TIME_NAMESPACE: &str = "time:[4026531834]";
 /// such link. The offsets file describes the namespace of *children*, so it
 /// counts for this process only while both links name the same namespace.
 ///
+/// `adds_offset` tells whether this kernel adds a given offset (in ns) to the
+/// start times it prints; it is asked only when there is one. `None`: not known.
+///
 /// The kernel rounds a start time down to a tick after adding the offset. Only
 /// an offset of whole ticks can be taken out again exactly; any other leaves two
 /// candidates and is [`TimeNamespace::Unknown`].
@@ -39,6 +43,7 @@ pub fn resolve_time_namespace(
     for_children: Option<&str>,
     offsets: Option<&str>,
     ticks_per_second: Option<u64>,
+    adds_offset: impl FnOnce(i64) -> Option<bool>,
 ) -> TimeNamespace {
     let Some(own) = own else {
         return TimeNamespace::Host;
@@ -51,11 +56,59 @@ pub fn resolve_time_namespace(
     }
     match offsets.and_then(boottime_offset_ns) {
         Some(0) => TimeNamespace::Host,
-        Some(ns) => ticks_per_second
-            .and_then(|hz| whole_ticks(ns, hz))
-            .map_or(TimeNamespace::Unknown, TimeNamespace::Offset),
+        Some(ns) => match adds_offset(ns) {
+            Some(false) => TimeNamespace::Host,
+            Some(true) => ticks_per_second
+                .and_then(|hz| whole_ticks(ns, hz))
+                .map_or(TimeNamespace::Unknown, TimeNamespace::Offset),
+            None => TimeNamespace::Unknown,
+        },
         None => TimeNamespace::Unknown,
     }
+}
+
+/// Whether `/proc` showed `shown` ticks for a task started between `before` and
+/// `after` (boot-time clock of this namespace, in ns) with the namespace's
+/// offset added. `None` when both or neither reading fits.
+#[cfg(any(target_os = "linux", test))]
+fn offset_is_added(shown: u64, before: i64, after: i64, offset: i64, hz: u64) -> Option<bool> {
+    let ticks = |ns: i128| (ns * i128::from(hz)).div_euclid(1_000_000_000);
+    let fits = |offset: i64| {
+        let (from, to) = (i128::from(before), i128::from(after));
+        let offset = i128::from(offset);
+        (ticks(from - offset)..=ticks(to - offset)).contains(&i128::from(shown))
+    };
+    match (fits(0), fits(offset)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// Measure [`offset_is_added`] with a thread started for it. An offset of a few
+/// ticks can be smaller than the time that takes, hence the repetitions.
+#[cfg(target_os = "linux")]
+fn kernel_adds_offset(offset: i64) -> Option<bool> {
+    let hz = start_time_units_per_second()?;
+    (0..5).find_map(|_| {
+        let before = boottime_ns()?;
+        let stat = std::thread::Builder::new()
+            .spawn(|| std::fs::read("/proc/thread-self/stat").ok())
+            .ok()?;
+        let after = boottime_ns()?;
+        let shown = parse_start_time_bytes(&stat.join().ok()??)?;
+        offset_is_added(shown, before, after, offset, hz)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn boottime_ns() -> Option<i64> {
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return None;
+    }
+    i64::try_from(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)).ok()
 }
 
 fn whole_ticks(ns: i64, ticks_per_second: u64) -> Option<i64> {
@@ -107,6 +160,7 @@ pub fn time_namespace() -> TimeNamespace {
                 for_children.as_deref(),
                 offsets.as_deref(),
                 start_time_units_per_second(),
+                kernel_adds_offset,
             )
         }
         #[cfg(not(target_os = "linux"))]
@@ -220,6 +274,14 @@ mod tests {
     const OTHER: &str = "time:[4026532355]";
     const HZ: Option<u64> = Some(100);
 
+    fn added(_: i64) -> Option<bool> {
+        Some(true)
+    }
+
+    fn never(_: i64) -> Option<bool> {
+        panic!("nothing to measure")
+    }
+
     fn offsets(boottime: &str) -> String {
         format!("monotonic           7         0\nboottime   {boottime}\n")
     }
@@ -227,7 +289,7 @@ mod tests {
     #[test]
     fn a_kernel_without_time_namespaces_shows_host_values() {
         assert_eq!(
-            resolve_time_namespace(None, None, None, None),
+            resolve_time_namespace(None, None, None, None, never),
             TimeNamespace::Host
         );
     }
@@ -235,7 +297,7 @@ mod tests {
     #[test]
     fn the_initial_namespace_is_recognised_without_the_offsets_file() {
         assert_eq!(
-            resolve_time_namespace(Some(INITIAL_TIME_NAMESPACE), None, None, HZ),
+            resolve_time_namespace(Some(INITIAL_TIME_NAMESPACE), None, None, HZ, never),
             TimeNamespace::Host
         );
         // Children are set to go elsewhere; this process still reads host values.
@@ -244,7 +306,8 @@ mod tests {
                 Some(INITIAL_TIME_NAMESPACE),
                 Some(OTHER),
                 Some(&offsets("100000 0")),
-                HZ
+                HZ,
+                added
             ),
             TimeNamespace::Host
         );
@@ -252,8 +315,9 @@ mod tests {
 
     #[test]
     fn the_boottime_offset_decides_not_the_monotonic_one() {
-        let of =
-            |line: &str| resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), HZ);
+        let of = |line: &str| {
+            resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), HZ, added)
+        };
         assert_eq!(of("0 0"), TimeNamespace::Host);
         assert_eq!(of("100000 0"), TimeNamespace::Offset(10_000_000));
         // The kernel prints a negative offset with a positive nanosecond part.
@@ -274,7 +338,7 @@ mod tests {
             (Some(OTHER), Some("boottime 5\n")),
             (Some(OTHER), Some("boottime 9223372036854775807 0\n")),
         ] {
-            let ns = resolve_time_namespace(Some(OTHER), children, content, HZ);
+            let ns = resolve_time_namespace(Some(OTHER), children, content, HZ, added);
             assert_eq!(ns, TimeNamespace::Unknown, "{children:?} {content:?}");
             assert_eq!(host_ticks(5, ns), None);
         }
@@ -295,7 +359,7 @@ mod tests {
     #[test]
     fn an_offset_that_cannot_be_undone_exactly_is_not_guessed() {
         let of = |line: &str, hz| {
-            resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), hz)
+            resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), hz, added)
         };
         // Half a tick: the rounded value fits two host ticks.
         assert_eq!(of("5 5000000", HZ), TimeNamespace::Unknown);
@@ -305,6 +369,50 @@ mod tests {
         assert_eq!(of("0 0", None), TimeNamespace::Host);
         // Before boot: not a value this namespace can show.
         assert_eq!(host_ticks(10, TimeNamespace::Offset(100)), None);
+    }
+
+    #[test]
+    fn a_kernel_that_does_not_add_the_offset_shows_host_values() {
+        let with = |line: &str, adds| {
+            resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), HZ, |_| adds)
+        };
+        assert_eq!(with("100000 0", Some(false)), TimeNamespace::Host);
+        // Nothing was added, so nothing was rounded either.
+        assert_eq!(with("100000 5", Some(false)), TimeNamespace::Host);
+        assert_eq!(with("100000 0", None), TimeNamespace::Unknown);
+    }
+
+    #[test]
+    fn the_shown_start_time_tells_whether_the_offset_was_added() {
+        const S: i64 = 1_000_000_000;
+        let offset = 100_000 * S;
+        // Debian 11, kernel 5.10: 65532 ticks at 655.33 s of host uptime.
+        let (before, after) = (offset + 655_320_000_000, offset + 655_330_000_000);
+        assert_eq!(
+            offset_is_added(65_532, before, after, offset, 100),
+            Some(false)
+        );
+        assert_eq!(
+            offset_is_added(10_065_532, before, after, offset, 100),
+            Some(true)
+        );
+        // Neither reading fits.
+        assert_eq!(offset_is_added(1, before, after, offset, 100), None);
+        // Both fit: the measurement took longer than the offset.
+        assert_eq!(offset_is_added(501, 5 * S, 6 * S, S / 100, 100), None);
+        // A clock set back.
+        assert_eq!(offset_is_added(500, 5 * S, 5 * S, -2 * S, 100), Some(true));
+        assert_eq!(offset_is_added(700, 5 * S, 5 * S, -2 * S, 100), Some(false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_thread_shows_the_boot_time_clock_of_this_namespace() {
+        // Outside a time namespace nothing is added, which reads like an offset
+        // that was: the measurement itself has to work on the running kernel.
+        if time_namespace() == TimeNamespace::Host {
+            assert_eq!(kernel_adds_offset(3_600_000_000_000), Some(true));
+        }
     }
 
     #[cfg(target_os = "linux")]
