@@ -1,0 +1,113 @@
+# Windows process and boot identity: lab validation
+
+**Status: not run.** The script below has been parsed and its verdict logic
+self-tested on Linux. No phase has been run on Windows, so nothing here is
+evidence yet.
+
+What has to be shown before the identity of ADR B-0025 D2 becomes binding on
+Windows: TRAPD#668 (creation time), TRAPD#669 (boot identity), and the field
+checks of TRAPD-Agent#410 and #413. How it works: `AGENTS.md`, *Process identity
+on Windows*.
+
+## Setup
+
+- Isolated lab machine, snapshot or image to return to, elevated PowerShell. No
+  installed TRAPD agent: the script refuses to run next to one.
+- An unsigned dev build of `trapd-agent.exe` is enough. Use the same build for
+  all phases; the summary refuses to combine results of different builds.
+- Script: `agent/tests/native_windows_identity.ps1`. It runs the agent offline
+  from `C:\trapd-identity` with `TRAPD_PERSISTED_BOOT_ID=1`. Delete that folder
+  at the end.
+- Repeat on every Windows client and server build that is to be supported. On
+  Server it is not known whether `PrefetchParameters\BootId` exists; without it
+  the agent keeps the marked per-process id.
+
+```powershell
+$t = '.\agent\tests\native_windows_identity.ps1'
+& $t -Phase SelfTest                              # logic only, measures nothing
+& $t -Phase StartTimes -AgentExe .\trapd-agent.exe
+```
+
+## Results
+
+Each phase writes `<phase>-<time>.result.json` to `C:\trapd-identity\results`
+(`-ResultDir` changes it) with one entry per check:
+
+| Status | Meaning |
+|---|---|
+| `pass` | measured and correct |
+| `fail` | measured and wrong |
+| `not_run` | not measured, or the scenario could not be proven to have happened |
+
+Exit code: 0 all pass, 1 a fail, 2 something open. `-Phase Summary` combines the
+latest result of every phase and lists what is open.
+
+A failed boot identity check starts with its kind:
+
+- `false_continuity`: two kernel sessions share a `boot_id`. Blocks the method.
+- `lost_correlation`: one kernel session got two. Safe, but not what D2 asks for.
+- `no_host_identity`: the agent fell back to the per-process id.
+
+Whether two samples belong to one kernel session is decided by `wininit`,
+`services` and `lsass`: same PIDs and creation times means the same session. This
+is independent of the values under test, and it also answers Fast Startup, where
+the right answer is not known in advance. `os_counter` and `os_boot_time` judge
+the two OS values the agent relies on separately.
+
+## Phases without interruption (VM is enough)
+
+| Phase | Covers |
+|---|---|
+| `StartTimes` | #668: ETW start time equals `GetProcessTimes` for `-ProcessCount` processes (default 200) on create and terminate, processes older than the agent, sequence numbers in the manifest. #410: PING marker, no terminate without a start time |
+| `PidReuse` | #410, #413: both owners of a reused PID get a stop of their own generation |
+| `SwitchOff` | default behaviour: id per process, marked, no file written |
+| `AgentRestart` | #669: same `boot_id` over three agent runs, own `run_id` each |
+| `Metadata` | #669: missing, empty, corrupt, oversized, unknown version, not writable |
+| `TimeChange` | #669: clock 10 min forward and back. Stop time synchronisation first: `Stop-Service w32time`, and the hypervisor's time integration |
+| `UpdateRollback` | #669: `-OtherAgentExe <other version>`; add `-OtherAgentPersists` when that version also has the persisted identity |
+
+## Phases with an interruption
+
+Run `-Step Before`, perform the action, log on again, run `-Step After`, all with
+`-AgentExe`. `After` checks the System log for the action and reports `not_run`
+when it cannot find it.
+
+| Phase | Action | Needs |
+|---|---|---|
+| `Restart` | `shutdown /r /t 0` | VM |
+| `ColdStart` | `shutdown /s /t 0` (without `/hybrid`), then power on | VM |
+| `Standby` | sleep for at least a minute, wake | hardware with S3 or modern standby |
+| `Hibernate` | `powercfg /h on`, `shutdown /h`, power on | hardware |
+| `FastStartup` | `HiberbootEnabled` = 1, `shutdown /s /hybrid /t 0`, power on | hardware |
+| `SnapshotRestore` | see below | VM |
+
+`powercfg /a` lists what the machine supports; the 2026-12-17 lab VM supports
+none of the three sleep phases.
+
+`SnapshotRestore` needs a `-ResultDir` that the restore does not touch, for
+example a share:
+
+1. `-Step Before`, then take the checkpoint.
+2. Restart the VM, then `-Step Diverge -ResultDir \\host\share\identity`.
+3. Restore the checkpoint.
+4. `-Step After -ResultDir \\host\share\identity`.
+
+The expected result is that the restored boot has its old `boot_id` again and a
+new `run_id`. The agent cannot detect the restore. A checkpoint taken *while the
+agent runs* also restores its `run_id` and sequence counter; that case is not
+covered by the script and remains for detection on the server.
+
+## Not covered by the script
+
+- `ProcessSequenceNumber`: only its presence in the manifest is recorded, not
+  that it is unique per boot. It stays an optional attribute.
+- The installed service. After the phases pass, install the MSI, set
+  `TRAPD_PERSISTED_BOOT_ID=1` in `agent.env`, restart the service twice and
+  compare `boot_id` in `C:\ProgramData\TRAPD\state\telemetry.json`. Check with a
+  standard user that `boot_identity.json` can be neither read nor replaced.
+- The polling fallback without ETW: its start times are unit-tested only.
+
+## After a complete pass
+
+Attach the result files to TRAPD#668 and TRAPD#669. Once the owner closes #669,
+set `ENABLED_BY_DEFAULT` to `true` in `agent/src/telemetry/boot_session.rs`.
