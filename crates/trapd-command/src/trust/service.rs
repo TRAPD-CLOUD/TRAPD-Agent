@@ -129,7 +129,7 @@ pub struct TrustService<A: Authority, C: Clock> {
     authority: A,
     clock: C,
     legacy: LegacyFiles,
-    store: RecordStore,
+    pub(super) store: RecordStore,
     loaded: Option<Loaded>,
 }
 

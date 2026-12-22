@@ -69,9 +69,20 @@ pub fn identities(dir: &Path) -> Result<usize> {
     Ok(n)
 }
 
+/// Durably replaces a file as a whole. Returns only once the new content is on
+/// disk; on an error either the old or the new content is there, never a mix.
+pub type Replace = fn(&Path, &[u8]) -> Result<()>;
+
+fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes, 0o600)
+}
+
 /// Exclusive writer of the trust directory.
 pub struct RecordStore {
     dir: PathBuf,
+    /// The one operating system primitive a commit depends on; replaced by
+    /// tests to fail like Windows does.
+    pub(super) replace: Replace,
     /// Held for the lifetime of the store: a second writer would decide on a
     /// stale copy and could confirm the same nonce twice.
     _lock: std::fs::File,
@@ -101,6 +112,7 @@ impl RecordStore {
         }
         Ok(Self {
             dir: dir.to_path_buf(),
+            replace: replace_private,
             _lock: lock,
         })
     }
@@ -136,7 +148,7 @@ impl RecordStore {
             bytes.len() as u64 <= MAX_RECORD_BYTES,
             "trust record exceeds its size limit"
         );
-        write_atomic(&record_path(&self.dir, &record.agent_id), &bytes, 0o600)
+        (self.replace)(&record_path(&self.dir, &record.agent_id), &bytes)
             .context("cannot commit the trust record")
     }
 }

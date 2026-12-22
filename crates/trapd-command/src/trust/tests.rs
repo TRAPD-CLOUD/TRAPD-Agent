@@ -708,6 +708,37 @@ fn the_bound_never_exceeds_true_time_and_never_falls_within_a_boot() {
     }
 }
 
+/// A boot id that does not change with a reboot, or is missing, may only make
+/// the bound too low: the monotonic clock restarts at zero.
+#[test]
+fn a_wrong_or_missing_boot_id_never_raises_the_bound() {
+    struct Odd(Option<String>, u64);
+    impl Clock for Odd {
+        fn wall(&self) -> DateTime<Utc> {
+            at(0)
+        }
+        fn boot_ms(&self) -> u64 {
+            self.1
+        }
+        fn boot_id(&self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+    for id in [Some("same".to_string()), None] {
+        let anchor = TimeState::default().anchor_for(T0, &Odd(id.clone(), 5_000_000));
+        // Up again for this long after the reboot, which took no time at all.
+        for up_ms in [0, 4_999_999, 5_000_000, 9_000_000, 90_000_000u64] {
+            let view = TimeState::new(Some(anchor.clone())).view(&Odd(id.clone(), up_ms));
+            let bound = view.lower_bound.unwrap();
+            assert!(
+                (T0..=T0 + (up_ms / 1000) as i64).contains(&bound),
+                "{up_ms}"
+            );
+            assert_eq!(view.fresh_signed, None);
+        }
+    }
+}
+
 // ── Monotonicity over arbitrary sequences ───────────────────────────────────
 
 #[test]
@@ -959,6 +990,70 @@ fn nothing_is_confirmed_when_the_commit_fails() {
     std::fs::remove_dir_all(&path).unwrap();
     std::fs::write(&path, saved).unwrap();
     assert!(runs(command(&mut s, cmd.request())));
+}
+
+/// How a replacement can fail on Windows: before anything changed (another
+/// process has the record open without sharing deletion) or, for the caller,
+/// after it (the error comes from the flush). Whatever the disk holds then, no
+/// command is confirmed twice and nothing accepted is taken back.
+#[test]
+fn a_failing_replacement_is_never_a_confirmation_or_a_second_execution() {
+    let host = Host::new();
+    let mut s = strict(&host);
+    let real = s.store.replace;
+    let denied: store::Replace = |_, _| anyhow::bail!("sharing violation");
+    let late: store::Replace = |path, bytes| {
+        std::fs::write(path, bytes)?;
+        anyhow::bail!("write-through failed")
+    };
+    for (n, (fault, on_disk)) in [(denied, false), (late, true)].into_iter().enumerate() {
+        for restart in [false, true] {
+            let counter = s.record().unwrap().counter;
+            let cmd = Cmd::new(T0, "list_directory", Some(binding(S1)));
+            s.store.replace = fault;
+            assert!(matches!(s.handle(cmd.request()).answer, Answer::Failed(_)));
+            assert_eq!(s.record().unwrap().counter, counter);
+            assert_eq!(host.stored().is_consumed("", Some(cmd.id)), on_disk);
+            s.store.replace = real;
+            if restart {
+                drop(s);
+                s = host.open();
+            }
+            // The redelivery runs at most once: never if the disk already has
+            // it and this is a new process, which reports it as interrupted.
+            let again = command(&mut s, cmd.request());
+            if restart && on_disk {
+                refusal(again);
+            } else {
+                assert!(runs(again), "fault {n}, restart {restart}");
+            }
+            refusal(command(&mut s, cmd.request()));
+            assert!(host.stored().counter > counter);
+        }
+        assert_eq!(host.stored().statement().unwrap().revision, S1.rev);
+    }
+}
+
+/// The same with the real error: an antivirus or backup program that holds the
+/// record open. The next attempt after it let go succeeds.
+#[cfg(windows)]
+#[test]
+fn a_record_held_open_by_another_program_fails_closed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let host = Host::new();
+    let mut s = strict(&host);
+    let cmd = Cmd::new(T0, "list_directory", Some(binding(S1)));
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(store::record_path(&host.trust(), AGENT))
+        .unwrap();
+    assert!(matches!(s.handle(cmd.request()).answer, Answer::Failed(_)));
+    drop(held);
+    assert!(!host.stored().is_consumed("", Some(cmd.id)));
+    assert!(runs(command(&mut s, cmd.request())));
+    refusal(command(&mut s, cmd.request()));
 }
 
 /// Kills a real writer process at arbitrary points: whatever it confirmed is

@@ -10,7 +10,8 @@
 //!
 //! Platform neutral. On Linux [`service::TrustService`] runs in the privileged
 //! helper and the agent reaches it over a socket; on Windows, where the agent
-//! is SYSTEM and nothing below it could protect the file, it runs in process.
+//! is SYSTEM and nothing below it could protect the file, it runs in process
+//! (switched off there until verified, see `agent/src/trust`).
 
 pub mod protocol;
 pub mod record;
