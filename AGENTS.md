@@ -1343,9 +1343,14 @@ balance check. Compare counters within the same `agent_last_restart` cohort.
   "disk_used_pct": "f32",
   "load_avg": ["f64", "f64", "f64"],
   "uptime_secs": "u64",
-  "process_count": "usize"
+  "process_count": "usize",
+  "agent_cpu_pct": "f32",
+  "agent_rss_mb": "u64"
 }
 ```
+
+`agent_cpu_pct` is the agent's own CPU since the previous beat as a share of the
+whole machine (0 on the first beat); `agent_rss_mb` is its resident memory.
 
 ## Inventory Schemas
 
