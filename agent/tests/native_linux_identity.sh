@@ -13,18 +13,24 @@
 #
 # Every check is pass, fail or not_run with the reason. A check that could not
 # be measured is never a pass, and `result` is pass only when none is open.
-# Exit status: 0 pass, 1 fail, 3 incomplete, 2 usage.
+# Exit status: 0 pass, 1 fail (a wrong value was measured), 3 incomplete, 2 usage
+# or aborted. OUT.json is removed first, so after an abort there is no result.
 #
 # Needs python3 (3.6 or newer) only. Use a disposable lab machine without an
 # installed agent: the script sets kernel.ns_last_pid to provoke PID reuse, and
 # mounts tracefs when the host has not.
 set -euo pipefail
 [[ $# -eq 3 || $# -eq 4 ]] || { echo "usage: $0 AGENT_BIN EBPF_OBJECT OUT.json [PREVIOUS.json]" >&2; exit 2; }
+if [[ $# -eq 4 && $(realpath -m "$3") == "$(realpath -m "$4")" ]]; then
+  echo "OUT.json would overwrite PREVIOUS.json" >&2; exit 2
+fi
+rm -f -- "$3" || exit 2
 [[ $(id -u) == 0 ]] || { echo "needs root" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "needs python3" >&2; exit 2; }
 [[ -x $1 ]] || { echo "not executable: $1" >&2; exit 2; }
 [[ -e /sys/kernel/tracing/events ]] || mount -t tracefs nodev /sys/kernel/tracing 2>/dev/null || true
-exec python3 - "$@" <<'PY'
+status=0
+python3 - "$@" <<'PY' || status=$?
 import ctypes, hashlib, json, os, platform, shutil, signal, subprocess, sys, tempfile, time
 
 AGENT = os.path.realpath(sys.argv[1])
@@ -68,8 +74,8 @@ def enter_time_namespace():
 def spawn(action, shifted=False):
     """Fork a process that waits for a go before running `action`.
 
-    Returns (pid, go). The process is alive and unchanged until go() is called,
-    so its start time can be read first even if `action` ends at once.
+    Returns (pid, start, go). The start time is read while the process waits, so
+    it is known even if `action` ends at once. go(False) lets it exit instead.
     """
     ready_r, ready_w = os.pipe()
     go_r, go_w = os.pipe()
@@ -106,12 +112,17 @@ def spawn(action, shifted=False):
             os.waitpid(first, 0)
         raise NotRun("could not start the test process")
     pid = int(line)
-    children.append((pid, ticks(pid)))
+    start = ticks(pid)
 
-    def go():
-        os.write(go_w, b"g")
+    def go(run=True):
+        if run:
+            os.write(go_w, b"g")
         os.close(go_w)
-    return pid, go
+    if start is None:
+        go(False)
+        raise NotRun("start time of the test process unreadable")
+    children.append((pid, start))
+    return pid, start, go
 
 
 def exec_sleep():
@@ -119,15 +130,16 @@ def exec_sleep():
 
 
 def sleeper(shifted=False):
-    pid, go = spawn(exec_sleep, shifted)
-    start = ticks(pid)
+    pid, start, go = spawn(exec_sleep, shifted)
     go()
-    if start is None:
-        raise NotRun("start time of the test process unreadable")
     return pid, start
 
 
-def end(pid):
+def end(pid, start):
+    """Kill and reap the process that started at `start`; a later owner of its
+    PID is left alone."""
+    if ticks(pid) != start:
+        return
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
@@ -136,7 +148,7 @@ def end(pid):
         os.waitpid(pid, 0)
     except OSError:
         deadline = time.time() + 5  # not our child: wait until init reaped it
-        while ticks(pid) is not None and time.time() < deadline:
+        while ticks(pid) == start and time.time() < deadline:
             time.sleep(0.05)
 
 
@@ -160,7 +172,7 @@ class Agent:
             os.dup2(os.open(self.log_path, os.O_WRONLY | os.O_CREAT, 0o600), 2)
             os.execve(AGENT, [AGENT], env)
         self.sentinel, self.sentinel_start = sleeper()
-        self.pid, go = spawn(run, shifted)
+        self.pid, self.start, go = spawn(run, shifted)
         agents.append(self)
         go()
 
@@ -168,10 +180,12 @@ class Agent:
         return open(self.log_path, errors="replace").read() if os.path.exists(self.log_path) else ""
 
     def alive(self):
+        if ticks(self.pid) != self.start:
+            return False
         try:
             return os.waitpid(self.pid, os.WNOHANG)[0] == 0
         except OSError:
-            return ticks(self.pid) is not None
+            return True  # not our child, and still the process we started
 
     def events(self):
         out = []
@@ -217,8 +231,8 @@ class Agent:
             deadline = time.time() + 15
             while self.alive() and time.time() < deadline:
                 time.sleep(0.2)
-        end(self.pid)
-        end(self.sentinel)
+        end(self.pid, self.start)
+        end(self.sentinel, self.sentinel_start)
 
 
 def check(name, fn):
@@ -252,7 +266,7 @@ def lifetime(agent, shifted=False):
     """Polling: create and terminate carry the start time /proc showed."""
     pid, start = sleeper(shifted)
     evidence = [same_start(agent.find("create", pid), start, "create")]
-    end(pid)
+    end(pid, start)
     evidence.append(same_start(agent.find("terminate", pid), start, "terminate"))
     return evidence
 
@@ -260,7 +274,7 @@ def lifetime(agent, shifted=False):
 def execed(agent, shifted=False):
     pid, start = sleeper(shifted)
     evidence = same_start(agent.find("exec", pid, source="ebpf_exec"), start, "exec")
-    end(pid)
+    end(pid, start)
     return evidence
 
 
@@ -273,11 +287,8 @@ def kernel_only(agent, shifted=False):
     def unlink():
         os.unlink(path)
         os._exit(0)
-    pid, go = spawn(unlink, shifted)
-    start = ticks(pid)
+    pid, start, go = spawn(unlink, shifted)
     go()
-    if start is None:
-        raise NotRun("start time of the test process unreadable")
     events = agent.find("unlink", pid, path=path)
     if events and all(e["data"].get("process_start_time") is None for e in events):
         raise NotRun("the kernel side provided no start time (no BTF or an older eBPF object)")
@@ -292,23 +303,25 @@ def reuse(agent):
         old, old_start = sleeper()
         if not agent.find("create", old):
             raise NotRun("the first process was not reported")
-        end(old)
-        new = None
+        end(old, old_start)
+        new = new_start = None
         for _ in range(200):
             with open("/proc/sys/kernel/ns_last_pid", "w") as f:
                 f.write(str(old - 1))
-            pid, go = spawn(exec_sleep)
+            pid, start, go = spawn(exec_sleep)
+            go(pid == old)
             if pid == old:
-                new, new_start = pid, ticks(pid)
-                go()
+                new, new_start = pid, start
                 break
-            end(pid)
-        if new is None or new_start is None or new_start == old_start:
-            end(old)
+            end(pid, start)
+        if new is None:
+            continue
+        if new_start == old_start:
+            end(new, new_start)
             continue
         ended = agent.find("terminate", old)
         created = [e for e in agent.find("create", old, process_start_time=new_start)]
-        end(new)
+        end(new, new_start)
         if not ended or not created:
             raise AssertionError("reuse not reported: %d terminate, %d create of the second process"
                                  % (len(ended), len(created)))
@@ -478,8 +491,7 @@ finally:
             pass
     for pid, start in children:
         # Only a process this script started, never a later owner of its PID.
-        if start is not None and ticks(pid) == start:
-            end(pid)
+        end(pid, start)
     if os.environ.get("KEEP"):
         print("kept " + work, file=sys.stderr)
     else:
@@ -497,5 +509,11 @@ with open(OUT, "w") as f:
     json.dump(result, f, indent=2)
     f.write("\n")
 print(json.dumps(result))
-sys.exit({"pass": 0, "fail": 1}.get(result["result"], 3))
+sys.exit({"pass": 0, "fail": 10}.get(result["result"], 3))
 PY
+# An exception makes python exit with 1, so a measured failure has its own code.
+case $status in
+  0 | 3) exit "$status" ;;
+  10) exit 1 ;;
+  *) echo "aborted (status $status), no result" >&2; exit 2 ;;
+esac

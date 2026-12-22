@@ -68,6 +68,9 @@ measured is `not_run`, never `pass`. `result` and the exit status:
 - `fail` (1): at least one emitted value was wrong.
 - `incomplete` (3): nothing was wrong, but the checks in `open` were not
   measured. Not a pass: fix the reason and run again.
+- no result file (2): wrong usage, or the script was aborted. This says nothing
+  about the kernel. An older result under the same name is deleted at the start,
+  so a file that exists is always from the last run.
 
 The first run on a VM ends `incomplete` by design: only the second one, after the
 reboot, can answer `reboot_changes_the_boot_id`.
