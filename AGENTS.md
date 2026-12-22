@@ -17,7 +17,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `crates/trapd-platform/src/{lib.rs,paths/,procstart.rs,winacl.rs}`: filesystem layout, atomic/bounded file I/O, the process start-time stamp (`procstart`, re-exported as `telemetry::identity::process_start_time`) and Windows ACL helpers (`paths`, `winacl`; the agent aliases them at its crate root so `crate::paths` / `crate::winacl` still resolve).
 - `crates/trapd-schema/src/lib.rs`: primary telemetry event envelope and event payload schemas.
 - `agent/src/enrollment/mod.rs`: first-run enrollment request/response and persisted credentials.
-- `agent/src/heartbeat/mod.rs`: heartbeat payload schema.
+- `agent/src/heartbeat/mod.rs`: heartbeat payload schema; `process_identity.rs`: unit and scope of the emitted process identities.
 - `agent/src/inventory/mod.rs`: asset inventory payload schema.
 - `agent/src/config/mod.rs`: backend-delivered agent config schema.
 - `crates/trapd-command/src/commands.rs`: signed response command schema, Ed25519 verification, nonce/replay store (re-exported as `prevention::commands`).
@@ -362,6 +362,9 @@ events from older agents (and journals written by them) still parse.
   backend receives is totally ordered and a **gap is direct evidence of loss** —
   `(boot_id, sequence_number)` identifies exactly which events went missing.
   It resets on agent restart; `boot_id` does not, so use the pair.
+- The whole block is written when the event is captured and is part of the
+  journal record. An event replayed after an agent restart or a reboot keeps the
+  `boot_id`, `run_id` and start times of its capture, never the current ones.
 - **`monotonic_timestamp_ns`** is immune to NTP steps and manual clock changes,
   which can make `timestamp` non-monotonic or even run it backwards. Use it for
   ordering and latency arithmetic; use `timestamp` for display.
@@ -426,9 +429,12 @@ yet.
 
 ### Process identity: never key on PID alone
 
-`process_start_time` is field 22 of `/proc/<pid>/stat` — the process's start
-time in clock ticks since boot, assigned by the kernel and immutable for the
-life of the process. The stable identity of a process is the triple
+On Linux `process_start_time` is the value of field 22 of `/proc/<pid>/stat` —
+the process's start time in clock ticks since boot, assigned by the kernel and
+immutable for the life of the process. A tick is `1 / sysconf(_SC_CLK_TCK)` s of
+the host, never an assumed 10 ms; the heartbeat states the unit
+(`process_identity`). Start times from eBPF records are nanoseconds and are
+converted to the same ticks before they are emitted. The stable identity of a process is the triple
 **`(origin.boot_id, pid, process_start_time)`**, and the backend must correlate
 on that, not on `pid`.
 
@@ -441,7 +447,32 @@ guessing either way.
 
 The agent applies the same rule internally: its `/proc` poller reports a
 recycled PID as a termination followed by a creation, rather than seeing the
-PID in two consecutive polls and emitting neither.
+PID in two consecutive polls and emitting neither. The termination carries the
+name and start time of the process that exited, never those of the process that
+took over its PID, and no start time when that was never read.
+
+An `exec` event takes `process_start_time` from the kernel's exec record and
+falls back to `/proc` only when the record has none. `ppid` is `0` with an
+`enrichment_errors.ppid` entry when `/proc` already showed another owner of the
+PID. `parent_start_time` is set when the parent provably still held `ppid`
+after its start time was read, or is older than the child; otherwise it is
+absent.
+
+**Time namespaces.** `/proc` start times are shifted by the boot-time offset of
+the *reading* process's time namespace, eBPF ones are not. The agent determines
+its own offset once, from `/proc/self/ns/time` and `/proc/self/timens_offsets`,
+and subtracts it, so every start time is in the host's ticks and matches across
+sensors and agent runs. If the offset cannot be determined or is not a whole
+number of ticks, start times read from `/proc` are absent rather than wrong, and
+actions that need one are refused. Every reader of field 22 must therefore go
+through `trapd_platform::procstart`. The namespace of the *observed* process does
+not matter. Containerised agents remain out of scope (ADR B-0025).
+
+These events name a process but carry no start time, because their kernel
+records do not: `fork`, `mmap`, `ptrace`, `shmget`/`shmat`, `ns_change`,
+`dns_query`, `write_rate_anomaly`, `kill_attempt`, `setuid`, `memfd_create` and
+the eBPF `module_load`. The process ancestors of a honeytoken alert and the PID
+in a log record have none either. Treat their process as unknown identity.
 
 On Windows, `process_start_time` is the native process-creation FILETIME.
 Network connections, honeytoken accessor lineage and ransomware indicators
@@ -1199,6 +1230,23 @@ Persisted locally in `credentials.json`.
   "metrics": "Metrics"
 }
 ```
+
+Every beat also carries `process_identity`, which says how to read the process
+identities in this agent's events. All four fields are always present; a missing
+block means an older agent.
+
+```json
+{
+  "start_time_unit": "clock_ticks|filetime_100ns",
+  "ticks_per_second": "u64|null (null: the system does not say)",
+  "boot_id_scope": "host_boot|agent_process",
+  "time_namespace": "host|offset|unknown|not_applicable"
+}
+```
+
+`time_namespace` is `offset` when start times from `/proc` were converted to host
+values, `unknown` when they could not be and are absent (see *Process
+identity*), and `not_applicable` outside Linux.
 
 The heartbeat also carries `agent_uptime_seconds`, `agent_last_restart`,
 `previous_shutdown`, and process-local `pipeline` counters. Valid startup
