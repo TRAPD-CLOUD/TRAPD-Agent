@@ -94,6 +94,7 @@ install -d -m 0755 "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/lib/trapd-agent" \
     "$ROOT/etc/logrotate.d" "$ROOT/usr/share/trapd-agent"
 
 install -m 0755 "$AGENT_BIN" "$ROOT/usr/bin/trapd-agent"
+ln -s trapd-agent "$ROOT/usr/bin/trapdctl"
 install -m 0644 "$EBPF_OBJ" "$ROOT/usr/lib/trapd-agent/trapd-agent-exec"
 
 # Same unit as the script install, with the FHS binary path. A silent no-op here

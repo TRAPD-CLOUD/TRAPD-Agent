@@ -15,7 +15,7 @@ trapd-agent: a script-based install (install.sh) was found:
 Remove it first, then install this package again:
   sudo systemctl disable --now trapd-guard trapd-agent trapd-agent-update.path trapd-update.timer
   sudo systemctl disable --now trapd-trust.socket
-  sudo rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapd-update \\
+  sudo rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapdctl /usr/local/bin/trapd-update \\
              /etc/systemd/system/trapd-agent.service \\
              /etc/systemd/system/trapd-guard.service \\
              /etc/systemd/system/trapd-agent-update.service \\

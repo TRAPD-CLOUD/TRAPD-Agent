@@ -37,7 +37,7 @@ expect_mode /var/log/trapd "700 root:root"
 expect_mode /usr/lib/systemd/system/trapd-agent.service "644 root:root"
 expect_mode /usr/lib/systemd/system/trapd-guard.service "644 root:root"
 check "no setuid/setgid or world-writable file in the package" \
-    bash -c '! dpkg -L trapd-agent | while read -r p; do [ -f "$p" ] && stat -c "%a" "$p"; done | grep -Eq "^[0-7]{4}$|[2367]$"'
+    bash -c '! dpkg -L trapd-agent | while read -r p; do [ -f "$p" ] && stat -L -c "%a" "$p"; done | grep -Eq "^[0-7]{4}$|[2367]$"'
 check "agent.env points at the baked backend and has no token" \
     bash -c 'grep -qx "TRAPD_BACKEND_URL=https://api.example.test" /etc/trapd/agent.env && ! grep -q TRAPD_ENROLL_TOKEN /etc/trapd/agent.env'
 check "baseline matches the installed binary" \
@@ -204,6 +204,7 @@ chmod +x "$STUB/curl"
 PATH="$STUB:$PATH" bash /work/install.sh >/tmp/script-install.log 2>&1 \
     && ok "full script reinstall succeeds" || { fail "script reinstall"; cat /tmp/script-install.log; }
 check "script replaces the binary" cmp /work/assets/trapd-agent-linux-x86_64 /usr/local/bin/trapd-agent
+check "script links trapdctl" test "$(readlink /usr/local/bin/trapdctl)" = trapd-agent
 check "script refreshes binary baseline" \
     bash -c '[ "$(cat /etc/trapd/binary.sha256)" = "sha256:$(sha256sum /usr/local/bin/trapd-agent | cut -d" " -f1)" ]'
 check "script removes prior self-update signature" test ! -e /etc/trapd/binary.sig
@@ -253,7 +254,7 @@ echo "== migration from install.sh to the package"
 # terminal: an unmodified install.sh logrotate file must not cause a prompt.
 check "install.sh left its logrotate file" test -f /etc/logrotate.d/trapd
 cp /etc/logrotate.d/trapd /tmp/script-logrotate
-rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapd-update \
+rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapdctl /usr/local/bin/trapd-update \
       /etc/systemd/system/trapd-agent.service /etc/systemd/system/trapd-guard.service \
       /etc/systemd/system/trapd-agent-update.service /etc/systemd/system/trapd-agent-update.path \
       /etc/systemd/system/trapd-trust.service /etc/systemd/system/trapd-trust.socket \

@@ -60,6 +60,7 @@ to check the systemd code paths. It does not start the agent.
 | Path | Notes |
 |---|---|
 | `/usr/bin/trapd-agent` | FHS location. The signed updater replaces `std::env::current_exe()`, i.e. exactly this file, so no `/usr/local/bin` is involved. |
+| `/usr/bin/trapdctl` | link to `trapd-agent`; offline recovery, see `OFFLINE-RECOVERY.md`. |
 | `/usr/lib/trapd-agent/trapd-agent-exec` | eBPF object, the updater's default target. |
 | `/usr/lib/systemd/system/trapd-agent.service` | `deploy/trapd-agent.service` with the binary path rewritten (asserted at build time). |
 | `/usr/lib/systemd/system/trapd-agent-update.{path,service}` | `deploy/deb/` copies of the units `install.sh` writes inline, with `/usr/bin` in `ReadWritePaths`. |

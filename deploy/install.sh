@@ -433,6 +433,7 @@ install -d -m 0755 -o root -g root "$RELEASE_KEY_DIR"
 install -m 0644 -o root -g root "$RELEASE_STAGE/release-key.raw" "$RELEASE_KEY_FILE"
 install -m 0755 "$RELEASE_STAGE/$BINARY_NAME" "${INSTALL_BIN}.new"
 mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN"
+ln -sfn trapd-agent "$(dirname "$INSTALL_BIN")/trapdctl"
 install -d -m 0755 "$EBPF_INSTALL_DIR"
 install -m 0644 "$RELEASE_STAGE/$EBPF_BINARY_NAME" "$EBPF_INSTALL_BIN"
 command -v restorecon &>/dev/null && restorecon -F "$INSTALL_BIN" "$EBPF_INSTALL_BIN" || true

@@ -36,7 +36,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/collectors/file_artifact.rs` (pure) + `windows/etw.rs` (`EtwFileActorCollector`): dump and hive files by content (G17, issue #305). The file-actor Kernel-File session (own session `TRAPD-Agent-File`, enabled only with `TRAPD_ETW_FILE_ACTOR=1`) queues every file it sees created/overwritten or written by a process other than System (pid > 4) on a drive-letter path (no UNC, named pipes or unmapped devices); after 2 s without a further write (at most 10 s after the first, or at once on handle cleanup) the first 8 bytes are read (share read/write/delete, reparse points not followed, offline/cloud placeholders skipped), at most 50 files per second, at most 512 pending (overflow counted as `state_capacity_dropped`). `MDMP` with version `0xA793` and `regf` become a `filesystem`/`create` event with `content_kind` `minidump`/`registry_hive`, whatever the name or path, with the writer as `actor` (`pid`, `process_start_time`, `exe`; evidence `kernel`), once per path and kind per 10 min. Rules on these events live in the backend. Timing against `MiniDumpWriteDump`/`RegSaveKey`, delivery of Cleanup records under the session's keywords and the CPU cost are **not verified on a Windows host**; a file deleted within the settle window is missed.
 - `crates/trapd-sig/src/policy_trust.rs`: types, content hash and pure decisions of policy statements, command bindings, signed time and recovery. `tests/policy-trust-vectors.json` is shared with the backend.
 - `crates/trapd-command/src/trust/`: the policy trust record (`record`, atomic `store`), the signed lower time bound (`time`) and the service that decides on both (`service`, `protocol`). Platform neutral.
-- `agent/src/trust/`: where that service runs: `helper.rs` (Linux root helper and its client), `host.rs` (keys, clocks, config format), `mod.rs` (what the rest of the agent calls).
+- `agent/src/trust/`: where that service runs: `helper.rs` (Linux root helper and its client), `host.rs` (keys, clocks, config format), `installation_root.rs` (pin of the recovery root), `recovery.rs` (runs and reports offline recoveries), `mod.rs` (what the rest of the agent calls).
 - `agent/src/transport/mod.rs`: event ingest transport.
 - `agent/src/output/mod.rs`: local stdout/file NDJSON output.
 - `agent/src/http/mod.rs`: shared HTTP client, TLS pinning, mTLS, timeouts.
@@ -346,6 +346,16 @@ fsynced replacement. An unreadable record is an error, never "empty".
   destructive ones 15 min; destructive and time-critical ones also need a signed
   time newer than their issue time, else `rejected_time_uncertain`. The same holds
   for maintenance tokens. De-isolation and other releases need no signed time.
+- **Offline recovery** (contract §7, runbook `deploy/OFFLINE-RECOVERY.md`):
+  `trapdctl recovery challenge|apply` (`agent/src/trapdctl.rs`, a link to this
+  binary, also `trapd-agent ctl`). The helper verifies against the pinned
+  installation root and consumes challenge and authorisation in one commit, with
+  a raised generation in the same commit. `trapdctl` then runs a de-isolation
+  through `isolation_state::release`. An entry left open by a crash is reported
+  as interrupted and never run again. The root is
+  `/var/lib/trapd-trust/installation-root.json`, copied once from
+  `/etc/trapd-release/`; without it every recovery is refused. `trapdctl` runs as
+  root outside the sandbox: it must not read `agent.env` or judge a file itself.
 - **Uncertain time** (boot, clock jump, stale signed time): suppressions with an
   end date count as expired. Findings that only surface for that reason raise an
   alert but never reach prevention (`Disposition::AlertOnly`).
