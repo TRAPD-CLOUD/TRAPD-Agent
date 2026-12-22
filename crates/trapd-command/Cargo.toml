@@ -15,8 +15,11 @@ globset       = "0.4"
 ipnet         = { version = "2", features = ["serde"] }
 serde         = { version = "1", features = ["derive"] }
 serde_json    = "1"
+sha2          = "0.11"
 tracing       = "0.1"
 uuid          = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 hex = "0.4"
+# Dev root (SLH-DSA signing) for the recovery tests only.
+trapd-sig = { path = "../trapd-sig", features = ["slh-dsa-sign"] }
