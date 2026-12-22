@@ -42,6 +42,7 @@ const UNIT_FILES: &[&str] = &[
     "trapd-agent.service",
     "trapd-agent-update.service",
     "trapd-agent-update.path",
+    "trapd-guard.service",
     "trapd-trust.service",
     "trapd-trust.socket",
 ];
@@ -49,6 +50,8 @@ const UNIT_FILES: &[&str] = &[
 const UNIT_DROPIN_DIRS: &[&str] = &[
     "trapd-agent.service.d",
     "trapd-agent-update.service.d",
+    // #392: an override here can disable the guard that restarts the agent.
+    "trapd-guard.service.d",
     "trapd-trust.service.d",
     "trapd-trust.socket.d",
 ];
@@ -812,6 +815,22 @@ mod tests {
             scope(&p, "/etc/systemd/system/trapd-agent.service.d", "o.conf"),
             Some(Scope::Always)
         );
+        // #392: the guard's unit and drop-ins are protected like the agent's.
+        assert_eq!(
+            scope(&p, "/etc/systemd/system", "trapd-guard.service"),
+            Some(Scope::Always)
+        );
+        assert_eq!(
+            scope(&p, "/etc/systemd/system/trapd-guard.service.d", "o.conf"),
+            Some(Scope::Always)
+        );
+        for d in UNIT_DIRS {
+            assert_eq!(
+                scope(&p, d, "trapd-guard.service.d"),
+                Some(Scope::Always),
+                "{d}"
+            );
+        }
         // #339: creating the drop-in directory itself is a signal.
         for d in UNIT_DIRS {
             assert_eq!(

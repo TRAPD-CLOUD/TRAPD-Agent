@@ -67,6 +67,24 @@ fi
 for f in command_signing.pub release_signing.pub; do
     [[ "$(stat -c %s "$TRUST_DIR/$f")" == 32 ]] || die "$f must be a raw 32-byte Ed25519 public key"
 done
+# Optional: the release's own signature over the binary digest (64 raw bytes,
+# Ed25519 under release_signing.pub). postinst installs it as
+# /etc/trapd/binary.sig so the startup integrity check verifies the signature
+# instead of only the hash baseline. Packaged only if it verifies.
+BINARY_SIG=""
+if [[ -e "$TRUST_DIR/binary.sig" ]]; then
+    BINARY_SIG="$TRUST_DIR/binary.sig"
+    [[ -f "$BINARY_SIG" && ! -L "$BINARY_SIG" ]] || die "binary.sig must be a regular file"
+    [[ "$(stat -c %s "$BINARY_SIG")" == 64 ]] || die "binary.sig must be a raw 64-byte Ed25519 signature"
+    command -v openssl >/dev/null || die "openssl is required to check binary.sig"
+    sig_work="$(mktemp -d)"
+    { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; cat "$TRUST_DIR/release_signing.pub"; } > "$sig_work/pub.der"
+    openssl dgst -sha256 -binary "$AGENT_BIN" > "$sig_work/digest"
+    openssl pkeyutl -verify -pubin -keyform DER -inkey "$sig_work/pub.der" -rawin \
+        -in "$sig_work/digest" -sigfile "$BINARY_SIG" >/dev/null 2>&1 \
+        || { rm -rf "$sig_work"; die "binary.sig does not verify for $AGENT_BIN under release_signing.pub"; }
+    rm -rf "$sig_work"
+fi
 # Optional: the maintenance-token key turns on uninstall protection (prerm gate).
 MAINTENANCE_KEY=""
 if [[ -e "$TRUST_DIR/maintenance_signing.pub" ]]; then
@@ -137,6 +155,9 @@ chmod 0644 "$ROOT/usr/share/trapd-agent/backend_url"
 install -m 0644 "$DEPLOY_DIR/trapd.logrotate" "$ROOT/etc/logrotate.d/trapd"
 # Opt-in honeytoken drop-in: shipped, never enabled by the package.
 install -m 0644 "$DEPLOY_DIR/trapd-agent-deception.conf" "$ROOT/usr/share/trapd-agent/deception.conf"
+if [[ -n "$BINARY_SIG" ]]; then
+    install -m 0644 "$BINARY_SIG" "$ROOT/usr/share/trapd-agent/binary.sig"
+fi
 
 for s in preinst postinst prerm postrm; do
     install -m 0755 "$HERE/maintainer/$s" "$ROOT/DEBIAN/$s"

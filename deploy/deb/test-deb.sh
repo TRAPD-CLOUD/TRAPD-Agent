@@ -107,6 +107,21 @@ expect_fail "wrong ELF machine for the agent" "ELF machine" "$BUILD" 0.5.0 "$TMP
 expect_fail "bad version" "not MAJOR" "$BUILD" 'latest' "$TMP/agent1" "$TMP/ebpf" "$TMP/trust" "$TMP/out-x"
 cp -r "$TMP/trust" "$TMP/trust-mshort"; head -c 31 /dev/zero > "$TMP/trust-mshort/maintenance_signing.pub"
 expect_fail "31-byte maintenance key" "32-byte" "$BUILD" 0.5.0 "$TMP/agent1" "$TMP/ebpf" "$TMP/trust-mshort" "$TMP/out-x"
+if command -v openssl >/dev/null; then
+    echo "== binary.sig"
+    openssl genpkey -algorithm ed25519 -out "$TMP/rel.key" 2>/dev/null
+    cp -r "$TMP/trust" "$TMP/trust-sig"
+    openssl pkey -in "$TMP/rel.key" -pubout -outform DER 2>/dev/null | tail -c 32 > "$TMP/trust-sig/release_signing.pub"
+    openssl dgst -sha256 -binary "$TMP/agent1" > "$TMP/agent1.digest"
+    openssl pkeyutl -sign -inkey "$TMP/rel.key" -rawin -in "$TMP/agent1.digest" -out "$TMP/trust-sig/binary.sig"
+    DEBS="$("$BUILD" 0.5.0 "$TMP/agent1" "$TMP/ebpf" "$TMP/trust-sig" "$TMP/out-sig")"
+    grep -qE ' \./usr/share/trapd-agent/binary\.sig$' <<<"$(dpkg-deb --contents "$DEBS")" \
+        && ok "verified binary.sig is packaged" || fail "binary.sig missing from the package"
+    ! grep -q 'binary\.sig$' <<<"$LIST" && ok "no binary.sig without one in the trust dir" || fail "unexpected binary.sig"
+    expect_fail "binary.sig for another binary" "does not verify" "$BUILD" 0.5.0 "$TMP/agent2" "$TMP/ebpf" "$TMP/trust-sig" "$TMP/out-x"
+    cp -r "$TMP/trust-sig" "$TMP/trust-sshort"; head -c 63 /dev/zero > "$TMP/trust-sshort/binary.sig"
+    expect_fail "63-byte binary.sig" "64-byte" "$BUILD" 0.5.0 "$TMP/agent1" "$TMP/ebpf" "$TMP/trust-sshort" "$TMP/out-x"
+fi
 [[ ! -e "$TMP/out-x" ]] && ok "failed builds leave no output" || fail "failed build created output"
 
 echo "== uninstall protection"
