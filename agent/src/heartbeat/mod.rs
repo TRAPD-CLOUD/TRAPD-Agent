@@ -12,6 +12,7 @@
 
 pub mod echo;
 pub mod lifecycle;
+pub mod process_identity;
 pub mod suspend;
 
 use std::collections::BTreeMap;
@@ -58,6 +59,9 @@ struct HeartbeatPayload {
     /// messages hybrid (plan phase 5.1).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sig_hybrid: bool,
+    /// Unit and scope of the process identities in this agent's events (ADR
+    /// B-0025 D2). Additive; older backends ignore it.
+    process_identity: process_identity::ProcessIdentity,
     /// Delivery accounting since process start, to verify loss after outages.
     pipeline: PipelineCounters,
     /// What the sensors can currently see (empty object when unknown).
@@ -366,6 +370,7 @@ impl Heartbeat {
             host_shutdown,
             sig_envelope: crate::sigv2::get().map(|_| trapd_sig::ENVELOPE_VERSION as u8),
             sig_hybrid: crate::sigv2::hybrid_ready(),
+            process_identity: process_identity::ProcessIdentity::current(),
             pipeline: PipelineCounters::from_snapshot(
                 &crate::telemetry::metrics::metrics().snapshot(),
             ),
@@ -599,6 +604,21 @@ mod tests {
     }
 
     #[test]
+    fn every_beat_states_unit_and_scope_of_process_identities() {
+        let beat = beat_with(false, None);
+        let block = beat["process_identity"].as_object().unwrap();
+        assert_eq!(block.len(), 4);
+        assert_eq!(
+            block["start_time_unit"],
+            if cfg!(windows) {
+                "filetime_100ns"
+            } else {
+                "clock_ticks"
+            }
+        );
+    }
+
+    #[test]
     fn host_shutdown_is_only_on_the_wire_when_set() {
         let beat = |flag: bool| beat_with(flag, None);
         assert!(beat(false).get("host_shutdown").is_none());
@@ -628,6 +648,7 @@ mod tests {
                 host_shutdown: flag,
                 sig_envelope,
                 sig_hybrid: sig_envelope.is_some() && flag,
+                process_identity: process_identity::ProcessIdentity::current(),
                 pipeline: PipelineCounters::from_snapshot(&MetricsSnapshot::default()),
                 coverage: Default::default(),
                 shadow_hits: Default::default(),
