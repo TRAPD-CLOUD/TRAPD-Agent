@@ -97,6 +97,8 @@ impl Collector for FilesystemCollector {
         let host = hostname.clone();
         workers.spawn_blocking(move || run_sync(realtime_tx, aid, host, fim_paths));
         let mut fim = super::fim::FimCollector::new(Arc::clone(&self.cfg));
+        // Nested collector: registered here, since it bypasses supervise().
+        crate::telemetry::detectors::started("FimCollector");
         let periodic = fim.run(fs_tx, agent_id, hostname);
         tokio::pin!(periodic);
         let mut periodic_active = true;
@@ -110,6 +112,8 @@ impl Collector for FilesystemCollector {
                     if let Err(e) = res {
                         crate::collectors::report_failure("FimCollector");
                         warn!(error=%e, "periodic FIM exited");
+                    } else {
+                        crate::telemetry::detectors::finished("FimCollector");
                     }
                     periodic_active = false; // Disabled by configuration.
                 }

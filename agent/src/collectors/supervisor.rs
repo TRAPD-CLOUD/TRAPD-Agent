@@ -68,6 +68,7 @@ pub async fn supervise<C: Collector>(
     loop {
         let _observe_panic = super::ObservePanic(name);
         let started = tokio::time::Instant::now();
+        crate::telemetry::detectors::started(name);
         let outcome = {
             let run = collector.run(tx.clone(), agent_id.clone(), hostname.clone());
             tokio::pin!(run);
@@ -90,6 +91,7 @@ pub async fn supervise<C: Collector>(
         match outcome {
             Ok(()) => {
                 crate::telemetry::coverage::set_collector_failed(name, false);
+                crate::telemetry::detectors::finished(name);
                 return;
             }
             Err(e) => {
@@ -202,6 +204,89 @@ mod tests {
         assert!(crate::telemetry::coverage::snapshot()
             .failed_collectors
             .contains(&"SupervisorTestOnce".to_string()));
+    }
+
+    /// B-0030 / #414: stopping a collector changes its capability state in
+    /// the next heartbeat's `detectors` block.
+    #[tokio::test]
+    async fn stopping_a_collector_changes_its_capability_state() {
+        use crate::telemetry::detectors::{CapabilityState, DetectorState};
+        struct Gated {
+            stop: Arc<tokio::sync::Notify>,
+            fail: bool,
+        }
+        #[async_trait]
+        impl Collector for Gated {
+            fn name(&self) -> &'static str {
+                // Its capability (`container_activity`) has no other
+                // detector in the test process.
+                "ContainerWatchCollector"
+            }
+            async fn run(&mut self, _: Sender<AgentEvent>, _: String, _: String) -> Result<()> {
+                self.stop.notified().await;
+                if self.fail {
+                    Err(anyhow!("collector stopped"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let beat = || {
+            let block =
+                crate::telemetry::detectors::snapshot(&crate::telemetry::coverage::snapshot());
+            let json = serde_json::to_value(&block).unwrap();
+            (block, json)
+        };
+
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(supervise(
+            Gated {
+                stop: Arc::clone(&stop),
+                fail: true,
+            },
+            tx,
+            "a".into(),
+            "h".into(),
+            fast(),
+            false,
+        ));
+        tokio::task::yield_now().await;
+        for _ in 0..100 {
+            if beat().0.capabilities.contains_key("container_activity") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (before, json) = beat();
+        assert_eq!(
+            before.capabilities["container_activity"].state,
+            CapabilityState::Running
+        );
+        assert_eq!(
+            json["capabilities"]["container_activity"]["state"],
+            "running"
+        );
+
+        stop.notify_one();
+        task.await.unwrap();
+        let (after, json) = beat();
+        let d = after
+            .detectors
+            .iter()
+            .find(|d| d.id == "ContainerWatchCollector")
+            .unwrap();
+        assert_eq!(d.state, DetectorState::DisabledFault);
+        assert_eq!(d.counters.get("faults"), Some(&1));
+        assert_eq!(
+            after.capabilities["container_activity"].state,
+            CapabilityState::Unavailable
+        );
+        assert_eq!(
+            json["capabilities"]["container_activity"]["state"],
+            "unavailable"
+        );
+        crate::telemetry::coverage::set_collector_failed("ContainerWatchCollector", false);
     }
 
     #[tokio::test]

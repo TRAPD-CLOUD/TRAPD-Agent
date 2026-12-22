@@ -475,6 +475,7 @@ impl Collector for MemScanCollector {
                 .read()
                 .map(|c| (c.memory_scan_enabled, c.memory_scan_interval_secs))
                 .unwrap_or((false, 30));
+            crate::telemetry::detectors::set_policy_enabled("WindowsMemScanCollector", enabled);
             if !enabled {
                 last_sweep = None;
                 let _ = api::take_requests(usize::MAX); // nothing is scanned while disabled

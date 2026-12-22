@@ -474,7 +474,12 @@ async fn main() -> Result<()> {
             let cname = c.name();
             handles.push(tokio::spawn(async move {
                 let _observe_panic = collectors::ObservePanic(cname);
-                if let Err(e) = c.run(tx2, aid, host).await {
+                telemetry::detectors::started(cname);
+                let result = c.run(tx2, aid, host).await;
+                if result.is_ok() {
+                    telemetry::detectors::finished(cname);
+                }
+                if let Err(e) = result {
                     // A collector that exits is a blind spot, so it is counted
                     // and surfaced in health rather than only logged.
                     error!("{cname} exited with error: {e:#}");
@@ -492,6 +497,7 @@ async fn main() -> Result<()> {
             spawn_collector!(ebpf_exec);
         } else {
             warn!("eBPF binary not found — exec events will be detected by polling only.");
+            telemetry::detectors::unavailable("EbpfExecCollector", "binary_missing");
         }
 
         let ebpf_syscalls = EbpfSyscallCollector::new()
@@ -502,6 +508,7 @@ async fn main() -> Result<()> {
             spawn_collector!(ebpf_syscalls);
         } else {
             warn!("eBPF binary not found — syscall events unavailable.");
+            telemetry::detectors::unavailable("EbpfSyscallCollector", "binary_missing");
         }
 
         spawn_collector!(SystemCollector::new());

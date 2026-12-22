@@ -36,6 +36,7 @@
 #![allow(dead_code)]
 
 pub mod coverage;
+pub mod detectors;
 pub mod diagnostics;
 pub mod drops;
 pub mod enrichment;
