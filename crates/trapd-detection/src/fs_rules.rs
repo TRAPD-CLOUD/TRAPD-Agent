@@ -244,12 +244,7 @@ mod tests {
     #[test]
     fn history_append_does_not_fire() {
         // The shell's own append (`>>`) is not a clearing.
-        assert!(classify(
-            "/home/mbl/.bash_history",
-            FileChange::Write,
-            Some("/usr/bin/bash")
-        )
-        .is_none());
+        assert!(classify("/home/mbl/.bash_history", FileChange::Write, Some("/usr/bin/bash")).is_none());
     }
 
     #[test]
@@ -289,20 +284,10 @@ mod tests {
 
     #[test]
     fn unrelated_paths_are_silent() {
-        assert!(classify(
-            "/tmp/notes.txt",
-            FileChange::WriteTrunc,
-            Some("/usr/bin/vim")
-        )
-        .is_none());
+        assert!(classify("/tmp/notes.txt", FileChange::WriteTrunc, Some("/usr/bin/vim")).is_none());
         assert!(classify("/home/mbl/project/.gitignore", FileChange::Write, None).is_none());
         // A history read (no change) never reaches classify with a write kind.
-        assert!(classify(
-            "/home/mbl/.bash_history",
-            FileChange::Write,
-            Some("/usr/bin/grep")
-        )
-        .is_none());
+        assert!(classify("/home/mbl/.bash_history", FileChange::Write, Some("/usr/bin/grep")).is_none());
     }
 
     #[test]
