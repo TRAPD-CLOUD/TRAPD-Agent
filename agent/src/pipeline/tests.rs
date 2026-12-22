@@ -508,6 +508,107 @@ fn event_ids_are_stable_across_recovery() {
     );
 }
 
+/// The process key a backend builds from one delivered event, in the wire form
+/// it receives.
+fn canonical_key(event: &AgentEvent) -> (String, i64, u64) {
+    let wire: serde_json::Value =
+        serde_json::from_slice(&trapd_schema::ocsf::encode_event(event).unwrap()).unwrap();
+    trapd_schema::ocsf::validate(&wire).unwrap();
+    let trapd = &wire["unmapped"]["trapd"];
+    (
+        trapd["origin"]["boot_id"].as_str().unwrap().to_string(),
+        trapd["data"]["pid"].as_i64().unwrap(),
+        trapd["data"]["process_start_time"].as_u64().unwrap(),
+    )
+}
+
+fn terminate_event(pid: i32, start: u64) -> AgentEvent {
+    AgentEvent::new(
+        "agent-test".to_string(),
+        "test-host".to_string(),
+        EventClass::Process,
+        EventAction::Terminate,
+        Severity::Info,
+        EventData::ProcessTerminate(crate::schema::ProcessTerminateData {
+            pid,
+            name: "worker".to_string(),
+            process_start_time: Some(start),
+        }),
+    )
+}
+
+/// An event as an earlier agent run in `boot_id` captured it.
+fn captured_in(boot_id: &str, run_id: &str, pid: i32, start: u64) -> AgentEvent {
+    let mut event = terminate_event(pid, start);
+    let origin = event.origin.as_mut().unwrap();
+    origin.boot_id = boot_id.to_string();
+    origin.run_id = Some(run_id.to_string());
+    event
+}
+
+#[test]
+fn replayed_events_keep_the_boot_run_and_start_time_of_their_capture() {
+    // TRAPD#671: an event spooled before a reboot is delivered after it by an
+    // agent with another boot_id and run_id. Stamping the current ones would
+    // move the process into a boot it never ran in.
+    let dir = TempDir::new("capture_identity");
+    let captured = {
+        let mut s = Spool::durable_at(dir.journal(), 100);
+        let event = captured_in("boot-before", "run-before", 4242, 777);
+        s.push(event.clone()).unwrap();
+        event
+    };
+
+    // The first restart also rewrites the journal, the second reads the result.
+    {
+        let mut s = Spool::durable_at(dir.journal(), 100);
+        s.checkpoint();
+    }
+    let s = Spool::durable_at(dir.journal(), 100);
+    let replayed = &s.peek_batch(10)[0].event;
+
+    let (now, was) = (
+        crate::schema::EventOrigin::new("test"),
+        captured.origin.as_ref().unwrap(),
+    );
+    let origin = replayed.origin.as_ref().unwrap();
+    assert_ne!(origin.boot_id, now.boot_id);
+    assert_ne!(origin.run_id, now.run_id);
+    assert_eq!(origin.boot_id, "boot-before");
+    assert_eq!(origin.run_id.as_deref(), Some("run-before"));
+    assert_eq!(origin.sequence_number, was.sequence_number);
+    assert_eq!(origin.monotonic_timestamp_ns, was.monotonic_timestamp_ns);
+    assert_eq!(origin.boot_id_scope, was.boot_id_scope);
+    assert_eq!(
+        canonical_key(replayed),
+        ("boot-before".to_string(), 4242, 777)
+    );
+}
+
+#[test]
+fn pid_reuse_across_agent_restart_and_reboot_yields_distinct_canonical_keys() {
+    let dir = TempDir::new("canonical_keys");
+    {
+        let mut s = Spool::durable_at(dir.journal(), 100);
+        // One process seen by two agent runs of one boot, then its PID reused
+        // in that boot, then the same PID at the same tick after a reboot.
+        s.push(captured_in("boot-a", "run-1", 4242, 777)).unwrap();
+        s.push(captured_in("boot-a", "run-2", 4242, 777)).unwrap();
+        s.push(captured_in("boot-a", "run-2", 4242, 9_001)).unwrap();
+        s.push(captured_in("boot-b", "run-3", 4242, 777)).unwrap();
+    }
+    let s = Spool::durable_at(dir.journal(), 100);
+    let keys: Vec<_> = s
+        .peek_batch(10)
+        .iter()
+        .map(|entry| canonical_key(&entry.event))
+        .collect();
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys[0], keys[1], "an agent restart is not a new process");
+    let distinct: std::collections::HashSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 3, "{keys:?}");
+}
+
 #[test]
 fn retry_state_survives_a_restart() {
     let dir = TempDir::new("retry_state");
