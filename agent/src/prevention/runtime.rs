@@ -155,7 +155,10 @@ pub async fn start(
         Arc::clone(&honeytokens),
         Arc::clone(&cfg_handle),
     )
-    .with_reconcile_signal(reconcile_signal);
+    .with_reconcile_signal(reconcile_signal)
+    .with_ioc_blocks(super::ioc_blocks::IocBlocks::load(
+        &super::ioc_blocks::path(),
+    ));
     if let Some(outbox) = &outbox {
         engine = engine.with_result_outbox(Arc::clone(outbox));
     }
@@ -164,6 +167,7 @@ pub async fn start(
     Arc::clone(&engine).start_firewall_expiry().await;
     #[cfg(not(windows))]
     engine.restore_isolation().await;
+    Arc::clone(&engine).start_ioc_reconciler().await;
     Arc::clone(&engine).spawn_event_loop(event_rx);
 
     if let (Some(v), Some(outbox)) = (verifier, outbox) {

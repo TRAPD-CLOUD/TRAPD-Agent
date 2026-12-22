@@ -934,7 +934,7 @@ fn capture_at_start(rec: &EtwRecord) -> ProcessEnrichment {
         .int(&["ProcessID", "ProcessId"])
         .and_then(|p| i32::try_from(p).ok())
         .unwrap_or(0);
-    let event_start = rec.int(&["CreateTime"]).filter(|t| *t > 0);
+    let event_start = etw_map::create_time(rec);
     if pid <= 0 || event_start.is_none() || process_start_time(pid) != event_start {
         return ProcessEnrichment::default();
     }
@@ -1205,7 +1205,7 @@ impl DecodeState {
                         .int(&["ProcessID", "ProcessId"])
                         .and_then(|p| i32::try_from(p).ok())
                         .unwrap_or(0);
-                    let event_start = rec.int(&["CreateTime"]).filter(|t| *t > 0);
+                    let event_start = etw_map::create_time(rec);
                     let live_start = crate::telemetry::identity::process_start_time(pid);
                     let late = if event_start.is_some() && event_start == live_start {
                         let enrich = self.enrich_process(pid);
@@ -1275,9 +1275,14 @@ impl DecodeState {
                     }
                 }
                 2 => {
-                    if let Some(data) = etw_map::process_stop(rec, &self.devices) {
-                        if self.proc_images.get(&data.pid).is_some_and(|(_, start)| {
-                            rec.timestamp >= 0 && rec.timestamp as u64 >= *start
+                    let cached = |pid| self.proc_images.get(&pid).map(|(_, start)| *start);
+                    let live = crate::telemetry::identity::process_start_time;
+                    if let Some(data) = etw_map::process_stop(rec, &self.devices, cached, live) {
+                        // A stop of an earlier generation keeps the entry of
+                        // the process that took over its PID.
+                        if cached(data.pid).is_some_and(|start| match data.process_start_time {
+                            Some(stopped) => stopped == start,
+                            None => rec.timestamp >= 0 && rec.timestamp as u64 >= start,
                         }) {
                             self.proc_images.remove(&data.pid);
                         }
@@ -1298,7 +1303,7 @@ impl DecodeState {
                             );
                         }
                     } else if let Some((pid, dll)) = etw_map::image_load(rec, &self.devices) {
-                        let process_exe = self
+                        let process = self
                             .proc_images
                             .get(&pid)
                             .filter(|(_, start)| {
@@ -1308,11 +1313,11 @@ impl DecodeState {
                                     rec.timestamp,
                                 )
                             })
-                            .map(|(image, _)| image.clone());
+                            .cloned();
                         // Only side-load candidates are shipped (a volume filter,
                         // not a verdict); the backend judges them.
-                        if let Some(exe) =
-                            process_exe.filter(|exe| etw_map::is_side_load_candidate(exe, &dll))
+                        if let Some((exe, start)) =
+                            process.filter(|(exe, _)| etw_map::is_side_load_candidate(exe, &dll))
                         {
                             emit(
                                 EventClass::Kernel,
@@ -1326,7 +1331,7 @@ impl DecodeState {
                                     taints: 0,
                                     path: Some(dll),
                                     process_exe: Some(exe),
-                                    process_start_time: None,
+                                    process_start_time: Some(start),
                                     sha256: None,
                                     hash_error: None,
                                     signature: None,
@@ -1824,7 +1829,7 @@ mod native_tests {
                                 && children.iter().any(|c| Some(c.id() as u64) == pid)
                             {
                                 assert!(
-                                    record.int(&["CreateTime"]).is_some(),
+                                    etw_map::create_time(record).is_some(),
                                     "real FILETIME was not decoded"
                                 );
                                 assert!(etw_map::filetime_timestamp(record.timestamp).is_some());

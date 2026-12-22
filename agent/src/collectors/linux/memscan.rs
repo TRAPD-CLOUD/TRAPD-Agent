@@ -579,6 +579,7 @@ impl Collector for MemScanCollector {
         };
         if !enabled {
             info!("memscan: disabled by config");
+            crate::telemetry::detectors::set_policy_enabled("memscan", false);
             return Ok(());
         }
 
@@ -598,12 +599,13 @@ impl Collector for MemScanCollector {
             ticker.tick().await;
 
             // Re-check the toggle so a hot config reload can switch us off.
-            if !self
+            let enabled = self
                 .cfg
                 .read()
                 .map(|c| c.memory_scan_enabled)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            crate::telemetry::detectors::set_policy_enabled("memscan", enabled);
+            if !enabled {
                 continue;
             }
 

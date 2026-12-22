@@ -5,6 +5,9 @@ impl trapd_schema::runtime::Runtime for HostRuntime {
     fn boot_id(&self) -> String {
         crate::telemetry::identity::boot_id().to_string()
     }
+    fn boot_id_is_host_boot(&self) -> bool {
+        crate::telemetry::identity::boot_id_is_host_boot()
+    }
     fn monotonic_ns(&self) -> u64 {
         crate::telemetry::identity::monotonic_ns()
     }

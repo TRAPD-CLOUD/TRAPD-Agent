@@ -78,12 +78,17 @@ pub trait Collector: Send + Sync + 'static {
 
 /// Record a collector failure in metrics and coverage.
 pub(super) fn report_failure(name: &str) {
+    report_failure_with(name, "exited_with_error");
+}
+
+fn report_failure_with(name: &str, cause: &'static str) {
     crate::telemetry::metrics::metrics().collector_failed();
     if name == "WindowsProcessCollector" {
         crate::telemetry::metrics::metrics()
             .set_collector_mode(crate::telemetry::metrics::CollectorMode::Failed);
     }
     crate::telemetry::coverage::set_collector_failed(name, true);
+    crate::telemetry::detectors::faulted(name, cause);
 }
 
 /// Tokio isolates a task panic. Record the lost collector even when its owner
@@ -93,7 +98,7 @@ pub(crate) struct ObservePanic(pub(crate) &'static str);
 impl Drop for ObservePanic {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            report_failure(self.0);
+            report_failure_with(self.0, "panicked");
         }
     }
 }
@@ -188,6 +193,10 @@ pub mod etw_map;
 // Persisted Windows event normalization; tested independently of native APIs.
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_native;
+
+// Snapshot comparison of the Windows process poller (pure).
+#[cfg(any(target_os = "windows", test))]
+pub mod windows_process_diff;
 
 // Rendered Windows event (XML) to log record: pure, fuzzed
 // (`fuzz/fuzz_targets/eventlog_xml.rs`) and tested on every build host.

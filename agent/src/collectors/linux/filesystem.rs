@@ -97,6 +97,8 @@ impl Collector for FilesystemCollector {
         let host = hostname.clone();
         workers.spawn_blocking(move || run_sync(realtime_tx, aid, host, fim_paths));
         let mut fim = super::fim::FimCollector::new(Arc::clone(&self.cfg));
+        // Nested collector: registered here, since it bypasses supervise().
+        crate::telemetry::detectors::started("FimCollector");
         let periodic = fim.run(fs_tx, agent_id, hostname);
         tokio::pin!(periodic);
         let mut periodic_active = true;
@@ -110,6 +112,8 @@ impl Collector for FilesystemCollector {
                     if let Err(e) = res {
                         crate::collectors::report_failure("FimCollector");
                         warn!(error=%e, "periodic FIM exited");
+                    } else {
+                        crate::telemetry::detectors::finished("FimCollector");
                     }
                     periodic_active = false; // Disabled by configuration.
                 }
@@ -487,9 +491,10 @@ impl PendingChanges {
 }
 
 /// Name the one process the kernel saw perform the notified kind of change on
-/// the path around the time inotify reported it. Stamps carry pid, ids and
-/// comm only: nothing is read from `/proc` afterwards, because the pid may
-/// have been reused by then (no verified process generation).
+/// the path around the time inotify reported it. Stamps carry
+/// what the kernel recorded with the access (pid, start time, ids and comm):
+/// nothing is read from `/proc` afterwards, because the pid may have been
+/// reused by then.
 fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
     use crate::detection::file_actor::WriteOp;
     let EventData::Filesystem(d) = &mut event.data else {

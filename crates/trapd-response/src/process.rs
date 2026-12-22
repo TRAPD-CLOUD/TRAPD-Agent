@@ -96,7 +96,7 @@ fn signal_observed(pid: i32, observed_start: Option<u64>, signal: i32) -> Result
         "refusing to signal a kernel thread"
     );
     anyhow::ensure!(
-        stat.starttime == expected,
+        trapd_platform::procstart::canonical_start_time(stat.starttime) == Some(expected),
         "pid {pid} belongs to a different or unknown process; refusing"
     );
     // SAFETY: valid pidfd, signal, no siginfo and no flags.

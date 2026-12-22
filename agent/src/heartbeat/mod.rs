@@ -12,6 +12,7 @@
 
 pub mod echo;
 pub mod lifecycle;
+pub mod process_identity;
 pub mod suspend;
 
 use std::collections::BTreeMap;
@@ -58,10 +59,16 @@ struct HeartbeatPayload {
     /// messages hybrid (plan phase 5.1).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sig_hybrid: bool,
+    /// Unit and scope of the process identities in this agent's events (ADR
+    /// B-0025 D2). Additive; older backends ignore it.
+    process_identity: process_identity::ProcessIdentity,
     /// Delivery accounting since process start, to verify loss after outages.
     pipeline: PipelineCounters,
     /// What the sensors can currently see (empty object when unknown).
     coverage: crate::telemetry::coverage::Coverage,
+    /// Per-detector state and per-capability roll-up (ADR B-0030 D4).
+    /// Additive; older backends ignore it.
+    detectors: crate::telemetry::detectors::DetectorsBlock,
     /// Findings of shadow-mode rules since the last accepted beat.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     shadow_hits: std::collections::BTreeMap<String, u64>,
@@ -369,6 +376,11 @@ impl Heartbeat {
         }
         let life = lifecycle::begin_process();
         let trust = crate::trust::beat();
+        let coverage = crate::telemetry::coverage::snapshot();
+        let detectors = {
+            let cfg = self.config.read().ok();
+            crate::telemetry::detectors::snapshot_with_policy(&coverage, cfg.as_deref())
+        };
         let payload = HeartbeatPayload {
             agent_id: self.agent_id.clone(),
             hostname: self.hostname.clone(),
@@ -381,10 +393,12 @@ impl Heartbeat {
             host_shutdown,
             sig_envelope: crate::sigv2::get().map(|_| trapd_sig::ENVELOPE_VERSION as u8),
             sig_hybrid: crate::sigv2::hybrid_ready(),
+            process_identity: process_identity::ProcessIdentity::current(),
             pipeline: PipelineCounters::from_snapshot(
                 &crate::telemetry::metrics::metrics().snapshot(),
             ),
-            coverage: crate::telemetry::coverage::snapshot(),
+            coverage,
+            detectors,
             shadow_hits: crate::telemetry::coverage::take_shadow_hits(),
             platform_posture: crate::selfprotect::posture::heartbeat_report(),
             validation: crate::validation::service::heartbeat_status(),
@@ -622,6 +636,21 @@ mod tests {
     }
 
     #[test]
+    fn every_beat_states_unit_and_scope_of_process_identities() {
+        let beat = beat_with(false, None);
+        let block = beat["process_identity"].as_object().unwrap();
+        assert_eq!(block.len(), 4);
+        assert_eq!(
+            block["start_time_unit"],
+            if cfg!(windows) {
+                "filetime_100ns"
+            } else {
+                "clock_ticks"
+            }
+        );
+    }
+
+    #[test]
     fn host_shutdown_is_only_on_the_wire_when_set() {
         let beat = |flag: bool| beat_with(flag, None);
         assert!(beat(false).get("host_shutdown").is_none());
@@ -651,8 +680,10 @@ mod tests {
                 host_shutdown: flag,
                 sig_envelope,
                 sig_hybrid: sig_envelope.is_some() && flag,
+                process_identity: process_identity::ProcessIdentity::current(),
                 pipeline: PipelineCounters::from_snapshot(&MetricsSnapshot::default()),
                 coverage: Default::default(),
+                detectors: crate::telemetry::detectors::snapshot(&Default::default()),
                 shadow_hits: Default::default(),
                 platform_posture: None,
                 validation: None,
@@ -662,6 +693,19 @@ mod tests {
             })
             .unwrap()
         }
+    }
+
+    #[test]
+    fn beat_always_carries_the_detectors_block() {
+        // B-0030 D4: an agent without the block is Unknown, so it is never
+        // skipped, even when no detector registered yet.
+        let beat = beat_with(false, None);
+        assert_eq!(
+            beat["detectors"]["catalog_version"],
+            crate::telemetry::detectors::CATALOG_VERSION
+        );
+        assert!(beat["detectors"]["detectors"].is_array());
+        assert!(beat["detectors"]["capabilities"].is_object());
     }
 
     #[test]

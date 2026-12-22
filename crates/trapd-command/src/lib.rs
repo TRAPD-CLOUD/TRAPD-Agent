@@ -5,5 +5,6 @@
 //! Pure verification and data model: no async runtime and no OS action code.
 
 pub mod commands;
+pub mod ioc_authorization;
 pub mod policy;
 pub mod trust;

@@ -20,6 +20,7 @@ mod events;
 mod file_cmds;
 mod firewall_cmds;
 mod honeytoken;
+mod ioc_blocks;
 mod isolation;
 mod net_enforce;
 mod process_cmds;
@@ -36,9 +37,11 @@ use crate::deception::HoneytokenStore;
 use crate::forensics::{self, FlightRecorder};
 
 use super::audit::AuditEmitter;
+use super::ioc_authorization::TimeTrust;
+use super::ioc_blocks::IocBlocks;
 use super::lsm_loader::LsmHandle;
 use super::network::Backend;
-use super::policy::PolicyHandle;
+use super::policy::{BlockSummary, PolicyHandle};
 use super::result_outbox::ResultOutbox;
 
 // Items the unit tests reach through `super::`.
@@ -86,9 +89,20 @@ pub struct Engine {
     cfg: EngineConfig,
     /// Set of currently-blocked IPs/CIDRs (string form for direct nft passthrough).
     blocked: Arc<tokio::sync::Mutex<HashSet<String>>>,
-    /// Automatic (policy-match) IoC drops installed in this run, capped at
-    /// [`MAX_AUTO_IOC_BLOCKS`] (F3).
-    auto_blocks: std::sync::atomic::AtomicUsize,
+    /// Automatic (policy-match) IoC drops currently installed, capped at
+    /// [`MAX_AUTO_IOC_BLOCKS`] (F3). Changed only while `blocked` is locked.
+    ioc_blocks: std::sync::Mutex<IocBlocks>,
+    /// The `block_ip` command that last blocked a target, so the timer of an
+    /// earlier one with a deadline does not remove a later block. Changed only
+    /// while `blocked` is locked.
+    block_commands: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Whether a signed `update_policy` arrived since the start. The rules of
+    /// earlier ones are not stored and are unknown until then.
+    signed_policy_seen: std::sync::atomic::AtomicBool,
+    /// Block rules that block or monitor, as last reported.
+    ioc_protection: std::sync::Mutex<BlockSummary>,
+    /// Source of the time proof time-limited indicators need to block.
+    time_trust: fn() -> TimeTrust,
     /// Whether an exec-time (`ProcessExec`) event has been observed, i.e. the
     /// eBPF exec tracer is delivering. Until then the Linux process poller's
     /// `ProcessCreate` drives exec enforcement (F78).
@@ -130,7 +144,11 @@ impl Engine {
             audit,
             cfg,
             blocked: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
-            auto_blocks: std::sync::atomic::AtomicUsize::new(0),
+            ioc_blocks: std::sync::Mutex::new(IocBlocks::in_memory()),
+            block_commands: Arc::default(),
+            signed_policy_seen: std::sync::atomic::AtomicBool::new(false),
+            ioc_protection: std::sync::Mutex::new(BlockSummary::default()),
+            time_trust: super::current_time_trust,
             exec_events_seen: std::sync::atomic::AtomicBool::new(false),
             management_ips: std::sync::Mutex::new((Vec::new(), None)),
             honeytokens,
@@ -145,6 +163,12 @@ impl Engine {
 
     pub fn with_result_outbox(mut self, outbox: Arc<ResultOutbox>) -> Self {
         self.result_outbox = Some(outbox);
+        self
+    }
+
+    /// Use the durable record of installed IoC drops.
+    pub fn with_ioc_blocks(mut self, blocks: IocBlocks) -> Self {
+        self.ioc_blocks = std::sync::Mutex::new(blocks);
         self
     }
 
@@ -241,5 +265,7 @@ impl Settings {
 
 #[cfg(test)]
 mod golden_tests;
+#[cfg(test)]
+mod ioc_tests;
 #[cfg(test)]
 mod tests;

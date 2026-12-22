@@ -132,6 +132,13 @@ pub fn block_expiry(description: &str) -> anyhow::Result<Option<BlockExpiry>> {
     Ok(Some(serde_json::from_str(metadata)?))
 }
 
+/// The target of a block rule and whether it is permanent. A rule whose deadline
+/// cannot be read counts as expiring: it belongs to a command.
+pub fn classify_block_rule(name: &str, description: &str) -> Option<(IpNet, bool)> {
+    let (target, _) = parse_block_rule_name(name)?;
+    Some((target, matches!(block_expiry(description), Ok(None))))
+}
+
 /// Registry locations of the per-profile firewall switch: the local setting and
 /// the group-policy override. Shared by containment (is the firewall actually
 /// enforcing?) and the hardening inventory.
@@ -301,6 +308,23 @@ mod tests {
         ] {
             assert!(block_expiry(description).is_err(), "{description}");
         }
+    }
+
+    #[test]
+    fn a_block_with_a_deadline_is_listed_as_expiring() {
+        let name = "TRAPD-BLOCK-OUT-203.0.113.77";
+        let target: IpNet = "203.0.113.77/32".parse().unwrap();
+        let permanent = block_description(None, "", 1).unwrap();
+        let expiring = block_description(Some(60), "cmd", 1).unwrap();
+        let broken = format!("{EXPIRY_PREFIX}broken");
+        for (description, is_permanent) in [(permanent, true), (expiring, false), (broken, false)] {
+            assert_eq!(
+                classify_block_rule(name, &description),
+                Some((target, is_permanent)),
+                "{description}"
+            );
+        }
+        assert_eq!(classify_block_rule("TRAPD-ISOLATE-OUT", ""), None);
     }
 
     #[test]

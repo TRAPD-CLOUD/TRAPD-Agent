@@ -97,7 +97,8 @@ impl Engine {
                 self.cmd_unblock_ip(ip, &cmd_id).await;
             }
             CommandPayload::UpdatePolicy { rules } => {
-                self.cmd_update_policy(rules.clone(), &cmd_id).await;
+                self.cmd_update_policy(rules.clone(), env.issued_at, &cmd_id)
+                    .await;
             }
             CommandPayload::InstallPackage { name } => {
                 self.cmd_package(software::Operation::Install(name), &cmd_id)

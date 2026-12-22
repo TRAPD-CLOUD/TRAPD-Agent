@@ -636,6 +636,29 @@ pub(super) fn unblock(target: &IpNet) -> Result<()> {
     Firewall::open()?.remove_pair([&names[0], &names[1]])
 }
 
+/// The agent's block rules: permanent ones, and those that belong to a command
+/// with a deadline.
+pub(super) fn installed_blocks() -> Result<(
+    std::collections::BTreeSet<IpNet>,
+    std::collections::BTreeSet<IpNet>,
+)> {
+    let _guard = mutation_guard()?;
+    let (mut permanent, mut expiring) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    for rule in Firewall::open()?.owned_rules()? {
+        let name = unsafe { rule.Name() }?.to_string();
+        let description = unsafe { rule.Description() }?.to_string();
+        match firewall::classify_block_rule(&name, &description) {
+            Some((target, true)) => permanent.insert(target),
+            Some((target, false)) => expiring.insert(target),
+            None => false,
+        };
+    }
+    Ok((permanent, expiring))
+}
+
 pub(super) fn isolate(allow: &[IpAddr]) -> Result<()> {
     let _guard = mutation_guard()?;
     let fw = Firewall::open()?;
