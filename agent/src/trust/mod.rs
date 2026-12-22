@@ -6,11 +6,11 @@
 //! * **Linux**: in the root helper `trapd-trust.service`, started on demand
 //!   through `trapd-trust.socket` ([`helper`]). The agent unit cannot write
 //!   `/var/lib/trapd-trust`; it sends what it received and waits for the answer.
-//! * **Windows**: nowhere yet. The service is platform neutral, but the MSI
-//!   uninstall action and the stop handler run outside the agent and would need
-//!   a way to ask it for signed time first; without that an accepted statement
-//!   would make a sanctioned uninstall impossible. Windows therefore does not
-//!   advertise statements and keeps its previous replay files.
+//! * **Windows**: in the agent service itself ([`windows`]), because a second
+//!   SYSTEM process would protect nothing from the first. Other processes, i.e.
+//!   the MSI uninstall action, ask it over a named pipe. **Switched off** by
+//!   [`WINDOWS_TRUST_VERIFIED_ON_VM`]: Windows does not advertise statements
+//!   and keeps its previous replay files.
 //!
 //! **Which rules apply** is decided from the committed record, never from what
 //! a message lacks:
@@ -39,8 +39,24 @@ use trapd_command::trust::{store, time::Clock};
 
 #[cfg(target_os = "linux")]
 pub mod helper;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod host;
+#[cfg(any(windows, test))]
+mod owner;
+#[cfg(windows)]
+pub mod windows;
+
+/// Release gate of the Windows trust record (#416). It stays `false` until the
+/// acceptance of `deploy/README-windows.md` ("Policy trust record") passed on a
+/// Windows VM. Until then Windows creates no record, opens no pipe and never
+/// reports `policy_statement`. A constant on purpose: neither environment,
+/// configuration nor backend can change it.
+const WINDOWS_TRUST_VERIFIED_ON_VM: bool = false;
+
+/// Whether this build may use a trust record on the given platform.
+const fn released(windows: bool) -> bool {
+    !windows || WINDOWS_TRUST_VERIFIED_ON_VM
+}
 
 #[cfg(test)]
 use test_support::trust_dir;
@@ -91,7 +107,7 @@ static WANT_TIME: Notify = Notify::const_new();
 
 /// Result of trying to reach the service.
 enum Reached {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     Answer(Box<Response>),
     /// Provably not there (no socket, or nobody listens). Any later failure is
     /// an error instead: the request may have been processed.
@@ -161,7 +177,9 @@ fn reach(request: &Request) -> Result<Reached> {
     }
     #[cfg(target_os = "linux")]
     return helper::ask(&helper::socket_path(), request);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return windows::reach(request);
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = request;
         Ok(Reached::Absent)
@@ -327,7 +345,7 @@ pub fn beat() -> Beat {
     match decide(Request::NewTimeNonce {}, || ()) {
         Ok(Decided::Record(Answer::TimeNonce(time_nonce))) => Beat {
             // Statements exist only in envelope v2.
-            capable: crate::sigv2::get().is_some(),
+            capable: released(cfg!(windows)) && crate::sigv2::get().is_some(),
             report: report(),
             time_nonce,
         },
@@ -425,13 +443,28 @@ fn judge(known: &Known, wall: DateTime<Utc>, boot_ms: u64) -> Now {
 
 /// Longest wait for a signed time newer than a just issued token.
 const TOKEN_TIME_WAIT: Duration = Duration::from_secs(90);
+/// The same inside the Windows service: the check runs in its control handler,
+/// which the SCM gives 30 s. The heartbeat is in this process and starts at once.
+const TOKEN_TIME_WAIT_IN_SERVICE: Duration = Duration::from_secs(20);
+
+fn token_time_wait(in_service: bool) -> Duration {
+    if in_service {
+        TOKEN_TIME_WAIT_IN_SERVICE
+    } else {
+        TOKEN_TIME_WAIT
+    }
+}
 
 /// Actuality of a maintenance token (B-0041 D6): once a policy statement was
 /// accepted, it needs a signed time newer than its issue time, and one that
 /// stops or removes the agent lives at most 15 minutes. Waits for the next
 /// heartbeat, because the token is normally used right after it was issued.
 pub fn check_maintenance_token(iat: i64, exp: i64, ends_protection: bool) -> Result<()> {
-    check_token_until(iat, exp, ends_protection, TOKEN_TIME_WAIT)
+    #[cfg(windows)]
+    let in_service = windows::is_owner();
+    #[cfg(not(windows))]
+    let in_service = false;
+    check_token_until(iat, exp, ends_protection, token_time_wait(in_service))
 }
 
 fn check_token_until(iat: i64, exp: i64, ends_protection: bool, wait: Duration) -> Result<()> {
@@ -460,7 +493,8 @@ fn check_token_until(iat: i64, exp: i64, ends_protection: bool, wait: Duration) 
         if std::time::Instant::now() >= deadline {
             bail!("rejected_time_uncertain");
         }
-        // Only the agent process has a heartbeat; another process just waits.
+        // Only the agent process has a heartbeat; another process just waits
+        // (on Windows its question over the pipe starts one).
         want_time();
         std::thread::sleep(Duration::from_millis(500).min(wait));
     }

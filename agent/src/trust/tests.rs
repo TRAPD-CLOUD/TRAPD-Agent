@@ -14,6 +14,21 @@ fn sync_time() {
     accept_signed_time(&serde_json::to_vec(&serde_json::json!({"signed_time": time})).unwrap());
 }
 
+/// #416: flipping the gate is a deliberate change of this test, made together
+/// with the recorded VM acceptance (`deploy/README-windows.md`).
+#[test]
+fn windows_stays_unreleased_until_its_vm_acceptance() {
+    assert!(released(false));
+    assert!(!released(true));
+}
+
+#[test]
+fn the_service_answers_the_scm_before_its_30_second_limit() {
+    assert!(token_time_wait(true) < Duration::from_secs(30));
+    // Enough for the regular heartbeats another process has to wait for.
+    assert!(token_time_wait(false) >= Duration::from_secs(60));
+}
+
 #[test]
 fn an_unreachable_helper_means_legacy_only_without_any_record() {
     let host = TestHost::new();

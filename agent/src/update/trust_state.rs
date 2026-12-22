@@ -394,9 +394,32 @@ fn secure_windows_trust_dir(dir: &Path) -> Result<()> {
                 path.display()
             );
         }
-        crate::winacl::set_file_security(&path, TRUST_FILE_SDDL)
-            .with_context(|| format!("cannot secure trust state file {}", path.display()))?;
+        if let Err(e) = crate::winacl::set_file_security(&path, TRUST_FILE_SDDL) {
+            // The owner of the policy trust record may have renamed its temp
+            // file meanwhile.
+            if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            return Err(e)
+                .with_context(|| format!("cannot secure trust state file {}", path.display()));
+        }
     }
+    Ok(())
+}
+
+/// Whether `dir` really carries the trust descriptor. A file system without
+/// ACLs, for example, accepts files but protects nothing.
+#[cfg(windows)]
+pub(crate) fn verify_windows_trust_dir(dir: &Path) -> Result<()> {
+    use crate::paths::acl_sddl::{dacl_matches, owner_of};
+    let actual = crate::winacl::get_file_security(dir)?;
+    anyhow::ensure!(
+        owner_of(&actual).as_deref() == Some("SY")
+            && dacl_matches(&actual, &trust_dir_sddl(), true),
+        "trust state dir {} is not protected",
+        dir.display()
+    );
     Ok(())
 }
 

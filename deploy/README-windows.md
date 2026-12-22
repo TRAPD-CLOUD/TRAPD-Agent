@@ -296,6 +296,90 @@ for that acceptance job before publishing the MSI. Test logs are uploaded as CI
 artifacts. Running this test requires an isolated Windows machine with admin
 rights; it installs a service and generates synthetic security telemetry.
 
+## Policy trust record (switched off)
+
+The record of accepted policy revisions, consumed commands and signed time
+(`AGENTS.md`, *Policy trust record*) is implemented for Windows but **not
+active**: `WINDOWS_TRUST_VERIFIED_ON_VM` in `agent/src/trust/mod.rs` is `false`.
+The agent creates no record and no pipe, does not report `policy_statement` and
+keeps using `config_issued_at.json` and `command_nonces.json`. No environment
+variable, configuration or backend message changes that; only a release does,
+after the acceptance below.
+
+### Design
+
+- **Owner.** The `trapd-agent` service holds the record in
+  `C:\ProgramData\TRAPD\config\trust` (owner SYSTEM, SYSTEM full control,
+  Administrators read). It checks that the folder really carries this ACL and
+  otherwise accepts no config or command. There is no second service: both would
+  run as [LocalSystem](https://learn.microsoft.com/windows/win32/services/localsystem-account),
+  whose privileges include debugging other processes and taking ownership, so it
+  would be more privileged code without a boundary. The MSI is unchanged.
+- **Commit.** Temp file, `FlushFileBuffers`, then
+  [`MoveFileEx`](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw)
+  with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`. If another program
+  holds the record open without sharing deletion, the commit fails and nothing
+  is applied or executed.
+- **Clock.** `GetTickCount64`, which
+  [accounts for sleep and hibernation](https://learn.microsoft.com/windows/win32/sysinfo/interrupt-time);
+  `QueryUnbiasedInterruptTime` does not. The boot id is a random value in the
+  volatile key `HKLM\SOFTWARE\TRAPD\Agent\Boot`. Such a key
+  [is lost only in a full shutdown](https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regcreatekeyexw),
+  so fast startup counts as the same boot. A wrong or missing id only makes the
+  time bound too low.
+- **Uninstall.** After the first policy statement a token needs a signed time
+  newer than itself. The MSI checks the token before it stops the service, so the
+  check asks the running agent over `\\.\pipe\trapd-trust` (SYSTEM only, no remote
+  clients, server verified against the service's process id, status only). The
+  question starts a heartbeat, which brings the signed time. The agent must be
+  running and reach its backend; otherwise the uninstall is refused with
+  `rejected_time_uncertain` and nothing is removed.
+- **Upgrade, repair, uninstall.** The folder belongs to no MSI component, so the
+  record survives all three. A reinstall continues with it.
+
+### Limits
+
+- Not protected against SYSTEM, and therefore not against an administrator or a
+  compromised agent process. On Linux the agent cannot write its record.
+- The durability of a rename rests on NTFS and the drive honouring the
+  write-through; Microsoft documents no atomicity guarantee for `MoveFileEx`.
+- A restored VM snapshot restores the record too; the backend sees the rollback.
+- An older or gated-off build that finds a record refuses every config and
+  command. Install the newer version again with the MSI.
+
+### Acceptance on a Windows VM
+
+Use a clean snapshot of Windows 11 and of Windows Server with a test backend that
+signs statements, bindings and time. Build the MSI with the constant set to
+`true`, then:
+
+1. **ACL and boot id.** As SYSTEM (scheduled task or `psexec -s`) run the agent's
+   test executable with `native_system_trust_ --ignored`.
+2. **Migration.** Install the current release, accept a config and a command,
+   upgrade. The record exists, the old config is `AlreadyApplied`, the old
+   command is refused, and editing the two old files changes nothing.
+3. **Revisions.** Accept revision 7, then send 6, 7 with other content, and a
+   config without a statement: all refused, the conflict is in the heartbeat.
+4. **Consumption.** Kill the service between consumption and result
+   (`taskkill /f`), and separately cut the VM's power, 20 times each during a
+   command stream. The record is readable every time, no command runs twice, the
+   open one is reported as `interrupted_unknown`.
+5. **Time.** Sleep, hibernate, shut down with fast startup, restart and set the
+   clock back a day. The time bound never passes real time, continues after the
+   first three, and stands still after the restart. A destructive command is
+   refused until a new signed time arrived.
+6. **Access.** A standard user can neither read nor write the folder or open the
+   pipe; an administrator can read the record but not write it or open the pipe.
+7. **Stop and uninstall.** With an accepted statement: `maintenance --purpose
+   stop` and `msiexec /x` succeed with a fresh token within 90 s. With the service
+   stopped, and with the backend unreachable, the uninstall is refused and the
+   agent stays complete.
+8. **Lifecycle.** Repair, major upgrade, failed upgrade with rollback, uninstall
+   and reinstall keep the record and its counter. `deploy/windows/test-msi.ps1`
+   passes with this build.
+
+Record the results with the change that sets the constant to `true`.
+
 ## Self-protection
 
 - Process death: SCM recovery actions restart the service (configured by the MSI).

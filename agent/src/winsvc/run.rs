@@ -350,6 +350,7 @@ pub(super) async fn run_agent(
         "TRAPD Agent started (windows)"
     );
 
+    crate::trust::windows::start();
     crate::trust::init();
     crate::detection::sensor_policy::set_clock(|| {
         let now = crate::trust::now();
