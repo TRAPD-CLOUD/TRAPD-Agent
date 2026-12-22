@@ -233,7 +233,7 @@ reject config from a backend not updated in lockstep.
 | Capability | Status | Notes |
 |------------|--------|-------|
 | Process termination | ✅ | userspace SIGKILL + kernel `bpf_send_signal` (comm rules) |
-| **Inline network IoC enforcement** | ✅ **NEW** | `Ip`/`Cidr`/`Port`/`Domain` Block rules now drop the destination (nft/iptables) **and** SIGKILL the connecting process on a matching flow; `Domain` rules drop every resolved A/AAAA. Network analogue of `enforce_exec`. |
+| **Inline network IoC enforcement** | 🟡 | `Port` Block rules drop the destination (nft/iptables) **and** SIGKILL the connecting process on a matching flow. `Ip`/`Cidr`/`Domain` Block rules **monitor only** until the agent can prove the current time; `Sha256` rules block from the local policy file only. See `docs/ioc-blocking-authorization.md`. |
 | Network containment / isolation | ✅ | nftables (preferred) + iptables fallback, allow-list carve-outs |
 | File quarantine | ✅ | move + `chmod 000` + `chattr +i`, restore by id |
 | Auto-response playbooks | ✅ | opt-in, severity/confidence-gated, cooldown, allowlist, fully audited |
