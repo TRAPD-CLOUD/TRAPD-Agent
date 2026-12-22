@@ -3504,7 +3504,7 @@ mod ap011_bench {
             .unwrap_or(0)
     }
 
-    /// A process record of about 876 B in the journal.
+    /// A process record of about 1 kB in the spool.
     fn event(i: usize) -> AgentEvent {
         let data = ProcessCreateData {
             pid: i32::try_from(i).unwrap_or(i32::MAX),
