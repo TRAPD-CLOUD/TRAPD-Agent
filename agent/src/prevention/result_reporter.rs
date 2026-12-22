@@ -255,7 +255,7 @@ mod tests {
                 membership_epoch: Some(2),
                 boot_id: "boot-1".into(),
                 pid: 4242,
-                process_start_time: 99,
+                process_start_time: "99".into(),
                 requested_at: at,
             }),
         };
@@ -281,7 +281,7 @@ mod tests {
                 "membership_epoch": 2,
                 "boot_id": "boot-1",
                 "pid": 4242,
-                "process_start_time": 99,
+                "process_start_time": "99",
                 "requested_at": "2026-01-01T00:00:00Z",
             })
         );

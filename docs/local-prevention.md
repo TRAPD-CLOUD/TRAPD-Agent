@@ -57,7 +57,8 @@ record is stored before the action runs and sent until the backend confirms it:
 `POST /api/v1/agents/{agent_id}/prevention-actions/{action_id}`
 
 `status` is `succeeded`, `failed` or, when the agent stopped in between,
-`interrupted_unknown`. An action with a stored record never runs again. 400, 404,
+`interrupted_unknown`. An action with a stored record never runs again.
+`process_start_time` is text, because Windows times do not fit a JSON number. 400, 404,
 409 and 413 are final; the telemetry event of the action was sent anyway.
 
 ## Reversal

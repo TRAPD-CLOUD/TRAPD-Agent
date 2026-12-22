@@ -193,7 +193,7 @@ impl Engine {
             membership_epoch: crate::trust::membership_epoch(),
             boot_id: crate::telemetry::identity::boot_id().to_string(),
             pid: target.pid,
-            process_start_time: target.start_time,
+            process_start_time: target.start_time.to_string(),
             requested_at: chrono::Utc::now(),
         };
         let Some(outbox) = &self.result_outbox else {

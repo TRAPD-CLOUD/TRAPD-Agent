@@ -78,7 +78,8 @@ pub struct LocalActionFacts {
     /// The full process identity: a pid alone names nothing after a reboot.
     pub boot_id: String,
     pub pid: i32,
-    pub process_start_time: u64,
+    /// As text: Windows times are too large for a JSON number in the console.
+    pub process_start_time: String,
     pub requested_at: DateTime<Utc>,
 }
 
@@ -420,7 +421,7 @@ mod tests {
             membership_epoch: Some(1),
             boot_id: "boot".into(),
             pid: 4242,
-            process_start_time: 7,
+            process_start_time: "7".into(),
             requested_at: Utc::now(),
         }
     }
