@@ -790,25 +790,60 @@ fn stop_marker_privilege(is_system: bool) -> Result<()> {
     }
 }
 
-/// `trapd-agent stop-marker upgrade --product <ProductCode>|clear`: MSI-internal
-/// helper, run by the NEW package (before it removes the old product) as SYSTEM.
-/// `upgrade` writes the marker that lets the old product's uninstall gate and
-/// service stop pass as a planned upgrade; it is bound to the new ProductCode.
-/// `clear` undoes it on rollback.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// `trapd-agent stop-marker upgrade [--product <ProductCode>] | clear`, run by
+/// the installer as SYSTEM / root right before it restarts the service.
+/// * Windows MSI: `upgrade --product` is run by the NEW package before it
+///   removes the old product; the marker lets the old product's uninstall gate
+///   and service stop pass as a planned upgrade and is bound to the new
+///   ProductCode. `clear` undoes it on rollback.
+/// * Linux deb (#392): bare `upgrade` is run by postinst before
+///   `systemctl try-restart`, so the restart of a package upgrade is reported as
+///   a planned upgrade instead of `service_stop_requested`. The marker is only a
+///   claim: the backend accepts it solely if the agent comes back with a higher
+///   server-observed version (`planned_stop.rs`), otherwise it stays high.
 pub fn run_stop_marker(args: &[String]) -> Result<()> {
     stop_marker_privilege(running_as_system())?;
-    match args {
-        [a, flag, product] if a == "upgrade" && flag == "--product" => {
-            let now = chrono::Utc::now().timestamp();
-            let marker = StopMarker::for_upgrade(product, env!("CARGO_PKG_VERSION"), now)
-                .context("--product is not a ProductCode ({GUID})")?;
+    let now = chrono::Utc::now().timestamp();
+    match parse_stop_marker(args)? {
+        StopMarkerCmd::Clear => stop_marker::clear(paths::state_dir()),
+        StopMarkerCmd::Upgrade(product) => {
+            let marker = match product {
+                Some(p) => StopMarker::for_upgrade(p, env!("CARGO_PKG_VERSION"), now)
+                    .context("--product is not a ProductCode ({GUID})")?,
+                None => StopMarker::new(
+                    stop_marker::Reason::Upgrade,
+                    None,
+                    None,
+                    Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    now,
+                ),
+            };
             stop_marker::write(paths::state_dir(), &marker)?;
         }
-        [a] if a == "clear" => stop_marker::clear(paths::state_dir()),
-        _ => bail!("usage: stop-marker upgrade --product <ProductCode> | clear"),
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StopMarkerCmd<'a> {
+    Upgrade(Option<&'a str>),
+    Clear,
+}
+
+/// The MSI's upgrade marker must name its ProductCode, the deb's cannot.
+fn parse_stop_marker(args: &[String]) -> Result<StopMarkerCmd<'_>> {
+    let product_required = cfg!(windows);
+    match args {
+        [a, flag, product] if a == "upgrade" && flag == "--product" => {
+            Ok(StopMarkerCmd::Upgrade(Some(product)))
+        }
+        [a] if a == "upgrade" && !product_required => Ok(StopMarkerCmd::Upgrade(None)),
+        [a] if a == "clear" => Ok(StopMarkerCmd::Clear),
+        _ if product_required => {
+            bail!("usage: stop-marker upgrade --product <ProductCode> | clear")
+        }
+        _ => bail!("usage: stop-marker upgrade | clear"),
+    }
 }
 
 /// The backend URL to report a consumed token to right away, or `None` when
@@ -1584,6 +1619,30 @@ mod tests {
     fn stop_marker_verb_is_refused_unless_system() {
         assert!(stop_marker_privilege(false).is_err());
         assert!(stop_marker_privilege(true).is_ok());
+    }
+
+    #[test]
+    fn stop_marker_args_are_parsed_strictly() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let p = a(&["upgrade", "--product", "{X}"]);
+        assert_eq!(
+            parse_stop_marker(&p).unwrap(),
+            StopMarkerCmd::Upgrade(Some("{X}"))
+        );
+        assert_eq!(
+            parse_stop_marker(&a(&["clear"])).unwrap(),
+            StopMarkerCmd::Clear
+        );
+        // #392: the deb's postinst has no ProductCode; Windows still needs one.
+        assert_eq!(parse_stop_marker(&a(&["upgrade"])).is_ok(), !cfg!(windows));
+        for bad in [
+            &["upgrade", "--product"][..],
+            &["upgrade", "x"],
+            &[],
+            &["stop"],
+        ] {
+            assert!(parse_stop_marker(&a(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[cfg(not(windows))]
