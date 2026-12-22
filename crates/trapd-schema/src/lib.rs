@@ -1083,8 +1083,9 @@ pub struct ModuleLoadData {
     /// Windows: image of the process that loaded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_exe: Option<String>,
-    /// Start time of the loading process (`/proc/<pid>/stat` field 22), so the
-    /// load stays attributable after PID reuse. Linux user-space `.so` loads.
+    /// Start time of the loading process, in the unit of
+    /// [`ProcessCreateData::process_start_time`], so the load stays
+    /// attributable after PID reuse. User-space loads only (`.so`, `.dll`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
     /// Windows driver loads: `sha256:<hex>` of the image file, read after the

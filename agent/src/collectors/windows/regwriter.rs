@@ -259,7 +259,7 @@ unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
             return;
         };
         if id == 1 {
-            if let Some(start) = decoded.int(&["CreateTime"]) {
+            if let Some(start) = etw_map::create_time(&decoded) {
                 tracker.process_started(pid, start, &registry_writer::hub().counters);
             }
         } else {
