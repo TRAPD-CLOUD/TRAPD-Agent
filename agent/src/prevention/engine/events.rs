@@ -69,7 +69,12 @@ impl Engine {
                     EventData::ProcessExec(exec) => {
                         self.exec_events_seen
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        let _ = process::enforce_exec(exec, &self.policy, &self.audit);
+                        let _ = process::enforce_exec(
+                            exec,
+                            &self.policy,
+                            (self.time_trust)(),
+                            &self.audit,
+                        );
                     }
                     // Windows has no exec-time kernel event; the process sensor
                     // (ETW, or the poller) reports creation. The Linux poller
@@ -91,12 +96,16 @@ impl Engine {
                         // No exec rule: skip building the exec view (five
                         // string clones per process start).
                         let exec = process::exec_from_create(create);
-                        let _ = process::enforce_exec(&exec, &self.policy, &self.audit);
+                        let _ = process::enforce_exec(
+                            &exec,
+                            &self.policy,
+                            (self.time_trust)(),
+                            &self.audit,
+                        );
                     }
                     // Inline IoC enforcement on the network plane (Phase 0): a
-                    // backend-pushed Ip/Cidr/Port/Domain rule now actively drops
-                    // the destination and kills the connecting process, not just
-                    // alerts. Closes the "detect-but-don't-prevent" gap for C2.
+                    // Ip/Cidr/Port/Domain rule that may block drops the destination
+                    // and kills the connecting process, not just alerts. Closes the "detect-but-don't-prevent" gap for C2.
                     EventData::NetworkConnection(net) => {
                         self.enforce_network(net).await;
                     }
@@ -127,7 +136,9 @@ impl Engine {
         if enabled {
             // Configuration can change while the program is being loaded.
             if self.prevention_enabled() {
-                self.kernel_blocker.sync(&self.policy).await;
+                self.kernel_blocker
+                    .sync(&self.policy, (self.time_trust)())
+                    .await;
             } else {
                 self.kernel_blocker.set_enabled(false).await;
             }

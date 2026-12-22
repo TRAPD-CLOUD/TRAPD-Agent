@@ -6,6 +6,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::prevention::audit::AuditRecord;
+use crate::prevention::ioc_authorization::Provenance;
 use crate::prevention::network;
 use crate::prevention::policy::{IocRule, PolicyStore};
 use crate::schema::{EventAction, Severity};
@@ -79,6 +80,7 @@ impl Engine {
         };
         if success {
             blocked.insert(ip.to_string());
+            self.release_ioc_block(ip);
         }
         drop(blocked);
         self.audit.record(
@@ -137,6 +139,7 @@ impl Engine {
         };
         if success {
             blocked.remove(ip);
+            self.release_ioc_block(ip);
             #[cfg(windows)]
             if let Ok(target) = network::canonical_windows_target(ip) {
                 blocked.retain(|key| {
@@ -158,11 +161,23 @@ impl Engine {
         );
     }
 
-    pub(super) async fn cmd_update_policy(&self, rules: Vec<IocRule>, cmd_id: &str) {
+    /// Replace the rule set. The signed `issued_at` starts the blocking
+    /// authorization; the command names no origin for its hashes, so they count
+    /// as untrusted. Drops the new policy no longer supports are lifted.
+    pub(super) async fn cmd_update_policy(
+        &self,
+        rules: Vec<IocRule>,
+        issued_at: chrono::DateTime<chrono::Utc>,
+        cmd_id: &str,
+    ) {
         let count = rules.len();
+        let provenance = Provenance {
+            trusted_origin: false,
+            authorized_from: Some(issued_at),
+        };
         match PolicyStore::from_rules(rules) {
             Ok(store) => {
-                self.policy.replace(store);
+                self.policy.replace(store.with_provenance(provenance));
                 self.sync_kernel_prevention().await;
                 info!(rules = count, "IoC policy reloaded from backend");
                 self.audit.record(
@@ -176,6 +191,7 @@ impl Engine {
                     .command_id(cmd_id)
                     .details(json!({ "rule_count": count })),
                 );
+                self.reconcile_ioc_policy().await;
             }
             Err(e) => {
                 self.audit.record(

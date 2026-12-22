@@ -953,6 +953,7 @@ async fn network_actions_never_kill_an_unknown_or_reused_generation() {
                     rule_id: "fixture".into(),
                     action: RuleAction::Block,
                     reason: "fixture".into(),
+                    withheld: None,
                 },
                 "flow",
                 None,
@@ -1101,15 +1102,14 @@ async fn enforce_network_blocks_matching_ip_rule() {
     use crate::prevention::policy::{IocRule, RuleAction};
     use crate::schema::NetworkConnectionData;
 
-    let (engine, mut rx) = test_engine();
+    let (mut engine, mut rx) = test_engine();
+    engine.time_trust = proven_now;
     let rules = vec![IocRule::Ip {
         id: "ioc-c2".into(),
         value: "203.0.113.7".parse().unwrap(),
         action: RuleAction::Block,
     }];
-    engine
-        .policy
-        .replace(PolicyStore::from_rules(rules).unwrap());
+    block_rules(&engine, rules);
 
     let flow = NetworkConnectionData {
         protocol: "tcp".into(),
@@ -1174,15 +1174,14 @@ async fn enforce_dns_resolution_blocks_resolved_ips() {
     use crate::prevention::policy::{IocRule, RuleAction};
     use crate::schema::DnsResolutionData;
 
-    let (engine, mut rx) = test_engine();
+    let (mut engine, mut rx) = test_engine();
+    engine.time_trust = proven_now;
     let rules = vec![IocRule::Domain {
         id: "ioc-evil-domain".into(),
         value: "evil.example".into(),
         action: RuleAction::Block,
     }];
-    engine
-        .policy
-        .replace(PolicyStore::from_rules(rules).unwrap());
+    block_rules(&engine, rules);
 
     let answer = DnsResolutionData {
         qname: "evil.example".into(),
@@ -1247,10 +1246,23 @@ fn flow(
     }
 }
 
+/// Rules whose blocking authorization starts now.
 fn block_rules(engine: &Engine, rules: Vec<crate::prevention::policy::IocRule>) {
-    engine
-        .policy
-        .replace(PolicyStore::from_rules(rules).unwrap());
+    let provenance = crate::prevention::ioc_authorization::Provenance {
+        trusted_origin: false,
+        authorized_from: Some(chrono::Utc::now()),
+    };
+    engine.policy.replace(
+        PolicyStore::from_rules(rules)
+            .unwrap()
+            .with_provenance(provenance),
+    );
+}
+
+fn proven_now() -> crate::prevention::ioc_authorization::TimeTrust {
+    crate::prevention::ioc_authorization::TimeTrust::Proven {
+        effective_now: chrono::Utc::now(),
+    }
 }
 
 #[test]
@@ -1326,6 +1338,7 @@ async fn unresolvable_management_backend_refuses_automatic_blocks() {
     use crate::prevention::policy::{IocRule, RuleAction};
     let (mut engine, mut rx) = test_engine();
     engine.cfg.management_host = Some("backend.invalid".into());
+    engine.time_trust = proven_now;
     block_rules(
         &engine,
         vec![IocRule::Ip {

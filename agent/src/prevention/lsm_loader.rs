@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 use tracing::info;
 use tracing::warn;
 
+use super::ioc_authorization::TimeTrust;
 use super::policy::PolicyHandle;
 #[cfg(target_os = "linux")]
 use super::policy::{IocRule, RuleAction};
@@ -132,8 +133,9 @@ impl LsmHandle {
         anyhow::bail!("kernel exec blocker only on Linux")
     }
 
-    /// Replace kernel block lists, removing revoked and alert-only rules first.
-    pub async fn sync(&self, policy: &PolicyHandle) {
+    /// Replace kernel block lists, removing revoked, alert-only and no longer
+    /// authorized rules first.
+    pub async fn sync(&self, policy: &PolicyHandle, time: TimeTrust) {
         let mut guard = self.state.lock().await;
         let state = match guard.as_mut() {
             Some(s) => s,
@@ -141,7 +143,7 @@ impl LsmHandle {
         };
         #[cfg(target_os = "linux")]
         {
-            let rules = policy.read().rules().to_vec();
+            let rules = policy.read().enforceable_block_rules(time);
             let comms = block_comm_keys(&rules);
             let inodes = rules
                 .iter()
@@ -169,7 +171,7 @@ impl LsmHandle {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = policy;
+            let _ = (policy, time);
             let _ = state;
         }
     }
@@ -263,6 +265,28 @@ mod tests {
             block_comm_keys(&rules),
             BTreeSet::from([*b"curl\0\0\0\0\0\0\0\0\0\0\0\0"])
         );
+    }
+
+    #[test]
+    fn kernel_block_list_input_leaves_out_unproven_indicators() {
+        use super::super::policy::PolicyStore;
+        let rules = vec![
+            IocRule::Sha256 {
+                id: "hash".into(),
+                value: "ab".repeat(32),
+                action: RuleAction::Block,
+            },
+            IocRule::Comm {
+                id: "comm".into(),
+                value: "miner".into(),
+                action: RuleAction::Block,
+            },
+        ];
+        let store = PolicyStore::from_rules(rules).unwrap();
+        let armed = store.enforceable_block_rules(TimeTrust::Uncertain);
+        assert_eq!(armed.len(), 1, "process name rules stay armed");
+        assert_eq!(armed[0].id(), "comm");
+        assert_eq!(block_comm_keys(&armed), BTreeSet::from([comm_key("miner")]));
     }
 
     #[test]

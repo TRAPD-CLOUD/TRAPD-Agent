@@ -4,6 +4,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::prevention::audit::AuditRecord;
+use crate::prevention::ioc_blocks::IocBlock;
 use crate::prevention::network;
 use crate::prevention::policy::{canonical_ip, Match, RuleAction};
 use crate::prevention::process;
@@ -12,9 +13,9 @@ use crate::schema::{DnsResolutionData, EventAction, NetworkConnectionData, Sever
 
 use super::{is_valid_target_pid, Engine};
 
-/// Ceiling on automatic IoC firewall drops per agent run. Every flow a local
-/// process opens can reach `enforce_net_match`; past the cap a match is only
-/// audited, so policy matches cannot grow the ruleset without bound (F3).
+/// Ceiling on automatic IoC firewall drops. Every flow a local process opens
+/// can reach `enforce_net_match`; past the cap a match is only audited, so
+/// policy matches cannot grow the ruleset without bound (F3).
 pub(super) const MAX_AUTO_IOC_BLOCKS: usize = 256;
 
 /// Whether a DNS answer may drive a firewall drop. On Linux the only producer
@@ -161,7 +162,9 @@ impl Engine {
     /// Inline IoC enforcement on an observed network flow. A backend-pushed
     /// `Ip`/`Cidr`/`Port` rule with action `Block` installs a firewall drop for
     /// the destination and (best-effort) SIGKILLs the connecting process;
-    /// `Alert` audits only. The network analogue of [`process::enforce_exec`].
+    /// `Alert` audits only, and so does a `Block` rule on an indicator whose
+    /// blocking authorization is not proven. The network analogue of
+    /// [`process::enforce_exec`].
     ///
     /// An accepted (inbound) connection is not the local process's doing: its
     /// owner is never killed, and only `Ip`/`Cidr` rules on the remote peer
@@ -186,15 +189,17 @@ impl Engine {
         if addr.is_unspecified() || data.dst_port == 0 {
             return;
         }
+        let time = (self.time_trust)();
         // Port rules make `match_network` a superset of the address-only
         // match, so no match here means no match either way: skip the
         // direction lookup for the common no-policy case.
-        let Some(outbound_match) = self.policy.read().match_network(addr, data.dst_port) else {
+        let Some(outbound_match) = self.policy.read().match_network(addr, data.dst_port, time)
+        else {
             return;
         };
         let inbound = is_inbound_flow(data);
         let m = if inbound {
-            self.policy.read().match_network_address(addr)
+            self.policy.read().match_network_address(addr, time)
         } else {
             Some(outbound_match)
         };
@@ -220,7 +225,11 @@ impl Engine {
         if !self.prevention_enabled() {
             return;
         }
-        let m = match self.policy.read().match_domain(&data.qname) {
+        let m = match self
+            .policy
+            .read()
+            .match_domain(&data.qname, (self.time_trust)())
+        {
             Some(m) => m,
             None => return,
         };
@@ -356,20 +365,29 @@ impl Engine {
                 let mut set = self.blocked.lock().await;
                 if set.contains(&key) {
                     blocked_now = true;
-                } else if self.auto_blocks.load(std::sync::atomic::Ordering::Relaxed)
-                    >= MAX_AUTO_IOC_BLOCKS
-                {
+                } else if self.holds_operator_block(addr) {
+                    // Not ours: recording it would lift it with the rule.
+                    blocked_now = true;
+                } else if self.ioc_blocks().list().len() >= MAX_AUTO_IOC_BLOCKS {
                     drop_refused = Some("automatic block limit reached");
                 } else {
-                    match network::block_ip(self.cfg.net_backend, &key) {
+                    let recorded = self.ioc_blocks().record(IocBlock {
+                        addr,
+                        rule_id: m.rule_id.clone(),
+                        port: (source == "flow").then_some(port),
+                        qname: qname.map(str::to_string),
+                        installed_at: chrono::Utc::now(),
+                    });
+                    match recorded.and_then(|()| network::block_ip(self.cfg.net_backend, &key)) {
                         Ok(handle) => {
                             info!(%addr, rule = %m.rule_id, %handle, "network IoC blocked");
                             set.insert(key);
-                            self.auto_blocks
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             blocked_now = true;
                         }
+                        // An unrecorded drop could never be lifted again, so a
+                        // failed record means no drop.
                         Err(e) => {
+                            self.ioc_blocks().forget(addr);
                             warn!(%addr, rule = %m.rule_id, error = %e, "network block failed")
                         }
                     }
@@ -394,7 +412,13 @@ impl Engine {
         let (event_action, kind, severity) = if block {
             (EventAction::IpBlocked, "network_block", Severity::High)
         } else {
-            (EventAction::Detected, "network_alert", Severity::Medium)
+            // A withheld block is as severe as the block it replaces.
+            let severity = if m.withheld.is_some() {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            (EventAction::Detected, "network_alert", severity)
         };
         // On Block the action succeeds if either the drop installed or the
         // process was killed; an Alert always "succeeds" (it only records).
@@ -424,6 +448,7 @@ impl Engine {
                 "action": if block { "block" } else { "alert" },
                 "blocked": blocked_now,
                 "block_refused": drop_refused,
+                "block_withheld": m.withheld.map(|why| why.code()),
                 "killed": killed,
                 "target_pid": pid,
                 "process_start_time": process_start_time,
