@@ -111,6 +111,19 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_that_leaves_start_times_out_is_reported_as_unknown() {
+        let own = Some("time:[4026532355]");
+        let reported = |boottime: &str, hz| {
+            let offsets = format!("monotonic 0 0\nboottime {boottime}\n");
+            let ns = procstart::resolve_time_namespace(own, own, Some(&offsets), hz);
+            ProcessIdentity::describe(false, hz, true, Some(ns)).time_namespace
+        };
+        assert_eq!(reported("5 0", Some(100)), "offset");
+        assert_eq!(reported("5 5000000", Some(100)), "unknown");
+        assert_eq!(reported("5 0", None), "unknown");
+    }
+
+    #[test]
     fn the_scope_agrees_with_what_the_events_carry() {
         let origin = trapd_schema::EventOrigin::new("test");
         let block = ProcessIdentity::current();

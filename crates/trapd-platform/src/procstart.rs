@@ -15,14 +15,14 @@ pub enum TimeNamespace {
     /// `/proc` shows host values: the initial namespace, a namespace without a
     /// boot-time offset, or a kernel without time namespaces.
     Host,
-    /// `/proc` shows host values plus this many nanoseconds.
+    /// `/proc` shows host values plus this many clock ticks.
     Offset(i64),
-    /// The offset cannot be determined, so no `/proc` start time is reported.
+    /// The offset cannot be determined or not be undone exactly, so no `/proc`
+    /// start time is reported.
     Unknown,
 }
 
 /// The initial time namespace has a fixed inode (`PROC_TIME_INIT_INO`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const INITIAL_TIME_NAMESPACE: &str = "time:[4026531834]";
 
 /// Decide from what the kernel says about this process: the targets of
@@ -30,8 +30,16 @@ const INITIAL_TIME_NAMESPACE: &str = "time:[4026531834]";
 /// `/proc/self/timens_offsets`. `own` is `None` only when the kernel has no
 /// such link. The offsets file describes the namespace of *children*, so it
 /// counts for this process only while both links name the same namespace.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn classify(own: Option<&str>, for_children: Option<&str>, offsets: Option<&str>) -> TimeNamespace {
+///
+/// The kernel rounds a start time down to a tick after adding the offset. Only
+/// an offset of whole ticks can be taken out again exactly; any other leaves two
+/// candidates and is [`TimeNamespace::Unknown`].
+pub fn resolve_time_namespace(
+    own: Option<&str>,
+    for_children: Option<&str>,
+    offsets: Option<&str>,
+    ticks_per_second: Option<u64>,
+) -> TimeNamespace {
     let Some(own) = own else {
         return TimeNamespace::Host;
     };
@@ -43,13 +51,21 @@ fn classify(own: Option<&str>, for_children: Option<&str>, offsets: Option<&str>
     }
     match offsets.and_then(boottime_offset_ns) {
         Some(0) => TimeNamespace::Host,
-        Some(ns) => TimeNamespace::Offset(ns),
+        Some(ns) => ticks_per_second
+            .and_then(|hz| whole_ticks(ns, hz))
+            .map_or(TimeNamespace::Unknown, TimeNamespace::Offset),
         None => TimeNamespace::Unknown,
     }
 }
 
+fn whole_ticks(ns: i64, ticks_per_second: u64) -> Option<i64> {
+    let scaled = i128::from(ns) * i128::from(ticks_per_second);
+    (scaled % 1_000_000_000 == 0)
+        .then(|| i64::try_from(scaled / 1_000_000_000).ok())
+        .flatten()
+}
+
 /// The `boottime <seconds> <nanoseconds>` line of `timens_offsets`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn boottime_offset_ns(offsets: &str) -> Option<i64> {
     let mut fields = offsets
         .lines()
@@ -60,19 +76,13 @@ fn boottime_offset_ns(offsets: &str) -> Option<i64> {
     secs.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 
-/// The host value behind a start time read in namespace `ns`. The kernel rounds
-/// down after adding the offset; that can be undone exactly only for an offset
-/// of whole ticks. Any other offset leaves two candidates, hence `None`.
-fn host_ticks(ticks: u64, ns: TimeNamespace, ticks_per_second: Option<u64>) -> Option<u64> {
-    let offset = match ns {
-        TimeNamespace::Host => return Some(ticks),
-        TimeNamespace::Offset(ns) => i128::from(ns) * i128::from(ticks_per_second?),
-        TimeNamespace::Unknown => return None,
-    };
-    if offset % 1_000_000_000 != 0 {
-        return None;
+/// The host value behind a start time read in namespace `ns`.
+fn host_ticks(ticks: u64, ns: TimeNamespace) -> Option<u64> {
+    match ns {
+        TimeNamespace::Host => Some(ticks),
+        TimeNamespace::Offset(offset) => u64::try_from(i128::from(ticks) - i128::from(offset)).ok(),
+        TimeNamespace::Unknown => None,
     }
-    u64::try_from(i128::from(ticks) - offset / 1_000_000_000).ok()
 }
 
 /// The time namespace of this process, determined once: the agent never
@@ -92,7 +102,12 @@ pub fn time_namespace() -> TimeNamespace {
                 .ok()
                 .map(|target| target.to_string_lossy().into_owned());
             let offsets = std::fs::read_to_string("/proc/self/timens_offsets").ok();
-            classify(own.as_deref(), for_children.as_deref(), offsets.as_deref())
+            resolve_time_namespace(
+                own.as_deref(),
+                for_children.as_deref(),
+                offsets.as_deref(),
+                start_time_units_per_second(),
+            )
         }
         #[cfg(not(target_os = "linux"))]
         TimeNamespace::Host
@@ -122,7 +137,19 @@ pub fn start_time_units_per_second() -> Option<u64> {
 /// The canonical start time for a raw field 22 of `/proc/<pid>/stat` that this
 /// process read. Every reader of that field goes through here.
 pub fn canonical_start_time(raw_ticks: u64) -> Option<u64> {
-    host_ticks(raw_ticks, time_namespace(), start_time_units_per_second())
+    host_ticks(raw_ticks, time_namespace())
+}
+
+/// Field 22 of `/proc/<pid>/stat` as this process reads it, for telling only
+/// whether a PID changed owner between two reads. Not a start time to emit or
+/// to compare with another source: see [`canonical_start_time`].
+#[cfg(target_os = "linux")]
+pub fn raw_start_time(pid: i32) -> Option<u64> {
+    // Read bytes: `comm` is printed raw and may be any non-UTF-8 bytes
+    // (prctl(PR_SET_NAME), exec basename). Everything after the last ')'
+    // is ASCII, so only that tail is decoded.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_start_time_bytes(&stat)
 }
 
 /// Start time of `pid` in the host's clock ticks since boot (field 22 of
@@ -135,11 +162,7 @@ pub fn canonical_start_time(raw_ticks: u64) -> Option<u64> {
 pub fn process_start_time(pid: i32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        // Read bytes: `comm` is printed raw and may be any non-UTF-8 bytes
-        // (prctl(PR_SET_NAME), exec basename). Everything after the last ')'
-        // is ASCII, so only that tail is decoded.
-        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-        parse_start_time_bytes(&stat).and_then(canonical_start_time)
+        raw_start_time(pid).and_then(canonical_start_time)
     }
     #[cfg(windows)]
     {
@@ -203,21 +226,25 @@ mod tests {
 
     #[test]
     fn a_kernel_without_time_namespaces_shows_host_values() {
-        assert_eq!(classify(None, None, None), TimeNamespace::Host);
+        assert_eq!(
+            resolve_time_namespace(None, None, None, None),
+            TimeNamespace::Host
+        );
     }
 
     #[test]
     fn the_initial_namespace_is_recognised_without_the_offsets_file() {
         assert_eq!(
-            classify(Some(INITIAL_TIME_NAMESPACE), None, None),
+            resolve_time_namespace(Some(INITIAL_TIME_NAMESPACE), None, None, HZ),
             TimeNamespace::Host
         );
         // Children are set to go elsewhere; this process still reads host values.
         assert_eq!(
-            classify(
+            resolve_time_namespace(
                 Some(INITIAL_TIME_NAMESPACE),
                 Some(OTHER),
-                Some(&offsets("100000 0"))
+                Some(&offsets("100000 0")),
+                HZ
             ),
             TimeNamespace::Host
         );
@@ -225,11 +252,12 @@ mod tests {
 
     #[test]
     fn the_boottime_offset_decides_not_the_monotonic_one() {
-        let of = |line: &str| classify(Some(OTHER), Some(OTHER), Some(&offsets(line)));
+        let of =
+            |line: &str| resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), HZ);
         assert_eq!(of("0 0"), TimeNamespace::Host);
-        assert_eq!(of("100000 0"), TimeNamespace::Offset(100_000_000_000_000));
+        assert_eq!(of("100000 0"), TimeNamespace::Offset(10_000_000));
         // The kernel prints a negative offset with a positive nanosecond part.
-        assert_eq!(of("-2 500000000"), TimeNamespace::Offset(-1_500_000_000));
+        assert_eq!(of("-2 500000000"), TimeNamespace::Offset(-150));
     }
 
     #[test]
@@ -246,37 +274,37 @@ mod tests {
             (Some(OTHER), Some("boottime 5\n")),
             (Some(OTHER), Some("boottime 9223372036854775807 0\n")),
         ] {
-            let ns = classify(Some(OTHER), children, content);
+            let ns = resolve_time_namespace(Some(OTHER), children, content, HZ);
             assert_eq!(ns, TimeNamespace::Unknown, "{children:?} {content:?}");
-            assert_eq!(host_ticks(5, ns, HZ), None);
+            assert_eq!(host_ticks(5, ns), None);
         }
     }
 
     #[test]
     fn the_offset_is_removed_from_what_proc_shows() {
         // TRAPD#667 probe 1: 10020794 inside the namespace, 20794 on the host.
-        let ns = TimeNamespace::Offset(100_000_000_000_000);
-        assert_eq!(host_ticks(10_020_794, ns, HZ), Some(20_794));
+        let ns = TimeNamespace::Offset(10_000_000);
+        assert_eq!(host_ticks(10_020_794, ns), Some(20_794));
         assert_eq!(
-            host_ticks(20_644, TimeNamespace::Offset(-1_500_000_000), HZ),
+            host_ticks(20_644, TimeNamespace::Offset(-150)),
             Some(20_794)
         );
-        assert_eq!(host_ticks(20_794, TimeNamespace::Host, None), Some(20_794));
+        assert_eq!(host_ticks(20_794, TimeNamespace::Host), Some(20_794));
     }
 
     #[test]
     fn an_offset_that_cannot_be_undone_exactly_is_not_guessed() {
+        let of = |line: &str, hz| {
+            resolve_time_namespace(Some(OTHER), Some(OTHER), Some(&offsets(line)), hz)
+        };
         // Half a tick: the rounded value fits two host ticks.
-        assert_eq!(host_ticks(10, TimeNamespace::Offset(5_000_000), HZ), None);
+        assert_eq!(of("5 5000000", HZ), TimeNamespace::Unknown);
+        assert_eq!(of("5 10000000", HZ), TimeNamespace::Offset(501));
+        // An unknown tick length says nothing about the offset in ticks.
+        assert_eq!(of("5 0", None), TimeNamespace::Unknown);
+        assert_eq!(of("0 0", None), TimeNamespace::Host);
         // Before boot: not a value this namespace can show.
-        assert_eq!(
-            host_ticks(10, TimeNamespace::Offset(1_000_000_000), HZ),
-            None
-        );
-        assert_eq!(
-            host_ticks(10_020_794, TimeNamespace::Offset(1_000_000_000), None),
-            None
-        );
+        assert_eq!(host_ticks(10, TimeNamespace::Offset(100)), None);
     }
 
     #[cfg(target_os = "linux")]
