@@ -17,6 +17,17 @@ pub fn run_id() -> &'static str {
     static RUN_ID: OnceLock<String> = OnceLock::new();
     RUN_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
+/// Reads the membership epoch of the policy held right now.
+type EpochSource = fn() -> Option<u64>;
+static EPOCH_SOURCE: OnceLock<EpochSource> = OnceLock::new();
+/// Where new events take their `membership_epoch` from. The first call wins;
+/// without one, events carry none.
+pub fn set_epoch_source(source: EpochSource) {
+    let _ = EPOCH_SOURCE.set(source);
+}
+pub fn membership_epoch() -> Option<u64> {
+    EPOCH_SOURCE.get().and_then(|source| source())
+}
 pub trait Runtime: Send + Sync {
     fn boot_id(&self) -> String;
     fn monotonic_ns(&self) -> u64;

@@ -382,6 +382,10 @@ fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
     if let Some(mark) = v.get("validation").filter(|m| !m.is_null()) {
         ext["validation"] = mark.clone();
     }
+    // Capture epoch (B-0038): the backend derives the project from it.
+    if let Some(epoch) = v.get("membership_epoch").filter(|e| !e.is_null()) {
+        ext["membership_epoch"] = epoch.clone();
+    }
     let mut out = json!({"metadata":{"version":OCSF_VERSION,"uid":uid,"profiles":["host"],"product":{"name":"TRAPD Agent","vendor_name":"TRAPD"}},"time":time,"category_uid":cid/1000,"class_uid":cid,"activity_id":aid,"type_uid":cid*100+aid,"severity_id":severity_id,"device":{"uid":agent,"hostname":hostname,"type_id":0},"unmapped":{"trapd":ext}});
     if aid == 99 {
         out["activity_name"] = json!(action);
@@ -713,7 +717,7 @@ fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractErro
     let origin = event.origin.as_ref();
     let validation = event.validation.as_ref();
     let payload = wide::Wide(&event.data);
-    if let Some(doc) = typed::build(&data, &pre, &payload, origin, validation) {
+    if let Some(doc) = typed::build(&data, &pre, &payload, event) {
         let mut out = Vec::with_capacity(1024);
         serde_json::to_writer(&mut out, &doc).map_err(ser)?;
         return Ok(out);
@@ -741,6 +745,9 @@ fn encode_event_inner(event: &crate::AgentEvent) -> Result<Vec<u8>, ContractErro
             "validation".into(),
             serde_json::to_value(mark).map_err(ser)?,
         );
+    }
+    if let Some(epoch) = event.membership_epoch {
+        header.insert("membership_epoch".into(), epoch.into());
     }
     let out = convert(&Value::Object(header), &data.into_value())?;
     serde_json::to_vec(&capture::Splice {
@@ -996,6 +1003,8 @@ mod typed {
         origin: Option<&'a crate::EventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]
         validation: Option<&'a crate::ValidationMark>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        membership_epoch: Option<u64>,
     }
 
     /// `file`.
@@ -1066,8 +1075,7 @@ mod typed {
         data: &'a L,
         pre: &Pre<'a>,
         payload: &'a D,
-        origin: Option<&'a crate::EventOrigin>,
-        validation: Option<&'a crate::ValidationMark>,
+        event: &'a crate::AgentEvent,
     ) -> Option<Doc<'a, D>> {
         let (cid, aid, action) = (pre.cid, pre.aid, pre.action);
         // `validate_standard`'s time range check.
@@ -1116,8 +1124,9 @@ mod typed {
                     severity: pre.sev,
                     data: payload,
                     timestamp: pre.timestamp,
-                    origin,
-                    validation,
+                    origin: event.origin.as_ref(),
+                    validation: event.validation.as_ref(),
+                    membership_epoch: event.membership_epoch,
                 },
             },
         };
@@ -1951,6 +1960,9 @@ fn legacy_from_extension(v: &Value, ext: &Value) -> Result<Value, ContractError>
     if let Some(mark) = ext.get("validation").filter(|m| m.is_object()) {
         legacy["validation"] = mark.clone();
     }
+    if let Some(epoch) = ext.get("membership_epoch").filter(|e| !e.is_null()) {
+        legacy["membership_epoch"] = epoch.clone();
+    }
     Ok(legacy)
 }
 
@@ -2053,7 +2065,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn event(class: &str, action: &str, data: Value) -> Value {
-        json!({"event_id":"a2522ab9-4f09-4c6f-93cb-61f91c716224","agent_id":"agent_test","hostname":"host","timestamp":"2026-10-09T12:00:00.123456Z","class":class,"action":action,"severity":"medium","data":data,"origin":{"boot_id":"boot","sequence_number":42,"monotonic_timestamp_ns":123456789}})
+        json!({"event_id":"a2522ab9-4f09-4c6f-93cb-61f91c716224","agent_id":"agent_test","hostname":"host","timestamp":"2026-10-09T12:00:00.123456Z","class":class,"action":action,"severity":"medium","data":data,"origin":{"boot_id":"boot","sequence_number":42,"monotonic_timestamp_ns":123456789},"membership_epoch":3})
     }
     #[test]
     fn typed_path_covers_every_class() {

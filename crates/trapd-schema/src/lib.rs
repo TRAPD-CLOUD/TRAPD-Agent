@@ -40,6 +40,12 @@ pub struct AgentEvent {
     /// other event, so unmarked events serialize exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationMark>,
+    /// Membership epoch of the policy the agent held at capture (B-0038). The
+    /// backend derives the project from it, so it is stamped once in
+    /// [`AgentEvent::new`] and kept through spool and retries. Absent while
+    /// the agent holds no policy statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_epoch: Option<u64>,
     pub data: EventData,
 }
 
@@ -77,6 +83,7 @@ impl AgentEvent {
             severity,
             origin: Some(crate::EventOrigin::unsourced()),
             validation: None,
+            membership_epoch: runtime::membership_epoch(),
             data,
         }
     }
