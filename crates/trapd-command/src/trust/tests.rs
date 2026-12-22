@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use trapd_sig::policy_trust::{content_sha256, PolicyStatement};
 use trapd_sig::{
-    CompositeSigner, Context, Ed25519Signer, Identity, MlDsaSigner, PartSigner, Scope, SigAlg,
-    SignedEnvelope, TrustStore, Verifier, VerifierPolicy,
+    CompositeSigner, Context, Ed25519Signer, Identity, MlDsaSigner, PartSigner, RootSet, Scope,
+    SigAlg, SignedEnvelope, TrustStore, Verifier, VerifierPolicy,
 };
 use uuid::Uuid;
 
@@ -87,6 +87,7 @@ fn signer(seed: u8, hybrid: bool) -> CompositeSigner {
 
 struct FakeHost {
     agent: String,
+    root: Option<RootSet>,
 }
 
 impl Authority for FakeHost {
@@ -135,6 +136,9 @@ impl Authority for FakeHost {
     fn normalize(&self, config: &Value) -> Option<Value> {
         Some(config.clone())
     }
+    fn installation_root(&self) -> anyhow::Result<Option<RootSet>> {
+        Ok(self.root.clone())
+    }
 }
 
 type Service = TrustService<FakeHost, FakeClock>;
@@ -142,6 +146,7 @@ type Service = TrustService<FakeHost, FakeClock>;
 struct Host {
     root: PathBuf,
     clock: FakeClock,
+    installation_root: Option<RootSet>,
 }
 
 impl Host {
@@ -152,6 +157,7 @@ impl Host {
         Self {
             root,
             clock: FakeClock::new(),
+            installation_root: None,
         }
     }
     fn trust(&self) -> PathBuf {
@@ -166,6 +172,7 @@ impl Host {
             LegacyFiles::in_state_dir(&self.root.join("state")),
             FakeHost {
                 agent: agent.into(),
+                root: self.installation_root.clone(),
             },
             self.clock.clone(),
         )
@@ -1066,6 +1073,7 @@ fn a_killed_writer_never_loses_a_confirmed_consumption() {
         let host = std::mem::ManuallyDrop::new(Host {
             root: root.into(),
             clock: FakeClock::new(),
+            installation_root: None,
         });
         let mut s = host.open();
         loop {
@@ -1197,8 +1205,12 @@ fn entries_are_forgotten_only_when_provably_expired_and_never_while_open() {
 
 mod recovery {
     use super::*;
-    use trapd_sig::policy_trust::{RecoveryAction, RecoveryMessage};
-    use trapd_sig::{PublicKeyPart, RootSet, SlhDsaSigner};
+    use std::sync::OnceLock;
+    use trapd_sig::policy_trust::{RecoveryAction, RecoveryPurpose, StoredChallenge};
+    use trapd_sig::{PublicKeyPart, SlhDsaSigner};
+
+    const RAISE: RecoveryPurpose = RecoveryPurpose::RaiseTrustGeneration;
+    const RELEASE: RecoveryPurpose = RecoveryPurpose::Deisolate;
 
     fn parts(s: &CompositeSigner) -> Vec<(SigAlg, Vec<u8>)> {
         let k = s.trusted_key([Context::Audit], None).unwrap();
@@ -1207,78 +1219,141 @@ mod recovery {
             .collect()
     }
 
-    #[test]
-    fn an_offline_recovery_raises_the_generation_exactly_once() {
-        let seed = [5u8; 24];
-        let root = CompositeSigner::new(vec![
-            Box::new(SlhDsaSigner::from_seeds(&seed, &seed, &seed)),
-            Box::new(Ed25519Signer::from_seed(&[5; 32])),
+    fn root(seed: u8) -> CompositeSigner {
+        let s = [seed; 24];
+        CompositeSigner::new(vec![
+            Box::new(SlhDsaSigner::from_seeds(&s, &s, &s)),
+            Box::new(Ed25519Signer::from_seed(&[seed; 32])),
         ])
-        .unwrap();
-        let set = RootSet::from_keys(vec![parts(&root)]).unwrap();
-        let key = signer(6, true);
-        let pk: Vec<_> = parts(&key)
-            .iter()
-            .map(|(a, k)| PublicKeyPart::new(*a, k))
-            .collect();
-        let (nbf, exp) = (T0, T0 + 86_400);
-        let delegation = root
+        .unwrap()
+    }
+
+    fn root_set() -> RootSet {
+        RootSet::from_keys(vec![parts(&root(5))]).unwrap()
+    }
+
+    /// Signed once: an SLH-DSA signature takes seconds in a debug build.
+    fn delegation() -> SignedEnvelope {
+        static D: OnceLock<SignedEnvelope> = OnceLock::new();
+        D.get_or_init(|| {
+            let key: Vec<_> = parts(&signer(6, true))
+                .iter()
+                .map(|(a, k)| PublicKeyPart::new(*a, k))
+                .collect();
+            let (from, to) = (T0, T0 + 86_400);
+            root(5)
+                .sign(
+                    Context::RecoveryDelegation,
+                    Scope::global(),
+                    from,
+                    Some(to),
+                    &json!({"v":1,"role":"agent_recovery","installation_id":INST,
+                        "tenant_id":TENANT,"epoch":1,"not_before":from,"not_after":to,
+                        "purposes":["deisolate","raise_trust_generation"],"key":key}),
+                )
+                .unwrap()
+        })
+        .clone()
+    }
+
+    fn payload(c: &RecoveryChallenge) -> Value {
+        let parameters = match c.action {
+            RecoveryAction::Deisolate {} => json!({}),
+            RecoveryAction::RaiseTrustGeneration {
+                new_trust_generation,
+            } => json!({ "new_trust_generation": new_trust_generation }),
+        };
+        json!({"v":1,"installation_id":c.installation_id,"tenant_id":TENANT,
+            "agent_id":c.agent_id,"control_epoch":c.control_epoch,
+            "membership_epoch":c.membership_epoch,"trust_generation":c.trust_generation,
+            "nonce":Uuid::new_v4().simple().to_string(),
+            "action":c.action.purpose(),"target":c.agent_id,"parameters":parameters,
+            "issued_at":T0,"expires_at":T0 + 900,
+            "challenge":{"counter":c.counter,"value":c.value}})
+    }
+
+    fn message(p: &Value) -> Value {
+        let authorization = signer(6, true)
             .sign(
-                Context::RecoveryDelegation,
-                Scope::global(),
-                nbf,
-                Some(exp),
-                &json!({"v":1,"role":"agent_recovery","installation_id":INST,"tenant_id":TENANT,
-                    "epoch":1,"not_before":nbf,"not_after":exp,
-                    "purposes":["raise_trust_generation"],"key":pk}),
+                Context::Recovery,
+                Scope::agent(PROJECT, AGENT),
+                p["issued_at"].as_i64().unwrap(),
+                p["expires_at"].as_i64(),
+                p,
             )
             .unwrap();
+        json!({"delegation": delegation(), "authorization": authorization})
+    }
 
-        let host = Host::new();
+    fn rooted() -> Host {
+        let mut host = Host::new();
+        host.installation_root = Some(root_set());
+        host
+    }
+
+    fn challenge(s: &mut Service, action: RecoveryPurpose) -> RecoveryChallenge {
+        match s.handle(Request::RecoveryChallenge { action }).answer {
+            Answer::RecoveryChallenge(c) => *c,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn recover(s: &mut Service, message: &Value) -> Answer {
+        s.handle(Request::Recover {
+            message: message.clone(),
+        })
+        .answer
+    }
+
+    fn granted(answer: Answer) -> RecoveryGrant {
+        match answer {
+            Answer::Recovery(g) => g,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn reason(answer: Answer) -> String {
+        match answer {
+            Answer::RecoveryRefused { reason } => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn open(s: &mut Service) -> Vec<Uuid> {
+        match s.handle(Request::OpenRecoveries {}).answer {
+            Answer::OpenRecoveries(o) => o.iter().map(|o| o.command_id).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_raise_is_one_commit_and_ends_the_old_generation() {
+        let host = rooted();
         let mut s = strict(&host);
-        let action = RecoveryAction::RaiseTrustGeneration {
+        // Any consumption in between makes the challenge worthless.
+        let stale = message(&payload(&challenge(&mut s, RAISE)));
+        s.handle(Cmd::new(T0, "list_directory", Some(binding(S1))).request());
+        assert_eq!(
+            reason(recover(&mut s, &stale)),
+            "recovery_challenge_mismatch"
+        );
+
+        let c = challenge(&mut s, RAISE);
+        let msg = message(&payload(&c));
+        let before = host.stored().counter;
+        let grant = granted(recover(&mut s, &msg));
+        let raised = RecoveryAction::RaiseTrustGeneration {
             new_trust_generation: 2,
         };
-        assert!(s
-            .open_challenge(RecoveryAction::RaiseTrustGeneration {
-                new_trust_generation: 3
-            })
-            .is_err());
-        let answer = |counter: u64, value: &str| RecoveryMessage {
-            delegation: delegation.clone(),
-            authorization: key
-                .sign(
-                    Context::Recovery,
-                    Scope::agent(PROJECT, AGENT),
-                    T0,
-                    Some(T0 + 900),
-                    &json!({"v":1,"installation_id":INST,"tenant_id":TENANT,"agent_id":AGENT,
-                        "control_epoch":1,"membership_epoch":1,"trust_generation":1,
-                        "nonce":Uuid::new_v4().simple().to_string(),
-                        "action":"raise_trust_generation","target":AGENT,
-                        "parameters":{"new_trust_generation":2},
-                        "issued_at":T0,"expires_at":T0 + 900,
-                        "challenge":{"counter":counter,"value":value}}),
-                )
-                .unwrap(),
-        };
-        // Any consumption in between makes the challenge worthless.
-        let stale = s.open_challenge(action).unwrap();
-        s.handle(Cmd::new(T0, "list_directory", Some(binding(S1))).request());
-        assert!(s
-            .recover(&answer(stale.counter, &stale.value), &set)
-            .is_err());
-
-        let open = s.open_challenge(action).unwrap();
-        let msg = answer(open.counter, &open.value);
-        let counter = host.stored().counter;
-        assert_eq!(s.recover(&msg, &set).unwrap(), action);
+        assert_eq!(grant.action, raised);
         let r = host.stored();
         assert_eq!(r.statement().unwrap().trust_generation, 2);
-        assert!(r.counter > counter && r.challenge.is_none());
+        assert!(r.counter > before && r.challenge.is_none());
         assert_eq!(r.recovery_key.as_ref().unwrap().epoch, 1);
-        assert!(s.recover(&msg, &set).is_err(), "single use");
-        // Commands and policies of the old generation are over.
+        // This is what the heartbeat reports and the backend follows.
+        let report = s.handle(Request::Status {}).status.unwrap().report.unwrap();
+        assert_eq!((report.trust_generation, report.counter), (2, r.counter));
+        // Commands, policies and recoveries of the old generation are over.
         let old = Cmd::new(T0, "list_directory", Some(binding(S1)));
         assert_eq!(
             refusal(command(&mut s, old.request())),
@@ -1288,12 +1363,340 @@ mod recovery {
             refused_config(config(&mut s, stated(Stmt { rev: 8, ..S1 }))),
             "trust_generation_mismatch"
         );
+        assert_eq!(reason(recover(&mut s, &msg)), "rejected_trust_generation");
         let new = Stmt {
             rev: 8,
             gen: 2,
             ..S1
         };
         assert_eq!(config(&mut s, stated(new)), ConfigOutcome::Accepted {});
+    }
+
+    #[test]
+    fn the_open_challenge_is_durable_unique_and_shown_again() {
+        let host = rooted();
+        let mut s = strict(&host);
+        let first = challenge(&mut s, RELEASE);
+        let stored = |c: &RecoveryChallenge| {
+            Some(StoredChallenge {
+                counter: c.counter,
+                value: c.value.clone(),
+                action: c.action,
+            })
+        };
+        assert_eq!(host.stored().challenge, stored(&first));
+        drop(s);
+        let mut s = host.open();
+        assert_eq!(challenge(&mut s, RELEASE), first, "survives a restart");
+        // Another action replaces it: the first answer is worth nothing now.
+        let second = challenge(&mut s, RAISE);
+        assert_ne!(second.value, first.value);
+        assert_eq!(host.stored().challenge, stored(&second));
+        assert_eq!(
+            reason(recover(&mut s, &message(&payload(&first)))),
+            "recovery_challenge_mismatch"
+        );
+        // An outdated one is replaced as well.
+        s.handle(Cmd::new(T0, "list_directory", Some(binding(S1))).request());
+        assert_ne!(challenge(&mut s, RAISE).value, second.value);
+    }
+
+    #[test]
+    fn a_release_stays_open_until_closed_and_never_runs_again() {
+        let host = rooted();
+        let mut s = strict(&host);
+        let msg = message(&payload(&challenge(&mut s, RELEASE)));
+        let grant = granted(recover(&mut s, &msg));
+        assert_eq!(grant.action, RecoveryAction::Deisolate {});
+        assert_eq!(host.stored().statement().unwrap().trust_generation, 1);
+        // The caller dies here. Neither restart nor replay runs it again.
+        drop(s);
+        let mut s = host.open();
+        assert_eq!(open(&mut s), [grant.recovery_id]);
+        assert_eq!(reason(recover(&mut s, &msg)), "recovery_challenge_mismatch");
+        // Not mixed up with commands, which go to the result outbox.
+        assert_eq!(
+            s.handle(Request::OpenCommands {}).answer,
+            Answer::OpenCommands(vec![])
+        );
+        s.handle(Request::Finish {
+            command_id: grant.recovery_id,
+            interrupted: true,
+        });
+        assert!(open(&mut s).is_empty());
+        let state = |r: &TrustRecord| {
+            r.consumed
+                .iter()
+                .find(|c| c.kind == ConsumedKind::Recovery)
+                .unwrap()
+                .state
+        };
+        assert_eq!(state(&host.stored()), ConsumedState::Interrupted);
+        // A new challenge with the old authorisation nonce is still a replay.
+        let mut again = payload(&challenge(&mut s, RELEASE));
+        again["nonce"] = json!(grant.recovery_id.simple().to_string());
+        assert_eq!(
+            reason(recover(&mut s, &message(&again))),
+            "recovery_already_used"
+        );
+    }
+
+    #[test]
+    fn every_bound_field_is_checked_and_a_refusal_changes_nothing() {
+        let host = rooted();
+        let mut s = strict(&host);
+        for action in [RAISE, RELEASE] {
+            let c = challenge(&mut s, action);
+            let good = payload(&c);
+            let before = std::fs::read(store::record_path(&host.trust(), AGENT)).unwrap();
+            let other = |now: RecoveryPurpose| {
+                if now == RAISE {
+                    "deisolate"
+                } else {
+                    RAISE.as_str()
+                }
+            };
+            let mut cases = vec![
+                ("v", json!(2)),
+                ("installation_id", json!(TENANT)),
+                ("tenant_id", json!(INST)),
+                ("agent_id", json!("agent_other")),
+                ("target", json!("agent_other")),
+                ("target", json!("*")),
+                ("action", json!(other(action))),
+                ("action", json!("run_script")),
+                ("parameters", json!({"new_trust_generation": 3})),
+                ("parameters", json!({"new_trust_generation": 1})),
+                ("parameters", json!({"x": 1})),
+                ("parameters", Value::Null),
+                ("nonce", json!("short")),
+                ("expires_at", json!(T0 + 901)),
+                ("issued_at", json!(T0 - 1)),
+                ("challenge", Value::Null),
+                (
+                    "challenge",
+                    json!({"counter": c.counter, "value": "0".repeat(32)}),
+                ),
+                (
+                    "challenge",
+                    json!({"counter": c.counter, "value": c.value, "x": 1}),
+                ),
+                ("unknown", json!(1)),
+            ];
+            for field in ["control_epoch", "membership_epoch", "trust_generation"] {
+                let own = good[field].as_u64().unwrap();
+                cases.extend([own - 1, own + 1, own + 2].map(|n| (field, json!(n))));
+            }
+            for counter in [c.counter - 1, c.counter + 1] {
+                cases.push(("challenge", json!({"counter": counter, "value": c.value})));
+            }
+            for (field, value) in cases {
+                let mut p = good.clone();
+                p[field] = value.clone();
+                reason(recover(&mut s, &message(&p)));
+                let after = std::fs::read(store::record_path(&host.trust(), AGENT)).unwrap();
+                assert_eq!(before, after, "{field}={value}");
+            }
+            // The test's signer needs both ends of the window.
+            for name in good.as_object().unwrap().keys() {
+                if !["issued_at", "expires_at"].contains(&name.as_str()) {
+                    let mut p = good.clone();
+                    p.as_object_mut().unwrap().remove(name);
+                    reason(recover(&mut s, &message(&p)));
+                }
+            }
+            // Outside the signed payload.
+            let msg = message(&good);
+            let mut extra = msg.clone();
+            extra["root"] = json!(root_set().to_json());
+            let mut foreign = msg.clone();
+            foreign["authorization"] = json!(signer(9, true)
+                .sign(
+                    Context::Recovery,
+                    Scope::agent(PROJECT, AGENT),
+                    T0,
+                    Some(T0 + 900),
+                    &good
+                )
+                .unwrap());
+            let mut long = msg.clone();
+            long["delegation"]["protected"] = json!("A".repeat(MAX_RECOVERY_BYTES));
+            for bad in [extra, foreign, long, json!(null), json!([msg.clone()])] {
+                assert_eq!(reason(recover(&mut s, &bad)), "recovery_message_invalid");
+            }
+            // After all of that the right answer still works.
+            granted(recover(&mut s, &msg));
+        }
+    }
+
+    /// Random agent states against random authorisations: exactly the one that
+    /// names the whole state is accepted.
+    #[test]
+    fn only_a_complete_match_with_the_state_is_accepted() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut accepted = 0;
+        for _ in 0..60 {
+            let host = rooted();
+            let mut s = host.open();
+            let state = Stmt {
+                epoch: 1 + below(2),
+                rev: 1,
+                member: 1 + below(2),
+                gen: 1 + below(2),
+                content: 1,
+            };
+            config(&mut s, stated(state));
+            let action = if below(2) == 0 { RAISE } else { RELEASE };
+            let c = challenge(&mut s, action);
+            let offered = RecoveryChallenge {
+                control_epoch: 1 + below(2),
+                membership_epoch: 1 + below(2),
+                trust_generation: 1 + below(2),
+                ..c.clone()
+            };
+            let answer = recover(&mut s, &message(&payload(&offered)));
+            assert_eq!(matches!(answer, Answer::Recovery(_)), offered == c);
+            accepted += u32::from(offered == c);
+        }
+        assert!(accepted > 0, "no matching case was drawn");
+    }
+
+    #[test]
+    fn without_a_root_or_a_statement_there_is_no_recovery() {
+        let host = Host::new();
+        let mut s = strict(&host);
+        let ask = |action| Request::RecoveryChallenge { action };
+        assert_eq!(
+            reason(s.handle(ask(RAISE)).answer),
+            "installation_root_missing"
+        );
+        let fake = RecoveryChallenge {
+            installation_id: INST.into(),
+            agent_id: AGENT.into(),
+            control_epoch: 1,
+            membership_epoch: 1,
+            trust_generation: 1,
+            counter: 1,
+            value: "0".repeat(32),
+            action: RecoveryAction::Deisolate {},
+            root_key_ids: vec![],
+        };
+        assert_eq!(
+            reason(recover(&mut s, &message(&payload(&fake)))),
+            "installation_root_missing"
+        );
+        assert!(host.stored().challenge.is_none());
+
+        let host = rooted();
+        let mut s = host.open();
+        for answer in [
+            s.handle(ask(RELEASE)).answer,
+            recover(&mut s, &message(&payload(&fake))),
+        ] {
+            assert_eq!(reason(answer), "recovery_not_ready");
+        }
+    }
+
+    #[test]
+    fn a_delegation_that_is_provably_over_is_refused_offline_too() {
+        let host = rooted();
+        let mut s = strict(&host);
+        let c = challenge(&mut s, RELEASE);
+        // The wall clock is no evidence, neither for nor against.
+        host.clock.step_wall(400 * 86_400);
+        let msg = message(&payload(&c));
+        sync_time(&mut s, T0 + 86_400);
+        assert_eq!(
+            reason(recover(&mut s, &msg)),
+            "recovery_delegation_not_valid"
+        );
+        let host = rooted();
+        let mut s = strict(&host);
+        let c = challenge(&mut s, RELEASE);
+        host.clock.step_wall(400 * 86_400);
+        granted(recover(&mut s, &message(&payload(&c))));
+    }
+
+    #[test]
+    fn nothing_is_granted_when_the_commit_fails() {
+        let host = rooted();
+        let mut s = strict(&host);
+        let msg = message(&payload(&challenge(&mut s, RAISE)));
+        // A directory in place of the record: the rename cannot succeed.
+        let (path, away) = (
+            store::record_path(&host.trust(), AGENT),
+            host.root.join("away"),
+        );
+        std::fs::rename(&path, &away).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), b"").unwrap();
+        assert!(matches!(recover(&mut s, &msg), Answer::Failed(_)));
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::rename(&away, &path).unwrap();
+        assert_eq!(host.stored().statement().unwrap().trust_generation, 1);
+        granted(recover(&mut s, &msg));
+    }
+
+    /// Messages the backend's signer issued; see the README next to the file.
+    #[test]
+    fn messages_of_the_backend_signer_are_accepted() {
+        let f: Value =
+            serde_json::from_str(include_str!("../../tests/backend-recovery/messages.json"))
+                .unwrap();
+        let agent = f["agent_id"].as_str().unwrap();
+        let root = RootSet::from_json(f["root_set"].to_string().as_bytes()).unwrap();
+        for (name, action) in [
+            ("deisolate", RecoveryAction::Deisolate {}),
+            (
+                "raise_trust_generation",
+                RecoveryAction::RaiseTrustGeneration {
+                    new_trust_generation: 5,
+                },
+            ),
+        ] {
+            let mut host = Host::new();
+            host.installation_root = Some(root.clone());
+            let mut record = TrustRecord::new(agent);
+            let content = json!({"c": 1});
+            record.accepted = Some(AcceptedPolicy {
+                statement: PolicyStatement::parse(&json!({"v":1,
+                    "installation_id":f["installation_id"],"tenant_id":f["tenant_id"],
+                    "agent_id":agent,"control_epoch":f["control_epoch"],"revision":1,
+                    "membership_epoch":f["membership_epoch"],
+                    "trust_generation":f["trust_generation"],
+                    "content_sha256":content_sha256(&content).unwrap()}))
+                .unwrap(),
+                content,
+            });
+            record.counter = f["challenge"]["counter"].as_u64().unwrap();
+            record.challenge = Some(StoredChallenge {
+                counter: record.counter,
+                value: f["challenge"]["value"].as_str().unwrap().into(),
+                action,
+            });
+            store::RecordStore::open(&host.trust())
+                .unwrap()
+                .commit(&record)
+                .unwrap();
+            let mut s = host.open_as(agent).unwrap();
+            let msg = &f["messages"][name];
+            let mut stripped = msg.clone();
+            stripped["authorization"]["sigs"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            assert_eq!(
+                reason(recover(&mut s, &stripped)),
+                "recovery_message_invalid"
+            );
+            assert_eq!(granted(recover(&mut s, msg)).action, action);
+        }
     }
 }
 

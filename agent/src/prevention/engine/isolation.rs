@@ -121,7 +121,7 @@ impl Engine {
     #[cfg(not(windows))]
     pub async fn restore_isolation(&self) {
         let path = isolation_state::path();
-        let recorded = match isolation_state::load(&path) {
+        let mut recorded = match isolation_state::load(&path) {
             Ok(Some(recorded)) => recorded,
             Ok(None) => return,
             Err(error) => {
@@ -137,13 +137,17 @@ impl Engine {
         let mut failure = None;
         for attempt in 1..=ATTEMPTS {
             let backend = self.cfg.net_backend;
-            let applied = network::ensure_chains(backend)
-                .and_then(|()| network::isolate(backend, &recorded.resolved));
+            let applied = network::ensure_chains(backend).and_then(|()| {
+                isolation_state::reapply(&path, |ips| network::isolate(backend, ips))
+            });
             match applied {
-                Ok(()) => {
+                Ok(Some(current)) => {
+                    recorded = current;
                     failure = None;
                     break;
                 }
+                // Released by an administrator in the meantime.
+                Ok(None) => return,
                 Err(error) => failure = Some(format!("{error:#}")),
             }
             if attempt < ATTEMPTS {
@@ -155,10 +159,11 @@ impl Engine {
             return;
         }
         if let Ok(current) = self.isolation_allowlist(&recorded.requested).await {
-            if current != recorded.resolved {
-                if let Err(error) = self.apply_isolation(recorded.requested.clone(), current) {
-                    warn!(error = %format!("{error:#}"), "could not refresh the isolation allowlist");
-                }
+            let refreshed = isolation_state::refresh(&path, &recorded, current, |ips| {
+                network::isolate(self.cfg.net_backend, ips)
+            });
+            if let Err(error) = refreshed {
+                warn!(error = %format!("{error:#}"), "could not refresh the isolation allowlist");
             }
         }
         self.audit_isolation_restore(true, "host isolation restored after restart".into());

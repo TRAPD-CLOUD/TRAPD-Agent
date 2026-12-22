@@ -8,20 +8,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use serde_json::Value;
 use trapd_sig::policy_trust::{
     admit_policy_statement, check_binding, content_sha256, verify_recovery, verify_time, Admission,
-    PolicyRefusal, PolicyStatement, RecoveryAction, RecoveryMessage, RecoveryState,
-    StoredChallenge,
+    PolicyRefusal, PolicyStatement, RecoveryAction, RecoveryMessage, RecoveryPurpose,
+    RecoveryRefusal, RecoveryState, StoredChallenge,
 };
 use trapd_sig::{RootSet, SignedEnvelope};
 use uuid::Uuid;
 
 use super::protocol::{
-    Answer, CommandOutcome, ConfigOutcome, OpenCommand, Request, Response, Status, TrustReport,
+    Answer, CommandOutcome, ConfigOutcome, OpenCommand, RecoveryChallenge, RecoveryGrant, Request,
+    Response, Status, TrustReport, MAX_RECOVERY_BYTES,
 };
 use super::record::{
     AcceptedPolicy, Consumed, ConsumedKind, ConsumedState, LegacyConfig, PolicyConflict,
@@ -66,6 +67,11 @@ pub trait Authority: Send {
     /// `config` as this build applies it (defaults filled in), so that two
     /// configs written by different versions can be compared.
     fn normalize(&self, config: &Value) -> Option<Value>;
+    /// The pinned root of this installation (B-0020), never one that arrived
+    /// with a message. `None`: nothing is pinned and every recovery is refused.
+    fn installation_root(&self) -> Result<Option<RootSet>> {
+        Ok(None)
+    }
 }
 
 /// What a command may do decides how much actuality it needs (B-0041 D6).
@@ -160,7 +166,9 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
         self.load(&keys.agent_id)?;
         Ok(match request {
             Request::Status {} => Answer::Done,
-            Request::OpenCommands {} => Answer::OpenCommands(self.open_commands()?),
+            Request::OpenCommands {} => {
+                Answer::OpenCommands(self.open_entries(ConsumedKind::Command)?)
+            }
             Request::NewTimeNonce {} => {
                 let loaded = self.loaded()?;
                 // A response names the installation, which only an accepted
@@ -187,6 +195,11 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
             } => {
                 self.finish(command_id, interrupted)?;
                 Answer::Done
+            }
+            Request::RecoveryChallenge { action } => self.open_challenge(action)?,
+            Request::Recover { message } => self.recover(&keys, message)?,
+            Request::OpenRecoveries {} => {
+                Answer::OpenRecoveries(self.open_entries(ConsumedKind::Recovery)?)
             }
         })
     }
@@ -459,13 +472,13 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
         }
     }
 
-    fn open_commands(&mut self) -> Result<Vec<OpenCommand>> {
+    fn open_entries(&mut self, kind: ConsumedKind) -> Result<Vec<OpenCommand>> {
         Ok(self
             .loaded()?
             .record
             .consumed
             .iter()
-            .filter(|c| c.kind == ConsumedKind::Command && c.state == ConsumedState::Consumed)
+            .filter(|c| c.kind == kind && c.state == ConsumedState::Consumed)
             .filter_map(|c| {
                 Some(OpenCommand {
                     command_id: c.action_id?,
@@ -529,51 +542,78 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
     }
 
     // ── Recovery (contract §7) ──────────────────────────────────────────────
-    //
-    // Not reachable through [`Request`] yet: the operator tool and the backend
-    // route that would use it are separate work.
 
-    /// Store a challenge for exactly one intended recovery action.
-    pub fn open_challenge(&mut self, action: RecoveryAction) -> Result<StoredChallenge> {
-        let keys = self.authority.keys()?;
-        self.load(&keys.agent_id)?;
-        let mut next = self.loaded()?.record.clone();
-        let Some(statement) = next.statement() else {
-            bail!("no policy statement accepted yet");
+    /// The challenge for one intended action, durable before it is shown. There
+    /// is one at a time. While the open one can still be answered it is shown
+    /// again, so that a second look does not invalidate an answer on its way.
+    fn open_challenge(&mut self, purpose: RecoveryPurpose) -> Result<Answer> {
+        let Some(root) = self.authority.installation_root()? else {
+            return Ok(recovery_refused("installation_root_missing"));
         };
-        if let RecoveryAction::RaiseTrustGeneration {
-            new_trust_generation,
-        } = action
-        {
-            ensure!(
-                new_trust_generation == statement.trust_generation + 1,
-                "the trust generation can only be raised by one"
-            );
-        }
-        let challenge = StoredChallenge {
-            counter: next.counter,
-            value: Uuid::new_v4().simple().to_string(),
-            action,
+        let record = &self.loaded()?.record;
+        let Some(statement) = record.statement().cloned() else {
+            return Ok(recovery_refused("recovery_not_ready"));
         };
-        next.challenge = Some(challenge.clone());
-        self.commit(next)?;
-        Ok(challenge)
+        let action = match purpose {
+            RecoveryPurpose::Deisolate => RecoveryAction::Deisolate {},
+            RecoveryPurpose::RaiseTrustGeneration => RecoveryAction::RaiseTrustGeneration {
+                new_trust_generation: statement.trust_generation + 1,
+            },
+        };
+        let open = record
+            .challenge
+            .clone()
+            .filter(|c| c.counter == record.counter && c.action == action);
+        let challenge = match open {
+            Some(c) => c,
+            None => {
+                let mut next = record.clone();
+                let challenge = StoredChallenge {
+                    counter: next.counter,
+                    value: Uuid::new_v4().simple().to_string(),
+                    action,
+                };
+                next.challenge = Some(challenge.clone());
+                self.commit(next)?;
+                challenge
+            }
+        };
+        Ok(Answer::RecoveryChallenge(Box::new(RecoveryChallenge {
+            installation_id: statement.installation_id,
+            agent_id: statement.agent_id,
+            control_epoch: statement.control_epoch,
+            membership_epoch: statement.membership_epoch,
+            trust_generation: statement.trust_generation,
+            counter: challenge.counter,
+            value: challenge.value,
+            action: challenge.action,
+            root_key_ids: root.key_ids().to_vec(),
+        })))
     }
 
-    /// Verify and consume a recovery message. A raised trust generation is in
-    /// force when this returns; a de-isolation is for the caller to run, once.
-    pub fn recover(&mut self, message: &RecoveryMessage, root: &RootSet) -> Result<RecoveryAction> {
-        let keys = self.authority.keys()?;
-        self.load(&keys.agent_id)?;
+    /// Verify a recovery message and consume it. Challenge, authorisation and a
+    /// raised trust generation are one commit. The entry stays open until the
+    /// caller closes it, so a crash after this point is reported, not repeated.
+    fn recover(&mut self, keys: &Keys, message: Value) -> Result<Answer> {
+        const INVALID: &str = "recovery_message_invalid";
+        if serde_json::to_vec(&message)?.len() > MAX_RECOVERY_BYTES {
+            return Ok(recovery_refused(INVALID));
+        }
+        let Ok(message) = serde_json::from_value::<RecoveryMessage>(message) else {
+            return Ok(recovery_refused(INVALID));
+        };
+        let Some(root) = self.authority.installation_root()? else {
+            return Ok(recovery_refused("installation_root_missing"));
+        };
         let time = self.view()?;
         let v2 = keys.v2.as_ref().context("no v2 verifier")?;
         let record = &self.loaded()?.record;
-        let accepted = record
-            .statement()
-            .context("no policy statement accepted yet")?;
-        let verified = verify_recovery(
-            message,
-            root,
+        let Some(accepted) = record.statement() else {
+            return Ok(recovery_refused("recovery_not_ready"));
+        };
+        let verified = match verify_recovery(
+            &message,
+            &root,
             v2.policy(),
             &RecoveryState {
                 identity: v2.identity(),
@@ -583,32 +623,49 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
                 delegation: record.recovery_key.as_ref(),
                 time: time.into(),
             },
-        )
-        .map_err(|e| anyhow::anyhow!("{}", e.code()))?;
+        ) {
+            Ok(v) => v,
+            Err(refusal) => {
+                // Which signature check failed stays in the helper's own log.
+                tracing::warn!(reason = refusal.code(), "recovery message refused");
+                return Ok(recovery_refused(match &refusal {
+                    RecoveryRefusal::Envelope(_) => INVALID,
+                    other => other.code(),
+                }));
+            }
+        };
+        // Messages without a challenge belong to the online channel, which
+        // does not exist yet.
+        let Some(challenge) = record.challenge.clone().filter(|_| verified.offline) else {
+            return Ok(recovery_refused(RecoveryRefusal::Challenge.code()));
+        };
+        if record.is_consumed(&verified.nonce, None) {
+            return Ok(recovery_refused("recovery_already_used"));
+        }
 
+        let recovery_id = Uuid::parse_str(&verified.nonce)?;
         let mut next = record.clone();
         let proven = Self::proven_now(&next, time);
-        if let (true, Some(challenge)) = (verified.offline, next.challenge.take()) {
-            next.consume(
-                Consumed {
-                    kind: ConsumedKind::Challenge,
-                    nonce: challenge.value,
-                    action_id: None,
-                    action: None,
-                    expires_at: verified.expires_at,
-                    state: ConsumedState::Finished,
-                },
-                proven,
-            )?;
-        }
+        next.challenge = None;
         next.consume(
             Consumed {
-                kind: ConsumedKind::Recovery,
-                nonce: verified.nonce,
+                kind: ConsumedKind::Challenge,
+                nonce: challenge.value,
                 action_id: None,
                 action: None,
                 expires_at: verified.expires_at,
                 state: ConsumedState::Finished,
+            },
+            proven,
+        )?;
+        next.consume(
+            Consumed {
+                kind: ConsumedKind::Recovery,
+                nonce: verified.nonce,
+                action_id: Some(recovery_id),
+                action: Some(verified.action.purpose().as_str().into()),
+                expires_at: verified.expires_at,
+                state: ConsumedState::Consumed,
             },
             proven,
         )?;
@@ -623,12 +680,22 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
             accepted.statement.trust_generation = new_trust_generation;
         }
         self.commit(next)?;
-        Ok(verified.action)
+        tracing::info!(%recovery_id, action = verified.action.purpose().as_str(), "recovery consumed");
+        Ok(Answer::Recovery(RecoveryGrant {
+            recovery_id,
+            action: verified.action,
+        }))
     }
 
     /// For a caller that needs the record itself (tests, diagnostics).
     pub fn record(&self) -> Option<&TrustRecord> {
         self.loaded.as_ref().map(|l| &l.record)
+    }
+}
+
+fn recovery_refused(reason: &str) -> Answer {
+    Answer::RecoveryRefused {
+        reason: reason.into(),
     }
 }
 

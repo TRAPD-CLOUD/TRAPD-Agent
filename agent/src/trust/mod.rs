@@ -41,8 +41,12 @@ use trapd_command::trust::{store, time::Clock};
 pub mod helper;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod host;
+#[cfg(target_os = "linux")]
+mod installation_root;
 #[cfg(any(windows, test))]
 mod owner;
+#[cfg(target_os = "linux")]
+pub mod recovery;
 #[cfg(windows)]
 pub mod windows;
 

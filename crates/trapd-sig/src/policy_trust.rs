@@ -409,6 +409,18 @@ pub enum RecoveryPurpose {
     RaiseTrustGeneration,
 }
 
+impl RecoveryPurpose {
+    pub const ALL: [Self; 2] = [Self::Deisolate, Self::RaiseTrustGeneration];
+
+    /// The wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecoveryPurpose::Deisolate => "deisolate",
+            RecoveryPurpose::RaiseTrustGeneration => "raise_trust_generation",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryDelegation {

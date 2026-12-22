@@ -33,6 +33,7 @@ mod selfprotect;
 mod sigv2;
 mod telemetry;
 mod transport;
+mod trapdctl;
 mod trust;
 mod update;
 mod validation;
@@ -73,6 +74,9 @@ use transport::Transport;
 #[cfg(windows)]
 fn main() -> Result<()> {
     validate_arguments(std::env::args_os())?;
+    if let Some(args) = trapdctl::requested(std::env::args()) {
+        std::process::exit(trapdctl::run(&args));
+    }
     // One-shot toast helper in the user's session: runs none of the agent.
     if std::env::args().nth(1).as_deref() == Some(prevention::usernotify::NOTIFY_FLAG) {
         return prevention::usernotify::run_helper(std::env::args().nth(2).as_deref());
@@ -87,6 +91,11 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     validate_arguments(std::env::args_os())?;
+    // `trapdctl …` or `trapd-agent ctl …`: the administrator's local tool. Runs
+    // none of the agent and opens no network connection.
+    if let Some(args) = trapdctl::requested(std::env::args()) {
+        std::process::exit(trapdctl::run(&args));
+    }
     detection_host::initialize();
     // reqwest has no bundled provider: install aws-lc-rs before any client.
     http::install_default_provider();
@@ -422,6 +431,10 @@ async fn main() -> Result<()> {
     // What the guard (or this process, about the guard) recorded while no agent
     // was shipping events; later ones are picked up by the link itself.
     selfprotect::guard::agent_link::attach(tx.clone(), agent_id.clone(), hostname.clone());
+
+    // Recoveries an administrator ran with `trapdctl`, also while no agent ran.
+    #[cfg(target_os = "linux")]
+    trust::recovery::spawn_reporter(tx.clone(), agent_id.clone(), hostname.clone());
 
     // agent_config.json diverged from the signed snapshot (already rewritten).
     if let Some(finding) = config_cache_finding {

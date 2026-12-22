@@ -64,6 +64,7 @@ for p in ./usr/bin/trapd-agent ./usr/lib/trapd-agent/trapd-agent-exec ./etc/trap
          ./etc/logrotate.d/trapd ./usr/share/trapd-agent/deception.conf; do
     grep -q " ${p}\$" <<<"$LIST" && ok "contains $p" || fail "missing $p"
 done
+grep -q ' ./usr/bin/trapdctl -> trapd-agent$' <<<"$LIST" && ok "trapdctl is the agent binary" || fail "trapdctl link"
 grep -qE '^-rwxr-xr-x .* \./usr/lib/systemd/system-sleep/trapd-agent$' <<<"$LIST" && ok "sleep hook is executable" || fail "sleep hook mode"
 # install.sh writes the same hook inline (it ships no extra release asset).
 diff -q <(sed -n "/^cat > \"\$SLEEP_HOOK_FILE\" <<'HOOK'\$/,/^HOOK\$/p" "$HERE/../install.sh" | sed '1d;$d') "$HERE/../trapd-agent-sleep" >/dev/null \

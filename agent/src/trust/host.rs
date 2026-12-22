@@ -77,6 +77,14 @@ impl Authority for HostAuthority {
             .and_then(serde_json::to_value)
             .ok()
     }
+
+    #[cfg(target_os = "linux")]
+    fn installation_root(&self) -> Result<Option<trapd_sig::RootSet>> {
+        super::installation_root::pinned(
+            &crate::update::trust_state::trust_state_dir(),
+            &crate::update::release_key_dir(),
+        )
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]

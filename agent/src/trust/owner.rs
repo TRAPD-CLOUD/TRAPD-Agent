@@ -217,6 +217,13 @@ mod tests {
                 command_id: uuid::Uuid::new_v4(),
                 interrupted: false,
             },
+            Request::RecoveryChallenge {
+                action: trapd_sig::policy_trust::RecoveryPurpose::Deisolate,
+            },
+            Request::Recover {
+                message: serde_json::json!({}),
+            },
+            Request::OpenRecoveries {},
         ] {
             let r = round_trip(&owner, &request, want).await;
             assert!(r.status.is_none(), "{request:?}");

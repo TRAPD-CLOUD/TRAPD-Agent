@@ -86,6 +86,14 @@ pub fn trust_state_dir() -> PathBuf {
     }
 }
 
+/// Key ids of the vendor's compiled root, which signs releases only.
+#[cfg(target_os = "linux")]
+pub fn vendor_root_key_ids() -> Result<Vec<String>> {
+    let set =
+        RootSet::from_json(COMPILED_ROOT_SET.as_bytes()).context("compiled root set is invalid")?;
+    Ok(set.key_ids().to_vec())
+}
+
 /// The pinned root set: compiled first, then the file fallback.
 pub fn root_set() -> Result<RootSet> {
     root_set_from(COMPILED_ROOT_SET.as_bytes(), &super::release_key_dir())

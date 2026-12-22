@@ -14,6 +14,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+#[path = "trust_helper/recovery.rs"]
+mod recovery;
+
 const AGENT: &str = "agent_0123456789abcdef";
 
 struct Host {
@@ -26,7 +29,7 @@ impl Host {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("trapd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["state", "config", "log", "bin", "trust"] {
+        for dir in ["state", "config", "log", "bin", "trust", "release"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let creds = json!({"agent_id": AGENT, "agent_secret": "s", "project_id": "p"});
@@ -57,6 +60,7 @@ impl Host {
             .env("TRAPD_CONFIG_DIR", self.root.join("config"))
             .env("TRAPD_LOG_DIR", self.root.join("log"))
             .env("TRAPD_TRUST_STATE_DIR", self.trust())
+            .env("TRAPD_RELEASE_KEY_DIR", self.root.join("release"))
             .stderr(Stdio::null());
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
