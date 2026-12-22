@@ -15,6 +15,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 ## Important Paths
 
 - `crates/trapd-platform/src/{lib.rs,paths/,procstart.rs,winacl.rs}`: filesystem layout, atomic/bounded file I/O, the process start-time stamp (`procstart`, re-exported as `telemetry::identity::process_start_time`) and Windows ACL helpers (`paths`, `winacl`; the agent aliases them at its crate root so `crate::paths` / `crate::winacl` still resolve).
+- `agent/src/telemetry/boot_session.rs`: persisted UUID per Windows boot (decision logic pure, opt-in with `TRAPD_PERSISTED_BOOT_ID=1`); see *Process identity on Windows*.
 - `crates/trapd-schema/src/lib.rs`: primary telemetry event envelope and event payload schemas.
 - `agent/src/enrollment/mod.rs`: first-run enrollment request/response and persisted credentials.
 - `agent/src/heartbeat/mod.rs`: heartbeat payload schema.
@@ -472,6 +473,59 @@ across enrichment. Creation-tick ambiguity, and processes started after host
 suspend whose boottime starts exceed the monotonic event time, conservatively
 remain unattributed; the detection is retained and destructive control is denied.
 
+### Process identity on Windows
+
+`process_start_time` and `parent_start_time` are the creation FILETIME (100 ns
+since 1601), from the ETW process record (`CreateTime`) or `GetProcessTimes`,
+which were bit-identical in the lab probe (TRAPD#668; one build so far). WMI
+truncates it to 1 µs and is never a source. A value that is zero, negative or not
+64 bits wide is treated as unknown.
+
+`process.terminate` carries the start time of the process that exited, never its
+exit time:
+
+- ETW: `CreateTime` of the ProcessStop record. If a record has none, the start
+  time cached from the ProcessStart record is used only while the PID still
+  reads the same creation time, because then its holder is the process that
+  stopped. Otherwise the field is absent.
+- Poller: the start time read while the process lived; for a reused PID that of
+  the previous occupant. Absent when it could not be read.
+- A stop waiting behind a held create (`pipeline::process_merge`) is attached
+  only to the generation it names.
+
+User-space `module_load` events (DLLs) carry the start time of the loading
+process; driver loads belong to System (pid 4) and carry none. These name a
+process without a start time, so treat it as unknown identity: `process.create`
+derived from Security 4688 / Sysmon 1 (the records have only a PID), the PID of
+an AMSI or event-log record, ETW named-pipe and DNS events whose process was
+already gone, and registry changes without a proven writer.
+
+**`boot_id`.** Windows has no boot UUID. By default the agent mints a random one
+per process and marks it `boot_id_scope = "agent_process"`. With
+`TRAPD_PERSISTED_BOOT_ID=1` (`agent.env`) it keeps one UUID per boot in
+`<state>/boot_identity.json` (`telemetry::boot_session`); `boot_id` then
+survives agent restart, update and rollback, and `boot_id_scope` is absent.
+
+- The record is valid for the running boot only when the prefetcher boot counter
+  (`PrefetchParameters\BootId`) is equal *and* the boot start time agrees within
+  2 s, so a stuck or reset counter does not join two boots. A missing, corrupt,
+  oversized or unknown-version file, or another boot, gives a new UUID.
+- When a marker is unreadable or the file cannot be written, `boot_id` falls back
+  to the marked per-process one. Every doubt loses a correlation; none may
+  invent one.
+- Only the agent writes the file. The guard and CLI verbs read it.
+- A restored VM snapshot replays the earlier boot, including its UUID and
+  sequence numbers. No OS source can detect that; `run_id` tells the runs apart.
+- `monotonic_timestamp_ns` counts from the start of the agent process on
+  Windows, so order by it only within one `run_id`.
+
+It is off by default because ADR B-0025 D2 makes the method binding only after
+TRAPD#669, and standby, hibernate and Fast Startup are unmeasured. After that
+validation, switch it on for everyone with
+`ENABLED_BY_DEFAULT = true` in `boot_session.rs`; `TRAPD_PERSISTED_BOOT_ID=0`
+then switches it off. Procedure:
+`docs/process-identity-validation-windows.md`.
+
 ### Partial enrichment
 
 `/proc` enrichment happens *after* the kernel event, so a short-lived process —
@@ -830,7 +884,8 @@ Security/Sysmon records can also report key operations and renames.
   "gid": "u32",
   "username": "string",
   "name": "string",
-  "taints": "u32"
+  "taints": "u32",
+  "process_start_time": "u64, optional (start time of the loading process; user-space loads)"
 }
 ```
 
