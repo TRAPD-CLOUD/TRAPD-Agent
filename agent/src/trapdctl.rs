@@ -219,7 +219,7 @@ mod linux {
         };
         format!(
             "Recovery challenge\n\n\
-             Enter in the console, on the page of this agent:\n\
+             Request the recovery of this agent in the console with:\n\
              \x20 Action                {}\n{raise}\
              \x20 Counter               {}\n\
              \x20 Value                 {}\n\n\

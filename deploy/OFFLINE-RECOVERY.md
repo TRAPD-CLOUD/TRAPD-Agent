@@ -55,13 +55,15 @@ use this in test installations only.
 
    Hosts that got this version by self-update have no `trapdctl` link yet; use
    `sudo trapd-agent ctl recovery …` there.
-2. In the web console, open the agent and enter action, counter and value (for
-   `raise_trust_generation` also the new generation). Check that agent and
-   installation match. `request` in the file holds the same values for the API.
+2. As an administrator with MFA, request the recovery of this agent from the
+   console: `POST /api/v1/agents/<agent id>/recovery`. The body is `request` from
+   the file plus a `reason` (3 to 500 characters). The console has no form for it
+   yet. Check that agent and installation match. The reply is the file
+   `trapd-recovery.json`.
 3. Carry the downloaded file to the endpoint and apply it:
 
    ```bash
-   sudo trapdctl recovery apply recovery.json
+   sudo trapdctl recovery apply trapd-recovery.json
    ```
 
 There is one open challenge per endpoint. Asking again for the same action shows
