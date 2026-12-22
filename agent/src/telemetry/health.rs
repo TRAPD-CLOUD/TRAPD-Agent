@@ -107,6 +107,8 @@ impl HealthState {
             "userspace_channel_full",
             "persistent_queue_full",
             "rate_limit_applied",
+            "exec_repeat_folded",
+            "prevention_queue_full",
         ]
         .iter()
         .any(|key| {
@@ -317,6 +319,21 @@ mod tests {
             HealthState::evaluate(&s, false, NOW),
             HealthState::Backpressured
         );
+    }
+
+    #[test]
+    fn folded_execs_and_missed_prevention_copies_are_backpressure() {
+        for reason in ["exec_repeat_folded", "prevention_queue_full"] {
+            let mut s = nominal();
+            s.collector_events_dropped_total = 2;
+            s.collector_events_dropped_by_reason
+                .insert(reason.into(), 2);
+            assert_eq!(
+                HealthState::evaluate(&s, false, NOW),
+                HealthState::Backpressured,
+                "{reason}"
+            );
+        }
     }
 
     #[test]

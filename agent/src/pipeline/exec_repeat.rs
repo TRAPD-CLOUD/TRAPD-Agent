@@ -12,7 +12,7 @@
 //! in the current window is folded into a counter instead of taking a slot.
 //! The next emitted exec for that key carries the count as
 //! `suppressed_repeats`, and every folded event is counted as
-//! `rate_limit_applied`, so the loss stays visible to the backend's
+//! `exec_repeat_folded` (it already holds a sequence number), so the loss stays visible to the backend's
 //! telemetry-loss signal. Execs with a new key are never folded, which keeps
 //! the channel available for the event the flood tries to hide.
 //!
@@ -77,7 +77,7 @@ impl ExecRepeatGate {
         };
         if self.entries.len() >= MAX_KEYS && !self.entries.contains_key(&key) {
             // Pending counts of evicted keys were already counted as
-            // rate_limit_applied; only the per-key annotation is lost.
+            // exec_repeat_folded; only the per-key annotation is lost.
             self.entries.clear();
         }
         let entry = self.entries.entry(key).or_default();
