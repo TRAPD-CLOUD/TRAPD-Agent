@@ -14,13 +14,16 @@
 #
 # Needs an elevated shell on an isolated lab machine without an installed agent
 # (its ETW session and state would mix with the one under test). The agent runs
-# offline from a copy, with its state below -WorkDir. The clock and the agent's
-# own state files are changed; nothing else on the host is.
+# offline from a copy, with its state below -WorkDir. The script changes the
+# clock (TimeChange, undone at the end of the phase) and files below -WorkDir.
+# What the operator changes for a phase is recorded by -Phase RecordHost before
+# the first one and put back by -Phase RestoreHost after the last.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [ValidateSet('StartTimes', 'PidReuse', 'SwitchOff', 'AgentRestart', 'Metadata', 'TimeChange', 'UpdateRollback',
-        'Restart', 'ColdStart', 'Standby', 'Hibernate', 'FastStartup', 'SnapshotRestore', 'Summary', 'SelfTest')]
+        'Restart', 'ColdStart', 'Standby', 'Hibernate', 'FastStartup', 'SnapshotRestore',
+        'RecordHost', 'RestoreHost', 'Summary', 'SelfTest')]
     [string]$Phase,
     # Phases that span a restart, a sleep or a restore are run in steps.
     [ValidateSet('', 'Before', 'Diverge', 'After')][string]$Step = '',
@@ -179,18 +182,51 @@ function Get-ScenarioProblem([string]$Name, $Before, $After, [string]$Session) {
     ''
 }
 
+# Was the memory of the Before boot really brought back after another boot had
+# used the disk? A restored disk that cold-boots (production checkpoint, VM off)
+# is simply a new boot and says nothing about a replayed one.
+function Get-RestoreProblem($Before, $After, $Diverged) {
+    if ((Compare-Session $Before $Diverged) -ne 'new') { return 'Diverge did not run in another boot than Before' }
+    if ((Compare-Session $Diverged $After) -ne 'new') { return 'After runs in the diverged boot: no restore happened' }
+    if ((Compare-Session $Before $After) -ne 'same') { return 'the restored VM booted anew: the checkpoint did not contain the memory' }
+    ''
+}
+
+# Why the results of the phases do not add up to a validation of one system.
+function Get-SummaryProblems($Rows) {
+    foreach ($field in 'agent_sha256', 'host_build') {
+        $values = @($Rows | Where-Object { $_.Contains($field) } | ForEach-Object { if ($_[$field]) { $_[$field] } else { 'unknown' } } | Sort-Object -Unique)
+        if ($values.Count -gt 1 -or $values -contains 'unknown') { "results of different or unknown ${field}: $($values -join ', ')" }
+    }
+}
+
+# Host settings that are not (or not provably) what they were.
+function Get-SettingDifferences($Original, $Now) {
+    foreach ($name in 'w32time_start', 'w32time_status', 'vmictimesync_start', 'vmictimesync_status', 'hibernate_enabled', 'hiberboot_enabled') {
+        $was = Get-Prop $Original $name
+        $is = Get-Prop $Now $name
+        if ("$was" -cne "$is") { "$name was '$was', is '$is'" }
+    }
+}
+
 # Compare children with known creation times against process events. `Events`
 # maps a PID to the start times ($null = field absent) the agent reported.
-function Add-StartTimeCheck([string]$Id, $Children, $Events, [int]$Minimum) {
+# `Known` are all processes of that name the script started: every reported
+# generation must be one of them, and none may be reported twice.
+function Add-StartTimeCheck([string]$Id, $Children, $Events, [int]$Minimum, $Known = $Children) {
     $children = @($Children)
+    $generations = @{}
+    foreach ($process in @($Known)) { $generations["$($process.pid)|$($process.start)"] = $true }
     $exact = 0
     $missing = New-Object System.Collections.ArrayList
     $wrong = New-Object System.Collections.ArrayList
     foreach ($child in $children) {
         $starts = @()
         if ($Events.ContainsKey([int]$child.pid)) { $starts = @($Events[[int]$child.pid]) }
-        if ($starts -contains [long]$child.start) { $exact++ }
-        elseif ($starts.Count -eq 0) { [void]$missing.Add($child) }
+        $foreign = @($starts | Where-Object { $null -eq $_ -or -not $generations.ContainsKey("$($child.pid)|$_") })
+        $own = @($starts | Where-Object { $_ -eq [long]$child.start })
+        if ($foreign.Count -eq 0 -and $own.Count -eq 1) { $exact++ }
+        elseif ($foreign.Count -eq 0 -and $own.Count -eq 0) { [void]$missing.Add($child) }
         else { [void]$wrong.Add([ordered]@{ pid = $child.pid; expected = $child.start; reported = $starts }) }
     }
     $observed = [ordered]@{
@@ -198,7 +234,7 @@ function Add-StartTimeCheck([string]$Id, $Children, $Events, [int]$Minimum) {
         examples = @(@($wrong) + @($missing) | Select-Object -First 5)
     }
     if ($children.Count -lt $Minimum) { Add-Check $Id 'not_run' "only $($children.Count) of $Minimum processes measured" $observed }
-    elseif ($wrong.Count -gt 0) { Add-Check $Id 'fail' 'a reported start time differs from GetProcessTimes or is absent' $observed }
+    elseif ($wrong.Count -gt 0) { Add-Check $Id 'fail' 'a reported start time is wrong, absent or reported twice' $observed }
     elseif ($missing.Count -gt 0) { Add-Check $Id 'fail' 'processes without an event' $observed }
     else { Add-Check $Id 'pass' 'every start time equals GetProcessTimes' $observed }
 }
@@ -284,6 +320,33 @@ function Invoke-SelfTest {
     Add-StartTimeCheck 't' $children @{ 1 = @([long]11) } 2; & $expect 'event missing' (& $last) 'fail'
     Add-StartTimeCheck 't' $children @{ 1 = @([long]11); 2 = @([long]22) } 3; & $expect 'too few' (& $last) 'not_run'
     Add-StartTimeCheck 't' @() @{} 1; & $expect 'none' (& $last) 'not_run'
+    Add-StartTimeCheck 't' $children @{ 1 = @([long]11, [long]12); 2 = @([long]22) } 2; & $expect 'a wrong start next to the right one' (& $last) 'fail'
+    Add-StartTimeCheck 't' $children @{ 1 = @([long]11, $null); 2 = @([long]22) } 2; & $expect 'an absent start next to the right one' (& $last) 'fail'
+    Add-StartTimeCheck 't' $children @{ 1 = @([long]11, [long]11); 2 = @([long]22) } 2; & $expect 'a start reported twice' (& $last) 'fail'
+    $known = $children + @{ pid = 1; start = 12 }
+    Add-StartTimeCheck 't' $children @{ 1 = @([long]11, [long]12); 2 = @([long]22) } 2 $known; & $expect 'the other owner of a reused pid' (& $last) 'pass'
+    Add-StartTimeCheck 't' $children @{ 1 = @([long]12); 2 = @([long]22) } 2 $known; & $expect 'only the other owner reported' (& $last) 'fail'
+
+    & $expect 'restore proven' (Get-RestoreProblem $a $aAgain $b) ''
+    $coldAfter = & $sample 'C' 'host' 170 (& $os 23 1800000000 300 $cold @())
+    & $expect 'restore cold-booted' (Get-RestoreProblem $a $coldAfter $b) 'the restored VM booted anew: the checkpoint did not contain the memory'
+    & $expect 'diverge without a restart' (Get-RestoreProblem $a $aAgain $aAgain) 'Diverge did not run in another boot than Before'
+    & $expect 'not restored' (Get-RestoreProblem $a $b $b) 'After runs in the diverged boot: no restore happened'
+    & $expect 'restore unproven' ([bool](Get-RestoreProblem $a $blind $b)) 'True'
+
+    $row = { param($Agent, $Build) [ordered]@{ phase = 'p'; status = 'pass'; agent_sha256 = $Agent; host_build = $Build } }
+    $open = [ordered]@{ phase = 'q'; status = 'not_run' }
+    & $expect 'summary of one system' @(Get-SummaryProblems @((& $row 'a' '1.1'), (& $row 'a' '1.1'), $open)).Count '0'
+    & $expect 'summary of two OS builds' @(Get-SummaryProblems @((& $row 'a' '1.1'), (& $row 'a' '1.2'))).Count '1'
+    & $expect 'summary of two agents' @(Get-SummaryProblems @((& $row 'a' '1.1'), (& $row 'b' '1.1'))).Count '1'
+    & $expect 'summary of an unknown build' @(Get-SummaryProblems @((& $row 'a' $null), (& $row 'a' $null))).Count '1'
+
+    $was = [pscustomobject]@{ w32time_start = 'Manual'; w32time_status = 'Running'; vmictimesync_start = $null; vmictimesync_status = $null; hibernate_enabled = 0; hiberboot_enabled = $null }
+    $is = $was.PSObject.Copy()
+    & $expect 'settings restored' @(Get-SettingDifferences $was $is).Count '0'
+    $is.hiberboot_enabled = 0
+    & $expect 'setting not restored' (Get-SettingDifferences $was $is) "hiberboot_enabled was '', is '0'"
+
     $reused = Get-ReusedPids @(@{ pid = 1; start = 11 }, @{ pid = 1; start = 12 }, @{ pid = 2; start = 22 })
     & $expect 'reused pids' ($reused.Keys -join ',') '1'
 
@@ -316,16 +379,15 @@ if ($Phase -eq 'Summary') {
         else {
             # Recomputed: an edited or cut result must not count as a pass.
             $status = Get-Overall @($latest.checks | ForEach-Object { $_.status })
-            [ordered]@{ phase = $name; status = $status; host_build = $latest.host.build; agent_sha256 = $latest.agent_sha256
+            [ordered]@{ phase = $name; status = $status; host_build = "$($latest.host.product) $($latest.host.build)".Trim(); agent_sha256 = $latest.agent_sha256
                 open = @($latest.checks | Where-Object { $_.status -ne 'pass' } | ForEach-Object { "$($_.status) $($_.id): $($_.reason)" }) }
         }
     }
     $statuses = @($rows | ForEach-Object { $_.status })
-    # Results of different builds do not add up to a validation of one.
-    $builds = @($rows | Where-Object { $_.Contains('agent_sha256') } | ForEach-Object { $_.agent_sha256 } | Sort-Object -Unique)
-    if ($builds.Count -gt 1) { $statuses += 'not_run'; Write-Host "Results of $($builds.Count) different agent builds: $($builds -join ', ')" }
+    $problems = @(Get-SummaryProblems $rows)
+    foreach ($problem in $problems) { $statuses += 'not_run'; Write-Host "not_run: $problem" }
     $overall = Get-Overall $statuses
-    $summary = [ordered]@{ schema = 'trapd/windows-identity-summary/v1'; status = $overall; phases = @($rows) } | ConvertTo-Json -Depth 8
+    $summary = [ordered]@{ schema = 'trapd/windows-identity-summary/v1'; status = $overall; problems = $problems; phases = @($rows) } | ConvertTo-Json -Depth 8
     [void](New-Item -ItemType Directory -Force $ResultDir)
     [IO.File]::WriteAllText((Join-Path $ResultDir 'summary.json'), $summary)
     foreach ($row in $rows) { Write-Host ('{0,-16} {1}' -f $row.phase, $row.status); foreach ($open in $row.open) { Write-Host "                 $open" } }
@@ -335,8 +397,11 @@ if ($Phase -eq 'Summary') {
 $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Needs an elevated shell.' }
 if (Get-Service trapd-agent -ErrorAction SilentlyContinue) { throw 'An installed agent would run next to the one under test.' }
-if (-not $AgentExe) { throw '-AgentExe is required.' }
-$AgentExe = (Resolve-Path -LiteralPath $AgentExe).Path
+$hostPhase = $Phase -in 'RecordHost', 'RestoreHost'
+if (-not $hostPhase) {
+    if (-not $AgentExe) { throw '-AgentExe is required.' }
+    $AgentExe = (Resolve-Path -LiteralPath $AgentExe).Path
+}
 $stepped = $SteppedPhases -contains $Phase
 if ($stepped -and -not $Step) { throw "-Phase $Phase needs -Step Before, then -Step After." }
 if (-not $stepped -and $Step) { throw "-Phase $Phase has no steps." }
@@ -484,13 +549,36 @@ function Get-Witnesses {
 $StateDir = Join-Path $WorkDir 'state'
 $IdentityFile = Join-Path $StateDir 'boot_identity.json'
 
+# Says that this script made the folder, so it may run programs from it and
+# delete in it.
+$WorkMarker = Join-Path $WorkDir '.trapd-identity-lab'
+$HostRecord = Join-Path $WorkDir 'host-settings.json'
+
+# Every user can create folders in C:\ and could plant one, marker included, but
+# not hand it to the Administrators group.
+function Assert-WorkDir {
+    $owner = (Get-Acl -LiteralPath $WorkDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin 'S-1-5-32-544', 'S-1-5-18' -or -not (Test-Path -LiteralPath $WorkMarker -PathType Leaf)) {
+        throw "$WorkDir was not created by this script. Choose another -WorkDir, or check and remove it yourself."
+    }
+}
+
+function Remove-LabTree([string]$Path) {
+    Assert-WorkDir
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
+}
+
 function Initialize-WorkDir {
     if (-not (Test-Path -LiteralPath $WorkDir)) {
         [void](New-Item -ItemType Directory $WorkDir)
         # C:\ lets every user write below it; the agent refuses such a state directory.
         & icacls $WorkDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Cannot protect $WorkDir." }
+        & icacls $WorkDir /setowner '*S-1-5-32-544' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Cannot protect $WorkDir." }
+        [IO.File]::WriteAllText($WorkMarker, 'native_windows_identity.ps1')
     }
+    Assert-WorkDir
     [void](New-Item -ItemType Directory -Force $ResultDir)
 }
 
@@ -499,8 +587,10 @@ function Invoke-Agent([string]$Exe, [scriptblock]$Body = {}, [bool]$Persisted = 
     $bin = Join-Path $WorkDir 'bin'
     [void](New-Item -ItemType Directory -Force $bin)
     # One path per version: the agent pins the digest of its own binary.
-    $copy = Join-Path $bin "$((Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash.Substring(0, 16)).exe"
+    $digest = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
+    $copy = Join-Path $bin "$($digest.Substring(0, 16)).exe"
     if (-not (Test-Path -LiteralPath $copy)) { Copy-Item -LiteralPath $Exe $copy }
+    if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $digest) { throw "$copy is not the agent under test." }
     $settings = @{
         TRAPD_OFFLINE = '1'; TRAPD_OUTPUT = 'stdout'; RUST_LOG = 'info'; TRAPD_STATE_DIR = $StateDir
         TRAPD_CONFIG_DIR = (Join-Path $WorkDir 'config'); TRAPD_LOG_DIR = (Join-Path $WorkDir 'log')
@@ -639,13 +729,14 @@ function Invoke-StartTimes {
     $creates = Get-StartsByPid $events 'create' 'PING.EXE'
     $stops = Get-StartsByPid $events 'terminate' 'PING.EXE'
     $snapshots = Get-StartsByPid $events 'snapshot' 'PING.EXE'
-    Add-StartTimeCheck 'create.equals_getprocesstimes' (Get-Identities $live) $creates $ProcessCount
-    Add-StartTimeCheck 'terminate.equals_getprocesstimes' (Get-Identities $live) $stops $ProcessCount
+    $known = @(Get-Identities (@($live) + @($marker) + @($early)))
+    Add-StartTimeCheck 'create.equals_getprocesstimes' (Get-Identities $live) $creates $ProcessCount $known
+    Add-StartTimeCheck 'terminate.equals_getprocesstimes' (Get-Identities $live) $stops $ProcessCount $known
     # TRAPD-Agent#410: the PING marker as in the #668 probe.
-    Add-StartTimeCheck 'marker.create' (Get-Identities $marker) $creates 1
-    Add-StartTimeCheck 'marker.terminate' (Get-Identities $marker) $stops 1
-    Add-StartTimeCheck 'pre_agent.snapshot' (Get-Identities $early) $snapshots 5
-    Add-StartTimeCheck 'pre_agent.terminate' (Get-Identities $early) $stops 5
+    Add-StartTimeCheck 'marker.create' (Get-Identities $marker) $creates 1 $known
+    Add-StartTimeCheck 'marker.terminate' (Get-Identities $marker) $stops 1 $known
+    Add-StartTimeCheck 'pre_agent.snapshot' (Get-Identities $early) $snapshots 5 $known
+    Add-StartTimeCheck 'pre_agent.terminate' (Get-Identities $early) $stops 5 $known
 
     $all = @($events | Where-Object { (Get-Prop $_ 'class') -eq 'process' -and (Get-Prop $_ 'action') -eq 'terminate' })
     $empty = @($all | Where-Object { $null -eq (Get-Prop $_ 'data.process_start_time') })
@@ -654,7 +745,7 @@ function Invoke-StartTimes {
     else { Add-Check 'terminate.coverage' $(if ($empty.Count -eq 0) { 'pass' } else { 'fail' }) 'every terminate on the host carries a start time' $observed }
 
     $different = @($wmi | Where-Object { $_.native -ne $_.wmi }).Count
-    Add-Check 'wmi.not_equivalent' $(if ($wmi.Count -eq 0) { 'not_run' } else { 'pass' }) 'recorded only: WMI is never used as identity' ([ordered]@{ compared = $wmi.Count; different = $different })
+    Add-Check 'wmi.recorded' $(if ($wmi.Count -eq 0) { 'not_run' } else { 'pass' }) 'recorded only: WMI is never used as identity' ([ordered]@{ compared = $wmi.Count; different = $different })
 }
 
 function Invoke-PidReuse {
@@ -666,26 +757,17 @@ function Invoke-PidReuse {
     $children = @(for ($i = 0; $i -lt $spawned.Length; $i += 2) { [ordered]@{ pid = [int]$spawned[$i]; start = [long]$spawned[$i + 1] } })
     $reused = Get-ReusedPids $children
     $owners = @($children | Where-Object { $reused.ContainsKey([int]$_.pid) })
+    # An owner whose creation time could not be read leaves the check open.
     $minimum = [Math]::Max(2, $owners.Count)
-    # Both owners of a PID must have a stop of their own generation.
+    $owners = @(Get-Identities $owners)
+    # Both owners of a PID must have one stop of their own generation, and no
+    # stop may name a generation that never existed.
     Add-StartTimeCheck 'reuse.create' $owners (Get-StartsByPid $events 'create' 'cmd.exe') $minimum
     Add-StartTimeCheck 'reuse.terminate' $owners (Get-StartsByPid $events 'terminate' 'cmd.exe') $minimum
-    $known = @{}
-    foreach ($child in $children) { $known["$($child.pid)|$($child.start)"] = $true }
-    $stops = Get-StartsByPid $events 'terminate' 'cmd.exe'
-    $foreign = New-Object System.Collections.ArrayList
-    $seen = 0
-    foreach ($id in $reused.Keys) {
-        if (-not $stops.ContainsKey($id)) { continue }
-        foreach ($start in $stops[$id]) { $seen++; if (-not $known.ContainsKey("$id|$start")) { [void]$foreign.Add("$id|$start") } }
-    }
-    $observed = [ordered]@{ spawned = $children.Count; reused_pids = $reused.Count; stops = $seen; unknown_generation = @($foreign) }
-    if ($seen -eq 0) { Add-Check 'reuse.no_invented_generation' 'not_run' 'no PID was reused, or no stop was seen' $observed }
-    else { Add-Check 'reuse.no_invented_generation' $(if ($foreign.Count -eq 0) { 'pass' } else { 'fail' }) 'every stop names a generation that existed' $observed }
 }
 
 function Invoke-SwitchOff {
-    Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-LabTree $StateDir
     $samples = @((Get-Sample -Persisted $false), (Get-Sample -Persisted $false))
     $observed = @($samples | ForEach-Object { [ordered]@{ boot_ids = $_.boot_ids; scopes = $_.scopes } })
     if (@($samples | Where-Object { $_.events -lt 1 }).Count -gt 0) { Add-Check 'off.scope' 'not_run' 'an agent run recorded no events' $observed; return }
@@ -738,10 +820,11 @@ function Invoke-Metadata {
         $observed = [ordered]@{ boot_ids = $blocked.boot_ids; scopes = $blocked.scopes }
         if ($blocked.events -lt 1) { Add-Check 'metadata.unwritable' 'not_run' 'the agent run recorded no events' $observed }
         else { Add-Check 'metadata.unwritable' $(if (@($blocked.scopes).Count -eq 1 -and @($blocked.scopes)[0] -eq 'agent_process') { 'pass' } else { 'fail' }) 'falls back to a marked per-process id' $observed }
-    } finally { Remove-Item -LiteralPath $IdentityFile -Recurse -Force }
+    } finally { Remove-LabTree $IdentityFile }
 }
 
 function Invoke-TimeChange {
+    Assert-HostRecord
     $before = Get-Sample
     foreach ($offset in 600, -600) {
         $name = $(if ($offset -gt 0) { 'forward' } else { 'backward' })
@@ -787,7 +870,59 @@ function Get-DivergeRecord { Join-Path $ResultDir 'SnapshotRestore.diverge.json'
 function Save-Json([string]$Path, $Value) { [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 12)) }
 function Read-Json([string]$Path) { [IO.File]::ReadAllText($Path) | ConvertFrom-Json }
 
+function Get-HostSettings {
+    $settings = [ordered]@{}
+    # vmictimesync: Hyper-V's time integration, absent elsewhere.
+    foreach ($name in 'w32time', 'vmictimesync') {
+        $service = Get-Service $name -ErrorAction SilentlyContinue
+        $settings["${name}_start"] = $(if ($service) { "$($service.StartType)" } else { $null })
+        $settings["${name}_status"] = $(if ($service) { "$($service.Status)" } else { $null })
+    }
+    $settings['hibernate_enabled'] = Get-RegistryDword 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled'
+    $settings['hiberboot_enabled'] = Get-RegistryDword $HiberbootKey 'HiberbootEnabled'
+    [pscustomobject]$settings
+}
+$HiberbootKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+
+function Assert-HostRecord {
+    if (-not (Test-Path -LiteralPath $HostRecord)) { throw 'Run -Phase RecordHost first, before changing any host setting.' }
+}
+
+function Invoke-RecordHost {
+    if (Test-Path -LiteralPath $HostRecord) { throw "$HostRecord exists; a second record could hold changed values." }
+    $settings = Get-HostSettings
+    Save-Json $HostRecord $settings
+    $settings | Format-List | Out-Host
+}
+
+# Exit code 0 only when every recorded setting reads back as recorded.
+function Invoke-RestoreHost {
+    Assert-HostRecord
+    $original = Read-Json $HostRecord
+    foreach ($name in 'w32time', 'vmictimesync') {
+        $service = Get-Service $name -ErrorAction SilentlyContinue
+        $start = Get-Prop $original "${name}_start"
+        if (-not $service -or -not $start) { continue }
+        if ("$($service.StartType)" -ne $start) { Set-Service $name -StartupType $start }
+        $status = Get-Prop $original "${name}_status"
+        if ($status -eq 'Running') { Start-Service $name } elseif ($status -eq 'Stopped') { Stop-Service $name -Force }
+    }
+    # First: switching hibernation can change HiberbootEnabled too.
+    $hibernate = Get-Prop $original 'hibernate_enabled'
+    if ($null -ne $hibernate -and $hibernate -ne (Get-HostSettings).hibernate_enabled) {
+        & powercfg /hibernate $(if ($hibernate -ne 0) { 'on' } else { 'off' })
+    }
+    $hiberboot = Get-Prop $original 'hiberboot_enabled'
+    if ($null -ne $hiberboot) { Set-ItemProperty -LiteralPath $HiberbootKey -Name HiberbootEnabled -Value $hiberboot -Type DWord }
+    else { Remove-ItemProperty -LiteralPath $HiberbootKey -Name HiberbootEnabled -ErrorAction SilentlyContinue }
+    $open = @(Get-SettingDifferences $original (Get-HostSettings))
+    foreach ($difference in $open) { Write-Host "NOT RESTORED: $difference" }
+    if ($open.Count -gt 0) { exit 1 }
+    Write-Host 'Host settings are as recorded. Settings of the hypervisor itself are yours to restore.'
+}
+
 function Invoke-Before {
+    if ($Phase -in 'Hibernate', 'FastStartup') { Assert-HostRecord }
     Remove-Item -LiteralPath (Get-PendingFile), (Get-DivergeMarker) -Force -ErrorAction SilentlyContinue
     $sample = Get-Sample
     $problem = Get-IdentityProblem $sample
@@ -800,6 +935,7 @@ function Invoke-Diverge {
     $pending = Read-Json (Get-PendingFile)
     if ($ResultDir.StartsWith($WorkDir, [StringComparison]::OrdinalIgnoreCase)) { throw '-ResultDir must be outside the restored disk.' }
     $sample = Get-Sample
+    if ((Compare-Session $pending.sample $sample) -ne 'new') { throw 'Still the boot of -Step Before. Restart the VM first.' }
     Save-Json (Get-DivergeRecord) ([ordered]@{ nonce = $pending.nonce; sample = $sample })
     [IO.File]::WriteAllText((Get-DivergeMarker), $pending.nonce)
     Write-Host 'Recorded. Now restore the snapshot, then run -Step After.'
@@ -819,6 +955,7 @@ function Invoke-After {
         else {
             $diverged = Read-Json (Get-DivergeRecord)
             if ($diverged.nonce -ne $pending.nonce) { $problem = 'the Diverge record belongs to another run' }
+            else { $problem = Get-RestoreProblem $before $after $diverged.sample }
             $samples += $diverged.sample
         }
     } else { $problem = Get-ScenarioProblem $Phase $before $after $session }
@@ -826,13 +963,16 @@ function Invoke-After {
         Add-Check "$Phase.boot_id" 'not_run' "scenario not proven: $problem" (Get-PairObservation $before $after $session)
         return
     }
+    # After a restore this demands the UUID of the restored boot.
     Add-BootPairCheck "$Phase.boot_id" $before $after $session
+    if ($Phase -eq 'SnapshotRestore') { Add-BootPairCheck "$Phase.diverged_boot_id" $before $diverged.sample 'new' }
     Add-MarkerChecks $Phase $before $after $session
     Add-RunIdCheck "$Phase.run_id" $samples
     Remove-Item -LiteralPath (Get-PendingFile) -Force
 }
 
 Initialize-WorkDir
+if ($hostPhase) { & "Invoke-$Phase"; exit 0 }
 if ($Step -eq 'Before') { Invoke-Before; exit 0 }
 if ($Step -eq 'Diverge') { Invoke-Diverge; exit 0 }
 
