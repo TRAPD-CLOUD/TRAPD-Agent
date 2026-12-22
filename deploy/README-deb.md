@@ -119,6 +119,10 @@ Interaction between dpkg and the self-update:
   trapd-agent` restores it. Upgrades are never gated. A root user can still
   bypass a package script; the honest promise is that an unauthorized stop or
   removal is reported (`selfprotect.service_stop_requested`), not prevented.
+  Once the agent has accepted a signed policy statement, the token may live at
+  most 15 minutes and the running agent must reach the backend: the removal
+  waits up to 90 seconds for a signed time and is otherwise refused with
+  `rejected_time_uncertain`.
 - **purge**: deletes `/var/lib/trapd`, `/var/log/trapd`, `/etc/trapd` and
   `/etc/trapd-release`. **This removes the device credentials and the mTLS key;
   the device has to pair again.** Symlinked data directories are unlinked, never followed.

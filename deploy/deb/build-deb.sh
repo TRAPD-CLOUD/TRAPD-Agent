@@ -116,6 +116,8 @@ grep -v '^[[:space:]]*#' "$ROOT/usr/lib/systemd/system/trapd-guard.service" | gr
     && die "trapd-guard.service still references /usr/local/bin outside comments"
 install -m 0644 "$HERE/trapd-agent-update.service" "$ROOT/usr/lib/systemd/system/trapd-agent-update.service"
 install -m 0644 "$HERE/trapd-agent-update.path" "$ROOT/usr/lib/systemd/system/trapd-agent-update.path"
+install -m 0644 "$HERE/trapd-trust.service" "$ROOT/usr/lib/systemd/system/trapd-trust.service"
+install -m 0644 "$HERE/trapd-trust.socket" "$ROOT/usr/lib/systemd/system/trapd-trust.socket"
 # Suspend announcement (SIGUSR2 -> final heartbeat), see deploy/trapd-agent-sleep.
 install -m 0755 "$DEPLOY_DIR/trapd-agent-sleep" "$ROOT/usr/lib/systemd/system-sleep/trapd-agent"
 

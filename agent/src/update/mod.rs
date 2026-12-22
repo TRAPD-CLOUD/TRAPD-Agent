@@ -544,6 +544,7 @@ pub fn run_apply_helper() -> Result<()> {
             units::spawn_repair(&exe)?;
             return Ok(());
         }
+        units::ensure_trust_socket(&units::Systemctl);
     }
     // The helper runs from, and trusts files in, the staging directory.
     #[cfg(windows)]

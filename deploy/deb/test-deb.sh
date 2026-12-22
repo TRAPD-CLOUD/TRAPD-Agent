@@ -60,7 +60,7 @@ LIST="$(dpkg-deb --contents "$DEB1")"
 for p in ./usr/bin/trapd-agent ./usr/lib/trapd-agent/trapd-agent-exec ./etc/trapd/ca.crt \
          ./etc/trapd/command_signing.pub ./etc/trapd-release/release_signing.pub \
          ./usr/lib/systemd/system/trapd-agent.service ./usr/lib/systemd/system/trapd-guard.service ./usr/lib/systemd/system/trapd-agent-update.path \
-         ./usr/lib/systemd/system/trapd-agent-update.service ./usr/lib/systemd/system-sleep/trapd-agent \
+         ./usr/lib/systemd/system/trapd-agent-update.service ./usr/lib/systemd/system/trapd-trust.service ./usr/lib/systemd/system/trapd-trust.socket ./usr/lib/systemd/system-sleep/trapd-agent \
          ./etc/logrotate.d/trapd ./usr/share/trapd-agent/deception.conf; do
     grep -q " ${p}\$" <<<"$LIST" && ok "contains $p" || fail "missing $p"
 done

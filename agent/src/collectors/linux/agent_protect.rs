@@ -41,9 +41,16 @@ const UNIT_FILES: &[&str] = &[
     "trapd-agent.service",
     "trapd-agent-update.service",
     "trapd-agent-update.path",
+    "trapd-trust.service",
+    "trapd-trust.socket",
 ];
 /// Drop-ins (`trapd-agent.service.d/*.conf`) can override `ExecStart=`.
-const UNIT_DROPIN_DIRS: &[&str] = &["trapd-agent.service.d", "trapd-agent-update.service.d"];
+const UNIT_DROPIN_DIRS: &[&str] = &[
+    "trapd-agent.service.d",
+    "trapd-agent-update.service.d",
+    "trapd-trust.service.d",
+    "trapd-trust.socket.d",
+];
 
 /// Seconds after the last in-process atomic write during which a rewrite of the
 /// same path is treated as the agent's own.
