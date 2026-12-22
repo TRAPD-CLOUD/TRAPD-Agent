@@ -651,13 +651,13 @@ jobs:
           echo "${n} release statements verify against the pinned release key."
 
       # Debian package with the hosted service's PUBLIC trust anchors baked in,
-      # built after the statements are signed and verified so it can carry the
-      # release's binary.sig (the startup integrity check then verifies the
-      # signature, not only the hash baseline). Its checksum is added here.
       # so a double-click / `apt install ./x.deb` install pairs without any
       # configuration. Values come from repository variables (never secrets) and
-      # go through env, not into the script text. Without all five variables no
-      # package is built; the web installer remains the way to install.
+      # go through env, not into the script text. Without the four required
+      # variables no package is built; the web installer remains the way to
+      # install. Built after the statements are signed and verified so it can
+      # carry the release's binary.sig (the startup integrity check then verifies
+      # the signature, not only the hash baseline); its checksum is added here.
       - name: Build Debian package (hosted trust anchors)
         id: deb
         env:
