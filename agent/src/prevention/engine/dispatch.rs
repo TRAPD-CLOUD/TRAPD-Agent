@@ -93,7 +93,8 @@ impl Engine {
                 self.cmd_unblock_ip(ip, &cmd_id).await;
             }
             CommandPayload::UpdatePolicy { rules } => {
-                self.cmd_update_policy(rules.clone(), &cmd_id).await;
+                self.cmd_update_policy(rules.clone(), env.issued_at, &cmd_id)
+                    .await;
             }
             CommandPayload::InstallPackage { name } => {
                 self.cmd_package(software::Operation::Install(name), &cmd_id)
@@ -254,7 +255,7 @@ impl Engine {
 /// large dumps) without stalling a runtime worker. `block_in_place` rather than
 /// `spawn_blocking`: the command's result slot is a task-local and must stay
 /// visible. A current-thread runtime (tests) cannot hand its worker over.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn blocking<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),

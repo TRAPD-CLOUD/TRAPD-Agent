@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{interval, Duration};
 use tracing::warn;
+use trapd_platform::procstart::canonical_start_time;
 use trapd_response::process::is_kernel_thread;
 use walkdir::WalkDir;
 
@@ -19,7 +20,7 @@ use crate::schema::{
     AgentEvent, DetectionData, EventAction, EventClass, EventData, MemoryAnomalyData,
     ProcessCreateData, ProcessTerminateData, Severity,
 };
-use crate::telemetry::identity::parent_generation_before_child;
+use crate::telemetry::identity::{parent_generation_before_child, process_start_time};
 use crate::telemetry::metrics::{metrics, CollectorMode};
 use crate::telemetry::{Enrichment, EnrichmentError};
 
@@ -39,9 +40,9 @@ struct ProcessDiff {
     /// PIDs newly observed, including PIDs that were recycled onto a new
     /// process since the previous poll.
     created: Vec<i32>,
-    /// `(pid, name)` of processes that are gone, including the previous
-    /// occupant of a recycled PID.
-    terminated: Vec<(i32, String)>,
+    /// Processes that are gone, including the previous occupant of a recycled
+    /// PID, each with what was known about it while it ran.
+    terminated: Vec<(i32, KnownProcess)>,
 }
 
 pub struct ProcessCollector {
@@ -93,7 +94,7 @@ fn diff_processes(
                 let now = crate::telemetry::ProcessKey::new(*pid, info.process_start_time);
                 if before.provably_different_from(&now) {
                     // The PID was recycled: report both halves.
-                    diff.terminated.push((*pid, prev.name.clone()));
+                    diff.terminated.push((*pid, prev.clone()));
                     diff.created.push(*pid);
                 }
             }
@@ -102,15 +103,25 @@ fn diff_processes(
 
     for (pid, prev) in known {
         if !current.contains_key(pid) {
-            diff.terminated.push((*pid, prev.name.clone()));
+            diff.terminated.push((*pid, prev.clone()));
         }
     }
 
     // Deterministic order keeps the emitted event stream reproducible, which
     // matters for both tests and for reading a live event log.
     diff.created.sort_unstable();
-    diff.terminated.sort_unstable();
+    diff.terminated.sort_unstable_by_key(|(pid, _)| *pid);
     diff
+}
+
+/// The payload for a process that is gone: its own start time as last polled,
+/// never that of a process that has taken over the PID since.
+fn terminate_data(pid: i32, gone: KnownProcess) -> ProcessTerminateData {
+    ProcessTerminateData {
+        pid,
+        name: gone.name,
+        process_start_time: gone.start_time,
+    }
 }
 
 /// True if `path` currently has its SUID bit set.  `stat()`s the binary.
@@ -253,9 +264,13 @@ fn collect_processes(
                 continue;
             }
         };
-        if known
-            .get(&stat.pid)
-            .is_some_and(|old| old.start_time == Some(stat.starttime))
+        // The kernel's own value, which makes this process distinguishable from
+        // a later one reusing its PID.
+        let start_time = canonical_start_time(stat.starttime);
+        if start_time.is_some()
+            && known
+                .get(&stat.pid)
+                .is_some_and(|old| old.start_time == start_time)
         {
             out.insert(
                 stat.pid,
@@ -263,7 +278,7 @@ fn collect_processes(
                     pid: stat.pid,
                     ppid: stat.ppid,
                     name: stat.comm,
-                    process_start_time: Some(stat.starttime),
+                    process_start_time: start_time,
                     ..Default::default()
                 },
             );
@@ -316,7 +331,7 @@ fn collect_processes(
         let exe_sha256 = if exe.is_empty() {
             None
         } else {
-            super::exehash::hash_process_image(stat.pid as u32, Some(stat.starttime), uid)
+            super::exehash::hash_process_image(stat.pid as u32, start_time, uid)
         };
 
         let data = ProcessCreateData {
@@ -328,10 +343,7 @@ fn collect_processes(
             uid,
             username,
             exe_sha256,
-            // `stat.starttime` is field 22 straight from the kernel — the same
-            // value that makes this process distinguishable from a later one
-            // reusing its PID.
-            process_start_time: Some(stat.starttime),
+            process_start_time: start_time,
             parent_start_time: None,
             parent_exe: None,
             logical_parent: None,
@@ -434,14 +446,25 @@ impl Collector for ProcessCollector {
                     }
 
                     // Check for rwx anonymous memory mappings (fileless shellcode indicator).
-                    for (region, perms) in check_rwx_maps(pid) {
+                    let mappings = check_rwx_maps(pid);
+                    // The mappings are this process's only if it still holds
+                    // the PID after they were read.
+                    let mapped_start = info.process_start_time.filter(|start| {
+                        !mappings.is_empty() && process_start_time(pid) == Some(*start)
+                    });
+                    for (region, perms) in mappings {
                         let anomaly = AgentEvent::new(
                             agent_id.clone(),
                             hostname.clone(),
                             EventClass::Memory,
                             EventAction::MemoryAnomaly,
                             Severity::High,
-                            EventData::MemoryAnomaly(MemoryAnomalyData { pid, region, perms }),
+                            EventData::MemoryAnomaly(MemoryAnomalyData {
+                                pid,
+                                region,
+                                perms,
+                                process_start_time: mapped_start,
+                            }),
                         );
                         if tx.send(anomaly).await.is_err() {
                             return Ok(());
@@ -491,14 +514,14 @@ impl Collector for ProcessCollector {
             }
 
             // Terminated processes
-            for (pid, name) in diff.terminated {
+            for (pid, gone) in diff.terminated {
                 let event = AgentEvent::new(
                     agent_id.clone(),
                     hostname.clone(),
                     EventClass::Process,
                     EventAction::Terminate,
                     Severity::Info,
-                    EventData::ProcessTerminate(ProcessTerminateData { pid, name }),
+                    EventData::ProcessTerminate(terminate_data(pid, gone)),
                 );
                 if tx.send(event).await.is_err() {
                     return Ok(());
@@ -585,7 +608,7 @@ mod tests {
         let after = HashMap::new();
         let diff = diff_processes(&before, &after);
         assert!(diff.created.is_empty());
-        assert_eq!(diff.terminated, vec![(100, "bash".to_string())]);
+        assert_eq!(diff.terminated, vec![known(100, "bash", Some(5))]);
     }
 
     #[test]
@@ -603,8 +626,8 @@ mod tests {
         );
         assert_eq!(
             diff.terminated,
-            vec![(100, "bash".to_string())],
-            "and so must the one that gave it up, under its own name"
+            vec![known(100, "bash", Some(5))],
+            "and so must the one that gave it up, under its own name and start"
         );
     }
 
@@ -638,7 +661,64 @@ mod tests {
         let before = HashMap::from([known(100, "sshd", Some(1))]);
         let after = HashMap::from([seen(100, "cryptominer", Some(2))]);
         let diff = diff_processes(&before, &after);
-        assert_eq!(diff.terminated, vec![(100, "sshd".to_string())]);
+        assert_eq!(diff.terminated, vec![known(100, "sshd", Some(1))]);
+    }
+
+    #[test]
+    fn a_terminate_event_carries_the_start_of_the_process_that_exited() {
+        // PID 100 was recycled: 5 exited, 9_999 is the new occupant.
+        let before = HashMap::from([known(100, "bash", Some(5)), known(200, "unread", None)]);
+        let after = HashMap::from([seen(100, "nc", Some(9_999))]);
+        let ended: Vec<_> = diff_processes(&before, &after)
+            .terminated
+            .into_iter()
+            .map(|(pid, gone)| terminate_data(pid, gone))
+            .collect();
+        assert_eq!(ended[0].name, "bash");
+        assert_eq!(ended[0].process_start_time, Some(5));
+        assert_eq!(ended[1].name, "unread");
+        assert_eq!(ended[1].process_start_time, None, "unknown stays absent");
+        assert!(serde_json::to_value(&ended[1])
+            .unwrap()
+            .get("process_start_time")
+            .is_none());
+    }
+
+    /// Field 22 as the kernel prints it, read without the agent's parser.
+    fn raw_start_ticks(pid: i32) -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after_comm = stat.rsplit_once(") ").unwrap().1;
+        after_comm.split(' ').nth(19).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn a_real_process_is_reported_with_the_ticks_proc_shows_from_start_to_end() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        // The build environment runs in the host's time namespace, or in one
+        // whose offset the agent has to take out again.
+        let expected = canonical_start_time(raw_start_ticks(pid));
+        assert!(expected.is_some());
+
+        let running = collect_processes(&HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(running[&pid].process_start_time, expected);
+        let known = snapshot_known(&running);
+        // The second poll takes the shortcut for an unchanged process.
+        let again = collect_processes(&HashMap::new(), &known).unwrap();
+        assert_eq!(again[&pid].process_start_time, expected);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let after = collect_processes(&HashMap::new(), &known).unwrap();
+        let (pid, gone) = diff_processes(&known, &after)
+            .terminated
+            .into_iter()
+            .find(|(gone, _)| *gone == pid)
+            .unwrap();
+        assert_eq!(terminate_data(pid, gone).process_start_time, expected);
     }
 
     #[test]
@@ -658,7 +738,7 @@ mod tests {
         assert_eq!(diff.created, vec![3, 4]);
         assert_eq!(
             diff.terminated,
-            vec![(2, "gone".to_string()), (3, "recycled".to_string())]
+            vec![known(2, "gone", Some(2)), known(3, "recycled", Some(3))]
         );
     }
 

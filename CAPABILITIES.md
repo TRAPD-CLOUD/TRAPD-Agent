@@ -233,7 +233,7 @@ reject config from a backend not updated in lockstep.
 | Capability | Status | Notes |
 |------------|--------|-------|
 | Process termination | ✅ | userspace SIGKILL + kernel `bpf_send_signal` (comm rules) |
-| **Inline network IoC enforcement** | ✅ **NEW** | `Ip`/`Cidr`/`Port`/`Domain` Block rules now drop the destination (nft/iptables) **and** SIGKILL the connecting process on a matching flow; `Domain` rules drop every resolved A/AAAA. Network analogue of `enforce_exec`. |
+| **Inline network IoC enforcement** | 🟡 | `Port` Block rules drop the destination (nft/iptables) **and** SIGKILL the connecting process on a matching flow. `Ip`/`Cidr`/`Domain` Block rules **monitor only** until the agent can prove the current time; `Sha256` rules block from the local policy file only. See `docs/ioc-blocking-authorization.md`. |
 | Network containment / isolation | ✅ | nftables (preferred) + iptables fallback, allow-list carve-outs |
 | File quarantine | ✅ | move + `chmod 000` + `chattr +i`, restore by id |
 | Auto-response playbooks | ✅ | opt-in, severity/confidence-gated, cooldown, allowlist, fully audited |
@@ -273,7 +273,7 @@ acknowledged, still queued, or dropped with a named, counted reason.
 |------------|--------|-------|
 | Stable `event_id` across retry / recovery / restart | ✅ | assigned once; backend dedupes idempotently (at-least-once) |
 | Provenance (`boot_id`, `sequence_number`, monotonic clock) | ✅ | a sequence gap is direct evidence of loss; ordering survives NTP steps |
-| PID-reuse-safe process identity | ✅ | `(boot_id, pid, start_time)`; the `/proc` poller reports a recycled PID as terminate+create instead of missing both |
+| PID-reuse-safe process identity | ✅ | `(boot_id, pid, start_time)`; the `/proc` poller reports a recycled PID as terminate+create instead of missing both. Windows: `process.terminate` carries the creation FILETIME; `boot_id` is per agent process unless `TRAPD_PERSISTED_BOOT_ID=1` (opt-in until validated, `docs/process-identity-validation-windows.md`) |
 | Checksummed, crash-safe persistent queue | ✅ | CRC-32 per record, length validated before allocation, `0600`/`0700`, atomic compaction |
 | Torn tail vs. corruption distinguished | ✅ | interrupted append is expected; a checksum mismatch escalates to `recovery_required` |
 | Partial / duplicate / out-of-order acknowledgement | ✅ | unconfirmed events stay queued — silence is not consent |

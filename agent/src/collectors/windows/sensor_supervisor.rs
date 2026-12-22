@@ -40,10 +40,15 @@ impl Collector for SensorSupervisor {
             let (tx, agent_id, hostname) = (tx.clone(), agent_id.clone(), hostname.clone());
             AbortOnDrop(tokio::spawn(async move {
                 loop {
+                    const NAME: &str = "WindowsEtwFileActorCollector";
                     let mut c = super::etw::EtwFileActorCollector;
-                    if let Err(error) = c.run(tx.clone(), agent_id.clone(), hostname.clone()).await
-                    {
-                        tracing::warn!(%error, "file-actor ETW sensor unavailable; retrying");
+                    crate::telemetry::detectors::started(NAME);
+                    match c.run(tx.clone(), agent_id.clone(), hostname.clone()).await {
+                        Err(error) => {
+                            crate::telemetry::detectors::faulted(NAME, "session_failed");
+                            tracing::warn!(%error, "file-actor ETW sensor unavailable; retrying");
+                        }
+                        Ok(()) => crate::telemetry::detectors::finished(NAME),
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 }
@@ -60,20 +65,34 @@ impl Collector for SensorSupervisor {
             &self.config,
         ))));
         loop {
+            const ETW: &str = "WindowsEtwCollector";
             let enabled = self.config.read().map(|c| c.etw_enabled).unwrap_or(false);
+            if !enabled {
+                crate::telemetry::detectors::set_policy_enabled(ETW, false);
+            }
             if enabled {
+                crate::telemetry::detectors::started(ETW);
                 let mut etw = super::etw::EtwCollector::new(self.config.clone());
                 let attempt = etw.run(tx.clone(), agent_id.clone(), hostname.clone());
                 tokio::pin!(attempt);
                 loop {
                     tokio::select! {
                         result = &mut attempt => {
-                            if let Err(error) = result { tracing::warn!(%error, "ETW unavailable; polling remains active"); }
+                            match result {
+                                Err(error) => {
+                                    crate::telemetry::detectors::faulted(ETW, "session_failed");
+                                    tracing::warn!(%error, "ETW unavailable; polling remains active");
+                                }
+                                Ok(()) => crate::telemetry::detectors::finished(ETW),
+                            }
                             break;
                         }
                         _ = tx.closed() => return Ok(()),
                         _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
-                            if !self.config.read().map(|c| c.etw_enabled).unwrap_or(false) { break; }
+                            if !self.config.read().map(|c| c.etw_enabled).unwrap_or(false) {
+                                crate::telemetry::detectors::set_policy_enabled(ETW, false);
+                                break;
+                            }
                         }
                     }
                 }

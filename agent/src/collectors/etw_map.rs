@@ -186,6 +186,21 @@ pub fn same_process_generation(start: Option<u64>, current: Option<u64>, observe
     start.is_some_and(|s| s > 0 && current == Some(s) && observed >= 0 && observed as u64 >= s)
 }
 
+/// Creation time of the process a Kernel-Process record names, as the FILETIME
+/// `GetProcessTimes` reports for it (TRAPD#668: bit-identical).
+///
+/// Zero, a value no FILETIME can have (negative as `i64`) or a property of
+/// another width is unknown. It is not compared with the record time: a clock
+/// set back between start and exit would discard a correct identity.
+pub fn create_time(rec: &EtwRecord) -> Option<u64> {
+    const NAMES: &[&str] = &["CreateTime"];
+    if rec.raw(NAMES)?.len() != 8 {
+        return None;
+    }
+    rec.int(NAMES)
+        .filter(|t| i64::try_from(*t).is_ok_and(|t| t > 0))
+}
+
 /// The image path a Kernel-Process start record carries itself, if any.
 pub fn start_image_name(rec: &EtwRecord) -> Option<String> {
     rec.str(&["ImageName", "ImageFileName"])
@@ -250,7 +265,7 @@ pub fn process_start(
         uid: 0,
         username,
         exe_sha256: enrich.exe_sha256,
-        process_start_time: rec.int(&["CreateTime"]).filter(|t| *t > 0),
+        process_start_time: create_time(rec),
         parent_start_time: None,
         parent_exe: None,
         logical_parent: None,
@@ -259,7 +274,19 @@ pub fn process_start(
 }
 
 /// Kernel-Process event 2 → process terminate.
-pub fn process_stop(rec: &EtwRecord, devices: &DeviceMap) -> Option<ProcessTerminateData> {
+///
+/// The start time comes from the record. Without one, `cached` (the start the
+/// decoder last saw for a PID) is used only while `live` still reads the same
+/// creation time: a PID has one holder at a time, and the cached start came
+/// earlier in this ordered stream, so that holder is the process that
+/// stopped. The cache alone proves nothing, because a lost start record leaves
+/// the previous generation in it. The exit time is never a substitute.
+pub fn process_stop(
+    rec: &EtwRecord,
+    devices: &DeviceMap,
+    cached: impl FnOnce(i32) -> Option<u64>,
+    live: impl FnOnce(i32) -> Option<u64>,
+) -> Option<ProcessTerminateData> {
     if rec.provider != KERNEL_PROCESS || rec.id != 2 {
         return None;
     }
@@ -268,7 +295,13 @@ pub fn process_stop(rec: &EtwRecord, devices: &DeviceMap) -> Option<ProcessTermi
         .str(&["ImageName", "ImageFileName"])
         .map(|p| basename(&device_to_dos(&p, devices)))
         .unwrap_or_default();
-    Some(ProcessTerminateData { pid, name })
+    Some(ProcessTerminateData {
+        pid,
+        name,
+        process_start_time: create_time(rec).or_else(|| {
+            cached(pid).filter(|s| same_process_generation(Some(*s), live(pid), rec.timestamp))
+        }),
+    })
 }
 
 /// Kernel-Process event 5 → (pid, loaded image path).
@@ -1704,7 +1737,8 @@ mod tests {
                 ("ImageName", s("\\Device\\HarddiskVolume3\\x\\y.exe")),
             ],
         );
-        assert_eq!(process_stop(&stop, &devices()).unwrap().name, "y.exe");
+        let p = process_stop(&stop, &devices(), |_| None, |_| None).unwrap();
+        assert_eq!(p.name, "y.exe");
         let load = rec(
             KERNEL_PROCESS,
             5,
@@ -1720,6 +1754,107 @@ mod tests {
             image_load(&load, &devices()).unwrap(),
             (9, "C:\\Users\\a\\AppData\\x.dll".to_string())
         );
+    }
+
+    const CREATED: u64 = 134_420_217_057_556_179;
+    const EXITED: u64 = CREATED + 150_000_000;
+
+    fn stop_rec(create_time: Option<EtwValue>) -> EtwRecord {
+        let mut props = vec![
+            ("ProcessID", int(5264, 4)),
+            ("ExitTime", int(EXITED, 8)),
+            ("ImageName", s("PING.EXE")),
+        ];
+        props.extend(create_time.map(|v| ("CreateTime", v)));
+        let mut r = rec(KERNEL_PROCESS, 2, &props);
+        r.timestamp = EXITED as i64;
+        r
+    }
+
+    /// Issue #410: start and stop name the same generation.
+    #[test]
+    fn a_stop_carries_the_start_time_of_its_start_event() {
+        let start = rec(
+            KERNEL_PROCESS,
+            1,
+            &[
+                ("ProcessID", int(5264, 4)),
+                ("CreateTime", int(CREATED, 8)),
+                ("ImageName", s("C:\\Windows\\System32\\PING.EXE")),
+            ],
+        );
+        let create = process_start(&start, &devices(), ProcessEnrichment::default()).unwrap();
+        // The record wins over a cache that still holds an older generation.
+        let stop = process_stop(
+            &stop_rec(Some(int(CREATED, 8))),
+            &devices(),
+            |_| Some(CREATED - 1),
+            |_| Some(CREATED - 1),
+        )
+        .unwrap();
+        assert_eq!(stop.process_start_time, Some(CREATED));
+        assert_eq!(
+            (stop.pid, stop.process_start_time),
+            (create.pid, create.process_start_time)
+        );
+    }
+
+    #[test]
+    fn a_stop_of_an_unknown_process_carries_no_start_time() {
+        let stop = process_stop(&stop_rec(None), &devices(), |_| None, |_| Some(CREATED)).unwrap();
+        assert_eq!(stop.process_start_time, None, "never the exit time");
+        assert!(!serde_json::to_string(&stop)
+            .unwrap()
+            .contains("process_start_time"));
+    }
+
+    #[test]
+    fn the_cached_start_is_used_only_for_the_proven_generation() {
+        let start = |cached: Option<u64>, live: Option<u64>| {
+            process_stop(&stop_rec(None), &devices(), |_| cached, |_| live)
+                .unwrap()
+                .process_start_time
+        };
+        assert_eq!(start(Some(CREATED), Some(CREATED)), Some(CREATED));
+        assert_eq!(start(Some(CREATED), None), None, "already gone: unproven");
+        assert_eq!(start(Some(CREATED), Some(CREATED + 9)), None, "reused PID");
+        assert_eq!(start(Some(0), Some(0)), None);
+        // Created after this stop was recorded: another process.
+        assert_eq!(start(Some(EXITED + 1), Some(EXITED + 1)), None);
+    }
+
+    #[test]
+    fn an_implausible_creation_time_is_unknown() {
+        for bad in [
+            int(0, 8),
+            int(u64::MAX, 8),
+            int(1 << 63, 8),
+            int(CREATED & 0xffff_ffff, 4),
+            EtwValue::Bytes(vec![1; 7]),
+            EtwValue::Bytes(CREATED.to_le_bytes().to_vec()),
+            s("134420217057556179"),
+        ] {
+            let r = stop_rec(Some(bad.clone()));
+            assert_eq!(create_time(&r), None, "{bad:?}");
+            let stop = process_stop(&r, &devices(), |_| None, |_| None).unwrap();
+            assert_eq!(stop.process_start_time, None, "{bad:?}");
+            let start = rec(
+                KERNEL_PROCESS,
+                1,
+                &[("ProcessID", int(7, 4)), ("CreateTime", bad)],
+            );
+            assert_eq!(
+                process_start(&start, &devices(), ProcessEnrichment::default())
+                    .unwrap()
+                    .process_start_time,
+                None
+            );
+        }
+        assert_eq!(create_time(&stop_rec(Some(int(CREATED, 8)))), Some(CREATED));
+        // The clock was set back while it ran: still its creation time.
+        let mut r = stop_rec(Some(int(CREATED, 8)));
+        r.timestamp = CREATED as i64 - 36_000_000_000;
+        assert_eq!(create_time(&r), Some(CREATED));
     }
 
     #[test]

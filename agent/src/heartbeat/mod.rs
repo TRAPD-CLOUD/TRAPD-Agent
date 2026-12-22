@@ -12,6 +12,7 @@
 
 pub mod echo;
 pub mod lifecycle;
+pub mod process_identity;
 pub mod suspend;
 
 use std::collections::BTreeMap;
@@ -58,10 +59,16 @@ struct HeartbeatPayload {
     /// messages hybrid (plan phase 5.1).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sig_hybrid: bool,
+    /// Unit and scope of the process identities in this agent's events (ADR
+    /// B-0025 D2). Additive; older backends ignore it.
+    process_identity: process_identity::ProcessIdentity,
     /// Delivery accounting since process start, to verify loss after outages.
     pipeline: PipelineCounters,
     /// What the sensors can currently see (empty object when unknown).
     coverage: crate::telemetry::coverage::Coverage,
+    /// Per-detector state and per-capability roll-up (ADR B-0030 D4).
+    /// Additive; older backends ignore it.
+    detectors: crate::telemetry::detectors::DetectorsBlock,
     /// Findings of shadow-mode rules since the last accepted beat.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     shadow_hits: std::collections::BTreeMap<String, u64>,
@@ -87,6 +94,11 @@ struct HeartbeatPayload {
 /// `agent_last_restart`.
 #[derive(Serialize, Debug, PartialEq, Eq)]
 struct PipelineCounters {
+    /// Identity of the run these counters belong to: the same `boot_id` and
+    /// `run_id` every event of this process carries in `origin`, so the
+    /// backend can join sequence gaps to these counters. Additive.
+    boot_id: String,
+    run_id: String,
     /// Events accepted by the pipeline.
     produced: u64,
     /// Per-sensor split of `produced`, keyed by event class.
@@ -100,6 +112,11 @@ struct PipelineCounters {
     /// Events discarded, all reasons.
     dropped_total: u64,
     dropped_by_reason: BTreeMap<String, u64>,
+    /// Generic file events withheld on purpose (noise class or repeat inside
+    /// the coalescing window), keyed `reason:class:action`. Not loss. Also
+    /// holds the numbered events withheld on purpose, see
+    /// [`crate::telemetry::metrics::Withheld`].
+    filtered_by_reason: BTreeMap<String, u64>,
     /// Detection/prevention events lost to queue overflow (subset of dropped).
     priority_evicted: u64,
     /// Cache entries evicted or refused when a tracker reached capacity.
@@ -122,11 +139,18 @@ struct PipelineCounters {
     queued: u64,
     queued_bytes: u64,
     oldest_queued_age_ms: u64,
+    /// Findings an alert suppression marked `suppressed` and shipped as
+    /// context signals (#400), and their serialized size: the transfer volume
+    /// shipping them adds. Additive; older backends ignore them.
+    detections_suppressed: u64,
+    detections_suppressed_bytes: u64,
 }
 
 impl PipelineCounters {
     fn from_snapshot(s: &crate::telemetry::metrics::MetricsSnapshot) -> Self {
         Self {
+            boot_id: trapd_schema::runtime::runtime().boot_id(),
+            run_id: trapd_schema::runtime::run_id().to_string(),
             produced: s.collector_events_received_total,
             produced_by_class: s.events_by_class.clone(),
             spooled: s.spool_accepted_total,
@@ -134,6 +158,7 @@ impl PipelineCounters {
             acked: s.transport_events_acknowledged_total,
             dropped_total: s.collector_events_dropped_total,
             dropped_by_reason: s.collector_events_dropped_by_reason.clone(),
+            filtered_by_reason: s.fs_events_filtered_by_reason.clone(),
             priority_evicted: s.spool_priority_evicted_total,
             local_mirror_misses_total: s.local_mirror_misses_total,
             siem_delivery_misses_total: s.siem_delivery_misses_total,
@@ -146,6 +171,8 @@ impl PipelineCounters {
             queued: s.spool_events,
             queued_bytes: s.spool_bytes,
             oldest_queued_age_ms: s.spool_oldest_event_age_ms,
+            detections_suppressed: s.detections_suppressed_total,
+            detections_suppressed_bytes: s.detections_suppressed_bytes_total,
         }
     }
 }
@@ -155,6 +182,15 @@ mod durability_tests {
     use super::*;
 
     #[test]
+    fn heartbeat_run_identity_matches_event_origin() {
+        let snapshot = crate::telemetry::metrics::MetricsSnapshot::default();
+        let counters = serde_json::to_value(PipelineCounters::from_snapshot(&snapshot)).unwrap();
+        let origin = trapd_schema::EventOrigin::new("test");
+        assert_eq!(counters["boot_id"], origin.boot_id);
+        assert_eq!(counters["run_id"].as_str(), origin.run_id.as_deref());
+    }
+
+    #[test]
     fn heartbeat_surfaces_durability_loss_without_claiming_event_loss() {
         let mut value =
             serde_json::to_value(crate::telemetry::metrics::MetricsSnapshot::default()).unwrap();
@@ -162,6 +198,19 @@ mod durability_tests {
         let snapshot = serde_json::from_value(value).unwrap();
         let counters = serde_json::to_value(PipelineCounters::from_snapshot(&snapshot)).unwrap();
         assert_eq!(counters["durability_lost"], true);
+        assert_eq!(counters["dropped_total"], 0);
+    }
+
+    #[test]
+    fn heartbeat_reports_locally_suppressed_detections_apart_from_drops() {
+        let mut value =
+            serde_json::to_value(crate::telemetry::metrics::MetricsSnapshot::default()).unwrap();
+        value["detections_suppressed_total"] = serde_json::json!(7);
+        value["detections_suppressed_bytes_total"] = serde_json::json!(4096);
+        let snapshot = serde_json::from_value(value).unwrap();
+        let counters = serde_json::to_value(PipelineCounters::from_snapshot(&snapshot)).unwrap();
+        assert_eq!(counters["detections_suppressed"], 7);
+        assert_eq!(counters["detections_suppressed_bytes"], 4096);
         assert_eq!(counters["dropped_total"], 0);
     }
 
@@ -312,6 +361,11 @@ impl Heartbeat {
             return false;
         }
         let life = lifecycle::begin_process();
+        let coverage = crate::telemetry::coverage::snapshot();
+        let detectors = {
+            let cfg = self.config.read().ok();
+            crate::telemetry::detectors::snapshot_with_policy(&coverage, cfg.as_deref())
+        };
         let payload = HeartbeatPayload {
             agent_id: self.agent_id.clone(),
             hostname: self.hostname.clone(),
@@ -324,10 +378,12 @@ impl Heartbeat {
             host_shutdown,
             sig_envelope: crate::sigv2::get().map(|_| trapd_sig::ENVELOPE_VERSION as u8),
             sig_hybrid: crate::sigv2::hybrid_ready(),
+            process_identity: process_identity::ProcessIdentity::current(),
             pipeline: PipelineCounters::from_snapshot(
                 &crate::telemetry::metrics::metrics().snapshot(),
             ),
-            coverage: crate::telemetry::coverage::snapshot(),
+            coverage,
+            detectors,
             shadow_hits: crate::telemetry::coverage::take_shadow_hits(),
             platform_posture: crate::selfprotect::posture::heartbeat_report(),
             validation: crate::validation::service::heartbeat_status(),
@@ -536,9 +592,14 @@ mod tests {
             )]),
             spool_recovered_records_total: 4,
             spool_events: 7,
+            fs_events_filtered_by_reason: BTreeMap::from([("noisy:tmp:create".to_string(), 2)]),
             ..Default::default()
         };
         let c = PipelineCounters::from_snapshot(&snap);
+        // Additive wire field: filtered events are reported apart from drops.
+        let wire = serde_json::to_value(&c).unwrap();
+        assert_eq!(wire["filtered_by_reason"]["noisy:tmp:create"], 2);
+        assert_eq!(c.dropped_total, 1, "filtering is not loss");
         assert_eq!(c.produced, 10);
         assert_eq!(c.produced_by_class["process"], 7);
         assert_eq!((c.spooled, c.sent, c.acked, c.queued), (10, 8, 6, 7));
@@ -548,6 +609,21 @@ mod tests {
         assert_eq!(
             c.spooled + c.replayed_from_disk,
             c.acked + c.queued + c.dropped_by_reason["persistent_queue_full"],
+        );
+    }
+
+    #[test]
+    fn every_beat_states_unit_and_scope_of_process_identities() {
+        let beat = beat_with(false, None);
+        let block = beat["process_identity"].as_object().unwrap();
+        assert_eq!(block.len(), 4);
+        assert_eq!(
+            block["start_time_unit"],
+            if cfg!(windows) {
+                "filetime_100ns"
+            } else {
+                "clock_ticks"
+            }
         );
     }
 
@@ -581,14 +657,29 @@ mod tests {
                 host_shutdown: flag,
                 sig_envelope,
                 sig_hybrid: sig_envelope.is_some() && flag,
+                process_identity: process_identity::ProcessIdentity::current(),
                 pipeline: PipelineCounters::from_snapshot(&MetricsSnapshot::default()),
                 coverage: Default::default(),
+                detectors: crate::telemetry::detectors::snapshot(&Default::default()),
                 shadow_hits: Default::default(),
                 platform_posture: None,
                 validation: None,
             })
             .unwrap()
         }
+    }
+
+    #[test]
+    fn beat_always_carries_the_detectors_block() {
+        // B-0030 D4: an agent without the block is Unknown, so it is never
+        // skipped, even when no detector registered yet.
+        let beat = beat_with(false, None);
+        assert_eq!(
+            beat["detectors"]["catalog_version"],
+            crate::telemetry::detectors::CATALOG_VERSION
+        );
+        assert!(beat["detectors"]["detectors"].is_array());
+        assert!(beat["detectors"]["capabilities"].is_object());
     }
 
     #[test]

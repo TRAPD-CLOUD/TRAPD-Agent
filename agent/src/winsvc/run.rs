@@ -227,6 +227,8 @@ pub(super) async fn run_agent(
     as_service: bool,
 ) -> Result<()> {
     paths::init_state_dir();
+    // Before anything below creates an event.
+    crate::telemetry::identity::establish_boot_identity();
     crate::selfprotect::process_mitigation::apply();
     if as_service {
         crate::selfprotect::process_dacl::apply();
@@ -578,7 +580,10 @@ pub(super) async fn run_agent(
     if let Ok(cfg) = agent_config.read() {
         crate::deception::activity::set_enabled(cfg.deception_activity_learning_enabled);
         crate::detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
-        crate::detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
+        crate::detection::sensor_policy::set_suppressions(
+            &cfg.detection_suppressions,
+            crate::config::applied_revision().as_deref(),
+        );
     }
 
     // SIEM forwarder — same best-effort export path as the Linux agent.
@@ -736,7 +741,10 @@ pub(super) async fn run_agent(
             crate::selfprotect::network_guard::signed_pins::apply_signed_config(cfg);
             crate::deception::activity::set_enabled(cfg.deception_activity_learning_enabled);
             crate::detection::sensor_policy::set_rule_modes(&cfg.rule_modes);
-            crate::detection::sensor_policy::set_suppressions(&cfg.detection_suppressions);
+            crate::detection::sensor_policy::set_suppressions(
+                &cfg.detection_suppressions,
+                crate::config::applied_revision().as_deref(),
+            );
         }));
         handles.push(tokio::spawn(async move { config_puller.run().await }));
 

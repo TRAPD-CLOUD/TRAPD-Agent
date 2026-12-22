@@ -197,6 +197,13 @@ pub fn entry() -> Result<()> {
             );
             Ok(())
         }
+        // `validation list|run --offline`, as on Linux: the compatibility
+        // recording (tests/compat_events_windows.ps1) runs the scenarios with it.
+        Some("validation") => {
+            run::init_tracing_stderr();
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            crate::validation::cli::run(&args)
+        }
         // The guard service of the guard pair (`trapd-guard`): same binary, own
         // SCM entry; the MSI registers it with `guard` as its argument.
         Some("guard") => match service_dispatcher::start(GUARD_SERVICE_NAME, ffi_guard_main) {
@@ -219,7 +226,7 @@ pub fn entry() -> Result<()> {
             Err(e) => Err(e).context("service dispatcher failed"),
         },
         Some(other) => {
-            bail!("unknown command {other:?} — usage: trapd-agent.exe [install|uninstall|run]")
+            bail!("unknown command {other:?} — usage: trapd-agent.exe [install|uninstall|run|validation]")
         }
     }
 }

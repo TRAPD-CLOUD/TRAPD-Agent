@@ -23,6 +23,8 @@ GitHub repository or CI cannot order hosts to install anything.
 | Maintenance public key | Repo variable `TRAPD_HOSTED_MAINTENANCE_PUBKEY` (uninstall/stop protection) | Public |
 | Backend URL and CA | Repo variables `TRAPD_HOSTED_BACKEND_URL`, `TRAPD_HOSTED_CA_PEM` | Public |
 | Publish token | Environment secret `TRAPD_RELEASE_PUBLISH_TOKEN` of `release` (CI) and backend env of the same name | CI and backend |
+| Window token (read-only) | Environment secret `TRAPD_RELEASE_WINDOW_TOKEN` of `compat-gate`, derived from the publish token | `compat-gate` job only |
+| Backend deploy key | Environment secret `TRAPD_BACKEND_DEPLOY_KEY` of `compat-gate`: a **read-only** deploy key of the backend repository | `compat-gate` job only |
 
 `/etc/trapd-release` is read-only for the agent service. The agent can write
 `/etc/trapd`, so the release key must never be placed there.
@@ -149,6 +151,57 @@ published ones.
 names; re-running an old release's job therefore fails at the pointer step
 instead of moving beta backwards.
 
+## Compatibility proof
+
+A release can only be promoted with a signed compatibility attestation
+(`compat-attestation.json`; decision B-0027 of the backend repository).
+`release.yml` produces it in three jobs before the `release` job:
+
+| Job | Does |
+| --- | --- |
+| `compat-events-linux` | Runs the built binary through the validation scenarios and records the events it emits (`agent/tests/compat_events_linux.sh`) |
+| `compat-events-windows` | The same on Windows (`compat_events_windows.ps1`). Skipped while `vars.COMPAT_WINDOWS_RUNNER` is unset |
+| `compat-gate` | Runs the backend's gate over the candidate and every supported release, writes `compat-proof.json` |
+
+`release` signs the proof and publishes the recordings as
+`compat-events-<os>.json`. If any of the three jobs fails or is skipped, the
+beta ships **without** a proof and stays beta; the fix is a new patch version.
+Do not re-run a failed job after the release exists: GitHub re-runs the
+dependent `release` job too (see above).
+
+The run log of `compat-gate` is public and names only the status per release and
+level. To see the findings, download `compat-events-*.json` and run the gate in
+a backend checkout (`backend/compat/README.md` there).
+
+**Setup** (once; until then every release ships with a warning and no proof):
+
+1. Create the environment `compat-gate`, deployment refs `v*` tags only: its
+   secrets read the private backend repository, so restrict who may push `v*`
+   tags. Required reviewers are possible, but `release` then waits for that
+   review too; rejecting it ships the beta without a proof.
+2. Add its secrets `TRAPD_BACKEND_DEPLOY_KEY`, `TRAPD_BACKEND_URL` and
+   `TRAPD_RELEASE_WINDOW_TOKEN`. The backend must already serve
+   `GET /api/v1/agent-releases/window`. The window token can only read that
+   endpoint and changes with the publish token. Derive it with:
+
+   ```sh
+   read -rs TOKEN   # paste the publish token
+   printf 'trapd/release-window/v1' | openssl dgst -sha256 -hmac "$TOKEN" | awk '{print $NF}'
+   ```
+3. Optional: `vars.COMPAT_BACKEND_REF`, the backend ref to test against
+   (default `dev`). Set it to the ref that is deployed if that differs.
+4. Windows (**open**, #420): neither the recording script nor the Windows
+   scenario runner has run on a Windows host. Run
+   `agent/tests/compat_events_windows.ps1` in an elevated shell on a disposable
+   lab VM, have the reference data accepted in the backend repository, then set
+   `vars.COMPAT_WINDOWS_RUNNER` to a runner label. That runner must be online when a
+   release is tagged: `release` waits for a queued recording. Without it Windows stays
+   `untested` and no release gets a proof.
+
+After a promotion, accept the release as a reference in the backend repository
+(`backend/compat/README.md`) before tagging the next one; a supported release
+without reference data is `untested` and blocks the next proof.
+
 ## Promoting a release to stable
 
 Run the **Promote release** workflow (`promote-release.yml`, Actions tab or
@@ -161,15 +214,16 @@ It promotes the same artifacts, nothing is rebuilt:
    are unsigned; promoting one needs the input `allow_unsigned_windows`, which
    only overrides a *missing* signature (never a broken one) and leaves a
    warning with the actor in the run log. Remove that input once signing works;
-1. checks that the GitHub release exists and that the CDN has the complete
+1. checks that the GitHub release exists and carries a valid compatibility
+   attestation ("Compatibility proof" above), and that the CDN has the complete
    release (`SHA256SUMS`, `release-linux.json`);
 2. writes `agent/channels/stable.json` and invalidates `/agent/channels/*`,
    then reads the pointer back through the CDN;
 3. marks the GitHub release as a full release and as latest, and renames it
    to `TRAPD Agent vX.Y.Z` (drops "(Beta)");
 4. calls `POST ${TRAPD_BACKEND_URL}/api/v1/agent-releases/promote` with
-   `{"version":"X.Y.Z"}` and the publish token (skipped when not configured;
-   anything but HTTP 200 fails the job).
+   the version, the attestation and the statements, and the publish token
+   (skipped when not configured; anything but HTTP 200 fails the job).
 
 Every step is idempotent: a failed run is fixed by running it again with the
 same tag. Pointing stable at an older version than the current stable needs

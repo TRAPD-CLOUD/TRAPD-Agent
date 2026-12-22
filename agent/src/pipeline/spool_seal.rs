@@ -54,8 +54,47 @@ pub(crate) fn seal_path(journal: &Path) -> PathBuf {
     journal.with_extension("journal.seal")
 }
 
-/// Length and SHA-256 of the journal, `None` when it does not exist.
+/// Length and SHA-256 of the journal segments (`queue.d/seg-*.journal` and
+/// their `.acks` sidecars, in name order, each hashed with its name and
+/// length), `None` when no segment exists.
 pub(crate) fn measure(journal: &Path) -> std::io::Result<Option<Observed>> {
+    let dir = super::segments::segment_dir(journal);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("seg-") && (name.ends_with(".journal") || name.ends_with(".acks")) {
+            names.push(name);
+        }
+    }
+    if !names.iter().any(|n| n.ends_with(".journal")) {
+        return Ok(None);
+    }
+    names.sort();
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    for name in names {
+        let file = crate::paths::open_bounded_regular(&dir.join(&name), MAX_JOURNAL_BYTES)?;
+        let (bytes, sha) = hash_reader(file)?;
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(bytes.to_le_bytes());
+        hasher.update(sha.as_bytes());
+        total += bytes;
+    }
+    Ok(Some(Observed {
+        bytes: total,
+        sha256: hex::encode(hasher.finalize()),
+    }))
+}
+
+/// Length and SHA-256 of a single-file legacy `queue.journal`, as agents
+/// before segmented storage sealed it; `None` when it does not exist.
+pub(crate) fn measure_legacy(journal: &Path) -> std::io::Result<Option<Observed>> {
     let file = match crate::paths::open_bounded_regular(journal, MAX_JOURNAL_BYTES) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -63,6 +102,15 @@ pub(crate) fn measure(journal: &Path) -> std::io::Result<Option<Observed>> {
     };
     let (bytes, sha256) = hash_reader(file)?;
     Ok(Some(Observed { bytes, sha256 }))
+}
+
+/// What a seal found at start-up covers: the segments when any exist,
+/// otherwise a legacy journal awaiting migration (sealed by an older agent).
+pub(crate) fn measure_any(journal: &Path) -> std::io::Result<Option<Observed>> {
+    match measure(journal)? {
+        Some(o) => Ok(Some(o)),
+        None => measure_legacy(journal),
+    }
 }
 
 fn hash_reader(mut r: impl std::io::Read) -> std::io::Result<(u64, String)> {
@@ -127,6 +175,7 @@ pub(crate) fn discard(journal: &Path) {
 /// never half-written, and the directory is synced so the journal rename and
 /// the seal reach the disk in that order.
 pub(crate) fn write(journal: &Path, records: u64) -> std::io::Result<()> {
+    super::segments::sync_dir(&super::segments::segment_dir(journal));
     sync_dir(journal);
     let observed = measure(journal)?
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "journal missing"))?;
@@ -261,7 +310,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let journal = dir.join("queue.journal");
-        std::fs::write(&journal, b"hello\n").unwrap();
+        let segs = super::super::segments::segment_dir(&journal);
+        std::fs::create_dir_all(&segs).unwrap();
+        std::fs::write(super::super::segments::segment_path(&segs, 1), b"hello\n").unwrap();
         write(&journal, 1).unwrap();
         let s = take(&journal).expect("seal");
         assert_eq!(s.bytes, 6);

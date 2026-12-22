@@ -15,13 +15,15 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 ## Important Paths
 
 - `crates/trapd-platform/src/{lib.rs,paths/,procstart.rs,winacl.rs}`: filesystem layout, atomic/bounded file I/O, the process start-time stamp (`procstart`, re-exported as `telemetry::identity::process_start_time`) and Windows ACL helpers (`paths`, `winacl`; the agent aliases them at its crate root so `crate::paths` / `crate::winacl` still resolve).
+- `agent/src/telemetry/boot_session.rs`: persisted UUID per Windows boot (decision logic pure, opt-in with `TRAPD_PERSISTED_BOOT_ID=1`); see *Process identity on Windows*.
 - `crates/trapd-schema/src/lib.rs`: primary telemetry event envelope and event payload schemas.
 - `agent/src/enrollment/mod.rs`: first-run enrollment request/response and persisted credentials.
-- `agent/src/heartbeat/mod.rs`: heartbeat payload schema.
+- `agent/src/heartbeat/mod.rs`: heartbeat payload schema; `process_identity.rs`: unit and scope of the emitted process identities.
 - `agent/src/inventory/mod.rs`: asset inventory payload schema.
 - `agent/src/config/mod.rs`: backend-delivered agent config schema.
 - `crates/trapd-command/src/commands.rs`: signed response command schema, Ed25519 verification, nonce/replay store (re-exported as `prevention::commands`).
 - `crates/trapd-command/src/policy.rs`: IoC policy/rule schema and matching (re-exported as `prevention::policy`).
+- `crates/trapd-command/src/ioc_authorization.rs`: how long an indicator may block, a pure decision over type, origin, start and `TimeTrust`. Every matcher takes `TimeTrust` and turns an unauthorized `Block` into `Alert` with `Match::withheld`. `prevention::current_time_trust()` is always `Uncertain` until a signed time response exists, so `ip`, `cidr`, `domain` and untrusted `sha256` rules only monitor. `agent/src/prevention/ioc_blocks.rs` + `engine/ioc_blocks.rs`: record of installed drops (`<state>/ioc_blocks.json`) and their lifting. See `docs/ioc-blocking-authorization.md`.
 - `crates/trapd-response/src/`: OS response primitives, no agent config and no audit: `process.rs` (kill/freeze/thaw by process generation, `is_kernel_thread`), `winproc.rs` + `winguard.rs` + `winmem.rs` (Windows process control, protected-process guard, memory-region facts), `quarantine.rs` + `linuxpin.rs` + `winquarantine.rs` (quarantine vault, `quarantine_dir`/`quarantine_index`), `firewall.rs` + `winfirewall.rs` + `network.rs` (block/isolate backends; `network::test_support` is the mock firewall, enabled for agent tests by the `test-support` feature), `isolation_state.rs`, `response.rs` (pure auto-response decision), `rtr.rs` (RTR helpers, bounded script runner). The agent re-exports them as `prevention::<module>`; `prevention/process.rs` (exec policy enforcement + audit), `prevention/rtr.rs` (`dumpable_regions`, `/proc/<pid>/maps`) and `prevention/software.rs` stay in the agent. Native ignored tests: `cargo test -p trapd-response native_windows_firewall_ / native_quarantine_ -- --ignored`, `linuxpin::tests::ownership_roundtrip_under_service_capabilities` (`agent/tests/native_linux_quarantine.sh`).
 - `agent/src/deception/ deception subsystem — `profiler.rs` (deterministic recon profile / token candidates), `registry.rs` (deployed-token register at `<state>/honeytokens.json`, incl. out-of-band canary records), `validate.rs` (bait-content + out-of-band-canary validation and anti-fingerprinting guards), `mod.rs` (camouflaged deploy + safe revoke). Step 1 places and manages tokens; the on-host detection path lives in `detection/honeytoken.rs`.
 - `agent/src/collectors/linux/sensitive_files.rs`: sensitive credential-file read sensor (GAP T9). A fixed built-in list (`/etc/shadow`, `/etc/gshadow`, `/etc/security/opasswd`, `/etc/sudoers`, `/etc/sudoers.d/*`, `/etc/krb5.keytab`, `/etc/ssh/ssh_host_*_key`, `/root/.ssh/id_*` without `.pub`) is resolved to `(dev, ino)` into the `SENSITIVE_INODES` BPF map and re-resolved on inotify changes of the parent directories plus a 30 s tick (rename-over by `passwd`/`useradd` gives a new inode). The `vfs_open` kprobe checks the map after the honeytoken lookup, so ordinary opens never leave the kernel. Hits arrive on `SENSITIVE_READ_EVENTS` and become `filesystem`/`open` `FileOpenData` with `exe`, `process_start_time` (only when provably older than the open), `sensitive_class` and `suppressed_repeats`. Legitimate readers are not filtered; identical `(exe, path)` events are limited to 3 per 60 s and 120/min overall, every suppressed event counted as `rate_limit_applied`, with a 5 min log summary. Kernel ring-buffer drops use `DROPPED` slot `sensitive_read`. Coverage: `ebpf_sensitive_file_read`. Home directories (`/home/<user>`, at most 32, and `/root`) add `~/.ssh/id_*` without `.pub` (at most 8 per home, class `user_ssh_private_key`; root's keys stay `ssh_private_key`) and `.aws/credentials`, `.kube/config`, `.config/gcloud/application_default_credentials.json`, `.git-credentials`, `.netrc` (class `user_credential`). They are listed after the system stores, so they never take their place in the map; a path with a symbolic link in any component is not armed (the owner of the home directory would choose the inode); they have their own rate-limit budget (their owner can read them at will); they are picked up by the 30 s tick only, not by inotify, and their scan runs on the blocking pool with a 2 s wait per round (a home directory on a network filesystem that does not answer never delays the system stores; the last result stands until the scan returns). `/etc/passwd` is out of scope.
@@ -85,8 +87,24 @@ Every discard names one of these; they are stable metric-label values.
 kernel_ringbuffer_full      userspace_channel_full     event_too_large
 enrichment_timeout          serialization_failed       persistent_queue_full
 persistent_queue_corrupt    backend_rejected           unsupported_event_version
-rate_limit_applied          internal_error
+rate_limit_applied          exec_repeat_folded         prevention_queue_full
+internal_error
 ```
+
+Two of them describe the event's sequence number, which the backend's delivery
+report (`pipeline-reconcile.py`) relies on:
+
+- `exec_repeat_folded`: an identical exec folded under pressure. The event was
+  built, so its number is missing at the backend. `rate_limit_applied` sheds
+  input before an event exists and leaves no gap.
+- `prevention_queue_full`: prevention missed its copy. The event itself is
+  delivered, so there is no gap. Before this reason existed it was counted as
+  `userspace_channel_full`.
+
+Numbered events withheld on purpose are not drops. They are counted in
+`pipeline.filtered_by_reason` as `shadow_rule:detection:detected` (shadow-mode
+finding) and `merged_report:process:create` (second sensor report of one process
+start). All other keys there are file events filtered before they get a number.
 
 `internal_error` is the catch-all so an unattributed failure is still counted;
 a sustained non-zero value there is a bug. The agent checks the invariant
@@ -228,6 +246,7 @@ accepted:
 - Request body: `HeartbeatPayload`.
 - Cadence: `heartbeat_interval_secs` (default 30, floored at 5); the first beat happens immediately at startup.
 - Any non-2xx is logged and ignored by the agent.
+- `detectors` (ADR B-0030 D4, `agent/src/telemetry/detectors.rs`, always present): `catalog_version`, `build`, `detectors[]` (`id`, `capability`, `state` = `enabled|disabled_by_policy|disabled_fault|throttled|shed`, optional `cause`, `counters` `starts`/`faults`) and `capabilities{}` (`state` = `running|degraded|unavailable|disabled_by_policy`, `affected_detectors`). Built from collector lifecycle (supervisor/spawn macro/SensorSupervisor), the live config through `POLICY_GATES`/`FEATURE_GATES` (a new switch that silences a still-running loop goes there), coverage sensor labels, failed event-log channels and eBPF programs, failed and stalled components. Tests fail when a production `impl Collector` is missing from `capability_of` or its `run()` is called outside the registration points. Additive; the backend schema strips it until it reads it. No applied policy revision yet (#612 has no agent-side revision).
 
 ### `GET /api/v1/agents/{agent_id}/config`
 
@@ -335,6 +354,7 @@ events from older agents (and journals written by them) still parse.
 ```json
 {
   "boot_id": "string (system boot; stable across agent restarts, changes on reboot)",
+  "boot_id_scope": "\"agent_process\", optional (boot_id only covers this agent process; absent = host boot, or an older agent)",
   "sequence_number": "u64 (1-based, +1 per event within one agent run)",
   "monotonic_timestamp_ns": "u64 (CLOCK_MONOTONIC on Linux — same base as bpf_ktime_get_ns)",
   "source": "string, optional (producing collector, e.g. ebpf_exec)"
@@ -345,6 +365,9 @@ events from older agents (and journals written by them) still parse.
   backend receives is totally ordered and a **gap is direct evidence of loss** —
   `(boot_id, sequence_number)` identifies exactly which events went missing.
   It resets on agent restart; `boot_id` does not, so use the pair.
+- The whole block is written when the event is captured and is part of the
+  journal record. An event replayed after an agent restart or a reboot keeps the
+  `boot_id`, `run_id` and start times of its capture, never the current ones.
 - **`monotonic_timestamp_ns`** is immune to NTP steps and manual clock changes,
   which can make `timestamp` non-monotonic or even run it backwards. Use it for
   ordering and latency arithmetic; use `timestamp` for display.
@@ -409,9 +432,12 @@ yet.
 
 ### Process identity: never key on PID alone
 
-`process_start_time` is field 22 of `/proc/<pid>/stat` — the process's start
-time in clock ticks since boot, assigned by the kernel and immutable for the
-life of the process. The stable identity of a process is the triple
+On Linux `process_start_time` is the value of field 22 of `/proc/<pid>/stat` —
+the process's start time in clock ticks since boot, assigned by the kernel and
+immutable for the life of the process. A tick is `1 / sysconf(_SC_CLK_TCK)` s of
+the host, never an assumed 10 ms; the heartbeat states the unit
+(`process_identity`). Start times from eBPF records are nanoseconds and are
+converted to the same ticks before they are emitted. The stable identity of a process is the triple
 **`(origin.boot_id, pid, process_start_time)`**, and the backend must correlate
 on that, not on `pid`.
 
@@ -424,7 +450,34 @@ guessing either way.
 
 The agent applies the same rule internally: its `/proc` poller reports a
 recycled PID as a termination followed by a creation, rather than seeing the
-PID in two consecutive polls and emitting neither.
+PID in two consecutive polls and emitting neither. The termination carries the
+name and start time of the process that exited, never those of the process that
+took over its PID, and no start time when that was never read.
+
+An `exec` event takes `process_start_time` from the kernel's exec record and
+falls back to `/proc` only when the record has none. `ppid` is `0` with an
+`enrichment_errors.ppid` entry when the process was gone or `/proc` already showed
+another owner of the PID. `parent_start_time` is set when the parent provably still held `ppid`
+after its start time was read, or is older than the child; otherwise it is
+absent.
+
+**Time namespaces.** Newer kernels shift `/proc` start times by the boot-time
+offset of the *reading* process's time namespace; older ones that have time
+namespaces do not (seen on 5.10 and EL 8's 4.18). eBPF ones are never shifted.
+The agent determines its own offset once, from `/proc/self/ns/time` and
+`/proc/self/timens_offsets`, measures with a new thread whether the kernel adds
+it, and subtracts it only then, so every start time is in the host's ticks and matches across
+sensors and agent runs. If the offset cannot be determined or is not a whole
+number of ticks, start times read from `/proc` are absent rather than wrong, and
+actions that need one are refused; the heartbeat then says `unknown`. Every reader of field 22 must therefore go
+through `trapd_platform::procstart`. The namespace of the *observed* process does
+not matter. Containerised agents remain out of scope (ADR B-0025).
+
+These events name a process but carry no start time, because their kernel
+records do not: `fork`, `mmap`, `ptrace`, `shmget`/`shmat`, `ns_change`,
+`dns_query`, `write_rate_anomaly`, `kill_attempt`, `setuid`, `memfd_create` and
+the eBPF `module_load`. The process ancestors of a honeytoken alert and the PID
+in a log record have none either. Treat their process as unknown identity.
 
 On Windows, `process_start_time` is the native process-creation FILETIME.
 Network connections, honeytoken accessor lineage and ransomware indicators
@@ -454,6 +507,63 @@ observed `/proc` creation tick to precede that timestamp and a stable start time
 across enrichment. Creation-tick ambiguity, and processes started after host
 suspend whose boottime starts exceed the monotonic event time, conservatively
 remain unattributed; the detection is retained and destructive control is denied.
+
+### Process identity on Windows
+
+`process_start_time` and `parent_start_time` are the creation FILETIME (100 ns
+since 1601), from the ETW process record (`CreateTime`) or `GetProcessTimes`,
+which were bit-identical in the lab probe (TRAPD#668; one build so far). WMI
+truncates it to 1 µs and is never a source. A value that is zero, negative or not
+64 bits wide is treated as unknown.
+
+`process.terminate` carries the start time of the process that exited, never its
+exit time:
+
+- ETW: `CreateTime` of the ProcessStop record. If a record has none, the start
+  time cached from the ProcessStart record is used only while the PID still
+  reads the same creation time, because then its holder is the process that
+  stopped. Otherwise the field is absent.
+- Poller: the start time read while the process lived; for a reused PID that of
+  the previous occupant. Absent when it could not be read or falls outside the
+  start second listed for the process, because the PID may have changed hands.
+  Name and start time come from two calls, so a PID reused between them within
+  milliseconds can pair the old name with the new start time.
+- A stop waiting behind a held create (`pipeline::process_merge`) is attached
+  only to the generation it names.
+
+User-space `module_load` events (DLLs) carry the start time of the loading
+process; driver loads belong to System (pid 4) and carry none. These name a
+process without a start time, so treat it as unknown identity: `process.create`
+derived from Security 4688 / Sysmon 1 (the records have only a PID), the PID of
+an AMSI or event-log record, ETW named-pipe and DNS events whose process was
+already gone, and registry changes without a proven writer.
+
+**`boot_id`.** Windows has no boot UUID. By default the agent mints a random one
+per process and marks it `boot_id_scope = "agent_process"`. With
+`TRAPD_PERSISTED_BOOT_ID=1` (`agent.env`) it keeps one UUID per boot in
+`<state>/boot_identity.json` (`telemetry::boot_session`); `boot_id` then
+survives agent restart, update and rollback, and `boot_id_scope` is absent.
+
+- The record is valid for the running boot only when the prefetcher boot counter
+  (`PrefetchParameters\BootId`) is equal *and* the boot start time agrees within
+  2 s, so a stuck or reset counter does not join two boots. A missing, corrupt,
+  oversized or unknown-version file, or another boot, gives a new UUID.
+- When a marker is unreadable, the boot start lies before 2026 (a clock that lost
+  its time starts every boot alike) or the file cannot be written, `boot_id` falls back
+  to the marked per-process one. Every doubt loses a correlation; none may
+  invent one.
+- Only the agent writes the file. The guard and CLI verbs read it.
+- A restored VM snapshot replays the earlier boot, including its UUID and
+  sequence numbers. No OS source can detect that; `run_id` tells the runs apart.
+- `monotonic_timestamp_ns` counts from the start of the agent process on
+  Windows, so order by it only within one `run_id`.
+
+It is off by default because ADR B-0025 D2 makes the method binding only after
+TRAPD#669, and standby, hibernate and Fast Startup are unmeasured. After that
+validation, switch it on for everyone with
+`ENABLED_BY_DEFAULT = true` in `boot_session.rs`; `TRAPD_PERSISTED_BOOT_ID=0`
+then switches it off. Procedure:
+`docs/process-identity-validation-windows.md`.
 
 ### Partial enrichment
 
@@ -527,7 +637,8 @@ take a password on the command line are not recognised.
 ```json
 {
   "pid": "i32",
-  "name": "string"
+  "name": "string",
+  "process_start_time": "u64, optional (start, never exit, time of the process that exited)"
 }
 ```
 
@@ -812,7 +923,8 @@ Security/Sysmon records can also report key operations and renames.
   "gid": "u32",
   "username": "string",
   "name": "string",
-  "taints": "u32"
+  "taints": "u32",
+  "process_start_time": "u64, optional (start time of the loading process; user-space loads)"
 }
 ```
 
@@ -937,7 +1049,7 @@ Security/Sysmon records can also report key operations and renames.
 }
 ```
 
-Known `kind` values include `process_block`, `network_isolate`, `network_deisolate`, `ip_block`, `ip_unblock`, `quarantine`, `restore`, `policy_update`, `command_rejected`, `command_accepted`, `honeytoken_deploy`, `honeytoken_revoke`, `honeytoken_response`, `process_freeze`, `process_thaw`, `deception_escalation`.
+Known `kind` values include `process_block`, `network_isolate`, `network_deisolate`, `ip_block`, `ip_unblock`, `quarantine`, `restore`, `policy_update`, `command_rejected`, `command_accepted`, `honeytoken_deploy`, `honeytoken_revoke`, `honeytoken_response`, `process_freeze`, `process_thaw`, `deception_escalation`, `network_block`, `network_alert`, `process_alert`, `ioc_protection_state`, `ioc_block_record_damaged`. A rule match that may not block carries `details.block_withheld` (`time_uncertain`, `ioc_expired`, `ioc_start_unknown`); equal matches are reported once a minute with `details.suppressed_repeats`.
 
 ### `HoneytokenAccessData`
 
@@ -1181,6 +1293,24 @@ Persisted locally in `credentials.json`.
   "metrics": "Metrics"
 }
 ```
+
+Every beat also carries `process_identity`, which says how to read the process
+identities in this agent's events. All four fields are always present; a missing
+block means an older agent.
+
+```json
+{
+  "start_time_unit": "clock_ticks|filetime_100ns",
+  "ticks_per_second": "u64|null (null: the system does not say)",
+  "boot_id_scope": "host_boot|agent_process",
+  "time_namespace": "host|offset|unknown|not_applicable"
+}
+```
+
+`time_namespace` is `offset` when start times from `/proc` were converted to host
+values, `host` when they are host values already (also inside a time namespace
+whose offset the kernel does not add), `unknown` when they could not be and are absent (see *Process
+identity*), and `not_applicable` outside Linux.
 
 The heartbeat also carries `agent_uptime_seconds`, `agent_last_restart`,
 `previous_shutdown`, and process-local `pipeline` counters. Valid startup
@@ -1725,6 +1855,8 @@ Local file path: `<config>/policy.json`.
 ```text
 block, alert
 ```
+
+`block` on `ip`, `cidr`, `domain` and, outside the local file, `sha256` currently only monitors: see `docs/ioc-blocking-authorization.md`.
 
 ### `IocRule`
 

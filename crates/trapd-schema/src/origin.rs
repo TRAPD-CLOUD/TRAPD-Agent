@@ -1,4 +1,8 @@
 use serde::{Deserialize, Serialize};
+/// [`EventOrigin::boot_id_scope`] of a `boot_id` that only covers the agent
+/// process that minted it.
+pub const BOOT_SCOPE_AGENT_PROCESS: &str = "agent_process";
+
 /// Provenance stamped on every event.
 ///
 /// Carried alongside `event_id` so a receiver can reconstruct the agent's
@@ -9,6 +13,16 @@ pub struct EventOrigin {
     /// System boot this event belongs to; scopes `sequence` and every
     /// process identity.
     pub boot_id: String,
+    /// [`BOOT_SCOPE_AGENT_PROCESS`] when the agent could not determine the
+    /// host's boot identity and `boot_id` changes with every agent start: two
+    /// different values then do not prove two boots. Absent when `boot_id` is
+    /// the host's boot identity, and on events from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id_scope: Option<String>,
+    /// Agent process this event belongs to; scopes `sequence_number`, which
+    /// restarts with every process. Absent on events from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Position in this run's totally-ordered event stream, starting at 1.
     pub sequence_number: u64,
     /// Monotonic clock reading at event creation, in nanoseconds.
@@ -32,6 +46,9 @@ impl EventOrigin {
     pub fn unsourced() -> Self {
         Self {
             boot_id: crate::runtime::runtime().boot_id(),
+            boot_id_scope: (!crate::runtime::runtime().boot_id_is_host_boot())
+                .then(|| BOOT_SCOPE_AGENT_PROCESS.to_string()),
+            run_id: Some(crate::runtime::run_id().to_string()),
             sequence_number: crate::runtime::next_sequence(),
             monotonic_timestamp_ns: crate::runtime::runtime().monotonic_ns(),
             source: None,

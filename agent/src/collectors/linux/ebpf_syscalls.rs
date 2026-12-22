@@ -756,6 +756,7 @@ fn protected_hardlinks() -> bool {
 /// paths: a relative one would have to be resolved against the caller's cwd
 /// or dirfd read from `/proc` after the fact, which the process may already
 /// have changed, so it could name a file the process never touched.
+#[allow(clippy::too_many_arguments)]
 fn stamp_writer(
     op: crate::detection::file_actor::WriteOp,
     path: &str,
@@ -764,6 +765,7 @@ fn stamp_writer(
     gid: u32,
     username: &str,
     comm: &str,
+    process_start_time: Option<u64>,
 ) {
     // A path filling the eBPF buffer may be a truncated prefix of a longer
     // one, naming a different file.
@@ -781,7 +783,7 @@ fn stamp_writer(
         op,
         std::sync::Arc::new(crate::schema::ProcessLineage {
             pid: pid as i32,
-            process_start_time: None,
+            process_start_time,
             uid,
             gid,
             username: username.to_string(),
@@ -1340,7 +1342,9 @@ trait RawEbpfEvent {
 /// an older eBPF object and when the kernel side could not read it.
 fn start_time_after(bytes: &[u8], fixed: usize) -> Option<u64> {
     let ns = u64::from_ne_bytes(bytes.get(fixed..fixed + 8)?.try_into().ok()?);
-    (ns > 0).then(|| super::recent_exec::start_ticks(ns))
+    (ns > 0)
+        .then(|| super::recent_exec::start_ticks(ns))
+        .flatten()
 }
 
 /// Where the fixed part of a file-open record ends: after `filename_len`, not
@@ -1782,6 +1786,37 @@ impl Collector for EbpfSyscallCollector {
                 }
             }};
         }
+
+        // Anti-forensics / shell-persistence file rules (fs_rules). The central
+        // sensor policy sets the final severity and mode from the rule catalog;
+        // the event severity here is a placeholder it overrides.
+        macro_rules! emit_fs_rule {
+            ($path:expr, $change:expr, $exe:expr, $uid:expr) => {{
+                if let Some(hit) = trapd_detection::fs_rules::classify($path, $change, $exe) {
+                    emit!(
+                        EventClass::Detection,
+                        EventAction::Detected,
+                        Severity::Medium,
+                        EventData::Detection(Box::new(trapd_schema::DetectionData {
+                            rule_id: hit.rule_id.to_string(),
+                            title: hit.title.to_string(),
+                            category: hit.category.to_string(),
+                            mitre_tactic: Some(hit.tactic.to_string()),
+                            mitre_technique: Some(hit.technique.to_string()),
+                            confidence: hit.confidence,
+                            subject: $path.to_string(),
+                            detail: hit.detail,
+                            evidence: serde_json::json!({
+                                "path": $path,
+                                "writer_exe": $exe,
+                                "uid": $uid,
+                            }),
+                            ..Default::default()
+                        }))
+                    );
+                }
+            }};
+        }
         // Drains up to 64 records of `$raw` from a readable ring buffer, runs
         // `$body` per decoded record (`continue` skips one), and clears
         // readiness only once the buffer is empty.
@@ -1836,16 +1871,21 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(&item, FILE_OPEN_FIXED));
+                                       let path = cstr(&ev.filename).to_string();
+                                       let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
+                                       if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
+                                           emit_fs_rule!(&path, change, exe.as_deref(), ev.uid);
+                                       }
                                        emit!(EventClass::Filesystem, EventAction::Open, Severity::Info, EventData::FileOpen(FileOpenData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
                                                gid: ev.gid,
                                                username,
                                                comm: cstr(&ev.comm).to_string(),
-                                               path: cstr(&ev.filename).to_string(),
+                                               path,
                                                flags: ev.flags,
-            exe: match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
+            exe,
             process_start_time: start_time_after(&item, FILE_OPEN_FIXED),
             cmdline: None,
             cmdline_evidence: None,
@@ -1903,17 +1943,20 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()));
                                        record_rotated_log_unlink(&ev, &item);
+                                       let path = cstr(&ev.path).to_string();
+                                       let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
+                                       emit_fs_rule!(&path, trapd_detection::fs_rules::FileChange::Unlink, exe.as_deref(), ev.uid);
                                        emit!(EventClass::Filesystem, EventAction::Unlink, Severity::Low, EventData::FileUnlink(FileUnlinkData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
                                                gid: ev.gid,
                                                username,
                                                comm: cstr(&ev.comm).to_string(),
-                                               path: cstr(&ev.path).to_string(),
+                                               path,
                                                process_start_time: start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()),
-                                               exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
+                                               exe,
                                            }));
                                    }),
 
@@ -1923,8 +1966,9 @@ impl Collector for EbpfSyscallCollector {
                                        view.record_path(cstr(&ev.old_path), cstr(&ev.comm), "rename");
                                        view.record_path(cstr(&ev.new_path), cstr(&ev.comm), "rename");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm));
+                                       let start = start_time_after(&item, std::mem::size_of::<RawFileRenameEvent>());
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
                                        emit!(EventClass::Filesystem, EventAction::Rename, Severity::Info, EventData::FileRename(FileRenameData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,
@@ -2303,9 +2347,7 @@ mod start_time_tests {
         bytes.extend_from_slice(&90_000_000_000_u64.to_ne_bytes());
         assert_eq!(
             start_time_after(&bytes, fixed),
-            Some(crate::collectors::linux::recent_exec::start_ticks(
-                90_000_000_000
-            ))
+            trapd_platform::procstart::start_time_units_per_second().map(|hz| 90 * hz)
         );
         // The kernel appends bytes, so nothing is padded in between: the
         // fixed part of a file open ends before the struct's padded size.

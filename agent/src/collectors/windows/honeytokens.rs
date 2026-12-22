@@ -256,6 +256,8 @@ struct FsState {
     /// Moved last-access times still waiting for an explaining process start,
     /// keyed by decoy path, with when the move was first seen.
     pending_access: Mutex<HashMap<PathBuf, Instant>>,
+    /// When the last unattributed last-access signal was raised, per decoy.
+    last_unattributed: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 impl FsState {
@@ -805,6 +807,7 @@ async fn sweep(
     if report_health {
         refresh_decoy_coverage();
         let detection = read_detection_mode();
+        let file_audit = crate::collectors::windows::decoy_audit::file_audit_enabled();
         for path in &paths {
             if !owns_path(path) {
                 continue;
@@ -812,7 +815,7 @@ async fn sweep(
             // Observe external access before our content read can advance the
             // same NTFS timestamp. Waiting observations remain pending across
             // the post-hash rebaseline and retain normal attribution grace.
-            poll_path_last_access(tx, agent_id, hostname, path, state);
+            poll_path_last_access(tx, agent_id, hostname, path, state, file_audit);
             let expected = state.sha.lock().ok().and_then(|m| m.get(path).cloned());
             let actual = sha256_of_file(path);
             // Hashing is an agent content read. Advance the atime baseline
@@ -857,8 +860,9 @@ fn poll_last_access(
     config: &Arc<RwLock<AgentConfig>>,
     state: &FsState,
 ) {
+    let file_audit = crate::collectors::windows::decoy_audit::file_audit_enabled();
     for path in &configured_paths(config) {
-        poll_path_last_access(tx, agent_id, hostname, path, state);
+        poll_path_last_access(tx, agent_id, hostname, path, state, file_audit);
     }
 }
 
@@ -868,8 +872,11 @@ fn poll_path_last_access(
     hostname: &str,
     path: &Path,
     state: &FsState,
+    file_audit: Option<bool>,
 ) {
-    use crate::detection::accessor_correlation::{attribute, last_access_action, LastAccessAction};
+    use crate::detection::accessor_correlation::{
+        attribute, last_access_action, LastAccessAction, LastAccessObservation,
+    };
     let since_start = state
         .started
         .get()
@@ -899,7 +906,21 @@ fn poll_path_last_access(
     }
     let accessor = attribute(&path.to_string_lossy());
     let first_seen = pending_since.unwrap_or_else(Instant::now);
-    match last_access_action(since_start, accessor.is_some(), first_seen.elapsed()) {
+    let read_audit_ready = file_audit == Some(true)
+        && trapd_detection::windows_decoy::lookup_decoy(&path.to_string_lossy())
+            .is_some_and(|d| d.audit_ready);
+    let since_last_unattributed = state
+        .last_unattributed
+        .lock()
+        .ok()
+        .and_then(|m| m.get(path).map(Instant::elapsed));
+    match last_access_action(LastAccessObservation {
+        since_collector_start: since_start,
+        accessor_known: accessor.is_some(),
+        waited: first_seen.elapsed(),
+        read_audit_ready,
+        since_last_unattributed,
+    }) {
         LastAccessAction::Wait => {
             if let Ok(mut p) = state.pending_access.lock() {
                 p.entry(path.to_path_buf()).or_insert(first_seen);
@@ -908,9 +929,14 @@ fn poll_path_last_access(
             return;
         }
         LastAccessAction::Suppress => {
-            debug!(path = %path.display(), "honeytoken last-access ignored (start-up warm-up, no accessor)");
+            debug!(path = %path.display(), read_audit_ready, "honeytoken last-access without accessor not raised");
         }
         LastAccessAction::Emit => {
+            if accessor.is_none() {
+                if let Ok(mut m) = state.last_unattributed.lock() {
+                    m.insert(path.to_path_buf(), Instant::now());
+                }
+            }
             emit_fs_event(tx, agent_id, hostname, path, "last_access", accessor);
         }
     }
