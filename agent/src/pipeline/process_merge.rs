@@ -21,7 +21,9 @@
 //!   raw event-log record stays available as its own `Log` event).
 //!
 //! A `process.terminate` for a held process is queued behind it, so a consumer
-//! never sees a stop before its start.
+//! never sees a stop before its start. A stop that names its start time is
+//! queued only behind that generation; one that does not goes to the newest
+//! held create of its PID.
 //!
 //! Identity follows the process-identity rule (AGENTS.md): two reports are the
 //! same process only with evidence of the same generation. Sensor reports carry
@@ -159,6 +161,26 @@ fn same_process(a: &Ident, b: &Ident) -> bool {
     a.exe.is_empty() || b.exe.is_empty() || a.exe.eq_ignore_ascii_case(&b.exe)
 }
 
+/// Could a stop naming `stopped` as its start time belong to this create? An
+/// audit create has no start time of its own, so its record time decides.
+fn stop_fits(create: &Ident, stopped: u64) -> bool {
+    match create.start {
+        Some(start) => start == stopped,
+        None => matches!(
+            (create.created_ms, filetime_ms(stopped)),
+            (Some(x), Some(y)) if (x - y).abs() <= CREATION_TOLERANCE_MS
+        ),
+    }
+}
+
+/// Start time named by the stop queued behind a held create, if any.
+fn trailing_start(held: &Held) -> Option<u64> {
+    held.trailing.iter().find_map(|e| match &e.data {
+        EventData::ProcessTerminate(t) => t.process_start_time,
+        _ => None,
+    })
+}
+
 /// Fill what `held` lacks from `extra`; never overwrite a value it has.
 fn complete_from(held: &mut ProcessCreateData, extra: &ProcessCreateData) {
     if held.cmdline.is_empty() && !extra.cmdline.is_empty() {
@@ -229,12 +251,16 @@ impl ProcessCreateMerger {
             match &event.data {
                 EventData::ProcessCreate(_) => self.on_create(event, now, &mut out),
                 EventData::ProcessTerminate(t) => {
-                    let pid = t.pid;
-                    // A stop belongs to the newest held generation of its pid
-                    // that has not stopped yet; a recycled pid's earlier
-                    // generation already has its own stop queued.
+                    let (pid, stopped) = (t.pid, t.process_start_time);
+                    // A stop belongs to the held generation it names. One
+                    // without a start time goes to the newest held generation
+                    // of its pid that has not stopped yet; a recycled pid's
+                    // earlier generation already has its own stop queued.
                     match self.held.iter_mut().rev().find(|h| {
-                        h.trailing.is_empty() && create_of(&h.event).is_some_and(|d| d.pid == pid)
+                        h.trailing.is_empty()
+                            && ident_of(&h.event).is_some_and(|create| {
+                                create.pid == pid && stopped.is_none_or(|s| stop_fits(&create, s))
+                            })
                     }) {
                         Some(h) => h.trailing.push(event),
                         None => out.push(event),
@@ -313,6 +339,11 @@ impl ProcessCreateMerger {
             .iter()
             .enumerate()
             .filter(|(_, h)| ident_of(&h.event).is_some_and(|held| same_process(&ident, &held)))
+            // A held audit create whose stop named another start time is
+            // another generation, however close the two were created.
+            .filter(
+                |(_, h)| !matches!((ident.start, trailing_start(h)), (Some(a), Some(b)) if a != b),
+            )
             .map(|(i, _)| i)
             .collect();
         if let [pos] = candidates[..] {
@@ -736,6 +767,92 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["create 7", "stop", "create 50000007", "stop"]);
+    }
+
+    fn stop_of(pid: i32, start: u64) -> AgentEvent {
+        let mut event = stop(pid);
+        if let EventData::ProcessTerminate(t) = &mut event.data {
+            t.process_start_time = Some(start);
+        }
+        event
+    }
+
+    /// The previous holder of a PID stops after its successor's create was
+    /// held: its stop must not become the successor's.
+    #[test]
+    fn a_stop_never_attaches_to_a_create_of_another_generation() {
+        let t0 = Instant::now();
+        let mut m = ProcessCreateMerger::new();
+        assert!(m.process(vec![precise(7, "")], t0).is_empty());
+        let out = m.process(vec![stop_of(7, START - 1)], t0);
+        assert!(matches!(
+            out[..],
+            [AgentEvent {
+                data: EventData::ProcessTerminate(_),
+                ..
+            }]
+        ));
+        // Its own stop still waits behind it.
+        assert!(m.process(vec![stop_of(7, START + 7)], t0).is_empty());
+        let out = m.flush_all(t0);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[1].data,
+            EventData::ProcessTerminate(t) if t.process_start_time == Some(START + 7)));
+    }
+
+    #[test]
+    fn a_stop_finds_its_generation_among_several_held() {
+        let t0 = Instant::now();
+        let mut m = ProcessCreateMerger::new();
+        let mut b = precise(7, "");
+        create_mut(&mut b).unwrap().process_start_time = Some(START + 50_000_000);
+        // The older generation's stop arrives after the newer create.
+        assert!(m
+            .process(vec![precise(7, ""), b, stop_of(7, START + 7)], t0)
+            .is_empty());
+        let out = m.flush_all(t0);
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            create_of(&out[0]).unwrap().process_start_time,
+            Some(START + 7)
+        );
+        assert!(matches!(out[1].data, EventData::ProcessTerminate(_)));
+        assert!(create_of(&out[2]).is_some());
+    }
+
+    #[test]
+    fn a_stop_with_a_start_time_joins_a_held_audit_create_only_near_its_creation() {
+        let t0 = Instant::now();
+        let mut m = polling_merger();
+        assert!(m.process(vec![audit(7, "x")], t0).is_empty());
+        // Created a minute earlier than the audited process.
+        assert_eq!(
+            m.process(vec![stop_of(7, START + 7 - 600_000_000)], t0)
+                .len(),
+            1
+        );
+        assert!(m.process(vec![stop_of(7, START + 7)], t0).is_empty());
+        assert_eq!(m.flush_all(t0).len(), 2);
+    }
+
+    /// Two processes got the same PID within the audit tolerance; the stop
+    /// tells which of them the audit record described.
+    #[test]
+    fn a_sensor_create_is_not_merged_into_an_audit_create_that_already_stopped() {
+        let t0 = Instant::now();
+        let mut m = polling_merger();
+        assert!(m
+            .process(vec![audit(7, "first"), stop_of(7, START + 7)], t0)
+            .is_empty());
+        let mut second = polled(7, "second");
+        create_mut(&mut second).unwrap().process_start_time = Some(START + 7 + 10_000_000);
+        let out = m.process(vec![second], t0);
+        let c = creates(&out);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].cmdline, "second");
+        let out = m.flush_all(t0);
+        assert_eq!(creates(&out)[0].cmdline, "first");
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

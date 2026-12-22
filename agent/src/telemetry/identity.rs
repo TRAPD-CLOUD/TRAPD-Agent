@@ -34,11 +34,14 @@ pub use trapd_schema::EventOrigin;
 /// what makes `(boot_id, pid, start_time)` a sound process key: PIDs and
 /// start-times are only comparable within one boot.
 ///
-/// If the kernel file is unreadable (non-Linux, or a restricted container) a
-/// random per-process UUID is used instead.  That is strictly weaker — it
-/// changes on agent restart — so process keys minted before and after a restart
-/// will not compare equal.  The failure mode is a lost correlation, never a
-/// false one, which is the safe direction.
+/// On Windows it is a UUID the agent mints per boot and keeps in its state
+/// directory ([`super::boot_session`]), but only while that is switched on.
+///
+/// If the kernel file is unreadable (a restricted container) or Windows has no
+/// persisted identity, a random per-process UUID is used instead.  That is
+/// strictly weaker — it changes on agent restart — so process keys minted before
+/// and after a restart will not compare equal.  The failure mode is a lost
+/// correlation, never a false one, which is the safe direction.
 pub fn boot_id() -> &'static str {
     &boot_identity().id
 }
@@ -54,8 +57,39 @@ struct BootIdentity {
     host_boot: bool,
 }
 
+static BOOT: OnceLock<BootIdentity> = OnceLock::new();
+
+/// Persisted identity of the running Windows boot, when switched on.
+#[cfg(windows)]
+fn windows_boot(access: super::boot_session::Access) -> Option<BootIdentity> {
+    use super::boot_session::{current_boot, enabled, resolve};
+    if !enabled(std::env::var("TRAPD_PERSISTED_BOOT_ID").ok().as_deref()) {
+        return None;
+    }
+    let id = resolve(crate::paths::state_dir(), current_boot(), access);
+    if id.is_none() {
+        tracing::warn!("no persisted boot identity; boot_id covers this process only");
+    }
+    id.map(|id| BootIdentity {
+        id,
+        host_boot: true,
+    })
+}
+
+/// Lets this process mint the identity of a new boot. Only the agent calls it,
+/// once its environment and state directory are set up and before it creates an
+/// event; every other process of the binary (CLI verbs, the guard) uses what is
+/// stored and writes nothing.
+#[cfg(windows)]
+pub fn establish_boot_identity() {
+    if let Some(identity) = windows_boot(super::boot_session::Access::Mint) {
+        if BOOT.set(identity).is_err() {
+            tracing::warn!("boot identity was used before it was established");
+        }
+    }
+}
+
 fn boot_identity() -> &'static BootIdentity {
-    static BOOT: OnceLock<BootIdentity> = OnceLock::new();
     BOOT.get_or_init(|| {
         #[cfg(target_os = "linux")]
         {
@@ -68,6 +102,10 @@ fn boot_identity() -> &'static BootIdentity {
                     };
                 }
             }
+        }
+        #[cfg(windows)]
+        if let Some(identity) = windows_boot(super::boot_session::Access::ReadOnly) {
+            return identity;
         }
         BootIdentity {
             id: uuid::Uuid::new_v4().to_string(),

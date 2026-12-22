@@ -29,13 +29,7 @@ pub fn boot_id() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Registry::RRF_SUBKEY_WOW6464KEY;
-        crate::collectors::windows::registry::dword(
-            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters",
-            "BootId",
-            RRF_SUBKEY_WOW6464KEY,
-        )
-        .map(|v| format!("win-{v}"))
+        crate::telemetry::boot_session::boot_counter().map(|v| format!("win-{v}"))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

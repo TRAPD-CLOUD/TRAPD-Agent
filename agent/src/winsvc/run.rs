@@ -227,6 +227,8 @@ pub(super) async fn run_agent(
     as_service: bool,
 ) -> Result<()> {
     paths::init_state_dir();
+    // Before anything below creates an event.
+    crate::telemetry::identity::establish_boot_identity();
     crate::selfprotect::process_mitigation::apply();
     if as_service {
         crate::selfprotect::process_dacl::apply();
