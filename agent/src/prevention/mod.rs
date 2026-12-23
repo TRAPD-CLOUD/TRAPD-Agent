@@ -21,6 +21,7 @@ pub use trapd_command::{commands, ioc_authorization, policy};
 pub mod audit;
 pub mod command_puller;
 pub mod engine;
+pub mod image;
 pub mod ioc_blocks;
 pub mod lsm_loader;
 pub mod process;
@@ -33,9 +34,11 @@ pub mod usernotify;
 mod withheld;
 
 // OS response primitives (process control, quarantine, firewall backends,
-// isolation state, pure auto-response decisions) live in `trapd-response`.
+// isolation state, pure local prevention decisions) live in `trapd-response`.
 // They are re-exported so call sites keep their `prevention::<module>` paths.
-pub use trapd_response::{firewall, isolation_state, network, quarantine, response};
+pub use trapd_response::{
+    firewall, isolation_state, local_prevention, network, quarantine, response,
+};
 #[cfg(windows)]
 pub use trapd_response::{winfirewall, winproc};
 

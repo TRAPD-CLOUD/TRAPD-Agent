@@ -1,6 +1,6 @@
 //! OS response primitives of the TRAPD agent: process control by observed
 //! generation, file quarantine, firewall / isolation backends and the pure
-//! auto-response decision logic.
+//! decision which detector class may act locally.
 //!
 //! Everything here acts on explicit parameters. The crate never reads the agent
 //! configuration, never emits audit events and never decides *whether* an
@@ -10,6 +10,7 @@ pub mod firewall;
 pub mod isolation_state;
 #[cfg(target_os = "linux")]
 mod linuxpin;
+pub mod local_prevention;
 pub mod network;
 pub mod process;
 pub mod quarantine;

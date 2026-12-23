@@ -87,9 +87,35 @@ struct HeartbeatPayload {
     /// The accepted policy and trust counters; absent before the first one.
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_state: Option<trapd_command::trust::protocol::TrustReport>,
+    /// The detector classes this build could let act locally, their declared
+    /// actions here and how far each is released (TRAPD ADR B-0028). Additive;
+    /// its presence also says that the agent reads `local_prevention` settings.
+    local_prevention: serde_json::Value,
     /// Asks for a signed time (`signed_time` in the response); single use.
     #[serde(skip_serializing_if = "Option::is_none")]
     time_nonce: Option<String>,
+}
+
+fn local_prevention() -> serde_json::Value {
+    use crate::prevention::local_prevention::{release_state, Os, CLASSES, RELEASED};
+    let classes: Vec<_> = CLASSES
+        .iter()
+        .map(|class| {
+            let actions: serde_json::Map<_, _> = class
+                .actions
+                .iter()
+                .filter(|(_, systems)| systems.contains(&Os::CURRENT))
+                .map(|(action, _)| {
+                    let state = release_state(class, RELEASED, *action, Os::CURRENT);
+                    (action.as_str().to_string(), state.into())
+                })
+                .collect();
+            serde_json::json!({ "class": class.id, "revision": class.revision, "actions": actions })
+        })
+        .collect();
+    // `exceptions`: this build reads them. The console sends no `prevent` that has
+    // some to an agent that does not say so.
+    serde_json::json!({ "v": 1, "exceptions": true, "classes": classes })
 }
 
 /// Process-local event accounting; recovered records belong to the previous
@@ -426,6 +452,7 @@ impl Heartbeat {
             validation: crate::validation::service::heartbeat_status(),
             policy_statement: trust.capable.then_some(1),
             trust_state: trust.report,
+            local_prevention: local_prevention(),
             time_nonce: trust.time_nonce,
         };
         let bearer = self.tokens.current().await;
@@ -737,6 +764,7 @@ mod tests {
                 validation: None,
                 policy_statement: None,
                 trust_state: None,
+                local_prevention: local_prevention(),
                 time_nonce: None,
             })
             .unwrap()
@@ -754,6 +782,20 @@ mod tests {
         );
         assert!(beat["detectors"]["detectors"].is_array());
         assert!(beat["detectors"]["capabilities"].is_object());
+    }
+
+    #[test]
+    fn beat_names_the_classes_and_that_none_is_released() {
+        let block = &beat_with(false, None)["local_prevention"];
+        assert_eq!(block["v"], 1);
+        assert_eq!(block["exceptions"], true);
+        let classes = block["classes"].as_array().unwrap();
+        assert_eq!(classes[0]["class"], "ransomware");
+        assert_eq!(classes[0]["actions"]["kill_process"], "none");
+        let released = classes
+            .iter()
+            .flat_map(|c| c["actions"].as_object().unwrap().values());
+        assert!(released.into_iter().all(|state| state == "none"));
     }
 
     #[test]

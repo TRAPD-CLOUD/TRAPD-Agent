@@ -1,13 +1,11 @@
 use super::{
-    clamp_unattributed_isolation, creation_drives_exec_enforcement, is_valid_target_pid, Engine,
-    EngineConfig, ResponseLevel,
+    creation_drives_exec_enforcement, is_valid_target_pid, Engine, EngineConfig, ResponseLevel,
 };
 use crate::config::AgentConfig;
 use crate::deception::HoneytokenStore;
 use crate::prevention::audit::AuditEmitter;
 use crate::prevention::network::Backend;
 use crate::prevention::policy::{Match, PolicyHandle, PolicyStore, RuleAction};
-use crate::prevention::response::{self, AutoAction, Targets};
 use crate::schema::{AgentEvent, EventAction, EventData};
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
@@ -16,7 +14,7 @@ use tokio::sync::mpsc;
 /// tests. The honeytoken store points at a throwaway temp path (missing →
 /// starts empty) and the network backend is `None` so nothing touches the
 /// host firewall.
-fn test_engine() -> (Engine, mpsc::Receiver<AgentEvent>) {
+pub(super) fn test_engine() -> (Engine, mpsc::Receiver<AgentEvent>) {
     let (tx, rx) = mpsc::channel(16);
     let audit = AuditEmitter::new(tx, "test-agent".into(), "test-host".into());
     let ht_path = std::env::temp_dir().join(format!(
@@ -35,144 +33,6 @@ fn test_engine() -> (Engine, mpsc::Receiver<AgentEvent>) {
         Arc::new(RwLock::new(AgentConfig::default())),
     );
     (engine, rx)
-}
-
-#[tokio::test]
-async fn signal_and_shadow_findings_never_trigger_automatic_response() {
-    use crate::schema::{DetectionData, DetectionMode, EventClass, Severity};
-    for mode in [DetectionMode::Signal, DetectionMode::Shadow] {
-        let (engine, mut rx) = test_engine();
-        {
-            let mut cfg = engine.cfg_handle.write().unwrap();
-            cfg.prevention_enabled = true;
-            cfg.auto_response_enabled = true;
-            cfg.auto_response_action = "alert".into();
-            cfg.auto_response_min_severity = "low".into();
-            cfg.auto_response_min_confidence = 0;
-            cfg.auto_response_allowlist.clear();
-        }
-        let det = DetectionData {
-            rule_id: "credential_access.lsass_memory_access".into(),
-            category: "credential_access".into(),
-            confidence: 100,
-            mode: Some(mode),
-            ..Default::default()
-        };
-        let event = AgentEvent::new(
-            "test".into(),
-            "host".into(),
-            EventClass::Detection,
-            EventAction::Detected,
-            Severity::Critical,
-            EventData::Detection(Box::new(det.clone())),
-        );
-        engine.auto_respond_detection(&event, &det).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "a non-alert must not emit a prevention action"
-        );
-        assert!(engine.auto_cooldown.lock().await.is_empty());
-    }
-}
-
-/// Plan 6.3: the `lnx.memory.memfd_exec` simulation raises a critical,
-/// confidence-90 `memory.memfd_exec` finding, which meets the default
-/// auto-response thresholds. Marked, it must never kill or isolate.
-#[tokio::test]
-async fn validation_marked_memory_finding_never_triggers_kill_or_isolate() {
-    use crate::schema::{DetectionData, DetectionMode, EventClass, Severity};
-    let det = DetectionData {
-        rule_id: "memory.memfd_exec".into(),
-        category: "memory".into(),
-        confidence: 90,
-        mode: Some(DetectionMode::Alert),
-        subject: "pid 999999 (sleep)".into(),
-        // A pid that cannot exist (above pid_max), so a wrong kill finds nothing.
-        evidence: serde_json::json!({ "pid": 4_194_305, "process_start_time": 1 }),
-        ..Default::default()
-    };
-    let event = |marked: bool| {
-        let mut e = AgentEvent::new(
-            "test".into(),
-            "host".into(),
-            EventClass::Detection,
-            EventAction::Detected,
-            Severity::Critical,
-            EventData::Detection(Box::new(det.clone())),
-        );
-        if marked {
-            e.validation = Some(trapd_schema::ValidationMark {
-                run_id: uuid::Uuid::new_v4(),
-                scenario: "lnx.memory.memfd_exec".into(),
-                step: 0,
-            });
-        }
-        e
-    };
-    for action in ["kill", "isolate", "alert"] {
-        let (engine, mut rx) = test_engine();
-        {
-            let mut cfg = engine.cfg_handle.write().unwrap();
-            cfg.prevention_enabled = true;
-            cfg.auto_response_enabled = true;
-            cfg.auto_response_action = action.into();
-            cfg.auto_response_min_severity = "critical".into();
-            cfg.auto_response_min_confidence = 90;
-            cfg.auto_response_allowlist.clear();
-        }
-        engine.auto_respond_detection(&event(true), &det).await;
-        assert!(rx.try_recv().is_err(), "{action}: marked finding acted on");
-        assert!(engine.auto_cooldown.lock().await.is_empty(), "{action}");
-    }
-    // Control: the same finding unmarked does reach the response decision.
-    let (engine, mut rx) = test_engine();
-    {
-        let mut cfg = engine.cfg_handle.write().unwrap();
-        cfg.prevention_enabled = true;
-        cfg.auto_response_enabled = true;
-        cfg.auto_response_action = "alert".into();
-        cfg.auto_response_min_severity = "critical".into();
-        cfg.auto_response_min_confidence = 90;
-        cfg.auto_response_allowlist.clear();
-    }
-    engine.auto_respond_detection(&event(false), &det).await;
-    assert!(rx.try_recv().is_ok(), "unmarked finding is decided on");
-}
-
-#[tokio::test]
-async fn historical_windows_findings_never_authorize_automatic_response() {
-    use crate::schema::{DetectionData, DetectionMode, EventClass, Severity};
-    let (engine, mut rx) = test_engine();
-    {
-        let mut cfg = engine.cfg_handle.write().unwrap();
-        cfg.prevention_enabled = true;
-        cfg.auto_response_enabled = true;
-        cfg.auto_response_action = "alert".into();
-        cfg.auto_response_min_severity = "low".into();
-        cfg.auto_response_min_confidence = 0;
-        cfg.auto_response_allowlist.clear();
-    }
-    let det = DetectionData {
-        rule_id: "execution.powershell_encoded".into(),
-        category: "execution".into(),
-        confidence: 100,
-        mode: Some(DetectionMode::Alert),
-        ..Default::default()
-    };
-    let event = AgentEvent::new(
-        "test".into(),
-        "host".into(),
-        EventClass::Detection,
-        EventAction::Detected,
-        Severity::Critical,
-        EventData::Detection(Box::new(det.clone())),
-    )
-    .with_source("windows_eventlog:Security:4688");
-    engine.auto_respond_detection(&event, &det).await;
-    assert!(
-        rx.try_recv().is_err(),
-        "archived evidence needs current verification before a response"
-    );
 }
 
 #[tokio::test]
@@ -288,22 +148,7 @@ async fn isolation_refreshes_rotated_dns_for_all_paths_and_fails_before_mutation
         match path {
             "command" => engine.cmd_isolate(vec![], "rotated-dns").await,
             "automatic" => {
-                engine
-                    .execute_auto(
-                        "dns-fixture",
-                        "test",
-                        "host",
-                        &Targets {
-                            pid: None,
-                            process_start_time: None,
-                            file_path: None,
-                        },
-                        &response::Decision {
-                            action: AutoAction::Isolate,
-                            reason: "fixture".into(),
-                        },
-                    )
-                    .await
+                engine.isolate_host_automatic().await;
             }
             _ => {
                 let mut data = access(false, None);
@@ -392,22 +237,7 @@ async fn isolation_uses_live_allowlist_for_commands_and_automatic_responses() {
                     .await
             }
             "automatic" => {
-                engine
-                    .execute_auto(
-                        "test-rule",
-                        "test",
-                        "test",
-                        &Targets {
-                            pid: None,
-                            process_start_time: None,
-                            file_path: None,
-                        },
-                        &response::Decision {
-                            action: AutoAction::Isolate,
-                            reason: "test".into(),
-                        },
-                    )
-                    .await
+                engine.isolate_host_automatic().await;
             }
             _ => {
                 let mut data = access(false, None);
@@ -476,11 +306,11 @@ async fn native_windows_firewall_engine_expiry_updates_dedup_and_audit() {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-struct ChildFixture(std::process::Child);
+pub(super) struct ChildFixture(pub(super) std::process::Child);
 
 #[cfg(any(target_os = "linux", windows))]
 impl ChildFixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         #[cfg(windows)]
         let mut command = {
             let mut c = std::process::Command::new("ping");
@@ -501,7 +331,7 @@ impl ChildFixture {
                 .unwrap(),
         )
     }
-    fn pid(&self) -> i32 {
+    pub(super) fn pid(&self) -> i32 {
         self.0.id() as i32
     }
 }
@@ -879,38 +709,6 @@ async fn manual_process_commands_control_the_observed_child() {
     })
     .await
     .expect("kill must terminate the observed child");
-}
-
-#[cfg(any(target_os = "linux", windows))]
-#[tokio::test]
-async fn automatic_execution_never_kills_an_unknown_or_reused_generation() {
-    for stale in [false, true] {
-        let mut child = ChildFixture::new();
-        let start = crate::telemetry::identity::process_start_time(child.pid()).unwrap();
-        let (engine, mut rx) = test_engine();
-        engine
-            .execute_auto(
-                "memory.inject",
-                "memory",
-                "fixture",
-                &Targets {
-                    pid: Some(child.pid()),
-                    process_start_time: stale.then_some(start + 1),
-                    file_path: None,
-                },
-                &response::Decision {
-                    action: AutoAction::Kill,
-                    reason: "test fixture".into(),
-                },
-            )
-            .await;
-        let EventData::Prevention(audit) = rx.try_recv().unwrap().data else {
-            panic!("audit");
-        };
-        assert!(!audit.success);
-        assert_eq!(audit.details["killed"], false);
-        assert!(child.0.try_wait().unwrap().is_none());
-    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -1609,45 +1407,6 @@ async fn command_without_a_durable_intent_never_runs() {
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "the process must survive"
-    );
-}
-
-#[test]
-fn unattributed_ransomware_indicator_never_isolates_the_host() {
-    let isolate = || response::Decision {
-        action: AutoAction::Isolate,
-        reason: "critical".into(),
-    };
-    let none = Targets {
-        pid: None,
-        process_start_time: None,
-        file_path: Some("/tmp/x".into()),
-    };
-    let clamped = clamp_unattributed_isolation("ransomware", &none, isolate());
-    assert_eq!(clamped.action, AutoAction::Alert);
-    assert!(clamped.reason.contains("isolation withheld"));
-    // A pid without its generation is not attribution either.
-    let pid_only = Targets {
-        pid: Some(4242),
-        ..none.clone()
-    };
-    assert_eq!(
-        clamp_unattributed_isolation("ransomware", &pid_only, isolate()).action,
-        AutoAction::Alert
-    );
-    let attributed = Targets {
-        pid: Some(4242),
-        process_start_time: Some(7),
-        file_path: None,
-    };
-    assert_eq!(
-        clamp_unattributed_isolation("ransomware", &attributed, isolate()).action,
-        AutoAction::Isolate
-    );
-    // Other categories keep their configured host-level response.
-    assert_eq!(
-        clamp_unattributed_isolation("lateral_movement", &none, isolate()).action,
-        AutoAction::Isolate
     );
 }
 

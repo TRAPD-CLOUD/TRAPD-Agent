@@ -33,7 +33,7 @@ else on Windows is type-checked and unit-tested on shared logic only.
 | Process kill / freeze (with PID-reuse guard) | ✅ automatic `SIGKILL` / `SIGSTOP` through a generation-checked pidfd | ✅ `TerminateProcess` / idempotent `NtSuspendProcess` bound to creation time; manual kill/freeze/thaw require the signed observed generation; core system processes are never targets |
 | Network containment (block IP, isolate) | ✅ nftables / iptables, current backend DNS/config allowances | ✅ native `INetFwPolicy2` / `INetFwRule`, current backend DNS/config allowances, requires every active profile to enforce local rules; preserves profile defaults; native CI |
 | File quarantine + restore | ✅ move + `chmod 000` + `chattr +i` | ✅ SYSTEM ownership + protected DACL, original owner/DACL restored; pins paths and copies into a fresh protected object, preserving NTFS data streams; native CI |
-| Auto-response, signed command channel, RTR | ✅ | ✅ PowerShell via `-EncodedCommand`; memory collection via `ReadProcessMemory` requires the signed observed process generation (LSASS and other protected processes refused) |
+| Signed command channel, RTR | ✅ | ✅ PowerShell via `-EncodedCommand`; memory collection via `ReadProcessMemory` requires the signed observed process generation (LSASS and other protected processes refused) |
 | Kernel-side exec blocking | 🟡 SIGKILL from the `sched_process_exec` tracepoint, comm rules only (not LSM) | ⏳ none: post-creation kill only (needs a driver) |
 | Signed self-update with rollback | ✅ systemd path unit, authenticated recovery targets, resumable completion cleanup | ✅ copied apply helper with staged-launch retries, recovery checks at guard expiry, verified SCM stop, durable recovery and completion cleanup |
 | Command lines of short-lived processes | ✅ eBPF at exec | ⚠️ ETW reads the live process and misses ones that exit first; event 4688 is complete. The MSI turns on "Audit Process Creation: Success", `ProcessCreationIncludeCmdLine_Enabled` and "Audit File System: Success" (the last one makes honeytoken reads name the accessor through event 4663; it only logs objects that carry a SACL, i.e. our decoys). `AUDITBASELINE=0` opts out and, on removal, reverts only what it enabled. The running agent never edits audit policy. Verified natively on one host; the MSI path itself is not yet exercised |
@@ -104,7 +104,7 @@ already used; XDP/TC packet-level visibility.
 > YARA). Coverage gaps and regressions: `docs/telemetry-coverage-gaps.md`.
 
 Platform-neutral analytics over every event; findings are first-class events fed
-back through the pipeline (persist + backend + auto-response).
+back through the pipeline (persist + backend + prevention).
 
 | Capability | Status | Notes |
 |------------|--------|-------|
@@ -142,7 +142,7 @@ the hard part, and that is what is measured.
 | System binaries | on-disk digest · the digest the distribution's package database records | `rootkit.system_binary_tampered`, `rootkit.system_binary_changed`, `rootkit.system_binary_shadowed`, `rootkit.system_binaries_bulk_change`, `rootkit.ld_preload_configured` |
 
 Findings are ordinary `class=detection` / `action=detected` events with
-`category: "rootkit"`, so auto-response, SIEM forwarding and the backend
+`category: "rootkit"`, so SIEM forwarding and the backend
 pipeline apply unchanged.
 
 **Nothing is hardcoded to a distribution.** Which binaries are watched is
@@ -236,7 +236,7 @@ reject config from a backend not updated in lockstep.
 | **Inline network IoC enforcement** | 🟡 | `Port` Block rules drop the destination (nft/iptables) **and** SIGKILL the connecting process on a matching flow. `Ip`/`Cidr`/`Domain` Block rules **monitor only** until the agent can prove the current time; `Sha256` rules block from the local policy file only. See `docs/ioc-blocking-authorization.md`. |
 | Network containment / isolation | ✅ | nftables (preferred) + iptables fallback, allow-list carve-outs |
 | File quarantine | ✅ | move + `chmod 000` + `chattr +i`, restore by id |
-| Auto-response playbooks | ✅ | opt-in, severity/confidence-gated, cooldown, allowlist, fully audited |
+| Local prevention per detector class | 🟡 | implemented, no class released: every class only reports (`docs/local-prevention.md`) |
 | Signed command channel | ✅ | Ed25519, nonce + monotonic replay protection; a corrupt/unreadable nonce store fails closed for commands issued before the loss |
 | RTR (script exec, file/dir/memory collection) | ✅ | `rtr_enabled`-gated, signed, size-capped; Windows memory requests require an exact observed `process_start_time` FILETIME. Script output is capped while it streams (not after), a timeout kills the script's whole process group, and `collect_file` reads regular files only, up to the cap (no `/dev/zero`, FIFOs or multi-GB reads) |
 | Kernel-side hash/inode blocking | 🟡 | SHA-256 rules are enforced in userspace after exec; the kernel program's `BLOCKED_INODES` map is reserved for them. ⏳ resolve SHA-256→inode for the kernel map |
@@ -357,7 +357,7 @@ mirrored in the backend signer (`services/web/lib/api/config/sign.ts`).
 | Field | Default | Purpose |
 |-------|---------|---------|
 | `prevention_enabled` | `true` | master switch for active response |
-| `auto_response_enabled` / `_action` / `_min_severity` / `_min_confidence` | off / alert / critical / 90 | detection auto-response |
+| `local_prevention` | `[]` | mode and permitted actions per detector class |
 | `sigma_enabled` / `sigma_rules` | true / `[]` | Sigma engine + inline rules |
 | `anomaly_detection_enabled` | `true` | statistical baseline |
 | `vuln_scan_enabled` / `cis_benchmark_enabled` | true / true | SBOM+CVE / CIS checks |

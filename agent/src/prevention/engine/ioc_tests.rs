@@ -9,7 +9,6 @@ use std::sync::{Arc, RwLock};
 use chrono::{Duration, Utc};
 use tokio::sync::mpsc;
 
-use super::auto_response::clamp_unverified_ioc;
 use super::{Engine, EngineConfig};
 use crate::config::AgentConfig;
 use crate::deception::HoneytokenStore;
@@ -19,7 +18,6 @@ use crate::prevention::ioc_authorization::{Provenance, TimeTrust};
 use crate::prevention::ioc_blocks::IocBlocks;
 use crate::prevention::network::Backend;
 use crate::prevention::policy::{IocRule, PolicyHandle, PolicyStore};
-use crate::prevention::response::{AutoAction, Decision};
 use crate::schema::{
     AgentEvent, DnsResolutionData, EventAction, EventData, NetworkConnectionData,
     PreventionEventData, Severity,
@@ -120,33 +118,6 @@ fn assert_monitored(rx: &mut mpsc::Receiver<AgentEvent>, code: &str) {
 fn the_agent_has_no_proof_of_time_yet() {
     let (engine, _rx) = engine(Backend::None);
     assert_eq!((engine.time_trust)(), TimeTrust::Uncertain);
-}
-
-#[test]
-fn an_ioc_detection_never_kills_quarantines_or_isolates() {
-    let decide = |rule: &str, category: &str, action| {
-        let decision = Decision {
-            action,
-            reason: "r".into(),
-        };
-        clamp_unverified_ioc(rule, category, decision)
-    };
-    for action in [
-        AutoAction::Kill,
-        AutoAction::Quarantine,
-        AutoAction::Isolate,
-    ] {
-        for (rule, category) in [("ioc.process_hash", "ioc"), ("x", "IOC"), ("ioc.x", "x")] {
-            let d = decide(rule, category, action);
-            assert_eq!(d.action, AutoAction::Alert);
-            assert!(d.reason.contains("withheld"));
-        }
-        // Behavioural detections keep their action.
-        let d = decide("reverse_shell.dev_tcp", "reverse_shell", action);
-        assert_eq!(d.action, action);
-    }
-    let none = decide("ioc.process_hash", "ioc", AutoAction::None);
-    assert_eq!(none.action, AutoAction::None);
 }
 
 /// Firewall behaviour against the mocked `iptables`.
@@ -592,54 +563,6 @@ mod firewall {
                 .enforce_network(&flow("192.0.2.44", 4444, None, None))
                 .await;
             assert!(matches!(next(&mut rx).0, EventAction::IpBlocked));
-        }
-    }
-
-    #[tokio::test]
-    async fn an_ioc_detection_leaves_the_process_running() {
-        for (rule, category, killed) in [
-            ("ioc.process_hash", "ioc", false),
-            ("reverse_shell.dev_tcp", "reverse_shell", true),
-        ] {
-            let (engine, mut rx) = engine(Backend::None);
-            {
-                let mut config = engine.cfg_handle.write().unwrap();
-                config.auto_response_enabled = true;
-                config.auto_response_action = "kill".into();
-                config.auto_response_min_severity = "low".into();
-                config.auto_response_min_confidence = 0;
-                config.auto_response_allowlist = Vec::new();
-            }
-            let mut child = Child::new();
-            let detection: crate::schema::DetectionData = serde_json::from_value(json!({
-                "rule_id": rule,
-                "category": category,
-                "confidence": 95,
-                "subject": "/bin/sleep",
-                "title": "t",
-                "detail": "d",
-                "evidence": { "pid": child.pid(), "process_start_time": child.start() },
-            }))
-            .unwrap();
-            let event = AgentEvent::new(
-                "agent".into(),
-                "host".into(),
-                crate::schema::EventClass::Detection,
-                EventAction::Detected,
-                Severity::Critical,
-                EventData::Detection(Box::new(detection.clone())),
-            );
-            engine.auto_respond_detection(&event, &detection).await;
-            let (_, _, data) = next(&mut rx);
-            assert_eq!(data.kind, "auto_response");
-            assert_eq!(data.details["killed"], killed, "{rule}");
-            assert_eq!(data.reason.contains("withheld"), !killed, "{rule}");
-            if killed {
-                let _ = child.0.wait();
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                assert!(child.alive());
-            }
         }
     }
 
