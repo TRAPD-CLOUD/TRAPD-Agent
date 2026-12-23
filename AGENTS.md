@@ -503,6 +503,18 @@ same (both start times known and equal), different (both known and unequal), or
 *unknown* (either missing). Treat unknown as "cannot correlate" rather than
 guessing either way.
 
+Two processes can share a PID *and* a tick; root provokes it with
+`kernel.ns_last_pid`. Kernel records carry nanoseconds, and
+`agent/src/telemetry/generation.rs` compares them: from the second process of a
+tick on, `process_start_time` and `parent_start_time` are absent for that PID and
+tick (`enrichment_errors.process_start_time = "unsupported"` on `exec`). Every
+start time that goes into an event therefore comes from
+`telemetry::identity::process_start_time` or `recent_exec::start_ticks`, not from
+`trapd_platform::procstart`. A process that no kernel record named (polling
+without eBPF) is not covered. Response actions check their target with
+`procstart` as before; an action that takes its target from an event without a
+start time is refused.
+
 The agent applies the same rule internally: its `/proc` poller reports a
 recycled PID as a termination followed by a creation, rather than seeing the
 PID in two consecutive polls and emitting neither. The termination carries the

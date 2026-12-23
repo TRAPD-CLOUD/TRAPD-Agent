@@ -42,6 +42,8 @@ pub mod detectors;
 pub mod diagnostics;
 pub mod drops;
 pub mod enrichment;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // kernel start times are a Linux source
+pub mod generation;
 pub mod health;
 pub mod histogram;
 pub mod identity;

@@ -335,6 +335,38 @@ def reuse(agent):
     raise NotRun("the kernel did not hand out the same PID again")
 
 
+def same_tick(agent):
+    """Two processes with one PID in one tick: the kernel's nanoseconds tell
+    them apart, the emitted key cannot, so the second one must have none."""
+    if not os.path.exists("/proc/sys/kernel/ns_last_pid"):
+        raise NotRun("kernel.ns_last_pid is not available")
+    for _ in range(400):
+        old, old_start, go = spawn(exec_sleep)
+        go()
+        deadline = time.time() + 0.004
+        while time.time() < deadline and read("/proc/%d/comm" % old).strip() != "sleep":
+            pass
+        end(old, old_start)
+        with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+            f.write(str(old - 1))
+        new, new_start, go = spawn(exec_sleep)
+        go()
+        if (new, new_start) != (old, old_start):
+            end(new, new_start)
+            continue
+        time.sleep(0.2)
+        events = agent.find("exec", new, source="ebpf_exec")
+        time.sleep(1)
+        events = agent.find("exec", new, source="ebpf_exec")
+        end(new, new_start)
+        if len(events) < 2:
+            continue  # the first one was killed before its exec
+        starts = [e["data"].get("process_start_time") for e in events]
+        assert starts[-1] is None, "the second process of pid %d carries %r" % (new, starts[-1])
+        return {"pid": new, "tick": new_start, "start_times": starts}
+    raise NotRun("no two processes shared a PID and a tick")
+
+
 def boot_ids(runs):
     kernel = read("/proc/sys/kernel/random/boot_id").strip()
     seen = 0
@@ -470,6 +502,7 @@ try:
         ("ebpf_exec_ticks_equal_proc", execed),
         ("ebpf_kernel_ticks_equal_proc", kernel_only),
         ("ebpf_process_in_time_namespace", in_namespace(kernel_only)),
+        ("ebpf_same_tick_reuse_has_no_start_time", same_tick),
     ])
     with_agent("polling-shifted", False, True, [("polling_agent_in_time_namespace", lifetime)])
     with_agent("ebpf-shifted", True, True, [

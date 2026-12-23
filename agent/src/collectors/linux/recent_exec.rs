@@ -283,9 +283,13 @@ fn identify_with(
     }
 }
 
-/// `/proc` field 22 for a kernel task start time.
-pub fn start_ticks(start_ns: u64) -> Option<u64> {
-    Some(start_ns / ns_per_tick()?)
+/// `/proc` field 22 for the start time the kernel reported for `pid`. `None`
+/// also when another process had this PID in the same tick.
+pub fn start_ticks(pid: i32, start_ns: u64) -> Option<u64> {
+    if start_ns == 0 {
+        return None;
+    }
+    crate::telemetry::generation::from_kernel(pid, start_ns / ns_per_tick()?, start_ns)
 }
 
 /// Whether a process whose `/proc` start time is `parent_ticks` can be the

@@ -25,6 +25,7 @@ the `unshare` of older distributions lacks the options).
 | `polling_process_in_time_namespace`, `ebpf_process_in_time_namespace` | a time namespace of the observed process changes nothing |
 | `polling_agent_in_time_namespace`, `ebpf_agent_in_time_namespace`, `ebpf_kernel_agent_in_time_namespace` | an agent inside one still emits host ticks |
 | `pid_reuse_yields_two_keys` | a PID given to a second process: `terminate` carries the first start time, `create` the second, same `boot_id` |
+| `ebpf_same_tick_reuse_has_no_start_time` | two processes with one PID in one tick (TRAPD#667, probe 2): the second one carries no start time, so its identity is unknown |
 | `boot_id_is_the_kernels` | every event carries the kernel's boot id, not marked as a fallback |
 | `agent_restart_keeps_the_key` | two agent runs (different `run_id`) name one running process alike |
 | `reboot_changes_the_boot_id` | needs a result from before a reboot |

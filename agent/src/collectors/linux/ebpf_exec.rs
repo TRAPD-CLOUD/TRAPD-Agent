@@ -701,12 +701,16 @@ impl EbpfExecCollector {
                 let start_ns = super::recent_exec::tail_u64(tail, 0).unwrap_or(0);
                 let raw_start_before = raw_start_time(pid as i32);
                 let proc_start_before = raw_start_before.and_then(canonical_start_time);
-                let process_start_time = (start_ns > 0)
-                    .then(|| super::recent_exec::start_ticks(start_ns))
-                    .flatten()
-                    .or(proc_start_before);
+                // A kernel answer of "two processes share this" is final:
+                // /proc shows the same tick for both.
+                let process_start_time = if start_ns > 0 {
+                    super::recent_exec::start_ticks(pid as i32, start_ns)
+                } else {
+                    proc_start_before
+                };
                 if process_start_time.is_none() {
-                    // Read but not convertible to host ticks, or gone.
+                    // Read but not convertible to host ticks, shared by two
+                    // processes, or gone.
                     let reason = match raw_start_before {
                         Some(_) => EnrichmentError::Unsupported,
                         None => EnrichmentError::ProcessExited,
