@@ -100,6 +100,63 @@ const EXEC_ARGV_FIELDS: [Field; 3] = [
     },
 ];
 
+/// Members the exec tracer follows to the inode number of the mount namespace,
+/// in `EXEC_NS_LAYOUT` slot order, with the bounds of the eBPF side.
+const EXEC_NS_FIELDS: [Field; 4] = [
+    Field {
+        structure: "task_struct",
+        member: "nsproxy",
+        ty: FieldType::Pointer,
+        max_offset: 16384,
+    },
+    Field {
+        structure: "nsproxy",
+        member: "mnt_ns",
+        ty: FieldType::Pointer,
+        max_offset: 1024,
+    },
+    Field {
+        structure: "mnt_namespace",
+        member: "ns",
+        ty: FieldType::Struct("ns_common"),
+        max_offset: 1024,
+    },
+    Field {
+        structure: "ns_common",
+        member: "inum",
+        ty: FieldType::Int(4),
+        max_offset: 1024,
+    },
+];
+
+/// Let the exec tracer report the mount namespace. Without BTF or with an
+/// older eBPF object it stays unknown, and an exited process gets no hash.
+fn enable_mount_namespace(bpf: &mut Ebpf, offsets: Option<[u32; 4]>) {
+    let Some(offsets) = offsets else {
+        return;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("EXEC_NS_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return;
+    };
+    // Activation slot last, as for the argv layout.
+    if offsets
+        .iter()
+        .enumerate()
+        .all(|(i, offset)| layout.set(i as u32, *offset, 0).is_ok())
+    {
+        let _ = layout.set(4, 1, 0);
+    }
+}
+
+/// Whether the kernel saw the exec in the agent's own mount namespace.
+fn is_own_mount_namespace(mnt_ns: Option<u64>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    mnt_ns.is_some() && fs::metadata("/proc/self/ns/mnt").ok().map(|m| m.ino()) == mnt_ns
+}
+
 /// Hand the eBPF exec tracer the verified offsets so it reads argv from the
 /// new process image instead of capturing it at execve entry. Returns whether
 /// that is active; without BTF, or with an older eBPF object, the entry capture
@@ -547,6 +604,7 @@ impl EbpfExecCollector {
 
         let argv_from_image =
             enable_argv_from_image(&mut bpf, kernel_btf::running_offsets(&EXEC_ARGV_FIELDS));
+        enable_mount_namespace(&mut bpf, kernel_btf::running_offsets(&EXEC_NS_FIELDS));
         if argv_from_image {
             info!("exec command lines are read from the new process image (kernel BTF)");
         } else {
@@ -845,11 +903,24 @@ impl EbpfExecCollector {
                     }
                 }
                 let exe_sha256 = {
+                    use super::recent_exec::tail_u64;
                     let exe = exe.clone();
                     let uid = raw.uid;
+                    let exec_ns = tail_u64(tail, 1).unwrap_or(0);
+                    let mnt_ns = tail_u64(tail, 2);
                     tokio::task::spawn_blocking(move || {
                         if via_proc {
+                            // A process that is already gone leaves no image
+                            // behind; the kernel's record then says whether
+                            // the path still stands for it.
                             super::exehash::hash_process_image(pid, process_start_time, uid)
+                                .or_else(|| {
+                                    is_own_mount_namespace(mnt_ns)
+                                        .then(|| {
+                                            super::exehash::hash_exited_image(&exe, exec_ns, uid)
+                                        })
+                                        .flatten()
+                                })
                         } else {
                             super::exehash::hash_path_for_uid(&exe, uid)
                         }
@@ -1185,6 +1256,23 @@ mod cmdline_tests {
                 .expect("task_struct.mm and mm_struct.arg_start/arg_end resolve");
             assert!(offsets[2] > offsets[1], "arg_end follows arg_start");
         }
+    }
+
+    #[test]
+    fn running_kernel_describes_the_mount_namespace_fields() {
+        if std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
+            super::kernel_btf::running_offsets(&super::EXEC_NS_FIELDS)
+                .expect("task_struct.nsproxy down to ns_common.inum resolve");
+        }
+    }
+
+    #[test]
+    fn only_the_agents_own_mount_namespace_counts() {
+        use std::os::unix::fs::MetadataExt;
+        let own = std::fs::metadata("/proc/self/ns/mnt").unwrap().ino();
+        assert!(super::is_own_mount_namespace(Some(own)));
+        assert!(!super::is_own_mount_namespace(Some(own + 1)));
+        assert!(!super::is_own_mount_namespace(None), "unknown is not own");
     }
 
     #[test]
