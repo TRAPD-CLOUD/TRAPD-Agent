@@ -422,6 +422,24 @@ pub struct LocalPreventionSetting {
     /// An approved, expiring pilot. The setting ends with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pilot: Option<LocalPreventionPilot>,
+    /// Programs the class must not act on. They stop actions, never a finding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<LocalPreventionException>,
+}
+
+/// Exactly one of `path` and `sha256`. An entry that breaks this, or has no
+/// end, stops every action of the class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPreventionException {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2262,7 +2280,7 @@ mod signed_config_tests {
     fn local_prevention_serialises_last_and_stays_out_while_empty() {
         let json = serde_json::to_string(&AgentConfig::default()).unwrap();
         assert!(!json.contains("local_prevention"));
-        let setting = r#"{"class":"ransomware","mode":"prevent","actions":["kill_process"],"pilot":{"id":"p1","expires_at":1767225600}}"#;
+        let setting = r#"{"class":"ransomware","mode":"prevent","actions":["kill_process"],"pilot":{"id":"p1","expires_at":1767225600},"exceptions":[{"id":"e1","path":"/opt/backup/run","expires_at":1767225600}]}"#;
         let config = AgentConfig {
             registry_writer_etw_enabled: false,
             local_prevention: vec![serde_json::from_str(setting).unwrap()],

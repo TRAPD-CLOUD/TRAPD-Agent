@@ -10,7 +10,7 @@ use super::tests::test_engine;
 #[cfg(any(target_os = "linux", windows))]
 use super::tests::ChildFixture;
 use super::Engine;
-use crate::config::{LocalPreventionPilot, LocalPreventionSetting};
+use crate::config::{LocalPreventionException, LocalPreventionPilot, LocalPreventionSetting};
 use crate::prevention::local_prevention::{LocalAction, Os, ProcessTarget, Release, CLASSES};
 use crate::prevention::result_outbox::{Entry, ResultOutbox, ResultStatus};
 use crate::schema::{
@@ -49,6 +49,7 @@ fn setting(mode: &str, actions: &[&str]) -> LocalPreventionSetting {
         mode: mode.into(),
         actions: actions.iter().map(|a| a.to_string()).collect(),
         pilot: None,
+        exceptions: Vec::new(),
     }
 }
 
@@ -286,6 +287,127 @@ async fn a_reused_pid_is_a_failed_action_and_not_a_kill() {
         f.records()[0].outcome.as_ref().unwrap().status,
         ResultStatus::Failed
     );
+    assert!(child.0.try_wait().unwrap().is_none());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn an_exception_stops_the_action_and_names_itself() {
+    let mut child = ChildFixture::new();
+    let start = start_of(&child);
+    let target = ProcessTarget {
+        pid: child.pid(),
+        start_time: start,
+    };
+    // Between fork and exec the child still runs the image of the test.
+    let own = std::env::current_exe().unwrap();
+    let image = loop {
+        let image = crate::prevention::image::read(target);
+        if image.path.as_deref() != own.to_str() && image.sha256.is_some() {
+            break image;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let now = chrono::Utc::now().timestamp();
+    let entry = |path: Option<&str>, sha256: Option<&str>, expires_at| LocalPreventionException {
+        id: "e1".into(),
+        path: path.map(Into::into),
+        sha256: sha256.map(Into::into),
+        expires_at,
+    };
+    let with = |exceptions| LocalPreventionSetting {
+        exceptions,
+        ..setting("prevent", &["kill_process"])
+    };
+    let (path, sha) = (image.path.as_deref(), image.sha256.as_deref());
+    let end = Some(now + 600);
+    let cases = [
+        (
+            "path",
+            vec![with(vec![entry(path, None, end)])],
+            "exception",
+        ),
+        ("hash", vec![with(vec![entry(None, sha, end)])], "exception"),
+        (
+            "in the second setting",
+            vec![with(vec![]), with(vec![entry(path, None, end)])],
+            "exception",
+        ),
+        (
+            "unreadable",
+            vec![with(vec![entry(None, None, end)])],
+            "exception_unreadable",
+        ),
+    ];
+    for (name, settings, why) in cases {
+        let mut f = fixture(KILL, settings);
+        f.run(&finding(
+            RULE,
+            DetectionMode::Alert,
+            child.pid(),
+            Some(start),
+        ))
+        .await;
+        assert!(f.records().is_empty(), "{name}");
+        let EventData::Prevention(audit) = f.rx.try_recv().unwrap().data else {
+            panic!("audit")
+        };
+        assert_eq!(audit.details["withheld"], why, "{name}");
+        assert_eq!(audit.details["exception_id"], "e1", "{name}");
+    }
+    assert!(child.0.try_wait().unwrap().is_none(), "still running");
+
+    // Neither an expired entry nor one for another program protects it.
+    let other = entry(Some("/opt/other/program"), None, end);
+    let f = fixture(
+        KILL,
+        vec![with(vec![entry(path, None, Some(now - 1)), other])],
+    );
+    f.run(&finding(
+        RULE,
+        DetectionMode::Alert,
+        child.pid(),
+        Some(start),
+    ))
+    .await;
+    assert_eq!(f.records().len(), 1);
+    child.0.wait().unwrap();
+}
+
+/// An exception alone turns nothing on.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn an_exception_never_adds_an_action() {
+    let mut child = ChildFixture::new();
+    let start = start_of(&child);
+    let exceptions = vec![LocalPreventionException {
+        id: "e1".into(),
+        path: Some("/opt/other/program".into()),
+        sha256: None,
+        expires_at: Some(chrono::Utc::now().timestamp() + 600),
+    }];
+    let with = |mode: &str, actions: &[&str]| LocalPreventionSetting {
+        exceptions: exceptions.clone(),
+        ..setting(mode, actions)
+    };
+    for (released, s) in [
+        (
+            crate::prevention::local_prevention::RELEASED,
+            with("prevent", &["kill_process"]),
+        ),
+        (KILL, with("report_only", &["kill_process"])),
+        (KILL, with("prevent", &[])),
+    ] {
+        let f = fixture(released, vec![s]);
+        f.run(&finding(
+            RULE,
+            DetectionMode::Alert,
+            child.pid(),
+            Some(start),
+        ))
+        .await;
+        assert!(f.records().is_empty());
+    }
     assert!(child.0.try_wait().unwrap().is_none());
 }
 

@@ -227,6 +227,12 @@ pub enum Withheld {
     NotPermitted,
     NotReleased,
     NoAttributedProcess,
+    /// An exception names the program.
+    Exception,
+    /// An entry says "do not act", but not readably for what.
+    ExceptionUnreadable,
+    /// An exception may name the program, but the program could not be read.
+    ImageUnknown,
 }
 
 impl Withheld {
@@ -236,6 +242,9 @@ impl Withheld {
             Withheld::NotPermitted => "not_permitted",
             Withheld::NotReleased => "not_released",
             Withheld::NoAttributedProcess => "no_attributed_process",
+            Withheld::Exception => "exception",
+            Withheld::ExceptionUnreadable => "exception_unreadable",
+            Withheld::ImageUnknown => "image_unknown",
         }
     }
 }
@@ -274,6 +283,97 @@ pub fn decide(
         .iter()
         .map(|(action, systems)| (*action, verdict(*action, systems)))
         .collect()
+}
+
+/// The one program an [`Exception`] names. No wildcard in either form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    /// Full path. Case counts, except on Windows.
+    Path(String),
+    /// Lower-case hex.
+    Sha256(String),
+}
+
+/// "Do not act on this program" (B-0028, amendment on exceptions). The finding
+/// is raised as without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exception {
+    pub id: String,
+    /// `None`: the entry could not be read.
+    pub program: Option<Program>,
+    /// Unix seconds. `None`: could not be read.
+    pub expires_at: Option<i64>,
+}
+
+impl Exception {
+    pub fn parse(
+        id: &str,
+        path: Option<&str>,
+        sha256: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Self {
+        let program = match (path, sha256) {
+            (Some(p), None) if is_full_path(p) => Some(Program::Path(p.into())),
+            (None, Some(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(Program::Sha256(h.to_ascii_lowercase()))
+            }
+            _ => None,
+        };
+        Self {
+            id: id.into(),
+            program,
+            expires_at,
+        }
+    }
+}
+
+fn is_full_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\";
+    (b.len() > 1 && b[0] == b'/') || drive
+}
+
+/// The program of a process, as read right before the action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Image {
+    pub path: Option<String>,
+    pub sha256: Option<String>,
+}
+
+/// Why `exceptions` stop an action on a process running `image`, with the id of
+/// the entry. `now` is `None` while the agent cannot prove the time: then no
+/// entry expires, because expiry would allow an action again.
+pub fn excepted<'a>(
+    exceptions: &'a [Exception],
+    image: &Image,
+    now: Option<i64>,
+    os: Os,
+) -> Option<(Withheld, &'a str)> {
+    let mut doubt = None;
+    for e in exceptions {
+        if now.zip(e.expires_at).is_some_and(|(now, end)| now >= end) {
+            continue;
+        }
+        let same = match (&e.program, e.expires_at) {
+            (None, _) | (_, None) => Err(Withheld::ExceptionUnreadable),
+            (Some(Program::Path(p)), _) => match &image.path {
+                Some(i) if os == Os::Windows => Ok(i.to_lowercase() == p.to_lowercase()),
+                Some(i) => Ok(i == p),
+                None => Err(Withheld::ImageUnknown),
+            },
+            (Some(Program::Sha256(h)), _) => match &image.sha256 {
+                Some(i) => Ok(i == h),
+                None => Err(Withheld::ImageUnknown),
+            },
+        };
+        match same {
+            Ok(true) => return Some((Withheld::Exception, &e.id)),
+            Ok(false) => {}
+            // A later entry may name the program exactly.
+            Err(why) => doubt = doubt.or(Some((why, e.id.as_str()))),
+        }
+    }
+    doubt
 }
 
 #[cfg(test)]
@@ -491,5 +591,88 @@ mod tests {
         ] {
             assert!(class_of(rule).is_none(), "{rule}");
         }
+    }
+
+    const HASH: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn image(path: Option<&str>, sha256: Option<&str>) -> Image {
+        Image {
+            path: path.map(Into::into),
+            sha256: sha256.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn an_exception_names_exactly_one_program() {
+        let path = [Exception::parse("p", Some("/opt/b"), None, Some(100))];
+        let hash = [Exception::parse(
+            "h",
+            None,
+            Some(&HASH.to_uppercase()),
+            Some(100),
+        )];
+        let hit = |e, i: &Image, os| excepted(e, i, Some(99), os).map(|(w, _)| w);
+        let known = image(Some("/opt/b"), Some(HASH));
+        assert_eq!(
+            hit(&path, &known, Os::Linux),
+            Some(Withheld::Exception),
+            "path"
+        );
+        assert_eq!(hit(&hash, &known, Os::Linux), Some(Withheld::Exception));
+        for other in ["/opt/B", "/opt/b2", "/opt/b/x", "/opt"] {
+            assert_eq!(
+                hit(&path, &image(Some(other), Some(HASH)), Os::Linux),
+                None,
+                "{other}"
+            );
+        }
+        let win = [Exception::parse("w", Some("C:\\A\\b.exe"), None, Some(100))];
+        assert_eq!(
+            hit(&win, &image(Some("c:\\a\\B.EXE"), None), Os::Windows),
+            Some(Withheld::Exception)
+        );
+    }
+
+    #[test]
+    fn doubt_about_an_exception_stops_the_action() {
+        let full = image(Some("/opt/other"), Some(HASH));
+        for (path, sha, end) in [
+            (None, None, Some(100)),
+            (Some("/opt/b"), Some(HASH), Some(100)),
+            (Some("b"), None, Some(100)),
+            (Some(""), None, Some(100)),
+            (None, Some("abc"), Some(100)),
+            (Some("/opt/b"), None, None),
+        ] {
+            let e = [Exception::parse("e", path, sha, end)];
+            assert_eq!(
+                excepted(&e, &full, Some(1), Os::Linux),
+                Some((Withheld::ExceptionUnreadable, "e")),
+                "{path:?} {sha:?} {end:?}"
+            );
+        }
+        let path = Exception::parse("p", Some("/opt/b"), None, Some(100));
+        let hash = Exception::parse("h", None, Some(HASH), Some(100));
+        let no_path = image(None, Some(HASH));
+        assert_eq!(
+            excepted(std::slice::from_ref(&path), &no_path, Some(1), Os::Linux),
+            Some((Withheld::ImageUnknown, "p"))
+        );
+        // The exact entry is named, whatever stands before it.
+        assert_eq!(
+            excepted(&[path, hash], &no_path, Some(1), Os::Linux),
+            Some((Withheld::Exception, "h"))
+        );
+    }
+
+    #[test]
+    fn an_exception_ends_only_with_a_proven_time() {
+        let e = [Exception::parse("e", Some("/opt/b"), None, Some(100))];
+        let i = image(Some("/opt/b"), None);
+        let hit = |now| excepted(&e, &i, now, Os::Linux).is_some();
+        assert_eq!(
+            [hit(Some(99)), hit(Some(100)), hit(None)],
+            [true, false, true]
+        );
     }
 }

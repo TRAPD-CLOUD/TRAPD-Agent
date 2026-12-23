@@ -21,6 +21,7 @@ pub use trapd_command::{commands, ioc_authorization, policy};
 pub mod audit;
 pub mod command_puller;
 pub mod engine;
+pub mod image;
 pub mod ioc_blocks;
 pub mod lsm_loader;
 pub mod process;

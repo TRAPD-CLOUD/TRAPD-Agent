@@ -17,7 +17,8 @@ All of this has to hold:
    for pilots also needs an unexpired pilot and a proven time.
 5. Process id and start time were observed together. The agent itself and system
    processes are never targets.
-6. The intent is stored on disk.
+6. No exception names the program, see below.
+7. The intent is stored on disk.
 
 | Class | Actions | Why the backend would be too late |
 |---|---|---|
@@ -32,7 +33,8 @@ hashes at process start are not a class: they follow `ioc-blocking-authorization
 ```json
 "local_prevention": [
   { "class": "ransomware", "mode": "prevent", "actions": ["kill_process"],
-    "pilot": { "id": "…", "expires_at": 1767225600 } }
+    "pilot": { "id": "…", "expires_at": 1767225600 },
+    "exceptions": [{ "id": "…", "path": "/opt/backup/run", "expires_at": 1767225600 }] }
 ]
 ```
 
@@ -48,6 +50,27 @@ classes with their revision and, per action, `none`, `pilot` or `general`.
 
 The older `auto_response_*` fields have no effect. They stay in the config
 because v1 signatures cover them.
+
+## Exceptions
+
+An exception means "do not act on this program". It names exactly one program, by
+full path or by `sha256`, and has an end. The finding is raised as without it, and
+the `local_prevention` event says `withheld: exception` with the `exception_id`.
+
+The program is read from the process right before the action, not taken from the
+finding. In doubt the agent does not act:
+
+- An entry it cannot read stops every action of the class (`exception_unreadable`).
+- If the program cannot be read, for example over 64 MiB for a hash, an entry that
+  needs it stops the action (`image_unknown`).
+- Without a proven time no exception ends.
+
+A path protects whatever runs from it, so whoever can write there can use the
+exception. Prefer the hash for a program outside protected directories. A path
+in a container is the path inside that container.
+
+The heartbeat says `"exceptions": true`. An older agent ignores the entries, so the
+console must not send it `prevent` for a class that has some.
 
 ## Action record
 

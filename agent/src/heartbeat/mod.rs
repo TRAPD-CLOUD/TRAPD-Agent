@@ -113,7 +113,9 @@ fn local_prevention() -> serde_json::Value {
             serde_json::json!({ "class": class.id, "revision": class.revision, "actions": actions })
         })
         .collect();
-    serde_json::json!({ "v": 1, "classes": classes })
+    // `exceptions`: this build reads them. The console sends no `prevent` that has
+    // some to an agent that does not say so.
+    serde_json::json!({ "v": 1, "exceptions": true, "classes": classes })
 }
 
 /// Process-local event accounting; recovered records belong to the previous
@@ -786,6 +788,7 @@ mod tests {
     fn beat_names_the_classes_and_that_none_is_released() {
         let block = &beat_with(false, None)["local_prevention"];
         assert_eq!(block["v"], 1);
+        assert_eq!(block["exceptions"], true);
         let classes = block["classes"].as_array().unwrap();
         assert_eq!(classes[0]["class"], "ransomware");
         assert_eq!(classes[0]["actions"]["kill_process"], "none");

@@ -173,6 +173,17 @@ pub fn hash_process_image(pid: u32, expected_start: Option<u64>, uid: u32) -> Op
     hash_file(file, false, Some(uid))
 }
 
+/// SHA256 of the image `pid` runs, for a decision about that process: also when
+/// telemetry hashing is off, and never refused by a hashing budget.
+pub(crate) fn hash_image_for_policy(pid: i32) -> Option<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(format!("/proc/{pid}/exe"))
+        .ok()?;
+    hash_file(file, true, None)
+}
+
 fn is_hashable_path(path: &str) -> bool {
     !path.is_empty()
         && path.starts_with('/')

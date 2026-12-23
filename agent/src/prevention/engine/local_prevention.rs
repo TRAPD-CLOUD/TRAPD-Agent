@@ -19,7 +19,8 @@ use super::{is_valid_target_pid, Engine};
 use crate::config::LocalPreventionSetting;
 use crate::prevention::audit::AuditRecord;
 use crate::prevention::local_prevention::{
-    class_of, decide, ClassPolicy, DetectorClass, LocalAction, Mode, Os, Pilot, ProcessTarget,
+    class_of, decide, excepted, ClassPolicy, DetectorClass, Exception, Image, LocalAction, Mode,
+    Os, Pilot, ProcessTarget, Withheld,
 };
 use crate::prevention::process;
 use crate::prevention::response;
@@ -48,6 +49,23 @@ fn policy_for(
         }),
         now,
     )
+}
+
+/// Of every setting of the class: a stricter second one drops no exception.
+fn exceptions_for(class: &DetectorClass, settings: &[LocalPreventionSetting]) -> Vec<Exception> {
+    settings
+        .iter()
+        .filter(|s| s.class == class.id)
+        .flat_map(|s| &s.exceptions)
+        .map(|e| Exception::parse(&e.id, e.path.as_deref(), e.sha256.as_deref(), e.expires_at))
+        .collect()
+}
+
+/// The program `target` runs now. Empty if it is no longer that process.
+async fn image_of(target: ProcessTarget) -> Image {
+    tokio::task::spawn_blocking(move || crate::prevention::image::read(target))
+        .await
+        .unwrap_or_default()
 }
 
 /// The same finding, action and process always give the same id, so a redelivered
@@ -109,6 +127,8 @@ impl Engine {
         let now = crate::trust::now();
         let now = (!now.uncertain).then(|| now.effective.timestamp());
         let policy = policy_for(class, &settings.local_prevention, now);
+        let exceptions = exceptions_for(class, &settings.local_prevention);
+        let mut image = None;
         let target = target.filter(|t| is_valid_target_pid(t.pid, std::process::id() as i32));
 
         for (action, verdict) in decide(class, &policy, self.released, Os::CURRENT, target) {
@@ -116,36 +136,62 @@ impl Engine {
                 Ok(target) => target,
                 Err(withheld) => {
                     // The config asks for an action that must not run.
-                    self.audit.record_withheld(
-                        format!(
-                            "local:{}:{}:{}",
-                            class.id,
-                            action.as_str(),
-                            withheld.as_str()
-                        ),
-                        AuditRecord::failed(
-                            EventAction::Detected,
-                            Severity::Medium,
-                            "local_prevention",
-                            class.id,
-                            format!("{} withheld: {}", action.as_str(), withheld.as_str()),
-                        )
-                        .rule_id(rule_id)
-                        .details(json!({
-                            "detector_class": class.id,
-                            "class_revision": class.revision,
-                            "action": action.as_str(),
-                            "withheld": withheld.as_str(),
-                        })),
-                    );
+                    self.report_withheld(rule_id, class, action, withheld, None);
                     continue;
                 }
             };
-            if self.admit(class, action, target).await {
-                self.run_local(event, rule_id, class, &policy, action, target)
-                    .await;
+            if !self.admit(class, action, target).await {
+                continue;
             }
+            if !exceptions.is_empty() {
+                if image.is_none() {
+                    image = Some(image_of(target).await);
+                }
+                let image = image.as_ref().expect("just read");
+                if let Some((why, id)) = excepted(&exceptions, image, now, Os::CURRENT) {
+                    self.report_withheld(rule_id, class, action, why, Some((id, target)));
+                    continue;
+                }
+            }
+            self.run_local(event, rule_id, class, &policy, action, target)
+                .await;
         }
+    }
+
+    fn report_withheld(
+        &self,
+        rule_id: &str,
+        class: &DetectorClass,
+        action: LocalAction,
+        withheld: Withheld,
+        exception: Option<(&str, ProcessTarget)>,
+    ) {
+        let (action, withheld) = (action.as_str(), withheld.as_str());
+        let mut key = format!("local:{}:{action}:{withheld}", class.id);
+        let mut details = json!({
+            "detector_class": class.id,
+            "class_revision": class.revision,
+            "action": action,
+            "withheld": withheld,
+        });
+        if let Some((id, target)) = exception {
+            key.push_str(&format!(":{id}:{}:{}", target.pid, target.start_time));
+            details["exception_id"] = id.into();
+            details["target_pid"] = target.pid.into();
+            details["process_start_time"] = target.start_time.into();
+        }
+        self.audit.record_withheld(
+            key,
+            AuditRecord::failed(
+                EventAction::Detected,
+                Severity::Medium,
+                "local_prevention",
+                class.id,
+                format!("{action} withheld: {withheld}"),
+            )
+            .rule_id(rule_id)
+            .details(details),
+        );
     }
 
     async fn admit(
