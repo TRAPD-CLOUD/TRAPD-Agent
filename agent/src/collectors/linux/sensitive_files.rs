@@ -837,7 +837,7 @@ fn identify_opener(
     });
     Opener {
         exe: who.exe,
-        start_time: recent_exec::start_ticks(start_ns),
+        start_time: recent_exec::start_ticks(pid, start_ns),
         cmdline: who.cmdline,
         cmdline_truncation: who.cmdline_truncation,
         cmdline_at_exec: who.cmdline_at_exec,

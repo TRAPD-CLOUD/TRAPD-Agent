@@ -812,7 +812,7 @@ fn record_rotated_log_unlink(ev: &RawFileUnlinkEvent, item: &[u8]) {
     // gives the agent its own mount namespace (ProtectSystem=strict).
     let exe = super::rotated_log::verify_rotator(
         ev.pid,
-        start_time_after(item, std::mem::size_of::<RawFileUnlinkEvent>()),
+        start_time_after(ev.pid, item, std::mem::size_of::<RawFileUnlinkEvent>()),
         crate::paths::log_dir(),
     )
     .map(str::to_string);
@@ -1340,11 +1340,9 @@ trait RawEbpfEvent {
 /// The process start time a kernel record carries right after its fixed part
 /// (`fixed` bytes), as `/proc` start ticks. `None` for the shorter record of
 /// an older eBPF object and when the kernel side could not read it.
-fn start_time_after(bytes: &[u8], fixed: usize) -> Option<u64> {
+fn start_time_after(pid: u32, bytes: &[u8], fixed: usize) -> Option<u64> {
     let ns = u64::from_ne_bytes(bytes.get(fixed..fixed + 8)?.try_into().ok()?);
-    (ns > 0)
-        .then(|| super::recent_exec::start_ticks(ns))
-        .flatten()
+    super::recent_exec::start_ticks(pid as i32, ns)
 }
 
 /// Where the fixed part of a file-open record ends: after `filename_len`, not
@@ -1871,7 +1869,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(&item, FILE_OPEN_FIXED));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(ev.pid, &item, FILE_OPEN_FIXED));
                                        let path = cstr(&ev.filename).to_string();
                                        let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
                                        if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
@@ -1886,7 +1884,7 @@ impl Collector for EbpfSyscallCollector {
                                                path,
                                                flags: ev.flags,
             exe,
-            process_start_time: start_time_after(&item, FILE_OPEN_FIXED),
+            process_start_time: start_time_after(ev.pid, &item, FILE_OPEN_FIXED),
             cmdline: None,
             cmdline_evidence: None,
             truncated_fields: None,
@@ -1922,7 +1920,7 @@ impl Collector for EbpfSyscallCollector {
                                                family: family_str(ev.family).to_string(),
                                                addr:   format_addr(ev.family, &ev.addr),
                                                port:   ev.port,
-                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawNetEvent>()),
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawNetEvent>()),
                                            }));
                                    }),
 
@@ -1943,7 +1941,7 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()));
+                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()));
                                        record_rotated_log_unlink(&ev, &item);
                                        let path = cstr(&ev.path).to_string();
                                        let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
@@ -1955,7 +1953,7 @@ impl Collector for EbpfSyscallCollector {
                                                username,
                                                comm: cstr(&ev.comm).to_string(),
                                                path,
-                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileUnlinkEvent>()),
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()),
                                                exe,
                                            }));
                                    }),
@@ -1966,7 +1964,7 @@ impl Collector for EbpfSyscallCollector {
                                        view.record_path(cstr(&ev.old_path), cstr(&ev.comm), "rename");
                                        view.record_path(cstr(&ev.new_path), cstr(&ev.comm), "rename");
                                        let username = proc_username(ev.uid);
-                                       let start = start_time_after(&item, std::mem::size_of::<RawFileRenameEvent>());
+                                       let start = start_time_after(ev.pid, &item, std::mem::size_of::<RawFileRenameEvent>());
                                        stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
                                        emit!(EventClass::Filesystem, EventAction::Rename, Severity::Info, EventData::FileRename(FileRenameData {
@@ -1977,7 +1975,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm:     cstr(&ev.comm).to_string(),
                                                old_path: cstr(&ev.old_path).to_string(),
                                                new_path: cstr(&ev.new_path).to_string(),
-                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileRenameEvent>()),
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileRenameEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileRenameEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
                                            }));
                                    }),
@@ -1993,7 +1991,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm: cstr(&ev.comm).to_string(),
                                                path: cstr(&ev.path).to_string(),
                                                mode: ev.mode,
-                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChmodEvent>()),
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileChmodEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileChmodEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
                                            }));
                                    }),
@@ -2010,7 +2008,7 @@ impl Collector for EbpfSyscallCollector {
                                                path:    cstr(&ev.path).to_string(),
                                                new_uid: ev.new_uid,
                                                new_gid: ev.new_gid,
-                                               process_start_time: start_time_after(&item, std::mem::size_of::<RawFileChownEvent>()),
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileChownEvent>()),
                                                exe: match writer_image::image_at(&item, std::mem::size_of::<RawFileChownEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None },
                                            }));
                                    }),
@@ -2340,13 +2338,13 @@ mod start_time_tests {
         let mut bytes = vec![0u8; fixed];
         // The shorter record of an older eBPF object, then one the kernel
         // side could not fill.
-        assert_eq!(start_time_after(&bytes, fixed), None);
+        assert_eq!(start_time_after(PID_MAX - 1, &bytes, fixed), None);
         bytes.extend_from_slice(&0_u64.to_ne_bytes());
-        assert_eq!(start_time_after(&bytes, fixed), None);
+        assert_eq!(start_time_after(PID_MAX - 1, &bytes, fixed), None);
         bytes.truncate(fixed);
         bytes.extend_from_slice(&90_000_000_000_u64.to_ne_bytes());
         assert_eq!(
-            start_time_after(&bytes, fixed),
+            start_time_after(PID_MAX - 1, &bytes, fixed),
             trapd_platform::procstart::start_time_units_per_second().map(|hz| 90 * hz)
         );
         // The kernel appends bytes, so nothing is padded in between: the

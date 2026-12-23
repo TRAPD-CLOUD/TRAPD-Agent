@@ -20,11 +20,20 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-pub use trapd_platform::procstart::process_start_time;
 #[cfg(test)]
 use trapd_platform::procstart::{parse_start_time, parse_start_time_bytes};
 pub use trapd_schema::runtime::issued_sequences;
 pub use trapd_schema::EventOrigin;
+
+/// Start time of a live process, `None` when it cannot be read or when two
+/// processes are known to share it ([`super::generation`]).
+///
+/// For attributing telemetry. A response action checks its target with
+/// `trapd_platform::procstart` itself, right before it acts.
+pub fn process_start_time(pid: i32) -> Option<u64> {
+    let start = trapd_platform::procstart::process_start_time(pid)?;
+    super::generation::unambiguous(pid, start)
+}
 
 /// Identifier of the current *system boot*.
 ///
@@ -150,9 +159,9 @@ pub fn monotonic_ns() -> u64 {
 /// Stable identity of a running process: `(boot_id, pid, start_time)`.
 ///
 /// `start_time` is field 22 of `/proc/<pid>/stat` — the process's start time in
-/// clock ticks since boot.  Two processes in the same boot cannot share both a
-/// PID and a start time, so this triple survives PID reuse where a bare PID
-/// does not.
+/// clock ticks since boot.  The triple survives PID reuse where a bare PID does
+/// not.  Two processes in one tick can share it; where the kernel's nanoseconds
+/// show that, `start_time` is `None` ([`super::generation`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcessKey {
     pub boot_id: String,

@@ -266,7 +266,8 @@ fn collect_processes(
         };
         // The kernel's own value, which makes this process distinguishable from
         // a later one reusing its PID.
-        let start_time = canonical_start_time(stat.starttime);
+        let start_time = canonical_start_time(stat.starttime)
+            .and_then(|start| crate::telemetry::generation::unambiguous(stat.pid, start));
         if start_time.is_some()
             && known
                 .get(&stat.pid)
