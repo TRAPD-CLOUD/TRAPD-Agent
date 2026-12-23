@@ -55,8 +55,7 @@ impl Message {
 
     /// Only actions the user can notice and that are confirmed to have happened.
     /// `success` alone is not enough: an alert-only rule reports success without
-    /// stopping anything, and an automatic response reports success when any one
-    /// of its steps worked. A freeze is left out on purpose: it holds a process
+    /// stopping anything, and a local action names what it did. A freeze is left out on purpose: it holds a process
     /// quietly while it is being investigated.
     pub fn for_event(
         action: &EventAction,
@@ -70,11 +69,10 @@ impl Message {
         match kind {
             "process_block" | "network_isolate" | "network_deisolate" | "quarantine"
             | "restore" => {}
-            "auto_response" => {
+            "local_prevention" => {
                 let step = match action {
                     EventAction::NetworkIsolated => "isolated",
                     EventAction::ProcessBlocked => "killed",
-                    EventAction::FileQuarantined => "quarantined",
                     _ => return None,
                 };
                 if details.get(step).and_then(serde_json::Value::as_bool) != Some(true) {
@@ -511,12 +509,11 @@ mod tests {
 
     #[test]
     fn an_automatic_response_only_reports_the_step_that_worked() {
-        let details =
-            serde_json::json!({ "killed": true, "isolated": false, "quarantined": false });
+        let details = serde_json::json!({ "killed": true, "isolated": false });
         assert_eq!(
             Message::for_event(
                 &EventAction::NetworkIsolated,
-                "auto_response",
+                "local_prevention",
                 true,
                 &details
             ),
@@ -525,7 +522,7 @@ mod tests {
         assert_eq!(
             Message::for_event(
                 &EventAction::ProcessBlocked,
-                "auto_response",
+                "local_prevention",
                 true,
                 &details
             ),
@@ -534,7 +531,7 @@ mod tests {
         assert_eq!(
             Message::for_event(
                 &EventAction::FileQuarantined,
-                "auto_response",
+                "local_prevention",
                 true,
                 &serde_json::Value::Null
             ),

@@ -127,8 +127,9 @@ RTR commands `run_script`, `collect_file`, `list_directory`,
   `docs/ioc-blocking-authorization.md`.
 - Quarantine: Linux moves the file, `chmod 000`, `chattr +i`; Windows moves it
   into a SYSTEM-owned protected location and restores owner and DACL.
-- Automatic response to host findings is **off by default**
-  (`auto_response_enabled`).
+- The agent never acts on a host finding by itself: no detector class has passed
+  the release gate yet, whatever the signed config says. See
+  `docs/local-prevention.md`.
 - Windows can show the logged-in user a toast when an action affects them
   (`user_response_notifications_enabled`, off by default; no process, file or
   host names in the toast).
@@ -382,7 +383,7 @@ agent logs which collectors did not start and keeps running.
 | Setting | Default |
 |---|---|
 | `prevention_enabled` | `true` |
-| `auto_response_enabled` / `_action` / `_min_severity` / `_min_confidence` | `false` / `alert` / `critical` / `90` |
+| `local_prevention` | `[]` (every class only reports) |
 | `rtr_enabled` / `rtr_max_artifact_bytes` | `false` / `32768` |
 | `honeytoken_detection_enabled` / `honeytoken_response` | `true` / `alert` |
 | `memory_scan_enabled`, `fim_enabled`, `inventory_enabled`, `logs_enabled` | `true` |

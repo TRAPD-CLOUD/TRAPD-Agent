@@ -179,30 +179,17 @@ pub struct AgentConfig {
     #[serde(default = "default_honeytoken_paths")]
     pub honeytoken_paths: Vec<String>,
 
-    // ── Automated response to local detections (P0 response playbooks) ──────
-    /// Master opt-in for automatically responding to *local detections* — IOC
-    /// hash hits, reverse shells, IOA attack-chains, ransomware indicators,
-    /// `setuid(0)` privilege escalation and credential-store access. Off by
-    /// default: operators opt in so a false positive cannot kill a legitimate
-    /// process unattended. Honeytoken hits keep their own `honeytoken_response`.
+    // ── Superseded automatic response ───────────────────────────────────────
+    // No effect: replaced by `local_prevention` (TRAPD ADR B-0028 §3). Kept in
+    // place because the bytes of a v1 config are signed with these fields.
     #[serde(default)]
     pub auto_response_enabled: bool,
-    /// Action when a detection clears the thresholds, escalating:
-    /// `none` < `alert` < `kill` < `quarantine` < `isolate`. `kill` SIGKILLs the
-    /// offending process; `quarantine` also locks the offending file; `isolate`
-    /// additionally cuts host networking. Degrades safely when no target is
-    /// known (e.g. `kill` without a PID becomes `alert`). Default `alert`.
     #[serde(default = "default_auto_response_action")]
     pub auto_response_action: String,
-    /// Minimum event severity that may trigger an action:
-    /// `info` < `low` < `medium` < `high` < `critical`. Default `critical`.
     #[serde(default = "default_auto_response_min_severity")]
     pub auto_response_min_severity: String,
-    /// Minimum detection confidence (0–100) required to act. Default `90`.
     #[serde(default = "default_auto_response_min_confidence")]
     pub auto_response_min_confidence: u8,
-    /// Detection `rule_id`s or `category`s that are never auto-actioned
-    /// (false-positive guard, matched case-insensitively).
     #[serde(default)]
     pub auto_response_allowlist: Vec<String>,
 
@@ -413,6 +400,35 @@ pub struct AgentConfig {
     /// after `validation`; the console only sends it to agents that know it.
     #[serde(default = "default_true", skip_serializing_if = "skip_if_true")]
     pub registry_writer_etw_enabled: bool,
+    /// Mode and permitted actions per detector class (TRAPD ADR B-0028 §4). A
+    /// class without an entry only reports. Empty by default and omitted from
+    /// the signed bytes while empty. Declared after
+    /// `registry_writer_etw_enabled`; the console only sends it to agents that
+    /// know it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_prevention: Vec<LocalPreventionSetting>,
+}
+
+/// One class of [`AgentConfig::local_prevention`]. Plain strings: a value this
+/// agent does not know must not make it refuse the whole config. Unknown modes
+/// only report, unknown classes and actions are ignored. Field order is the
+/// signed byte order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPreventionSetting {
+    pub class: String,
+    pub mode: String,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// An approved, expiring pilot. The setting ends with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pilot: Option<LocalPreventionPilot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPreventionPilot {
+    pub id: String,
+    /// Unix seconds.
+    pub expires_at: i64,
 }
 
 /// Settings of the built-in detection validation. Field order is the signed
@@ -584,6 +600,7 @@ impl Default for AgentConfig {
             require_pq_kex: false,
             validation: None,
             registry_writer_etw_enabled: true,
+            local_prevention: Vec::new(),
         }
     }
 }
@@ -2239,6 +2256,25 @@ mod signed_config_tests {
         let cfg = xlang_verify(XLANG_PQ_KEX_ENV, XLANG_PQ_KEX_SIG, "pqkex")
             .expect("TS-signed require_pq_kex rejected");
         assert!(cfg.require_pq_kex);
+    }
+
+    #[test]
+    fn local_prevention_serialises_last_and_stays_out_while_empty() {
+        let json = serde_json::to_string(&AgentConfig::default()).unwrap();
+        assert!(!json.contains("local_prevention"));
+        let setting = r#"{"class":"ransomware","mode":"prevent","actions":["kill_process"],"pilot":{"id":"p1","expires_at":1767225600}}"#;
+        let config = AgentConfig {
+            registry_writer_etw_enabled: false,
+            local_prevention: vec![serde_json::from_str(setting).unwrap()],
+            ..AgentConfig::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            json.ends_with(&format!(
+                r#""registry_writer_etw_enabled":false,"local_prevention":[{setting}]}}"#
+            )),
+            "{json}"
+        );
     }
 
     #[test]
