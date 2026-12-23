@@ -12,6 +12,8 @@
 
 #[cfg(not(windows))]
 use std::path::Path;
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{LogSourceConfig, MultilineConfig};
 
@@ -289,15 +291,32 @@ fn glob_exists(pattern: &str) -> bool {
         .any(|p| p.is_file())
 }
 
+/// Whether `journalctl` runs. The sources are resolved again every few seconds,
+/// so a found program is remembered instead of started each time; a missing one
+/// is looked for again, because it can be installed later.
 #[cfg(not(windows))]
 fn journalctl_present() -> bool {
-    std::process::Command::new("journalctl")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    remember_success(&FOUND, || {
+        std::process::Command::new("journalctl")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(not(windows))]
+fn remember_success(found: &AtomicBool, probe: impl FnOnce() -> bool) -> bool {
+    if found.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ok = probe();
+    if ok {
+        found.store(true, Ordering::Relaxed);
+    }
+    ok
 }
 
 /// Merge explicit config with (optional) builtins. Explicit names win when
@@ -330,6 +349,21 @@ pub fn resolve(cfg: &crate::config::AgentConfig) -> Vec<LogSourceConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_found_program_is_probed_once_and_a_missing_one_again() {
+        let found = AtomicBool::new(false);
+        let mut probes = 0;
+        for (answer, expected) in [(false, false), (true, true), (false, true)] {
+            let got = remember_success(&found, || {
+                probes += 1;
+                answer
+            });
+            assert_eq!(got, expected);
+        }
+        assert_eq!(probes, 2);
+    }
     use crate::config::AgentConfig;
 
     #[test]
