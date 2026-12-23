@@ -696,8 +696,13 @@ remains matchable. `net user <name>`, `net user <name> *` and
 Applied on Windows to `ProcessCreateData.cmdline` (ETW, poller, and the event
 derived from Security 4688 / Sysmon 1), to the forensic snapshot, and to the
 `CommandLine` / `ParentCommandLine` fields and the `message` of the raw 4688 /
-Sysmon 1 log record. Implemented in `trapd_schema::redact`. Other tools that
-take a password on the command line are not recognised.
+Sysmon 1 log record. Implemented in `trapd_schema::redact`, together with the
+credential arguments of other tools (`--password=`, `curl -u`, `Authorization`
+headers, URL userinfo, secret assignments). The command behind `cmd /c` is read
+by cmd's own rules: the first and the last quote are dropped and text behind the
+last one is kept, and `set NAME=value` with a secret name loses the whole value
+up to the end of that command. Credentials in a syntax not listed here are not
+recognised.
 
 ### `ProcessTerminateData`
 

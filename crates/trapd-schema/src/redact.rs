@@ -293,12 +293,215 @@ pub fn command_line(cmdline: &str) -> Cow<'_, str> {
 /// A fully quoted argument that holds a nested command (`cmd /c "…"`) is
 /// read again as a command line, to [`MAX_NESTING`].
 fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
+    let edits = merge(credential_edits(line, depth, shell));
+    if edits.is_empty() {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
+    for (range, text) in edits {
+        out.push_str(&line[copied..range.start]);
+        out.push_str(&text);
+        copied = range.end;
+    }
+    out.push_str(&line[copied..]);
+    Cow::Owned(out)
+}
+
+/// A byte range of the scanned text and what replaces it.
+type Edit = (Range<usize>, String);
+
+/// The part of `range` that `new` really changes. Two readings of one line
+/// then name the same secret with the same range.
+fn edit(line: &str, range: Range<usize>, new: &str) -> Option<Edit> {
+    let old = &line[range.clone()];
+    if old == new {
+        return None;
+    }
+    let same = |a: &mut dyn Iterator<Item = (char, char)>| -> usize {
+        a.take_while(|(x, y)| x == y)
+            .map(|(x, _)| x.len_utf8())
+            .sum()
+    };
+    let head = same(&mut old.chars().zip(new.chars()));
+    let (old, new) = (&old[head..], &new[head..]);
+    let tail = same(&mut old.chars().rev().zip(new.chars().rev()));
+    Some((
+        range.start + head..range.end - tail,
+        new[..new.len() - tail].to_string(),
+    ))
+}
+
+/// Edits in order and without overlap. Where two readings of a line disagree
+/// about the extent of a secret, all of it is replaced.
+fn merge(mut edits: Vec<Edit>) -> Vec<Edit> {
+    edits.sort_by_key(|(r, _)| (r.start, std::cmp::Reverse(r.end)));
+    let mut merged: Vec<Edit> = Vec::with_capacity(edits.len());
+    for (range, text) in edits {
+        match merged.last_mut() {
+            Some((last, _)) if *last == range => {}
+            Some((last, replacement)) if range.start < last.end => {
+                last.end = last.end.max(range.end);
+                *replacement = MARKER.to_string();
+            }
+            _ => merged.push((range, text)),
+        }
+    }
+    merged
+}
+
+/// Edits in the command cmd runs after `/c`, read by the quote rules of
+/// `cmd /?`: a leading quote is dropped together with the *last* quote of the
+/// line, and text behind that one is kept (`"curl -u a:b h" > out.txt`).
+///
+/// Without `/s`, cmd leaves a single quoted pair alone when it names an
+/// executable file (`"C:\Program Files\curl.exe" -u a:b`). Whether that file
+/// exists is not known here, so a line with text behind the last quote is
+/// read both ways: a wrong reading finds nothing or the same secret, a
+/// missing one leaks it.
+fn cmd_body_edits(body: &str, depth: u8) -> Vec<Edit> {
+    let Some(inner) = body.strip_prefix('"') else {
+        return credential_edits(body, depth, true);
+    };
+    let close = inner.rfind('"').unwrap_or(inner.len());
+    let after = inner.get(close + 1..).unwrap_or("");
+    let stripped = format!("{}{after}", &inner[..close]);
+    let mut edits: Vec<Edit> = credential_edits(&stripped, depth, true)
+        .into_iter()
+        .map(|(range, mut text)| {
+            // Back to offsets of `body`: one byte for the leading quote, one
+            // more behind the dropped last quote.
+            if range.start < close && range.end > close {
+                text.push('"');
+            }
+            let start = range.start + 1 + usize::from(range.start >= close);
+            let end = range.end + 1 + usize::from(range.end > close);
+            (start..end, text)
+        })
+        .collect();
+    if close + 1 != inner.len() {
+        edits.extend(credential_edits(body, depth, true));
+    }
+    edits
+}
+
+/// Values of `set NAME=value` in a cmd body whose name names a secret. cmd
+/// takes everything behind the `=` as the value, spaces and parentheses
+/// included, up to the end of the command.
+fn cmd_set_values(line: &str, tokens: &[Token<'_>]) -> Vec<Range<usize>> {
+    let mut values = Vec::new();
+    // `)` closes a group only while one is open; elsewhere it is text.
+    let mut groups = 0usize;
+    let mut command_start = true;
+    let mut conditional = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let word = token.raw.trim_start_matches('@');
+        if ends_command(token) {
+            match token.raw {
+                "(" => groups += 1,
+                ")" => groups = groups.saturating_sub(1),
+                _ => conditional = false,
+            }
+            command_start = true;
+            i += 1;
+            continue;
+        }
+        // `if … set`, `for … do set`: the command follows inside the segment.
+        let starts = command_start || conditional;
+        conditional |= command_start
+            && ["if", "for", "else", "do"]
+                .iter()
+                .any(|k| word.eq_ignore_ascii_case(k));
+        command_start = false;
+        i += 1;
+        if !starts || !word.eq_ignore_ascii_case("set") {
+            continue;
+        }
+        let from = token.range.end;
+        while i < tokens.len() {
+            let t = &tokens[i];
+            let joins_redirect = t.raw == "&" && line[..t.range.start].ends_with('>');
+            let literal = t.raw == "(" || (t.raw == ")" && groups == 0) || joins_redirect;
+            if ends_command(t) && !literal {
+                break;
+            }
+            i += 1;
+        }
+        let to = tokens.get(i).map_or(line.len(), |t| t.range.start);
+        if let Some(value) = secret_set_value(&line[from..to]) {
+            values.push(from + value.start..from + value.end);
+        }
+    }
+    values
+}
+
+/// The value in the arguments of `set`, when the name names a secret.
+fn secret_set_value(args: &str) -> Option<Range<usize>> {
+    let eq = args.find('=')?;
+    let name = args[..eq].trim_start();
+    let quoted = name.starts_with('"');
+    let name = name.trim_start_matches('"');
+    // `/a` and `/p` take an expression and a prompt, not a value.
+    if name.starts_with('/') || !crate::redact_unix::is_secret_name(name.trim_end()) {
+        return None;
+    }
+    let start = eq + 1;
+    let args = &args[..trailing_redirection(args).unwrap_or(args.len()).max(start)];
+    // `set "NAME=value"`: the value ends at the last quote.
+    let end = match args.rfind('"') {
+        Some(close) if quoted && close >= start => close,
+        _ => args.trim_end().len(),
+    };
+    (start < end).then_some(start..end)
+}
+
+/// Where the redirections at the end of a command start (`… > out 2>&1`).
+/// `None` without one, or when more arguments follow it.
+fn trailing_redirection(args: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let at = args.char_indices().find_map(|(at, c)| {
+        if std::mem::take(&mut escaped) {
+            return None;
+        }
+        match c {
+            '"' => quoted = !quoted,
+            '^' if !quoted => escaped = true,
+            '<' | '>' if !quoted => return Some(at),
+            _ => {}
+        }
+        None
+    })?;
+    // A single digit in front is the handle (`2>`), not part of the value.
+    let handle = |s: &str| {
+        s.strip_suffix(|c: char| c.is_ascii_digit())
+            .is_some_and(|s| s.ends_with(char::is_whitespace))
+    };
+    let at = at - usize::from(handle(&args[..at]));
+    let mut target = false;
+    for word in tokenize(&args[at..], false) {
+        if std::mem::take(&mut target) {
+            continue;
+        }
+        let word = word.raw.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = word.trim_start_matches(['<', '>']);
+        if rest.len() == word.len() {
+            return None;
+        }
+        target = rest.is_empty();
+    }
+    Some(at)
+}
+
+/// The replacements of [`credential_line`], in no particular order.
+fn credential_edits(line: &str, depth: u8, shell: bool) -> Vec<Edit> {
     // A program's own command line keeps `&`, `|` and parentheses literal
     // (they may be part of a password); only a cmd body splits there.
     let mut tokens = tokenize(line, shell);
-    // `cmd /c "<body>"`: cmd drops the first and the last quote of the body,
-    // so quotes inside it (`-H "Authorization: …"`) do not end it. Read the
-    // body as its own command line, in shell mode.
+    // `cmd /c <body>`: the rest of the line is its own command line, in shell
+    // mode and with cmd's quote rules (`cmd_body_edits`).
     let mut body: Option<Range<usize>> = None;
     if depth < MAX_NESTING {
         // `cmd` must be the program of its command (first token or right
@@ -313,21 +516,19 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
             });
         if let Some(k) = run_switch {
             if let Some(next) = tokens.get(k + 1) {
-                let rest = next.range.start..line.trim_end().len();
-                let text = &line[rest.clone()];
-                body = Some(
-                    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-                        rest.start + 1..rest.end - 1
-                    } else {
-                        rest
-                    },
-                );
+                // Only line breaks may follow (`cmd /c \r\n`).
+                let start = next.range.start;
+                body = Some(start..line.trim_end().len().max(start));
                 tokens.truncate(k + 1);
             }
         }
     }
-    let mut out = String::new();
-    let mut copied = 0;
+    let mut edits = Vec::new();
+    if shell {
+        for value in cmd_set_values(line, &tokens) {
+            edits.push((value, MARKER.to_string()));
+        }
+    }
     // Each command between separators (`&&`, `|`, a line break) is scanned on
     // its own, so the program of one does not decide the rules of the next.
     for segment in tokens.split(ends_command) {
@@ -390,24 +591,19 @@ fn credential_line(line: &str, depth: u8, shell: bool) -> Cow<'_, str> {
                 Cow::Borrowed(_) => None,
             };
             if let Some(r) = replacement {
-                out.push_str(&line[copied..span.start]);
-                out.push_str(&r);
-                copied = span.end;
+                edits.extend(edit(line, span.clone(), &r));
             }
         }
     }
     if let Some(body) = body {
-        if let Cow::Owned(clean) = credential_line(&line[body.clone()], depth + 1, true) {
-            out.push_str(&line[copied..body.start]);
-            out.push_str(&clean);
-            copied = body.end;
-        }
+        let start = body.start;
+        edits.extend(
+            cmd_body_edits(&line[body], depth + 1)
+                .into_iter()
+                .map(|(r, text)| (start + r.start..start + r.end, text)),
+        );
     }
-    if copied == 0 {
-        return Cow::Borrowed(line);
-    }
-    out.push_str(&line[copied..]);
-    Cow::Owned(out)
+    edits
 }
 
 /// The password of `net user <name> <password>`.
@@ -542,6 +738,144 @@ mod tests {
         ];
         for (input, want) in cases {
             assert_eq!(command_line(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn cmd_set_takes_the_whole_value() {
+        // TRAPD-Agent#434.
+        for (input, want) in [
+            (
+                "cmd.exe /c set API_TOKEN=part one two",
+                "cmd.exe /c set API_TOKEN=***redacted***",
+            ),
+            (
+                "cmd /c set API_TOKEN=part one two&& tool.exe run",
+                "cmd /c set API_TOKEN=***redacted***&& tool.exe run",
+            ),
+            (
+                r#"cmd /c "set API_TOKEN=part one & echo done""#,
+                r#"cmd /c "set API_TOKEN=***redacted*** & echo done""#,
+            ),
+            (
+                r#"cmd /c set "API_TOKEN=part one" & echo done"#,
+                r#"cmd /c set "API_TOKEN=***redacted***" & echo done"#,
+            ),
+            (
+                "cmd /c set DB_PASSWORD=a b(c)d e",
+                "cmd /c set DB_PASSWORD=***redacted***",
+            ),
+            (
+                "cmd /c (set DB_PASSWORD=a b) & whoami",
+                "cmd /c (set DB_PASSWORD=***redacted***) & whoami",
+            ),
+            (
+                "cmd /c if exist x @SET DB_PASSWORD=a b",
+                "cmd /c if exist x @SET DB_PASSWORD=***redacted***",
+            ),
+            (
+                "cmd /c for %i in (1 2) do set DB_PASSWORD=a b",
+                "cmd /c for %i in (1 2) do set DB_PASSWORD=***redacted***",
+            ),
+            (
+                "cmd /c set DB_PASSWORD=a b > out.txt 2>&1",
+                "cmd /c set DB_PASSWORD=***redacted*** > out.txt 2>&1",
+            ),
+            // cmd joins the text behind a redirection to the value.
+            (
+                "cmd /c set DB_PASSWORD=a > out.txt b",
+                "cmd /c set DB_PASSWORD=***redacted***",
+            ),
+            (
+                "cmd /c set DB_PASSWORD=a ^& b",
+                "cmd /c set DB_PASSWORD=***redacted***",
+            ),
+        ] {
+            assert_eq!(command_line(input), want, "{input}");
+        }
+        for plain in [
+            "cmd /c set PATH=C:\\a b;C:\\c d",
+            "cmd /c set",
+            "cmd /c set API_TOKEN=",
+            "cmd /c set API_TOKEN",
+            "cmd /c set /p API_TOKEN=",
+            "cmd /c echo set the table = now",
+        ] {
+            assert_eq!(command_line(plain), plain);
+        }
+    }
+
+    #[test]
+    fn cmd_drops_the_first_and_the_last_quote_of_the_command() {
+        // TRAPD-Agent#434.
+        for (input, want) in [
+            (
+                r#"cmd.exe /s /c "curl.exe -u admin:Syn7hetic https://h/" > out.txt"#,
+                r#"cmd.exe /s /c "curl.exe -u admin:***redacted*** https://h/" > out.txt"#,
+            ),
+            (
+                r#"cmd.exe /c "curl.exe -u admin:Syn7hetic https://h/x.exe" > out.txt"#,
+                r#"cmd.exe /c "curl.exe -u admin:***redacted*** https://h/x.exe" > out.txt"#,
+            ),
+            (
+                r#"cmd /s /c "curl -H "Authorization: Bearer Syn7hetic" https://h/" 2>nul"#,
+                r#"cmd /s /c "curl -H "Authorization: Bearer ***redacted***" https://h/" 2>nul"#,
+            ),
+            (
+                r#"cmd /s /c "set API_TOKEN=part one" & echo done"#,
+                r#"cmd /s /c "set API_TOKEN=***redacted***" & echo done"#,
+            ),
+            // The program alone is quoted, with and without whitespace.
+            (
+                r#"cmd /c "curl.exe" -u admin:Syn7hetic https://h/"#,
+                r#"cmd /c "curl.exe" -u admin:***redacted*** https://h/"#,
+            ),
+            (
+                r#"cmd /c "C:\Program Files\curl.exe" -u admin:Syn7hetic -o "a b" https://h/"#,
+                r#"cmd /c "C:\Program Files\curl.exe" -u admin:***redacted*** -o "a b" https://h/"#,
+            ),
+            // The last quote stands inside the value: it stays, all else goes.
+            (
+                r#"cmd /s /c "tool.exe --password=Syn7"hetic"#,
+                r#"cmd /s /c "tool.exe --password=***redacted***""#,
+            ),
+            // No closing quote.
+            (
+                r#"cmd /c "curl.exe -u admin:Syn7hetic https://h/"#,
+                r#"cmd /c "curl.exe -u admin:***redacted*** https://h/"#,
+            ),
+            (
+                r#"cmd /s /c "cmd /s /c "curl -u admin:Syn7hetic https://h/" > a" > b"#,
+                r#"cmd /s /c "cmd /s /c "curl -u admin:***redacted*** https://h/" > a" > b"#,
+            ),
+        ] {
+            assert_eq!(command_line(input), want, "{input}");
+        }
+        for plain in [
+            "cmd /c \r\n",
+            r#"cmd /c ""#,
+            r#"cmd /c """#,
+            r#"cmd /s /c "dir "ä b"" > ö"#,
+        ] {
+            assert_eq!(command_line(plain), plain);
+        }
+    }
+
+    #[test]
+    fn no_combination_of_cmd_syntax_panics() {
+        let parts = [
+            "\"", " ", "&", ">", "2>", "^", "(", ")", "\\", "ä", "\n", "cmd /c ", "set ",
+            "T_TOKEN=", "-u a:b",
+        ];
+        let n = parts.len();
+        for prefix in ["cmd /c ", "cmd /s /c \"", "cmd /c set T_TOKEN="] {
+            for k in 0..n.pow(4) {
+                let tail: String = [k % n, k / n % n, k / n.pow(2) % n, k / n.pow(3)]
+                    .iter()
+                    .map(|&i| parts[i])
+                    .collect();
+                command_line(&format!("{prefix}{tail}"));
+            }
         }
     }
 
