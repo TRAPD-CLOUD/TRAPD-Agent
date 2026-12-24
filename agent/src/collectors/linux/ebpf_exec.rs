@@ -1283,55 +1283,6 @@ mod cmdline_tests {
         assert_eq!(super::namespace_root(None), None, "unknown");
     }
 
-    /// The installed service has a mount namespace of its own. Run it as root
-    /// with the same split; programs started in PID 1's namespace get the hash
-    /// of the host's file:
-    ///   systemd-run --pipe --wait -p ProtectSystem=strict -E TRAPD_EBPF_PATH=... \
-    ///     <test binary> --ignored programs_of_the_host_are_hashed_after_their_exit
-    #[tokio::test]
-    #[ignore = "needs root, eBPF and a mount namespace apart from PID 1's"]
-    async fn programs_of_the_host_are_hashed_after_their_exit() {
-        use crate::collectors::Collector;
-        use crate::schema::EventData;
-        const STARTS: usize = 200;
-        let ino = |ns: &str| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(ns).unwrap());
-        assert_ne!(ino("/proc/self/ns/mnt"), ino("/proc/1/ns/mnt"));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(65_536);
-        tokio::spawn(async move {
-            super::EbpfExecCollector::new()
-                .run(tx, "agent".into(), "host".into())
-                .await
-                .unwrap()
-        });
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let host = std::process::Command::new("nsenter")
-            .args(["-t", "1", "-m", "sh", "-c"])
-            .arg(format!(
-                "sha256sum /usr/bin/true; for i in $(seq {STARTS}); do /usr/bin/true; done"
-            ))
-            .output()
-            .unwrap();
-        let expected = String::from_utf8(host.stdout).unwrap()[..64].to_string();
-        let (mut starts, mut hashed) = (0, 0);
-        // A fixed time: other programs of the host keep starting.
-        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-        while let Ok(Some(event)) = tokio::time::timeout_at(end, rx.recv()).await {
-            let EventData::ProcessExec(exec) = event.data else {
-                continue;
-            };
-            if exec.exe == "/usr/bin/true" {
-                starts += 1;
-                if let Some(hash) = exec.exe_sha256 {
-                    assert_eq!(hash, expected);
-                    hashed += 1;
-                }
-            }
-        }
-        println!("{hashed} of {starts} starts have a hash");
-        assert!(starts >= STARTS * 9 / 10, "{starts} starts seen");
-        assert_eq!(hashed, starts);
-    }
-
     #[test]
     fn raw_exec_event_matches_the_kernel_layout() {
         // 4 x u32, comm, filename, 2 x u32, ld_preload, 2 x u32, args.
@@ -1454,5 +1405,57 @@ mod cmdline_tests {
                 .0,
             prefix
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The installed service has a mount namespace of its own. Run it as root
+    /// with the same split; programs started in PID 1's namespace get the hash
+    /// of the host's file:
+    ///   systemd-run --pipe --wait -p ProtectSystem=strict -E TRAPD_EBPF_PATH=... \
+    ///     <test binary> --ignored programs_of_the_host_are_hashed_after_their_exit
+    #[tokio::test]
+    #[ignore = "needs root, eBPF and a mount namespace apart from PID 1's"]
+    async fn programs_of_the_host_are_hashed_after_their_exit() {
+        use crate::collectors::Collector;
+        use crate::schema::EventData;
+        const STARTS: usize = 200;
+        let ino = |ns: &str| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(ns).unwrap());
+        assert_ne!(ino("/proc/self/ns/mnt"), ino("/proc/1/ns/mnt"));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(65_536);
+        tokio::spawn(async move {
+            super::EbpfExecCollector::new()
+                .run(tx, "agent".into(), "host".into())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let host = std::process::Command::new("nsenter")
+            .args(["-t", "1", "-m", "sh", "-c"])
+            .arg(format!(
+                "sha256sum /usr/bin/true; for i in $(seq {STARTS}); do /usr/bin/true; done"
+            ))
+            .output()
+            .unwrap();
+        let expected = String::from_utf8(host.stdout).unwrap()[..64].to_string();
+        let (mut starts, mut hashed) = (0, 0);
+        // A fixed time: other programs of the host keep starting.
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while let Ok(Some(event)) = tokio::time::timeout_at(end, rx.recv()).await {
+            let EventData::ProcessExec(exec) = event.data else {
+                continue;
+            };
+            if exec.exe == "/usr/bin/true" {
+                starts += 1;
+                if let Some(hash) = exec.exe_sha256 {
+                    assert_eq!(hash, expected);
+                    hashed += 1;
+                }
+            }
+        }
+        println!("{hashed} of {starts} starts have a hash");
+        assert!(starts >= STARTS * 9 / 10, "{starts} starts seen");
+        assert_eq!(hashed, starts);
     }
 }
