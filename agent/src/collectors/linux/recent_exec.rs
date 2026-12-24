@@ -40,7 +40,8 @@ const TTL: Duration = Duration::from_secs(30);
 /// Records kept. Expired ones are dropped first; if the table is still full it
 /// is cleared, which only costs the fallback for a moment.
 const CAPACITY: usize = 4096;
-/// Bytes of command line kept per record (bounds the table at about 8 MiB).
+/// Bytes of command line kept per record (bounds the table at about 16 MiB:
+/// two records per process).
 const MAX_CMDLINE: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,8 +98,17 @@ fn same_generation(
         && before == ns_per_tick.map(|tick| start_ns / tick)
 }
 
+/// The last exec of a process and the one before it. A program that opens a
+/// file and at once execs the next one (`perl -e '…; exec "mandb"'`) is only
+/// described by the older record.
+struct Execs {
+    at: Instant,
+    last: ExecSnapshot,
+    before: Option<ExecSnapshot>,
+}
+
 struct RecentExecs {
-    entries: HashMap<i32, (Instant, ExecSnapshot)>,
+    entries: HashMap<i32, Execs>,
 }
 
 impl RecentExecs {
@@ -121,19 +131,38 @@ impl RecentExecs {
         }
         if self.entries.len() >= CAPACITY && !self.entries.contains_key(&pid) {
             self.entries
-                .retain(|_, (at, _)| now.duration_since(*at) < TTL);
+                .retain(|_, execs| now.duration_since(execs.at) < TTL);
             if self.entries.len() >= CAPACITY {
                 self.entries.clear();
             }
         }
-        self.entries.insert(pid, (now, snapshot));
+        // Of the same process only: a PID with another start time is another one.
+        let before = self
+            .entries
+            .remove(&pid)
+            .filter(|execs| {
+                now.duration_since(execs.at) < TTL && execs.last.start_ns == snapshot.start_ns
+            })
+            .map(|execs| execs.last);
+        self.entries.insert(
+            pid,
+            Execs {
+                at: now,
+                last: snapshot,
+                before,
+            },
+        );
     }
 
     fn lookup(&self, pid: i32, now: Instant) -> Option<ExecSnapshot> {
+        self.lookup_both(pid, now).map(|(last, _)| last)
+    }
+
+    fn lookup_both(&self, pid: i32, now: Instant) -> Option<(ExecSnapshot, Option<ExecSnapshot>)> {
         self.entries
             .get(&pid)
-            .filter(|(at, _)| now.duration_since(*at) < TTL)
-            .map(|(_, snapshot)| snapshot.clone())
+            .filter(|execs| now.duration_since(execs.at) < TTL)
+            .map(|execs| (execs.last.clone(), execs.before.clone()))
     }
 }
 
@@ -155,6 +184,10 @@ pub fn record(pid: i32, snapshot: ExecSnapshot) {
 
 fn lookup(pid: i32) -> Option<ExecSnapshot> {
     table().lock().ok()?.lookup(pid, Instant::now())
+}
+
+fn lookup_both(pid: i32) -> Option<(ExecSnapshot, Option<ExecSnapshot>)> {
+    table().lock().ok()?.lookup_both(pid, Instant::now())
 }
 
 /// `/proc` field 22 counts in these units since boot. `None` when the system
@@ -209,33 +242,48 @@ pub struct Identity {
 /// `/proc` answers when it shows that same generation before and after the
 /// reads and the process still bears the reader's name, unless it is known
 /// to have exec'd after `at_ns`: its image and command line are then those of
-/// a later program. The exec record
+/// a later program. The record of the last exec before `at_ns`
 /// fills what `/proc` does not have, under the conditions of
 /// [`WithExecFallback`]. Whatever neither can prove stays `None`: an unknown reader is reported as unknown, never as the
 /// process that holds the PID now.
 pub fn identify(pid: i32, comm: &str, start_ns: u64, at_ns: u64, proc: ProcReads) -> Identity {
-    identify_with(comm, start_ns, at_ns, proc, lookup(pid), ns_per_tick())
+    let (last, before) = lookup_both(pid).unzip();
+    identify_from(
+        comm,
+        start_ns,
+        at_ns,
+        proc,
+        last,
+        before.flatten(),
+        ns_per_tick(),
+    )
 }
 
-fn identify_with(
+fn identify_from(
     comm: &str,
     start_ns: u64,
     at_ns: u64,
     proc: ProcReads,
-    record: Option<ExecSnapshot>,
+    last: Option<ExecSnapshot>,
+    before: Option<ExecSnapshot>,
     ns_per_tick: Option<u64>,
 ) -> Identity {
     if start_ns == 0 || at_ns == 0 {
         return Identity::default();
     }
-    let record = record.filter(|r| r.start_ns == start_ns);
+    let last = last.filter(|r| r.start_ns == start_ns);
     let alive = same_generation(
         start_ns,
         proc.start_ticks_before,
         proc.start_ticks_after,
         ns_per_tick,
     );
-    let execed_since = record.as_ref().is_some_and(|r| r.exec_ns > at_ns);
+    let execed_since = last.as_ref().is_some_and(|r| r.exec_ns > at_ns);
+    let record = if execed_since {
+        before.filter(|r| r.start_ns == start_ns)
+    } else {
+        last
+    };
     // What /proc says about the image counts while the process is of this
     // generation and has not exec'd since. The parent does not change with an
     // exec, so a live process of this generation names it either way.
@@ -662,6 +710,101 @@ mod tests {
     }
 
     const TICK: Option<u64> = Some(10_000_000);
+
+    /// A process with at most one recorded exec.
+    fn identify_with(
+        comm: &str,
+        start_ns: u64,
+        at_ns: u64,
+        proc: ProcReads,
+        last: Option<ExecSnapshot>,
+        ns_per_tick: Option<u64>,
+    ) -> Identity {
+        identify_from(comm, start_ns, at_ns, proc, last, None, ns_per_tick)
+    }
+
+    #[test]
+    fn a_reader_that_execed_since_is_described_by_the_exec_before() {
+        // man-db.postinst: perl looks up a user (which reads /etc/shadow) and
+        // becomes mandb a millisecond later.
+        let script = "perl -e getpwnam(\"man\"); exec \"/usr/bin/mandb\"";
+        let mut table = empty();
+        let now = Instant::now();
+        let mut perl = snapshot(700, "perl", script);
+        // An argument with white space: the joined text does not prove the argv.
+        perl.cmdline_at_exec = false;
+        table.record(7, perl, now);
+        let mut mandb = snapshot(700, "mandb", "/usr/bin/mandb -pq");
+        mandb.exec_ns = ACCESS_NS + 5;
+        table.record(7, mandb.clone(), now);
+        let (last, before) = table.lookup_both(7, now).unwrap();
+
+        let proc = reads(
+            Some(START_TICKS),
+            "/usr/bin/mandb",
+            "/usr/bin/mandb -pq",
+            700,
+        );
+        let id = |comm: &str, last: &ExecSnapshot, before: Option<ExecSnapshot>| {
+            identify_from(
+                comm,
+                START_NS,
+                ACCESS_NS,
+                proc.clone(),
+                Some(last.clone()),
+                before,
+                TICK,
+            )
+        };
+        let reader = id("perl", &last, before.clone());
+        assert_eq!(reader.exe.as_deref(), Some("/usr/bin/perl"));
+        assert_eq!(reader.cmdline.as_deref(), Some(script));
+        assert!(!reader.cmdline_at_exec);
+
+        // Only an exec before the access, of this process and with its name.
+        let earlier = before.unwrap();
+        for wrong in [
+            ExecSnapshot {
+                exec_ns: ACCESS_NS + 1,
+                ..earlier.clone()
+            },
+            ExecSnapshot {
+                start_ns: START_NS + 10_000_000,
+                ..earlier.clone()
+            },
+            ExecSnapshot {
+                comm: "python3".into(),
+                ..earlier.clone()
+            },
+        ] {
+            assert_eq!(id("perl", &last, Some(wrong)).exe, None);
+        }
+        // The later program is described by its own record.
+        mandb.exec_ns = ACCESS_NS - 5;
+        assert_eq!(
+            id("mandb", &mandb, Some(earlier)).exe.as_deref(),
+            Some("/usr/bin/mandb")
+        );
+    }
+
+    #[test]
+    fn the_exec_before_is_kept_only_for_the_same_process() {
+        let mut table = empty();
+        let now = Instant::now();
+        table.record(7, snapshot(700, "perl", "perl x"), now);
+        let mut reused = snapshot(1, "cat", "cat y");
+        reused.start_ns = START_NS + 10_000_000;
+        table.record(7, reused, now);
+        assert_eq!(table.lookup_both(7, now).unwrap().1, None);
+
+        // Nor after an exec the table cannot vouch for.
+        table.record(8, snapshot(700, "perl", "perl x"), now);
+        let mut unknown = snapshot(700, "sh", "sh");
+        unknown.exec_ns = 0;
+        table.record(8, unknown, now);
+        table.record(8, snapshot(700, "cat", "cat y"), now);
+        assert_eq!(table.lookup_both(8, now).unwrap().1, None);
+    }
 
     fn reads(ticks: Option<u64>, exe: &str, cmdline: &str, ppid: i32) -> ProcReads {
         ProcReads {
