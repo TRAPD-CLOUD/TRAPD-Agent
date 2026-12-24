@@ -94,7 +94,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -113,7 +113,7 @@ jobs:
       # install` requires a matching host LLVM/llvm-config and is explicitly
       # discouraged by the project.
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@e00d2c94cc0067b77737821097a62d91c0301baa # v1.21.1
+        uses: cargo-bins/cargo-binstall@7798e8ee46eeeed4ee36147331e6e758adb40222 # v1.31.0
       - name: Install prebuilt bpf-linker
         run: cargo binstall --no-confirm --version 0.11.0 bpf-linker
 
@@ -137,7 +137,7 @@ jobs:
           # The eBPF crate redirects its target-dir to ../target (root) via
           # trapd-agent-ebpf/.cargo/config.toml, so the artifact lands here:
           cp target/bpfel-unknown-none/release/trapd-agent-exec linux-release/trapd-agent-exec
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trapd-linux-release
           path: |
@@ -163,7 +163,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build static Linux verifier
         if: matrix.arch != 'windows'
         run: |
@@ -179,7 +179,7 @@ jobs:
         run: |
           cargo build --release --locked -p trapd-verify-release
           mkdir out && cp target/release/trapd-verify-release.exe "out/${{ matrix.asset }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
           path: out/${{ matrix.asset }}
@@ -193,7 +193,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.CI_TOOLCHAIN }}
@@ -225,7 +225,7 @@ jobs:
           mv "$(find . -path ./target -prune -o -name 'trapd-agent-ebpf.cdx.json' -print | head -n1)" \
              sbom-trapd-agent-ebpf.cdx.json
           ls -l sbom-trapd-agent.cdx.json sbom-trapd-agent-ebpf.cdx.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trapd-sbom
           path: |
@@ -255,8 +255,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trapd-linux-release
           path: linux-release
@@ -265,7 +265,7 @@ jobs:
           chmod 0755 linux-release/trapd-agent-linux-x86_64
           bash agent/tests/compat_events_linux.sh linux-release/trapd-agent-linux-x86_64 \
             linux-release/trapd-agent-exec compat-events-linux.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compat-events-linux
           path: compat-events-linux.json
@@ -283,15 +283,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trapd-windows-release
           path: windows-release
       - name: Record the events of the release build
         shell: pwsh
         run: ./agent/tests/compat_events_windows.ps1 -AgentExe windows-release/trapd-agent-windows-x86_64.exe -Output compat-events-windows.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compat-events-windows
           path: compat-events-windows.json
@@ -327,11 +327,11 @@ jobs:
             fi
           done
           echo "enabled=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.cfg.outputs.enabled == 'true'
       - name: Check out the backend
         if: steps.cfg.outputs.enabled == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TRAPD-CLOUD/TRAPD
           ref: ${{ vars.COMPAT_BACKEND_REF || 'dev' }}
@@ -368,7 +368,7 @@ jobs:
           fi
       - name: Download the recorded events
         if: steps.cfg.outputs.enabled == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: compat-events-*
           merge-multiple: true
@@ -382,7 +382,7 @@ jobs:
           BACKEND_REVISION="$(git -C trapd-backend rev-parse HEAD)" \
             scripts/compat-gate.sh "${GITHUB_REF_NAME#v}" trapd-backend compat-window.json compat-events compat-proof.json
           echo "proof=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.gate.outputs.proof == 'true'
         with:
           name: compat-proof
@@ -421,7 +421,7 @@ jobs:
       # OIDC for the AWS publisher role (trusts environment `release` only).
       id-token: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify tag matches agent version
         # The signed release statement carries the version the agent compares
@@ -440,12 +440,12 @@ jobs:
           toolchain: ${{ env.CI_TOOLCHAIN }}
 
       - name: Download Linux release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trapd-linux-release
           path: .
       - name: Download SBOMs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trapd-sbom
           path: .
@@ -453,13 +453,13 @@ jobs:
         run: chmod 0755 trapd-agent-linux-x86_64
 
       - name: Download verified native Windows assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trapd-windows-release
           path: .
 
       - name: Download release verifier binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: trapd-verify-release-*
           merge-multiple: true
@@ -474,14 +474,14 @@ jobs:
       - name: Download the recorded compatibility events
         if: needs.compat-events-linux.result == 'success' || needs.compat-events-windows.result == 'success'
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: compat-events-*
           path: ${{ runner.temp }}/compat-in
       - name: Download the compatibility proof
         if: needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true'
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: compat-proof
           path: ${{ runner.temp }}/compat-in/compat-proof
@@ -809,7 +809,7 @@ jobs:
           done
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           # The title carries the channel; promote-release.yml drops "(Beta)".
           name: TRAPD Agent ${{ github.ref_name }} (Beta)
@@ -928,7 +928,7 @@ jobs:
 
       - name: Configure AWS credentials (OIDC)
         if: steps.cfg.outputs.enabled == 'true'
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
           role-session-name: trapd-agent-release-${{ github.run_id }}
