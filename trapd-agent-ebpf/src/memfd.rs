@@ -18,6 +18,9 @@ pub struct MemfdEvent {
     pub name:     [u8; MEMFD_NAME_LEN],
     pub name_len: u32,
     pub _pad:     u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Appended last: an older agent reads the fixed part.
+    pub start_ns: [u8; 8],
 }
 
 /// 256 KiB – memfd_create is uncommon; all calls are tracked.
@@ -58,6 +61,7 @@ fn try_memfd(ctx: &TracePointContext) -> Result<(), i64> {
     ev.flags = flags as u32;
     ev.comm  = comm;
     ev._pad  = 0;
+    ev.start_ns = crate::task::current_start_ns().to_ne_bytes();
 
     let written = if uname_ptr != 0 {
         unsafe {

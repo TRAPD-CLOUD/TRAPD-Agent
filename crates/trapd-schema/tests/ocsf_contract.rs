@@ -301,6 +301,7 @@ fn emit_contract() {
                 comm: "worker".into(),
                 dst_addr: "192.0.2.53".into(),
                 dst_port: 53,
+                process_start_time: None,
             })
             .unwrap(),
         ),
@@ -487,6 +488,7 @@ fn emit_contract() {
                 comm: "gdb".into(),
                 request: 16,
                 target_pid: 88,
+                process_start_time: None,
             })
             .unwrap(),
         ),

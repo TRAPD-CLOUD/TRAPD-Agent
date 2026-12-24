@@ -25,6 +25,10 @@ the `unshare` of older distributions lacks the options).
 | `polling_process_in_time_namespace`, `ebpf_process_in_time_namespace` | a time namespace of the observed process changes nothing |
 | `polling_agent_in_time_namespace`, `ebpf_agent_in_time_namespace`, `ebpf_kernel_agent_in_time_namespace` | an agent inside one still emits host ticks |
 | `pid_reuse_yields_two_keys` | a PID given to a second process: `terminate` carries the first start time, `create` the second, same `boot_id` |
+| `ebpf_fork_and_exec_share_one_start_time` | a process that forks, waits 554 ms, execs and execs again (as a systemd service does) has the `/proc` ticks on `fork` and both `exec` events, which are dated in kernel order |
+| `ebpf_fork_agent_in_time_namespace` | the same from an agent whose own clocks are shifted, with the right wall-clock time |
+| `ebpf_preload_record_precedes_the_exec` | the extra `exec` record of an `LD_PRELOAD` program is not dated behind the exec |
+| `ebpf_thread_is_no_process` | a new thread is marked `thread` without a start time; a child forked by a thread names the process, not the thread, as parent |
 | `ebpf_same_tick_reuse_has_no_start_time` | two processes with one PID in one tick (TRAPD#667, probe 2): the second one carries no start time, so its identity is unknown |
 | `boot_id_is_the_kernels` | every event carries the kernel's boot id, not marked as a fallback |
 | `agent_restart_keeps_the_key` | two agent runs (different `run_id`) name one running process alike |

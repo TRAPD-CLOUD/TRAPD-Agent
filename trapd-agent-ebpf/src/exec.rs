@@ -524,7 +524,8 @@ fn try_execve_ld_preload(ctx: &TracePointContext) -> Result<(), i64> {
     ev.args_flags     = 0;
     // Before the exec: this is not yet the image the event names.
     ev.start_ns       = [0u8; 8];
-    ev.exec_ns        = [0u8; 8];
+    // Dates the event only: in front of the record of the exec itself.
+    ev.exec_ns        = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     ev.mnt_ns         = [0; 8];
 
     entry.submit(0);

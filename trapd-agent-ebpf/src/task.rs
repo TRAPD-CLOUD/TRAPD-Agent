@@ -19,8 +19,11 @@ use aya_ebpf::{
 /// `inode.i_ino`, `inode.i_sb`, `super_block.s_dev`, `task_struct.real_parent`,
 /// `task_struct.tgid`. Slot 11: 1 once all eight are set. An offset may be 0
 /// here, so only the activation slot says whether they are valid.
+///
+/// Slot 12: `task_struct.pid`. Slot 13: 1 once the slots 0, 2, 10 and 12 that
+/// [`fork_identity`] needs are set.
 #[map]
-static TASK_LAYOUT: Array<u32> = Array::with_max_entries(12, 0);
+static TASK_LAYOUT: Array<u32> = Array::with_max_entries(14, 0);
 
 /// Bound the agent enforces too; anything larger is treated as unset.
 const MAX_TASK_OFFSET: u32 = 16384;
@@ -54,6 +57,43 @@ pub(crate) fn current_start_ns() -> u64 {
         return 0;
     }
     unsafe { bpf_probe_read_kernel(leader.wrapping_add(offset as usize) as *const u64) }.unwrap_or(0)
+}
+
+/// Both sides of a fork, by process rather than by thread.
+pub(crate) struct Fork {
+    pub parent_tgid: u32,
+    pub parent_start_ns: u64,
+    pub child_pid: u32,
+    pub child_tgid: u32,
+    pub child_start_ns: u64,
+}
+
+/// Read who forked whom from the two `task_struct`s of `sched_process_fork`.
+/// `None` without the layout or when an id cannot be read. A start time that
+/// cannot be read is 0, never replaced by another one. Six reads of kernel
+/// memory per created task.
+#[inline(always)]
+pub(crate) fn fork_identity(parent: usize, child: usize) -> Option<Fork> {
+    if TASK_LAYOUT.get(13).copied() != Some(1) || parent == 0 || child == 0 {
+        return None;
+    }
+    let (start, leader, tgid, pid) = (layout(0)?, layout(2)?, layout(10)?, layout(12)?);
+    let id = |task: usize, offset: usize| unsafe {
+        bpf_probe_read_kernel(task.wrapping_add(offset) as *const u32).ok()
+    };
+    let started = |task: usize| {
+        if task == 0 {
+            return 0;
+        }
+        unsafe { bpf_probe_read_kernel(task.wrapping_add(start) as *const u64) }.unwrap_or(0)
+    };
+    Some(Fork {
+        parent_tgid: id(parent, tgid)?,
+        parent_start_ns: started(read_ptr(parent, leader)),
+        child_pid: id(child, pid)?,
+        child_tgid: id(child, tgid)?,
+        child_start_ns: started(child),
+    })
 }
 
 /// The program file a process runs and the process that created it.

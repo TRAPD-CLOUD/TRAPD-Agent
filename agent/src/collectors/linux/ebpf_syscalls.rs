@@ -1050,6 +1050,33 @@ fn attach_raw_sys_enter(bpf: &mut Ebpf) -> bool {
     attached
 }
 
+/// Attach the fork sensor that reads both tasks. It needs the kernel's task
+/// layout; without it, or with an older eBPF object, the caller attaches the
+/// classic tracepoint, whose events name threads and carry no start time.
+fn attach_raw_fork(bpf: &mut Ebpf) -> bool {
+    let attached = super::task_layout::enable_fork(bpf)
+        && match bpf
+            .program_mut("raw_sched_process_fork")
+            .and_then(|p| TryInto::<&mut RawTracePoint>::try_into(p).ok())
+        {
+            Some(prog) => match prog.load().and_then(|_| prog.attach("sched_process_fork")) {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(error = %e, "raw sched_process_fork not attached — using the tracepoint");
+                    false
+                }
+            },
+            None => false,
+        };
+    if attached {
+        crate::telemetry::coverage::update(|c| {
+            c.ebpf_telemetry_programs
+                .insert("sched/sched_process_fork".into(), true);
+        });
+    }
+    attached
+}
+
 /// Build the fixed-size, NUL-padded `HONEYTOKEN_PATHS` key for an absolute
 /// path. Must mirror how the kernel reads the path into a zeroed buffer.
 fn path_key(path: &str) -> [u8; PATH_LEN] {
@@ -1354,6 +1381,44 @@ fn start_time_after(pid: u32, bytes: &[u8], fixed: usize) -> Option<u64> {
     super::recent_exec::start_ticks(pid as i32, ns)
 }
 
+// What `ForkEvent` appends to the fixed part, as indices of `tail_u64`.
+const FORK_CHILD_START: usize = 0;
+const FORK_PARENT_START: usize = 1;
+const FORK_NS: usize = 2;
+const FORK_KIND: usize = 3;
+/// `KIND_*` in trapd-agent-ebpf/src/fork.rs.
+const FORK_KIND_PROCESS: u64 = 1;
+const FORK_KIND_THREAD: u64 = 2;
+
+/// The payload of a fork record. `tail` is what follows the fixed part, `None`
+/// or empty from an older eBPF object. `ticks` converts a kernel start time and
+/// answers `None` where it does not name one process.
+fn fork_data(
+    ev: &RawForkEvent,
+    tail: Option<&[u8]>,
+    ticks: impl Fn(i32, u64) -> Option<u64>,
+) -> ForkData {
+    let field = |index| super::recent_exec::tail_u64(tail, index);
+    let thread = match field(FORK_KIND) {
+        Some(FORK_KIND_PROCESS) => Some(false),
+        Some(FORK_KIND_THREAD) => Some(true),
+        _ => None,
+    };
+    let (parent_pid, child_pid) = (ev.parent_pid as i32, ev.child_pid as i32);
+    ForkData {
+        parent_pid,
+        child_pid,
+        parent_comm: cstr(&ev.parent_comm).to_string(),
+        child_comm: cstr(&ev.child_comm).to_string(),
+        // A thread id is no process: a start time next to it would claim one.
+        process_start_time: field(FORK_CHILD_START)
+            .filter(|_| thread == Some(false))
+            .and_then(|ns| ticks(child_pid, ns)),
+        parent_start_time: field(FORK_PARENT_START).and_then(|ns| ticks(parent_pid, ns)),
+        thread,
+    }
+}
+
 /// Where the fixed part of a file-open record ends: after `filename_len`, not
 /// at the padded size of the struct.
 const FILE_OPEN_FIXED: usize = std::mem::offset_of!(RawFileOpenEvent, filename_len) + 4;
@@ -1524,7 +1589,22 @@ impl Collector for EbpfSyscallCollector {
         attach_tp_telemetry!("syscalls", "sys_enter_connect");
         attach_tp_telemetry!("syscalls", "sys_enter_bind");
         attach_tp_telemetry!("syscalls", "sys_enter_accept4");
-        attach_tp_telemetry!("sched", "sched_process_fork");
+        if !attach_raw_fork(&mut bpf) {
+            attach_tp_telemetry!("sched", "sched_process_fork");
+            // Its record can have a shape the program cannot read; then the
+            // sensor is attached and delivers nothing.
+            let usable = super::tracepoint_layout::fork_record_usable();
+            warn!(
+                usable,
+                "fork events come from the classic tracepoint: no start times, and parents by thread id"
+            );
+            if !usable {
+                crate::telemetry::coverage::update(|c| {
+                    c.ebpf_telemetry_programs
+                        .insert("sched/sched_process_fork".into(), false);
+                });
+            }
+        }
         if !raw_sys_enter {
             attach_tp_telemetry!("syscalls", "sys_enter_unlinkat");
             attach_tp_telemetry!("syscalls", "sys_enter_renameat2");
@@ -1938,12 +2018,17 @@ impl Collector for EbpfSyscallCollector {
                                        if ev.parent_pid == agent_pid || ev.child_pid == agent_pid { continue; } // self-exclusion
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_process(ev.child_pid as i32, cstr(&ev.child_comm));
-                                       emit!(EventClass::Process, EventAction::Fork, Severity::Info, EventData::Fork(ForkData {
-                                               parent_pid:  ev.parent_pid as i32,
-                                               child_pid:   ev.child_pid  as i32,
-                                               parent_comm: cstr(&ev.parent_comm).to_string(),
-                                               child_comm:  cstr(&ev.child_comm).to_string(),
-                                           }));
+                                       let tail = item.get(std::mem::size_of::<RawForkEvent>()..);
+                                       let event = AgentEvent::new(
+                                           agent_id.clone(),
+                                           hostname.clone(),
+                                           EventClass::Process,
+                                           EventAction::Fork,
+                                           Severity::Info,
+                                           EventData::Fork(fork_data(&ev, tail, super::recent_exec::start_ticks)),
+                                       )
+                                       .observed_at(super::recent_exec::tail_u64(tail, FORK_NS).and_then(trapd_platform::procstart::own_monotonic_ns));
+                                       if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
                                    }),
 
                                    Ok(mut guard) = afd_unlink.readable_mut() => drain!(guard, RawFileUnlinkEvent, |item, ev| {
@@ -2038,6 +2123,7 @@ impl Collector for EbpfSyscallCollector {
                                                prot:        ev.prot,
                                                flags:       ev.flags,
                                                description: desc,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawMmapEvent>()),
                                            }));
                                    }),
 
@@ -2066,6 +2152,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm:       cstr(&ev.comm).to_string(),
                                                request:    ev.request,
                                                target_pid: ev.target_pid as i32,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawPtraceEvent>()),
                                            }));
                                    }),
 
@@ -2085,7 +2172,7 @@ impl Collector for EbpfSyscallCollector {
                                                taints:   ev.taints,
                                                path: None,
                                                process_exe: None,
-                                               process_start_time: None,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawModuleLoadEvent>()),
                                                sha256: None,
                                                hash_error: None,
                                                signature: None,
@@ -2111,6 +2198,7 @@ impl Collector for EbpfSyscallCollector {
                                                key:      ev.key,
                                                size:     ev.size,
                                                flags:    ev.flags,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawShmEvent>()),
                                            }));
                                    }),
 
@@ -2128,6 +2216,7 @@ impl Collector for EbpfSyscallCollector {
                                                op:         op_str.to_string(),
                                                namespaces,
                                                flags:      ev.flags,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawNsChangeEvent>()),
                                            }));
                                    }),
 
@@ -2142,6 +2231,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm:     cstr(&ev.comm).to_string(),
                                                dst_addr: format_addr(ev.family, &ev.dst_addr),
                                                dst_port: ev.dst_port,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawDnsEvent>()),
                                            }));
                                    }),
 
@@ -2156,6 +2246,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm:            cstr(&ev.comm).to_string(),
                                                write_count:     ev.write_count,
                                                burst_threshold: ev.burst_threshold,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawWriteRateEvent>()),
                                            }));
                                    }),
 
@@ -2183,6 +2274,7 @@ impl Collector for EbpfSyscallCollector {
                                                target_pid:  ev.target_pid,
                                                signal:      ev.signal,
                                                signal_name: signal_name.to_string(),
+                                               process_start_time: start_time_after(ev.sender_pid, &item, std::mem::size_of::<RawKillSignalEvent>()),
                                            }));
                                    }),
 
@@ -2193,6 +2285,7 @@ impl Collector for EbpfSyscallCollector {
                                                old_uid: ev.old_uid,
                                                new_uid: ev.new_uid,
                                                comm:    cstr(&ev.comm).to_string(),
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawSetuidEvent>()),
                                            }));
                                        if privilege_change::is_candidate(ev.old_uid, ev.new_uid) {
                                            spawn_privilege_check(
@@ -2210,6 +2303,7 @@ impl Collector for EbpfSyscallCollector {
                                                comm:  cstr(&ev.comm).to_string(),
                                                name:  cstr(&ev.name).to_string(),
                                                flags: ev.flags,
+                                               process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawMemfdEvent>()),
                                            }));
                                    }),
                                }
@@ -2372,5 +2466,134 @@ mod start_time_tests {
         assert_eq!(std::mem::size_of::<RawFileOpenEvent>(), 304);
         assert_eq!(std::mem::size_of::<RawNetEvent>(), 56);
         assert_eq!(std::mem::size_of::<RawFileUnlinkEvent>() % 4, 0);
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    const TICK: u64 = 10_000_000;
+
+    fn raw(parent_pid: u32, child_pid: u32) -> RawForkEvent {
+        RawForkEvent {
+            parent_pid,
+            child_pid,
+            parent_comm: *b"systemd\0\0\0\0\0\0\0\0\0",
+            child_comm: *b"systemd\0\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    fn tail(child_ns: u64, parent_ns: u64, kind: u64) -> Vec<u8> {
+        [child_ns, parent_ns, 1, kind]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect()
+    }
+
+    fn ticks(_: i32, ns: u64) -> Option<u64> {
+        (ns > 0).then_some(ns / TICK)
+    }
+
+    #[test]
+    fn a_fork_names_child_and_parent_by_their_kernel_start_times() {
+        let t = tail(5_000 * TICK + 7, 100 * TICK, FORK_KIND_PROCESS);
+        let d = fork_data(&raw(1, 4242), Some(&t), ticks);
+        assert_eq!((d.parent_pid, d.child_pid), (1, 4242));
+        assert_eq!(d.process_start_time, Some(5_000));
+        assert_eq!(d.parent_start_time, Some(100));
+        assert_eq!(d.thread, Some(false));
+    }
+
+    #[test]
+    fn fork_and_exec_of_one_process_carry_the_same_start_time() {
+        // The unit where the two events could drift apart: both go through
+        // `start_ticks`, however long after the fork the exec comes.
+        let pid = 3_900_001;
+        let start_ns = 700_000 * TICK + 1_234;
+        let t = tail(start_ns, 0, FORK_KIND_PROCESS);
+        let start_ticks = crate::collectors::linux::recent_exec::start_ticks;
+        let fork = fork_data(&raw(1, pid), Some(&t), start_ticks);
+        assert!(fork.process_start_time.is_some());
+        for _exec in 0..2 {
+            // First exec, and the re-exec of the same process.
+            assert_eq!(start_ticks(pid as i32, start_ns), fork.process_start_time);
+        }
+    }
+
+    #[test]
+    fn a_reused_pid_gets_another_identity_or_none() {
+        let pid = 3_900_002;
+        let start_ticks = crate::collectors::linux::recent_exec::start_ticks;
+        let start = |ns| {
+            let t = tail(ns, 0, FORK_KIND_PROCESS);
+            fork_data(&raw(1, pid), Some(&t), start_ticks).process_start_time
+        };
+        let first = start(800_000 * TICK);
+        let second = start(800_100 * TICK);
+        assert!(first.is_some() && second.is_some() && first != second);
+        // A third process in the tick of the second: the key would name both.
+        assert_eq!(start(800_100 * TICK + 5), None);
+    }
+
+    #[test]
+    fn a_thread_is_marked_and_has_no_process_start_time() {
+        let t = tail(5_000 * TICK, 100 * TICK, FORK_KIND_THREAD);
+        let d = fork_data(&raw(900, 901), Some(&t), ticks);
+        assert_eq!(d.thread, Some(true));
+        assert_eq!(d.process_start_time, None);
+        assert_eq!(d.parent_start_time, Some(100));
+    }
+
+    #[test]
+    fn unknown_stays_absent() {
+        // No tail (older object), a cut one, zeros, and an unknown kind.
+        let zeros = tail(0, 0, 0);
+        let odd = tail(5_000 * TICK, 0, 99);
+        for t in [
+            None,
+            Some(&[][..]),
+            Some(&zeros[..5]),
+            Some(&zeros[..]),
+            Some(&odd[..]),
+        ] {
+            let d = fork_data(&raw(1, 2), t, ticks);
+            assert_eq!(
+                (d.process_start_time, d.parent_start_time, d.thread),
+                (None, None, None),
+                "{t:?}"
+            );
+            let json = serde_json::to_value(&d).unwrap();
+            assert_eq!(json.as_object().unwrap().len(), 4, "old wire form: {json}");
+        }
+    }
+
+    /// The kernel structs append `start_ns` right after the fields the agent
+    /// decodes; padding at the end of a `Raw*Event` would move it.
+    #[test]
+    fn appended_start_times_follow_the_fixed_part() {
+        for (size, fixed) in [
+            (std::mem::size_of::<RawForkEvent>(), 40),
+            (std::mem::size_of::<RawSetuidEvent>(), 32),
+            (std::mem::size_of::<RawKillSignalEvent>(), 36),
+            (std::mem::size_of::<RawMemfdEvent>(), 96),
+            (std::mem::size_of::<RawMmapEvent>(), 56),
+            (std::mem::size_of::<RawPtraceEvent>(), 40),
+            (std::mem::size_of::<RawShmEvent>(), 56),
+            (std::mem::size_of::<RawNsChangeEvent>(), 48),
+            (std::mem::size_of::<RawDnsEvent>(), 48),
+            (std::mem::size_of::<RawWriteRateEvent>(), 48),
+            (std::mem::size_of::<RawModuleLoadEvent>(), 84),
+        ] {
+            assert_eq!(size, fixed);
+        }
+        let mut record = vec![0u8; 36];
+        assert_eq!(
+            start_time_after(3_900_003, &record, 36),
+            None,
+            "older object"
+        );
+        record.extend((900_000 * TICK).to_ne_bytes());
+        assert!(start_time_after(3_900_003, &record, 36).is_some());
     }
 }
