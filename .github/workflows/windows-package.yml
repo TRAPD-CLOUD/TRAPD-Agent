@@ -26,6 +26,14 @@ on:
       SIGNPATH_API_TOKEN:
         required: false
 
+env:
+  # Pinned: a floating `stable` changes on Rust's release day, which empties
+  # every build cache, brings new Clippy lints into unrelated pull requests and
+  # lets a release use another compiler than the CI run that tested its tree.
+  # ci.yml, windows-package.yml and release.yml must name the same version
+  # (scripts/test-workflow-pins.py). Bump it in its own pull request.
+  CI_TOOLCHAIN: "1.100.1"
+
 jobs:
   # Clippy and the Windows test suites run on their own runner, in parallel
   # with the release build and MSI acceptance test below: they share no build
@@ -37,9 +45,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ inputs.use_build_cache }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -92,16 +105,20 @@ jobs:
     env:
       DOTNET_ROLL_FORWARD: Major
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ inputs.use_build_cache }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '8.0.x'
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       # aws-lc-rs (rustls provider with the hybrid post-quantum key exchange)
@@ -117,7 +134,7 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml
       # CI restores the pinned WiX tool and extension from a cache keyed by
       # their versions; release builds install them fresh.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: ${{ inputs.use_build_cache }}
         with:
           path: |
@@ -144,7 +161,7 @@ jobs:
         run: ./deploy/windows/test-msi.ps1 -Msi dist/trapd-agent-windows-x86_64.msi -AgentExe target/x86_64-pc-windows-msvc/release/trapd-agent.exe
       - name: Upload acceptance evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-msi-test-results
           path: msi-test-results/
@@ -197,7 +214,7 @@ jobs:
       - name: Upload unsigned MSI for signing
         id: upload-unsigned
         if: steps.signpath.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-msi
           path: dist/trapd-agent-windows-x86_64.msi
@@ -237,7 +254,7 @@ jobs:
         run: |
           Copy-Item target/x86_64-pc-windows-msvc/release/trapd-agent.exe dist/trapd-agent-windows-x86_64.exe
           Copy-Item deploy/install.ps1 dist/trapd-agent-windows-install.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: trapd-windows-release
           path: |

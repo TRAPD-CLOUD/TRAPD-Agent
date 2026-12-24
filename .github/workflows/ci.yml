@@ -29,6 +29,14 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Pinned: a floating `stable` changes on Rust's release day, which empties
+  # every build cache, brings new Clippy lints into unrelated pull requests and
+  # lets a release use another compiler than the CI run that tested its tree.
+  # ci.yml, windows-package.yml and release.yml must name the same version
+  # (scripts/test-workflow-pins.py). Bump it in its own pull request.
+  CI_TOOLCHAIN: "1.100.1"
+
 jobs:
   # Decides what this run needs (scripts/ci-plan.sh): nothing for a draft pull
   # request or for a main push whose tree a green full run already tested (the
@@ -45,8 +53,9 @@ jobs:
       sig: ${{ steps.plan.outputs.sig }}
       bench: ${{ steps.plan.outputs.bench }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           sparse-checkout: scripts/ci-plan.sh
           sparse-checkout-cone-mode: false
       - id: plan
@@ -66,15 +75,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           toolchain: nightly-2025-08-15
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: fuzz -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-fuzz@0.13.2
       - name: Verify generated log fields and queue replay
@@ -105,7 +116,9 @@ jobs:
     timeout-minutes: 30
     container: rust:1-trixie
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install OpenSSL 3.5
         run: apt-get update && apt-get install -y --no-install-recommends openssl cmake clang && openssl version
       - name: Differential tests
@@ -120,13 +133,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: REQUIRE_DOCKER=1 deploy/deb/test-deb.sh
       - run: deploy/test-deception-dropin.sh
       - run: python3 deploy/embed-release-verifier.py --check
       - run: python3 deploy/test-release-verification.py
       - run: python3 scripts/test-release-cdn.py
       - run: python3 scripts/test-compat-proof.py
+      - run: python3 scripts/test-workflow-pins.py
 
   # RustSec advisory scan of Cargo.lock. cargo-audit (not cargo-deny): we only
   # need the advisory check, it needs no config file, and a prebuilt binary
@@ -140,9 +156,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install cargo-audit (prebuilt)
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-audit@0.22.2
       - run: cargo audit --file Cargo.lock
@@ -153,9 +171,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --manifest-path agent/Cargo.toml
@@ -175,7 +198,7 @@ jobs:
           TRAPD_AGENT_BIN: ${{ github.workspace }}/target/release/trapd-agent
         run: bash agent/tests/native_linux_validation.sh docker
       - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: trapd-agent-linux-x86_64
           path: target/release/trapd-agent
@@ -191,9 +214,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: build
           save-if: false
@@ -254,9 +282,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build xtask
@@ -270,8 +302,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/portable
           key: linux-portable-${{ hashFiles('Cargo.lock', 'scripts/build-linux-portable.sh') }}
@@ -292,11 +326,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+          components: clippy
           targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install mingw-w64 cross toolchain
@@ -308,7 +346,7 @@ jobs:
       - run: cargo build --release --target x86_64-pc-windows-gnu --manifest-path agent/Cargo.toml
       - run: cargo clippy --workspace --release --target x86_64-pc-windows-gnu -- -D warnings
       - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: trapd-agent-windows-x86_64.exe
           path: target/x86_64-pc-windows-gnu/release/trapd-agent.exe
@@ -326,8 +364,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
 
       # The eBPF crate pins its own nightly (+ rust-src component) via
       # trapd-agent-ebpf/rust-toolchain.toml. Touching the crate dir makes
@@ -339,7 +381,7 @@ jobs:
           rustup show active-toolchain
           rustc --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -347,7 +389,7 @@ jobs:
       # GitHub runners do not provide a matching llvm-config, so use the
       # upstream-recommended prebuilt binary path instead of `cargo install`.
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@v1.21.1
+        uses: cargo-bins/cargo-binstall@e00d2c94cc0067b77737821097a62d91c0301baa # v1.21.1
       - name: Install prebuilt bpf-linker
         run: cargo binstall --no-confirm --version 0.11.0 bpf-linker
 
@@ -359,7 +401,7 @@ jobs:
       # The runner kernel is recent; older distribution kernels reject
       # constructs it accepts (issue #217). Boot each kernel of
       # scripts/ebpf-verifier-kernels.txt in QEMU and load every program there.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/trapd-ebpf-kernels
           key: ebpf-kernels-${{ hashFiles('scripts/ebpf-verifier-kernels.txt') }}
@@ -383,7 +425,7 @@ jobs:
             target/verifier-check/x86_64-unknown-linux-gnu/release/examples/ebpf_verifier_check
       - name: Upload verifier inputs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ebpf-verifier-inputs
           path: |
@@ -400,7 +442,7 @@ jobs:
         run: |
           bash agent/tests/compat_events_linux.sh target/release/trapd-agent \
             target/bpfel-unknown-none/release/trapd-agent-exec compat-events-linux.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: compat-events-linux
           path: compat-events-linux.json
@@ -432,7 +474,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Name the tested tree
         id: tree
         run: |
@@ -440,7 +484,7 @@ jobs:
           echo "tree=${tree}" >> "$GITHUB_OUTPUT"
           printf '%s %s\n' "$(git rev-parse HEAD)" "${tree}" > tested-tree.txt
       - if: ${{ !contains(needs.*.result, 'skipped') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-tested-tree-${{ steps.tree.outputs.tree }}
           path: tested-tree.txt
