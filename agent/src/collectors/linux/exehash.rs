@@ -174,15 +174,16 @@ pub fn hash_process_image(pid: u32, expected_start: Option<u64>, uid: u32) -> Op
 }
 
 /// SHA256 of the file an already exited process was started from, for a caller
-/// that knows `path` named it in the agent's own mount namespace. `exec_ns` is
+/// that knows `path` named it below `root` (empty for the agent's own root, or
+/// `/proc/<pid>/root` of another mount namespace). `exec_ns` is
 /// the kernel's monotonic time of the exec: a file created, replaced, renamed
 /// or changed since then has a later change time (which no user can set back)
 /// and is refused, because it may not be the one that ran.
-pub fn hash_exited_image(path: &str, exec_ns: u64, uid: u32) -> Option<String> {
+pub fn hash_exited_image(root: &str, path: &str, exec_ns: u64, uid: u32) -> Option<String> {
     if exec_ns == 0 || !is_hashable_path(path) {
         return None;
     }
-    let file = open_regular(path)?;
+    let file = open_regular(&format!("{root}{path}"))?;
     let meta = file.metadata().ok()?;
     let ago = crate::telemetry::identity::monotonic_ns().checked_sub(exec_ns)?;
     let exec_at = std::time::SystemTime::now()
@@ -355,12 +356,16 @@ mod tests {
         pause();
         let exec_ns = crate::telemetry::identity::monotonic_ns();
         assert_eq!(
-            hash_exited_image(&path, exec_ns, 0),
+            hash_exited_image("", &path, exec_ns, 0),
             hash_executable(&path),
             "unchanged since the exec"
         );
-        assert_eq!(hash_exited_image(&path, 0, 0), None, "unknown exec time");
-        assert_eq!(hash_exited_image("relative", exec_ns, 0), None);
+        assert_eq!(
+            hash_exited_image("", &path, 0, 0),
+            None,
+            "unknown exec time"
+        );
+        assert_eq!(hash_exited_image("", "relative", exec_ns, 0), None);
 
         // The content put there afterwards did not run, even with an old mtime.
         pause();
@@ -368,7 +373,11 @@ mod tests {
         f.write_all(b" changed").unwrap();
         f.set_times(std::fs::FileTimes::new().set_modified(mtime))
             .unwrap();
-        assert_eq!(hash_exited_image(&path, exec_ns, 0), None, "written since");
+        assert_eq!(
+            hash_exited_image("", &path, exec_ns, 0),
+            None,
+            "written since"
+        );
 
         let mut other = tempfile_in_tmp("trapd_exited_other");
         other.write_all(b"other").unwrap();
@@ -376,7 +385,11 @@ mod tests {
         let exec_ns = crate::telemetry::identity::monotonic_ns();
         pause();
         std::fs::rename(other.path_str(), &path).unwrap();
-        assert_eq!(hash_exited_image(&path, exec_ns, 0), None, "replaced since");
+        assert_eq!(
+            hash_exited_image("", &path, exec_ns, 0),
+            None,
+            "replaced since"
+        );
     }
 
     #[test]
