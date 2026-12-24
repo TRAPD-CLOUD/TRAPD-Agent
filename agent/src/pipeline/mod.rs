@@ -25,6 +25,8 @@ pub mod logical_parent;
 pub mod process_merge;
 #[cfg(any(windows, test))]
 pub mod receipt;
+#[cfg(any(target_os = "linux", test))]
+pub mod reduce;
 mod segments;
 pub mod spool;
 mod spool_seal;

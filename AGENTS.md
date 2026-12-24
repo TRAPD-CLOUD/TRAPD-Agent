@@ -109,7 +109,8 @@ report (`pipeline-reconcile.py`) relies on:
 Numbered events withheld on purpose are not drops. They are counted in
 `pipeline.filtered_by_reason` as `shadow_rule:detection:detected` (shadow-mode
 finding) and `merged_report:process:create` (second sensor report of one process
-start). All other keys there are file events filtered before they get a number.
+start), `merged_report:process:fork` and `merged_report:thread:fork` (fork told by
+another event, see `ForkData`). All other keys there are file events filtered before they get a number.
 
 `internal_error` is the catch-all so an unattributed failure is still counted;
 a sustained non-zero value there is a bug. The agent checks the invariant
@@ -910,12 +911,29 @@ Security/Sysmon records can also report key operations and renames.
   "child_comm": "string",
   "process_start_time": "u64, optional (start time of the child)",
   "parent_start_time": "u64, optional (start time of the parent)",
-  "thread": "bool, optional (true: child_pid is a thread of parent_pid, not a process)"
+  "thread": "bool, optional (true: child_pid is a thread of parent_pid, not a process)",
+  "suppressed_repeats": "u64, optional (forks this event stands for beside its own)"
 }
 ```
 
 `parent_pid` is the process that called fork. With `CLONE_PARENT`, or once the
 creator exited, `/proc` and the poller's `create` name another parent.
+**Folding (`TRAPD_FOLD_FORKS=1` in `agent.env`, off by default,
+`pipeline::reduce::fork`).** A fork is held for up to 3 s. If the same process
+(PID and known start time) execs before it does anything else, and the exec names
+the same parent, the `exec` carries `fork {forked_at, parent_pid, parent_start_time,
+parent_comm}` and the fork is withheld. Otherwise it is sent: always when the child acts, and
+up to 300 per minute when it does not. Quiet forks beyond that (held 12 s longer), and all new
+threads, are sent as one event per parent process and minute with `suppressed_repeats`. Withheld forks are
+counted as `merged_report:process:fork` and `merged_report:thread:fork`. Host detections,
+prevention and the local audit log run before the stage. At a crash up to 15 s of forks and one
+minute of sums are lost; forks withheld in the last 3 s before an orderly stop are not in a
+heartbeat any more. When a calendar minute ends, sums and waiting forks are sent before the
+first event of the next, because the backend counts events per minute. In a storm of more than 4096
+waiting forks the oldest are summed up without the longer wait, so a child that acts after that
+and is gone before the next poll has no process event of its own. Before switching it on read
+`docs/investigations/event-volume.md`.
+
 The kernel reports new threads as forks too. Those carry `thread: true` and no
 `process_start_time`. `parent_pid` is the process, also when one of its threads
 forked. Without BTF the classic tracepoint is used: then `parent_pid` is the id of

@@ -238,6 +238,7 @@ fn test_fork_event_roundtrip() {
             process_start_time: None,
             parent_start_time: None,
             thread: None,
+            suppressed_repeats: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -1054,6 +1055,7 @@ fn an_event_is_dated_to_its_kernel_record() {
                 process_start_time: None,
                 parent_start_time: None,
                 thread: None,
+                suppressed_repeats: None,
             }),
         )
     };

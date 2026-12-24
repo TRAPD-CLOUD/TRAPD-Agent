@@ -3622,6 +3622,7 @@ mod segment_tests {
                 process_start_time: None,
                 parent_start_time: None,
                 thread: None,
+                suppressed_repeats: None,
             }),
         )
     }
