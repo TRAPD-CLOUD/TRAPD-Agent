@@ -110,7 +110,8 @@ Numbered events withheld on purpose are not drops. They are counted in
 `pipeline.filtered_by_reason` as `shadow_rule:detection:detected` (shadow-mode
 finding) and `merged_report:process:create` (second sensor report of one process
 start), `merged_report:process:fork` and `merged_report:thread:fork` (fork told by
-another event, see `ForkData`). All other keys there are file events filtered before they get a number.
+another event, see `ForkData`) and `merged_report:filesystem:open` (counted, see
+`FileOpenData`). All other keys there are file events filtered before they get a number.
 
 `internal_error` is the catch-all so an unattributed failure is still counted;
 a sustained non-zero value there is a bug. The agent checks the invariant
@@ -884,6 +885,25 @@ Security/Sysmon records can also report key operations and renames.
   "flags": "u64"
 }
 ```
+
+**Counting (`TRAPD_FOLD_OPENS=1` in `agent.env`, off by default,
+`pipeline::reduce::open`).** An open stays a single event when it has `sensitive_class`,
+belongs to a validation run, or `open::stands_alone` keeps its path: every path a shipped rule
+names, program, library and web directories, start-up and credential files, hidden
+files, common script types, system logs, and paths that are relative, not normalised or possibly
+cut. The rest is counted per process, program, user, directory and file type until the calendar
+minute ends. The newest of these events is sent with `suppressed_repeats` (the number of others).
+Opens of `/dev/null` and the like and of a process's bookkeeping files in `/proc` are counted per
+program and user. Withheld opens are counted as `merged_report:filesystem:open`.
+`TRAPD_FOLD_OPENS_KEEP=/a:/b/c` adds path prefixes that stay single; nothing removes a built-in one.
+
+Limits: the agent does not know rules a customer wrote. A rule on one file name, or on the number
+of *different* files, needs its directory in `TRAPD_FOLD_OPENS_KEEP`; there is no setting for a name
+in any directory. The names of counted files are gone, except the newest: a program written to
+`/tmp/x` is seen when it runs, not always when it is written. This also holds behind a symbolic
+link to a kept directory. The SIEM forwarder and the local mirror get the reduced events too. A crash
+loses up to one minute of counts. When a shipped rule on file access is added, its paths belong
+into `stands_alone` and its test.
 
 ### `NetworkSocketData`
 

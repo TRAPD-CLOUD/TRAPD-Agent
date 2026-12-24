@@ -243,6 +243,15 @@ impl ForkFolder {
         );
     }
 
+    /// `pid` did something that will be told later.
+    pub fn acted(&mut self, pid: i32, now: Instant, out: &mut Vec<AgentEvent>) {
+        self.flush_due(now, out);
+        let told = self.held.get(&pid).is_some_and(|h| h.exec_at.is_some());
+        if !told && !self.release(pid, out) {
+            self.remember(pid, now);
+        }
+    }
+
     /// Let the exec stand for the held fork of the same process.
     fn claim(&mut self, exec: &mut ExecEventData, at: u64) {
         // Reported at the entry of execve, which may still fail.

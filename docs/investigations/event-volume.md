@@ -17,10 +17,11 @@ single event), **stay** (somebody needs the single event).
 | `fork` whose child acts before its exec, never execs, or has another parent at the exec | stay |
 | many quiet `fork`s without exec | aggregate beyond a budget |
 | `open` with `sensitive_class`, of a validation run, or of a path in [Paths that stay single](#paths-that-stay-single) | stay |
-| any other `open` | aggregate per process and minute |
+| any other `open` | aggregate per process, directory, file type and minute |
 
 Sums are sent as one real event with `suppressed_repeats`, which the backend adds to counts and to its
-volume baseline. A new `filesystem` action could match file rules, and a `log` record would
+volume baseline. The baseline is kept per calendar minute, so nothing of one minute may be
+sent after the first event of the next. A new `filesystem` action could match file rules, and a `log` record would
 drop out of the baseline, so neither is an option.
 
 ## What the numbers contain
@@ -67,7 +68,7 @@ of its events: a process that execs twice has two exec events.
 | Story tree | safe once the exec names the creator, else stay | safe |
 | Volume baseline | aggregate with weight | aggregate with weight |
 | Console views | needs a backend change before the switch goes on | aggregate; the exact path of a summed-up file is lost |
-| Rules a customer wrote | not seen | the agent does not know them: their directories must be configured |
+| Rules a customer wrote | not seen | the agent does not know them: a rule on a directory or type keeps its count; one on a file name or on the number of different files needs its directory configured |
 
 ## Paths that stay single
 
@@ -78,7 +79,8 @@ list, and its test holds one path per rule condition. Compared without case:
   and autostart directories;
 - shell start-up, history, SSH and cloud credential files in any home;
 - program, library, module, boot, package and web directories; common script types;
-- hidden files in `/tmp`, `/var/tmp` and `/dev/shm`; system logs, and other logs when emptied;
+- hidden files everywhere, and what lies in hidden directories of `/tmp`, `/var/tmp` and
+  `/dev/shm`; system logs, and other logs when emptied;
 - devices, `/proc` and `/sys` except sinks such as `/dev/null` and bookkeeping files;
 - relative, empty, not normalised and possibly cut paths.
 

@@ -38,6 +38,9 @@ pub enum Withheld {
     /// A new thread, told by the event that stands for a number of them.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     MergedThread,
+    /// An `open` that a later one of the same process stands for.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    CountedOpen,
 }
 
 impl Withheld {
@@ -47,6 +50,7 @@ impl Withheld {
             Withheld::MergedReport => ("merged_report", "process", "create"),
             Withheld::MergedFork => ("merged_report", "process", "fork"),
             Withheld::MergedThread => ("merged_report", "thread", "fork"),
+            Withheld::CountedOpen => ("merged_report", "filesystem", "open"),
         }
     }
 }
