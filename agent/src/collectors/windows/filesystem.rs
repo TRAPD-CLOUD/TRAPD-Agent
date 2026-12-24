@@ -1437,8 +1437,10 @@ mod tests {
             TestDirectory(std::env::temp_dir().join(format!("trapd-fs-{}", uuid::Uuid::new_v4())));
         let config = directory.0.join("config");
         std::fs::create_dir_all(&config).unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let _watches = FilesystemWatches::new(&[], &[], &[config], tx).unwrap();
+        // Room for every sibling: with less, a full channel would drop some
+        // of what the filter let through before the check below sees it.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let _watches = FilesystemWatches::new(&[], &[], std::slice::from_ref(&config), tx).unwrap();
         for i in 0..100 {
             std::fs::write(
                 directory.0.join(format!("state-{i}.json")),
@@ -1446,8 +1448,21 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(tokio::time::timeout(Duration::from_millis(250), rx.recv())
-            .await
-            .is_err());
+        let normalise = |path: &std::path::Path| fs_plan::normalise(&path.to_string_lossy());
+        // Windows can report the creation of `config` itself after the watch
+        // is armed. That is a protected path and has to pass; the siblings
+        // must not, and neither may the watch report an error (lost events).
+        while let Ok(received) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+            let changes = received
+                .expect("the watch keeps running")
+                .expect("the watch reports no error");
+            assert!(
+                changes
+                    .iter()
+                    .all(|(_, path)| normalise(path) == normalise(&config)),
+                "a sibling of {} got through: {changes:?}",
+                config.display()
+            );
+        }
     }
 }
