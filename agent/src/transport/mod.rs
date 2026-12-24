@@ -136,7 +136,7 @@ impl Transport {
                 }
             }
 
-            let catching_up = self.queue_depth() >= CATCH_UP_THRESHOLD;
+            let catching_up = self.queue_depth().await >= CATCH_UP_THRESHOLD;
             match self.flush(catching_up).await {
                 FlushOutcome::Idle => {
                     metrics().set_transport_catching_up(false);
@@ -191,8 +191,11 @@ impl Transport {
         }
     }
 
-    fn queue_depth(&self) -> usize {
-        self.buffer.try_lock().map_or(0, |b| b.len())
+    /// Waits for the lock: under load the consumer holds it often, and reading
+    /// that as an empty queue put the uploader to sleep for a full interval in
+    /// the middle of a backlog.
+    async fn queue_depth(&self) -> usize {
+        self.lock_spool().await.map_or(0, |b| b.len())
     }
 
     async fn lock_spool(&self) -> Result<std::sync::MutexGuard<'_, Spool>, &'static str> {
@@ -1497,6 +1500,23 @@ mod tests {
         assert!(!transport.deliver(seq).await);
         assert!(!transport.buffer.lock().unwrap().contains_seq(seq));
         server.await.unwrap();
+    }
+
+    /// The consumer holds the spool while it writes. Seen as an empty queue,
+    /// that paused the uploader for a second in the middle of a backlog.
+    #[tokio::test]
+    async fn a_queue_in_use_is_not_an_empty_queue() {
+        let transport = transport_for("http://127.0.0.1:1".into(), 3);
+        let buffer = Arc::clone(&transport.buffer);
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let consumer = std::thread::spawn(move || {
+            let _guard = buffer.lock().unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        held.recv().unwrap();
+        assert_eq!(transport.queue_depth().await, 3);
+        consumer.join().unwrap();
     }
 
     #[tokio::test]
