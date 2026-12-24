@@ -267,10 +267,10 @@ fn keys(data: &EventData) -> Option<Keys> {
         EventData::FileRename(e) => k(Some(e.pid), None, None, None),
         EventData::FileChmod(e) => k(Some(e.pid), None, None, None),
         EventData::FileChown(e) => k(Some(e.pid), None, None, None),
-        EventData::Mmap(e) => k(Some(e.pid), None, None, None),
-        EventData::MemfdCreate(e) => k(Some(e.pid), None, None, None),
+        EventData::Mmap(e) => k(Some(e.pid), e.process_start_time, None, None),
+        EventData::MemfdCreate(e) => k(Some(e.pid), e.process_start_time, None, None),
         EventData::MemoryAnomaly(e) => k(Some(e.pid), None, None, None),
-        EventData::Dns(e) => k(Some(e.pid), None, None, None),
+        EventData::Dns(e) => k(Some(e.pid), e.process_start_time, None, None),
         EventData::PrivilegeChange(e) => k(Some(e.pid), e.process_start_time, e.ppid, None),
         // Findings of the agent's own memory scan (`memory.memfd_exec` of the
         // memfd scenario) name the scanned process in `evidence`, read from

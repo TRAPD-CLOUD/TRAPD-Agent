@@ -974,7 +974,12 @@ impl EbpfExecCollector {
                         k8s: enrich.k8s,
                     })),
                 )
-                .with_source(SOURCE);
+                .with_source(SOURCE)
+                // Hashing and /proc took their time; the exec did not.
+                .observed_at(
+                    super::recent_exec::tail_u64(tail, 1)
+                        .and_then(trapd_platform::procstart::own_monotonic_ns),
+                );
 
                 // Deliberately non-blocking: awaiting a full pipeline would stop
                 // this loop draining the kernel ring buffer, turning a countable

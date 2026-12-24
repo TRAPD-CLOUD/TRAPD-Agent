@@ -54,7 +54,7 @@ pub fn resolve_time_namespace(
     if for_children != Some(own) {
         return TimeNamespace::Unknown;
     }
-    match offsets.and_then(boottime_offset_ns) {
+    match offsets.and_then(|o| offset_ns(o, "boottime")) {
         Some(0) => TimeNamespace::Host,
         Some(ns) => match adds_offset(ns) {
             Some(false) => TimeNamespace::Host,
@@ -118,15 +118,55 @@ fn whole_ticks(ns: i64, ticks_per_second: u64) -> Option<i64> {
         .flatten()
 }
 
-/// The `boottime <seconds> <nanoseconds>` line of `timens_offsets`.
-fn boottime_offset_ns(offsets: &str) -> Option<i64> {
+/// The `<clock> <seconds> <nanoseconds>` line of `timens_offsets`.
+fn offset_ns(offsets: &str, clock: &str) -> Option<i64> {
     let mut fields = offsets
         .lines()
         .map(str::split_whitespace)
-        .find_map(|mut l| (l.next() == Some("boottime")).then_some(l))?;
+        .find_map(|mut l| (l.next() == Some(clock)).then_some(l))?;
     let secs: i64 = fields.next()?.parse().ok()?;
     let nanos: i64 = fields.next()?.parse().ok()?;
     secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// What this process reads on `CLOCK_MONOTONIC` when `bpf_ktime_get_ns()`, which
+/// knows no time namespace, says `kernel_ns`. `None` when the offset is not known.
+#[cfg(target_os = "linux")]
+pub fn own_monotonic_ns(kernel_ns: u64) -> Option<u64> {
+    static OFFSET: OnceLock<Option<i64>> = OnceLock::new();
+    let offset = OFFSET.get_or_init(|| {
+        let link = |name: &str| {
+            std::fs::read_link(format!("/proc/self/ns/{name}"))
+                .map(|target| target.to_string_lossy().into_owned())
+        };
+        let own = match link("time") {
+            Ok(own) => Some(own),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        monotonic_offset_ns(
+            own.as_deref(),
+            link("time_for_children").ok().as_deref(),
+            std::fs::read_to_string("/proc/self/timens_offsets")
+                .ok()
+                .as_deref(),
+        )
+    });
+    u64::try_from(i128::from(kernel_ns) + i128::from((*offset)?)).ok()
+}
+
+/// Arguments as for [`resolve_time_namespace`].
+#[cfg(any(target_os = "linux", test))]
+fn monotonic_offset_ns(
+    own: Option<&str>,
+    for_children: Option<&str>,
+    offsets: Option<&str>,
+) -> Option<i64> {
+    match own {
+        None | Some(INITIAL_TIME_NAMESPACE) => Some(0),
+        Some(own) if for_children == Some(own) => offset_ns(offsets?, "monotonic"),
+        Some(_) => None,
+    }
 }
 
 /// The host value behind a start time read in namespace `ns`.
@@ -284,6 +324,18 @@ mod tests {
 
     fn offsets(boottime: &str) -> String {
         format!("monotonic           7         0\nboottime   {boottime}\n")
+    }
+
+    #[test]
+    fn the_monotonic_offset_is_the_one_of_the_own_namespace() {
+        let offsets = Some("monotonic -5 250000000\nboottime 7 0\n");
+        let (host, other) = (INITIAL_TIME_NAMESPACE, "time:[4026532000]");
+        let of = |own, children| monotonic_offset_ns(own, children, offsets);
+        assert_eq!(of(None, None), Some(0));
+        assert_eq!(of(Some(host), Some(other)), Some(0));
+        assert_eq!(of(Some(other), Some(other)), Some(-4_750_000_000));
+        assert_eq!(of(Some(other), Some(host)), None);
+        assert_eq!(monotonic_offset_ns(Some(other), Some(other), None), None);
     }
 
     #[test]

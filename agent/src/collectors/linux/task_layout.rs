@@ -73,6 +73,35 @@ fn enable_image(bpf: &mut Ebpf) -> bool {
         && layout.set(11, 1, 0).is_ok()
 }
 
+/// The task id, which differs from `tgid` for a thread.
+const PID: [Field; 1] = [field("task_struct", "pid", FieldType::Int(4))];
+
+/// Let the fork sensor read parent and child from their tasks. Sets everything
+/// it needs itself, so it does not depend on the image fields: a kernel that
+/// lacks one of those still reports forks with start times.
+pub fn enable_fork(bpf: &mut Ebpf) -> bool {
+    const TGID: [Field; 1] = [field("task_struct", "tgid", FieldType::Int(4))];
+    if !enable_start_time(bpf) {
+        return false;
+    }
+    let (Some([tgid]), Some([pid])) = (
+        kernel_btf::running_offsets(&TGID),
+        kernel_btf::running_offsets(&PID),
+    ) else {
+        return false;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("TASK_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return false;
+    };
+    // The activation slot last. An older object has no slots 12 and 13.
+    layout.set(10, tgid, 0).is_ok()
+        && layout.set(12, pid, 0).is_ok()
+        && layout.set(13, 1, 0).is_ok()
+}
+
 fn start_offset(resolve: impl Fn(&[Field; 1]) -> Option<[u32; 1]>) -> Option<u32> {
     CANDIDATES
         .iter()
@@ -130,6 +159,8 @@ mod tests {
             let offsets = kernel_btf::running_offsets(&IMAGE).expect("all eight fields");
             // mm and real_parent lie well inside task_struct, never at its start.
             assert!(offsets[0] != 0 && offsets[6] != 0 && offsets[7] != 0);
+            let [pid] = kernel_btf::running_offsets(&PID).expect("pid");
+            assert!(pid != 0 && pid != offsets[7]);
         }
     }
 

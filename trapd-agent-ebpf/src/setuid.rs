@@ -15,6 +15,9 @@ pub struct SetuidEvent {
     pub new_uid: u32,
     pub _pad:    u32,
     pub comm:    [u8; COMM_LEN],
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Appended last: an older agent reads the fixed part.
+    pub start_ns: [u8; 8],
 }
 
 /// 256 KiB – setuid calls are uncommon; all are tracked.
@@ -85,6 +88,7 @@ fn emit_setuid_event(ctx: &TracePointContext, new_uid: u32) {
     ev.new_uid = new_uid;
     ev._pad    = 0;
     ev.comm    = comm;
+    ev.start_ns = crate::task::current_start_ns().to_ne_bytes();
 
     entry.submit(0);
 }

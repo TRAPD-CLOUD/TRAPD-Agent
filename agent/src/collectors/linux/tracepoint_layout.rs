@@ -289,6 +289,20 @@ pub fn running() -> &'static TracepointLayout {
     })
 }
 
+/// Whether the classic fork tracepoint delivers records the eBPF program can read,
+/// as far as the kernel's format file tells.
+pub fn fork_record_usable() -> bool {
+    let (_, sources) = TracepointLayout::from_formats(read_tracefs);
+    fork_usable(&sources)
+}
+
+fn fork_usable(sources: &BTreeMap<&'static str, Source>) -> bool {
+    !matches!(
+        sources.get("sched/sched_process_fork"),
+        Some(Source::Unexpected(_))
+    )
+}
+
 /// Load the agent's eBPF object with the running kernel's tracepoint offsets.
 /// Same as `Ebpf::load` otherwise (kernel BTF from sysfs when present). An
 /// object built before the offsets became globals loads unchanged.
@@ -437,6 +451,7 @@ mod tests {
         let (layout, sources) = TracepointLayout::from_formats(|_, _| None);
         assert_eq!(layout, TracepointLayout::default());
         assert!(sources.values().all(|s| *s == Source::Unreadable));
+        assert!(fork_usable(&sources));
     }
 
     #[test]
@@ -458,6 +473,7 @@ mod tests {
             sources["sched/sched_process_fork"],
             Source::Unexpected(ref why) if why.contains("parent_comm")
         ));
+        assert!(!fork_usable(&sources), "reported as working");
         let stock = TracepointLayout::default();
         assert_eq!(layout.fork_parent_comm, stock.fork_parent_comm);
         assert_eq!(layout.fork_child_pid, stock.fork_child_pid);

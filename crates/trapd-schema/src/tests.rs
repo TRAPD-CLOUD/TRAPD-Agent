@@ -5,7 +5,7 @@ use super::{
     FilesystemEventData, FilesystemOperation, FilesystemSource, ForkData, HoneytokenAccessData,
     IntegrityStatus, LogEventData, MmapData, ModuleLoadData, NamespaceIds, NetworkSocketData,
     NsChangeData, ProcessCreateData, ProcessLineage, PtraceData, RegistryEventData,
-    RegistryRenameSource, SessionContext, Severity, ShmData, SystemSnapshotData,
+    RegistryRenameSource, SessionContext, Severity, ShmData, SystemSnapshotData, MAX_KERNEL_AGE_NS,
 };
 
 fn process_create_event() -> AgentEvent {
@@ -235,6 +235,9 @@ fn test_fork_event_roundtrip() {
             child_pid: 200,
             parent_comm: "bash".to_string(),
             child_comm: "bash".to_string(),
+            process_start_time: None,
+            parent_start_time: None,
+            thread: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -264,6 +267,7 @@ fn test_mmap_event_roundtrip() {
             prot: 0x4,
             flags: 0x22,
             description: "anon|exec".to_string(),
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -290,6 +294,7 @@ fn test_ptrace_event_roundtrip() {
             comm: "gdb".to_string(),
             request: 16,
             target_pid: 1000,
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -377,6 +382,7 @@ fn test_dns_event_roundtrip() {
             comm: "systemd-resolved".to_string(),
             dst_addr: "8.8.8.8".to_string(),
             dst_port: 53,
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -404,6 +410,7 @@ fn test_ns_change_event_roundtrip() {
             op: "unshare".to_string(),
             namespaces: "pid,net,mnt".to_string(),
             flags: 0x6002_0000,
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -432,6 +439,7 @@ fn test_shm_event_roundtrip() {
             key: 12345,
             size: 65536,
             flags: 0o600,
+            process_start_time: None,
         }),
     );
     let json = serde_json::to_string(&event).expect("must serialize");
@@ -1027,4 +1035,47 @@ fn privilege_change_omits_unproven_identity() {
     let val = serde_json::to_value(&data).unwrap();
     assert!(val.get("process_start_time").is_none());
     assert!(val.get("exe").is_none());
+}
+
+#[test]
+fn an_event_is_dated_to_its_kernel_record() {
+    let make = || {
+        AgentEvent::new(
+            "a".into(),
+            "h".into(),
+            EventClass::Process,
+            EventAction::Fork,
+            Severity::Info,
+            EventData::Fork(ForkData {
+                parent_pid: 1,
+                child_pid: 2,
+                parent_comm: String::new(),
+                child_comm: String::new(),
+                process_start_time: None,
+                parent_start_time: None,
+                thread: None,
+            }),
+        )
+    };
+    let mono = |e: &AgentEvent| e.origin.as_ref().unwrap().monotonic_timestamp_ns;
+    let mut event = make();
+    event.origin.as_mut().unwrap().monotonic_timestamp_ns = 100_000_000_000;
+    let (stamped, sequence) = (event.timestamp, event.sequence_number());
+    let dated = event.clone().observed_at(Some(99_446_000_000));
+    assert_eq!(mono(&dated), 99_446_000_000);
+    assert_eq!(
+        stamped - dated.timestamp,
+        chrono::Duration::milliseconds(554)
+    );
+    assert_eq!(dated.sequence_number(), sequence);
+    // Unknown, zero, future and implausibly old times change nothing.
+    let too_old = 100_000_000_000 - MAX_KERNEL_AGE_NS - 1;
+    for at in [None, Some(0), Some(100_000_000_001), Some(too_old)] {
+        let same = event.clone().observed_at(at);
+        assert_eq!(
+            (mono(&same), same.timestamp),
+            (100_000_000_000, stamped),
+            "{at:?}"
+        );
+    }
 }

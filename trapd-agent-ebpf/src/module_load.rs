@@ -18,6 +18,9 @@ pub struct ModuleLoadEvent {
     pub taints:   u32,
     pub name:     [u8; 64],
     pub name_len: u32,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Appended last: an older agent reads the fixed part.
+    pub start_ns: [u8; 8],
 }
 
 /// 256 KiB – module loads are rare; all are tracked.
@@ -64,6 +67,7 @@ fn try_module_load(ctx: &TracePointContext) -> Result<(), i64> {
     ev.uid    = uid;
     ev.gid    = gid;
     ev.taints = taints;
+    ev.start_ns = crate::task::current_start_ns().to_ne_bytes();
 
     let written = unsafe {
         bpf_probe_read_kernel_str_bytes(name_ptr, &mut ev.name)

@@ -465,6 +465,7 @@ mod tests {
                 old_uid: 1000,
                 new_uid: 0,
                 comm: "sudo".into(),
+                process_start_time: None,
             }),
         )
     }
@@ -634,6 +635,7 @@ mod tests {
                 old_uid: 1,
                 new_uid: 0,
                 comm: "a=b|c\\d\te\nf\rg ü".into(),
+                process_start_time: None,
             }),
         );
         nasty.severity = Severity::Info;
