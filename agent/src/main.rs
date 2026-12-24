@@ -411,6 +411,7 @@ async fn main() -> Result<()> {
     let spool_tamper = spool.take_integrity_finding();
     let ring_buffer: Arc<Mutex<Spool>> = Arc::new(Mutex::new(spool));
     let (tx, mut rx) = create_pipeline();
+    let overflow = pipeline::overflow::enable(&tx);
     // The journal was altered while the agent was down (see `spool_seal`).
     if let Some(finding) = spool_tamper {
         pipeline::emit_startup_finding(&tx, &agent_id, &hostname, schema::Severity::High, finding);
@@ -652,7 +653,7 @@ async fn main() -> Result<()> {
     let mut consumer = tokio::spawn(async move {
         let mut checkpoints = detection::CheckpointTracker::default();
         let mut batch = Vec::with_capacity(pipeline::MAX_BATCH);
-        while pipeline::next_batch(&mut rx, &mut batch).await {
+        while pipeline::next_batch_with(&mut rx, Some(&overflow), &mut batch).await {
             consume_batch(
                 std::mem::take(&mut batch),
                 &mut checkpoints,
