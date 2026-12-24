@@ -68,7 +68,8 @@ def enter_time_namespace():
     if libc.unshare(CLONE_NEWTIME) != 0:
         raise OSError(ctypes.get_errno(), "unshare(CLONE_NEWTIME)")
     with open("/proc/self/timens_offsets", "w") as f:
-        f.write("boottime %d 0\n" % SHIFT)
+        # Another offset for the clock of the kernel's event times.
+        f.write("monotonic 7 0\nboottime %d 0\n" % SHIFT)
 
 
 def spawn(action, shifted=False):
@@ -198,6 +199,7 @@ class Agent:
                 continue  # the line still being written
             trapd = event.get("unmapped", {}).get("trapd")
             if isinstance(trapd, dict) and isinstance(trapd.get("data"), dict):
+                trapd["time_ms"] = event.get("time")
                 out.append(trapd)
         return out
 
@@ -305,6 +307,12 @@ def fork_events(agent, pid, timeout=25):
         time.sleep(0.5)
 
 
+def classic_fork():
+    if os.path.exists("/sys/kernel/btf/vmlinux"):
+        raise AssertionError("the raw fork tracepoint is not in use although the kernel has BTF")
+    raise NotRun("no BTF: forks come from the classic tracepoint")
+
+
 def fork_then_exec(agent):
     """systemd starts a service by fork, preparation, exec, and at times a
     second exec: one process, so one start time on every event, and events
@@ -312,13 +320,15 @@ def fork_then_exec(agent):
     def twice():
         time.sleep(0.554)
         os.execvp("sh", ["sh", "-c", "sleep 0.3; exec sleep 600"])
+    before = time.time()
     pid, start, go = spawn(twice)
+    after = time.time()
     go()
     forks = fork_events(agent, pid)
     if not forks:
         raise AssertionError("no fork event for pid %d" % pid)
     if forks[0]["data"].get("thread") is None:
-        raise NotRun("no task layout: forks come from the classic tracepoint")
+        classic_fork()
     deadline = time.time() + 25
     execs = []
     while len(execs) < 2 and time.time() < deadline:
@@ -333,7 +343,30 @@ def fork_then_exec(agent):
         "parent of the fork %r" % fork
     at = [e["origin"]["monotonic_timestamp_ns"] for e in forks + execs]
     assert at == sorted(at) and at[1] - at[0] >= 500000000, "kernel times %r" % at
+    # Wall clock, so a kernel time read on the wrong clock shows.
+    forked = forks[0]["time_ms"] / 1000.0
+    assert before - 0.1 <= forked <= after + 0.1, "fork dated %.1f s off" % (forked - before)
     return {"start": start, "fork_to_exec_ms": (at[1] - at[0]) // 1000000}
+
+
+def preload(agent):
+    """An exec with LD_PRELOAD is reported at its entry too: that record must not
+    be dated behind the exec, whatever the agent does in between."""
+    pid, start, go = spawn(lambda: os.execvpe(
+        # A small environment: the sensor looks at the first 32 variables.
+        "sleep", ["sleep", "600"], {"LD_PRELOAD": "/nonexistent-probe.so", "PATH": os.environ["PATH"]}))
+    go()
+    deadline = time.time() + 25
+    execs = []
+    while len(execs) < 2 and time.time() < deadline:
+        execs = agent.find("exec", pid, source="ebpf_exec")
+        time.sleep(0.3)
+    end(pid, start)
+    entry = [e["origin"]["monotonic_timestamp_ns"] for e in execs if e["data"].get("ld_preload")]
+    done = [e["origin"]["monotonic_timestamp_ns"] for e in execs if not e["data"].get("ld_preload")]
+    assert entry and done, "%d records at the entry, %d execs" % (len(entry), len(done))
+    assert max(entry) <= min(done), "entry %r after exec %r" % (entry, done)
+    return {"entry_to_exec_us": (min(done) - max(entry)) // 1000}
 
 
 def thread_fork(agent):
@@ -353,7 +386,7 @@ def thread_fork(agent):
     thread, child = fork_events(agent, seen["tid"]), fork_events(agent, seen["child"])
     end(seen["child"], seen["start"])
     if child and child[0]["data"].get("thread") is None:
-        raise NotRun("no task layout: forks come from the classic tracepoint")
+        classic_fork()
     assert thread and child, "%d events for the thread, %d for its child" % (len(thread), len(child))
     assert thread[0]["data"].get("thread") is True, "thread not marked: %r" % thread[0]["data"]
     assert "process_start_time" not in thread[0]["data"], "a thread with a process start time"
@@ -571,12 +604,14 @@ try:
         ("ebpf_process_in_time_namespace", in_namespace(kernel_only)),
         ("ebpf_fork_and_exec_share_one_start_time", fork_then_exec),
         ("ebpf_thread_is_no_process", thread_fork),
+        ("ebpf_preload_record_precedes_the_exec", preload),
         ("ebpf_same_tick_reuse_has_no_start_time", same_tick),
     ])
     with_agent("polling-shifted", False, True, [("polling_agent_in_time_namespace", lifetime)])
     with_agent("ebpf-shifted", True, True, [
         ("ebpf_agent_in_time_namespace", execed),
         ("ebpf_kernel_agent_in_time_namespace", kernel_only),
+        ("ebpf_fork_agent_in_time_namespace", fork_then_exec),
     ])
     done = [a for a in (polling, ebpf) if a]
     check("boot_id_is_the_kernels", lambda: boot_ids(done))

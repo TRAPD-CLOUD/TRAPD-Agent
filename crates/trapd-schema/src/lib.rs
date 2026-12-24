@@ -24,7 +24,8 @@ pub struct AgentEvent {
     pub event_id: Uuid,
     pub agent_id: String,
     pub hostname: String,
-    /// Wall-clock creation time. Subject to NTP steps; use
+    /// Wall-clock creation time; of Linux `exec` and `fork` events, the time of
+    /// the kernel's record (`observed_at`). Subject to NTP steps; use
     /// `origin.monotonic_timestamp_ns` when ordering matters.
     pub timestamp: DateTime<Utc>,
     pub class: EventClass,
@@ -105,6 +106,7 @@ impl AgentEvent {
     /// first; dated to the end of that, it sorts after what the new program
     /// already did. The sequence number stays the order of delivery.
     ///
+    /// `kernel_ns` is on the clock of `origin.monotonic_timestamp_ns`.
     /// A time of the future, of more than [`MAX_KERNEL_AGE_NS`] ago or `None`
     /// changes nothing.
     pub fn observed_at(mut self, kernel_ns: Option<u64>) -> Self {

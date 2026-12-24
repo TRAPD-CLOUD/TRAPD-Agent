@@ -25,7 +25,8 @@ pub struct EventOrigin {
     pub run_id: Option<String>,
     /// Position in this run's totally-ordered event stream, starting at 1.
     pub sequence_number: u64,
-    /// Monotonic clock reading at event creation, in nanoseconds.
+    /// Monotonic clock reading at event creation, in nanoseconds; on Linux
+    /// `exec` and `fork` events, at the kernel's record of them.
     pub monotonic_timestamp_ns: u64,
     /// Collector that produced the event (`ebpf_exec`, `proc_poll`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]

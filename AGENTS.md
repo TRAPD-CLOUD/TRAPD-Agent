@@ -914,11 +914,16 @@ Security/Sysmon records can also report key operations and renames.
 }
 ```
 
+`parent_pid` is the process that called fork. With `CLONE_PARENT`, or once the
+creator exited, `/proc` and the poller's `create` name another parent.
 The kernel reports new threads as forks too. Those carry `thread: true` and no
 `process_start_time`. `parent_pid` is the process, also when one of its threads
 forked. Without BTF the classic tracepoint is used: then `parent_pid` is the id of
 the forking *thread* and the three optional fields are absent. That tracepoint yields
-nothing on kernels whose record stores the names as `__data_loc` (seen on 6.18).
+nothing on kernels whose record stores the names as `__data_loc` (seen on 6.18);
+`ebpf_telemetry_programs["sched/sched_process_fork"]` is `false` then. Every fork of a
+process costs the agent two look-ups in the table of `telemetry::generation`; that
+table holds 16384 processes and forgets the older half, marks of ambiguous ones included.
 
 ### `FileUnlinkData`
 

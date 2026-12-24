@@ -1582,6 +1582,19 @@ impl Collector for EbpfSyscallCollector {
         attach_tp_telemetry!("syscalls", "sys_enter_accept4");
         if !attach_raw_fork(&mut bpf) {
             attach_tp_telemetry!("sched", "sched_process_fork");
+            // Its record can have a shape the program cannot read; then the
+            // sensor is attached and delivers nothing.
+            let usable = super::tracepoint_layout::fork_record_usable();
+            warn!(
+                usable,
+                "fork events come from the classic tracepoint: no start times, and parents by thread id"
+            );
+            if !usable {
+                crate::telemetry::coverage::update(|c| {
+                    c.ebpf_telemetry_programs
+                        .insert("sched/sched_process_fork".into(), false);
+                });
+            }
         }
         if !raw_sys_enter {
             attach_tp_telemetry!("syscalls", "sys_enter_unlinkat");
@@ -2004,7 +2017,7 @@ impl Collector for EbpfSyscallCollector {
                                            Severity::Info,
                                            EventData::Fork(fork_data(&ev, tail, super::recent_exec::start_ticks)),
                                        )
-                                       .observed_at(super::recent_exec::tail_u64(tail, FORK_NS));
+                                       .observed_at(super::recent_exec::tail_u64(tail, FORK_NS).and_then(trapd_platform::procstart::own_monotonic_ns));
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
                                    }),
 
