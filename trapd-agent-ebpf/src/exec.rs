@@ -54,6 +54,10 @@ pub struct ExecEvent {
     /// `bpf_ktime_get_ns()` at the exec, same encoding; all zero for the
     /// record sent at execve entry. Orders the exec against a later access.
     pub exec_ns:        [u8; 8],
+    /// Inode number of the process's mount namespace, same encoding; all zero
+    /// when unknown and for the record sent at execve entry. It tells whether
+    /// `filename` names the same file for the agent once the process is gone.
+    pub mnt_ns:         [u8; 8],
 }
 
 /// argv captured at execve entry, waiting for `sched_process_exec`.
@@ -95,6 +99,7 @@ static EXEC_LAYOUT: Array<u32> = Array::with_max_entries(4, 0);
 /// Bounds the agent enforces too; anything larger is treated as unset.
 const MAX_TASK_OFFSET: u32 = 16384;
 const MAX_MM_OFFSET: u32 = 4096;
+const MAX_NS_OFFSET: u32 = 1024;
 
 /// `(task_struct.mm, mm_struct.arg_start, mm_struct.arg_end)` when the agent
 /// supplied a verified layout.
@@ -110,6 +115,54 @@ fn exec_layout() -> Option<(u32, u32, u32)> {
         return None;
     }
     Some((mm, start, end))
+}
+
+/// Offsets of `task_struct.nsproxy`, `nsproxy.mnt_ns`, `mnt_namespace.ns` and
+/// `ns_common.inum`, then 1 once all four are set. Apart from [`EXEC_LAYOUT`],
+/// so a kernel that lacks one of them keeps the argv capture.
+#[map]
+static EXEC_NS_LAYOUT: Array<u32> = Array::with_max_entries(5, 0);
+
+/// Mount namespace of the current task, 0 when unknown.
+#[inline(always)]
+fn mount_namespace() -> u64 {
+    if EXEC_NS_LAYOUT.get(4).copied() != Some(1) {
+        return 0;
+    }
+    let (Some(&nsproxy), Some(&mnt), Some(&common), Some(&inum)) = (
+        EXEC_NS_LAYOUT.get(0),
+        EXEC_NS_LAYOUT.get(1),
+        EXEC_NS_LAYOUT.get(2),
+        EXEC_NS_LAYOUT.get(3),
+    ) else {
+        return 0;
+    };
+    if nsproxy > MAX_TASK_OFFSET
+        || mnt > MAX_NS_OFFSET
+        || common > MAX_NS_OFFSET
+        || inum > MAX_NS_OFFSET
+    {
+        return 0;
+    }
+    let task = unsafe { bpf_get_current_task() } as usize;
+    if task == 0 {
+        return 0;
+    }
+    let proxy: u64 = unsafe {
+        bpf_probe_read_kernel(task.wrapping_add(nsproxy as usize) as *const u64).unwrap_or(0)
+    };
+    if proxy == 0 {
+        return 0;
+    }
+    let ns: u64 = unsafe {
+        bpf_probe_read_kernel((proxy as usize).wrapping_add(mnt as usize) as *const u64)
+            .unwrap_or(0)
+    };
+    if ns == 0 {
+        return 0;
+    }
+    let at = (ns as usize).wrapping_add(common as usize).wrapping_add(inum as usize);
+    u64::from(unsafe { bpf_probe_read_kernel(at as *const u32).unwrap_or(0) })
 }
 
 /// Copy argv from the new image's `mm->arg_start..arg_end` into `ev`.
@@ -237,6 +290,7 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
     ev.args_flags     = 0;
     ev.start_ns       = crate::task::current_start_ns().to_ne_bytes();
     ev.exec_ns        = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
+    ev.mnt_ns         = mount_namespace().to_ne_bytes();
 
     let from_image = match exec_layout() {
         Some(layout) => argv_from_image(ev, layout),
@@ -471,6 +525,7 @@ fn try_execve_ld_preload(ctx: &TracePointContext) -> Result<(), i64> {
     // Before the exec: this is not yet the image the event names.
     ev.start_ns       = [0u8; 8];
     ev.exec_ns        = [0u8; 8];
+    ev.mnt_ns         = [0; 8];
 
     entry.submit(0);
     Ok(())

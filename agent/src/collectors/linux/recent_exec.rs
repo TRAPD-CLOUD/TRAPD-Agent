@@ -65,7 +65,7 @@ pub struct ExecSnapshot {
 }
 
 /// The `index`-th u64 of the bytes an exec record carries after its fixed
-/// part (0: task start time, 1: time of the exec). `None` for an older eBPF
+/// part (0: task start time, 1: time of the exec, 2: mount namespace). `None` for an older eBPF
 /// object and for a value the kernel side could not provide.
 pub fn tail_u64(tail: Option<&[u8]>, index: usize) -> Option<u64> {
     let bytes = tail?.get(index * 8..index * 8 + 8)?;

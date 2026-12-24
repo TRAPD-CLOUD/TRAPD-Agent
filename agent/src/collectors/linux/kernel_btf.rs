@@ -27,12 +27,15 @@ pub enum FieldType {
     Pointer,
     /// An integer of exactly this many bytes.
     Int(u32),
+    /// An embedded struct of this name.
+    Struct(&'static str),
 }
 
 impl FieldType {
     fn width(self) -> u32 {
         match self {
-            FieldType::Pointer => 8,
+            // An embedded struct that holds pointers is aligned like one.
+            FieldType::Pointer | FieldType::Struct(_) => 8,
             FieldType::Int(bytes) => bytes,
         }
     }
@@ -256,6 +259,7 @@ impl<'a> Btf<'a> {
         let matches = match field.ty {
             FieldType::Pointer => ty.kind == KIND_PTR,
             FieldType::Int(bytes) => ty.kind == KIND_INT && ty.size_or_type == bytes,
+            FieldType::Struct(name) => ty.kind == KIND_STRUCT && self.name(ty.name)? == name,
         };
         if !matches {
             return Err("unexpected field type");
