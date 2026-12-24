@@ -345,6 +345,7 @@ fn emit_contract() {
                 process_start_time: None,
                 cmdline: None,
                 cmdline_evidence: None,
+                argv_sha256: None,
                 truncated_fields: None,
                 ppid: None,
                 parent_exe: None,

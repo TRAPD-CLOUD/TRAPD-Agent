@@ -942,6 +942,15 @@ pub struct FileOpenData {
     /// and must not be the reason to trust a reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline_evidence: Option<CmdlineEvidence>,
+    /// SHA-256 (hex) of the argument vector the kernel captured at the exec that
+    /// preceded the open, every argument followed by a NUL as in
+    /// `/proc/<pid>/cmdline`. It stands for one argv, also where `cmdline` is
+    /// ambiguous because an argument contains white space. The process cannot
+    /// have written it; whoever started the process chose the argv. Absent when
+    /// the argv was not captured whole, or `cmdline` does not show all of it
+    /// (a redacted credential could be guessed from the hash).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_sha256: Option<String>,
     /// Present only when `cmdline` was cut: `truncated_fields["cmdline"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated_fields: Option<std::collections::BTreeMap<String, crate::limits::Truncation>>,

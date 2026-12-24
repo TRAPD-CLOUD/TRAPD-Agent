@@ -882,9 +882,16 @@ Security/Sysmon records can also report key operations and renames.
   "username": "string",
   "comm": "string",
   "path": "string",
-  "flags": "u64"
+  "flags": "u64",
+  "argv_sha256": "string, optional (sensitive-file sensor only)"
 }
 ```
+
+`argv_sha256` is the SHA-256 of the argument vector the kernel captured at the exec before the open:
+the arguments, each followed by a NUL, as in `/proc/<pid>/cmdline`. It names exactly one argv, also
+when an argument contains white space and `cmdline_evidence` is therefore absent. It is left out when the argv was not captured whole or a
+credential in it was redacted, because the credential could be guessed from the hash. To compute one:
+`printf 'perl\0-e\0code\0' | sha256sum`.
 
 **Counting (`TRAPD_FOLD_OPENS=1` in `agent.env`, off by default,
 `pipeline::reduce::open`).** An open stays a single event when it has `sensitive_class`,

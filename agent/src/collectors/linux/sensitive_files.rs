@@ -752,6 +752,7 @@ pub struct Opener {
     pub cmdline_truncation: Option<crate::schema::Truncation>,
     /// `cmdline` is the argv the kernel captured at the exec before the open.
     pub cmdline_at_exec: bool,
+    pub argv_sha256: Option<String>,
     pub ppid: Option<i32>,
     pub parent_exe: Option<String>,
 }
@@ -841,6 +842,7 @@ fn identify_opener(
         cmdline: who.cmdline,
         cmdline_truncation: who.cmdline_truncation,
         cmdline_at_exec: who.cmdline_at_exec,
+        argv_sha256: who.argv_sha256,
         ppid: who.ppid,
         parent_exe,
     }
@@ -894,6 +896,7 @@ fn build_event(
             process_start_time: opener.start_time,
             cmdline_evidence: (opener.cmdline.is_some() && opener.cmdline_at_exec)
                 .then_some(crate::schema::CmdlineEvidence::Exec),
+            argv_sha256: opener.argv_sha256,
             cmdline: opener.cmdline,
             truncated_fields: opener
                 .cmdline_truncation
@@ -1125,6 +1128,7 @@ pub fn spawn(
                                 // yet the one captured at the exec and the
                                 // process is young enough to have a record.
                                 let record_due = !opener.cmdline_at_exec
+                                    && opener.argv_sha256.is_none()
                                     && ev.observed_monotonic_ns.saturating_sub(start_ns)
                                         < RECORD_EXPECTED_NS;
                                 if (opener.exe.is_none() || record_due)
@@ -1693,6 +1697,7 @@ mod tests {
                 cmdline: Some("cat /etc/shadow".into()),
                 cmdline_truncation: Some(crate::schema::Truncation::new(90_000, 15)),
                 cmdline_at_exec: true,
+                argv_sha256: Some("ab".into()),
                 ppid: Some(7),
                 parent_exe: Some("/usr/bin/bash".into()),
             },
@@ -1709,6 +1714,7 @@ mod tests {
         assert_eq!(d["exe"], "/usr/bin/cat");
         assert_eq!(d["cmdline"], "cat /etc/shadow");
         assert_eq!(d["cmdline_evidence"], "exec");
+        assert_eq!(d["argv_sha256"], "ab");
         assert_eq!(d["truncated_fields"]["cmdline"]["original_length"], 90_000);
         assert_eq!(d["truncated_fields"]["cmdline"]["captured_length"], 15);
         assert_eq!(d["ppid"], 7);
