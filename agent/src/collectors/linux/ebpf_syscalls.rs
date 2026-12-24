@@ -1258,6 +1258,15 @@ fn family_str(family: u16) -> &'static str {
     }
 }
 
+/// The guard asks its own socket for a connection every second. An accept seen
+/// at sys_enter carries neither peer nor port, so each one says nothing, and on
+/// a quiet host they were most of the telemetry. Only the pid verified over the
+/// guard channel counts, and only for accept: what else that process does on the
+/// network is reported.
+fn is_guard_poll(op: u8, pid: u32, guard: Option<u32>) -> bool {
+    op == 2 && guard == Some(pid)
+}
+
 fn net_op_str(op: u8) -> &'static str {
     match op {
         0 => "connect",
@@ -1897,6 +1906,7 @@ impl Collector for EbpfSyscallCollector {
 
                                    Ok(mut guard) = afd_net.readable_mut() => drain!(guard, RawNetEvent, |item, ev| {
                                        if ev.pid == agent_pid { continue; } // self-exclusion (own uploads to backend)
+                                       if is_guard_poll(ev.op, ev.pid, crate::selfprotect::guard::agent_link::verified_guard_pid()) { continue; }
                                        // A bind seen at the syscall layer, below both
                                        // /proc/net and netlink: the rootkit sweep uses it
                                        // to spot a listener neither view admits to.
@@ -2221,6 +2231,15 @@ mod socket_label_tests {
         v6[15] = 1;
         assert_eq!(format_addr(10, &v6), "::1");
         assert_eq!(family_str(10), "ipv6");
+    }
+
+    #[test]
+    fn only_the_verified_guards_accept_is_left_out() {
+        assert!(is_guard_poll(2, 700, Some(700)));
+        assert!(!is_guard_poll(2, 701, Some(700)), "another process");
+        assert!(!is_guard_poll(2, 700, None), "guard not verified");
+        assert!(!is_guard_poll(0, 700, Some(700)), "connect");
+        assert!(!is_guard_poll(1, 700, Some(700)), "bind");
     }
 
     #[test]
