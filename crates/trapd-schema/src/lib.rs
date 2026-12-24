@@ -59,6 +59,10 @@ pub struct ValidationMark {
     pub step: u8,
 }
 
+/// The oldest kernel record [`AgentEvent::observed_at`] believes. A ring buffer
+/// is drained within milliseconds, under load within seconds.
+pub const MAX_KERNEL_AGE_NS: u64 = 60_000_000_000;
+
 impl AgentEvent {
     /// Create an event, stamping a fresh `event_id` and provenance.
     ///
@@ -93,6 +97,28 @@ impl AgentEvent {
         if let Some(origin) = self.origin.as_mut() {
             origin.source = Some(source.to_string());
         }
+        self
+    }
+
+    /// Date the event to when the kernel saw it (`bpf_ktime_get_ns`) instead of
+    /// when user space finished describing it. An exec is hashed and enriched
+    /// first; dated to the end of that, it sorts after what the new program
+    /// already did. The sequence number stays the order of delivery.
+    ///
+    /// A time of the future, of more than [`MAX_KERNEL_AGE_NS`] ago or `None`
+    /// changes nothing.
+    pub fn observed_at(mut self, kernel_ns: Option<u64>) -> Self {
+        let (Some(at), Some(origin)) = (kernel_ns, self.origin.as_mut()) else {
+            return self;
+        };
+        let Some(age) = origin.monotonic_timestamp_ns.checked_sub(at) else {
+            return self;
+        };
+        if at == 0 || age > MAX_KERNEL_AGE_NS {
+            return self;
+        }
+        origin.monotonic_timestamp_ns = at;
+        self.timestamp -= chrono::Duration::nanoseconds(age as i64);
         self
     }
 
@@ -964,6 +990,18 @@ pub struct ForkData {
     pub child_pid: i32,
     pub parent_comm: String,
     pub child_comm: String,
+    /// Start time of the *child*, in the unit of `ProcessCreateData`; with
+    /// `child_pid` it names one process, the same one its `exec` names. Absent
+    /// when unknown and when the child is a thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
+    /// Start time of the parent process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_start_time: Option<u64>,
+    /// `true` when the new task is a thread of `parent_pid`: `child_pid` is
+    /// then a thread id and names no process. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1062,6 +1100,11 @@ pub struct MmapData {
     pub prot: u32,
     pub flags: u32,
     pub description: String,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1073,6 +1116,11 @@ pub struct PtraceData {
     pub comm: String,
     pub request: u32,
     pub target_pid: i32,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1123,6 +1171,11 @@ pub struct ShmData {
     pub key: i32,
     pub size: u64,
     pub flags: i32,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1135,6 +1188,11 @@ pub struct NsChangeData {
     pub op: String,
     pub namespaces: String,
     pub flags: u64,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1146,6 +1204,11 @@ pub struct DnsData {
     pub comm: String,
     pub dst_addr: String,
     pub dst_port: u16,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 /// A DNS *response* observed on the wire — the resolved answer set that lets the
@@ -1251,6 +1314,11 @@ pub struct WriteRateAnomalyData {
     pub comm: String,
     pub write_count: u64,
     pub burst_threshold: u64,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1262,6 +1330,11 @@ pub struct KillAttemptData {
     pub target_pid: i32,
     pub signal: i32,
     pub signal_name: String,
+    /// Start time of the sending process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 // ── Prevention event payload ─────────────────────────────────────────────────────────
@@ -1628,6 +1701,11 @@ pub struct SetuidData {
     pub old_uid: u32,
     pub new_uid: u32,
     pub comm: String,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 /// A process gained effective uid 0, verified after the syscall completed.
@@ -1666,6 +1744,11 @@ pub struct MemfdCreateData {
     pub comm: String,
     pub name: String,
     pub flags: u32,
+    /// Start time of the process (`/proc/<pid>/stat` field 22) as the kernel
+    /// reported it with the event; with the PID it names one process. Absent
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

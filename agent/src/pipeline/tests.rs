@@ -1216,6 +1216,9 @@ fn fork_event() -> AgentEvent {
             child_pid: 2,
             parent_comm: "stress-ng".to_string(),
             child_comm: "stress-ng".to_string(),
+            process_start_time: None,
+            parent_start_time: None,
+            thread: None,
         }),
     )
 }

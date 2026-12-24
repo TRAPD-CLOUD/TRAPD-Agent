@@ -583,6 +583,7 @@ mod tests {
             comm: "dropper".into(),
             name: "payload".into(),
             flags: 1,
+            process_start_time: None,
         });
         // Precondition: the untagged decode alone picks a weaker variant.
         let untagged: EventData =

@@ -41,6 +41,9 @@ pub struct WriteRateEvent {
     pub write_count:     u64,
     /// Threshold that triggered this emission (always WRITE_RATE_THRESHOLD).
     pub burst_threshold: u64,
+    /// Start time of the process (`task::current_start_ns`), native-endian, all
+    /// zero when unknown. Appended last: an older agent reads the fixed part.
+    pub start_ns: [u8; 8],
 }
 
 /// Per-PID rolling-window write accounting.
@@ -123,6 +126,7 @@ fn try_write(ctx: &TracePointContext) -> Result<(), i64> {
     ev.comm            = comm;
     ev.write_count     = count;
     ev.burst_threshold = WRITE_RATE_THRESHOLD;
+    ev.start_ns = crate::task::current_start_ns().to_ne_bytes();
 
     entry.submit(0);
     Ok(())

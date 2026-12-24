@@ -28,6 +28,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/deception/ deception subsystem — `profiler.rs` (deterministic recon profile / token candidates), `registry.rs` (deployed-token register at `<state>/honeytokens.json`, incl. out-of-band canary records), `validate.rs` (bait-content + out-of-band-canary validation and anti-fingerprinting guards), `mod.rs` (camouflaged deploy + safe revoke). Step 1 places and manages tokens; the on-host detection path lives in `detection/honeytoken.rs`.
 - `agent/src/collectors/linux/sensitive_files.rs`: sensitive credential-file read sensor (GAP T9). A fixed built-in list (`/etc/shadow`, `/etc/gshadow`, `/etc/security/opasswd`, `/etc/sudoers`, `/etc/sudoers.d/*`, `/etc/krb5.keytab`, `/etc/ssh/ssh_host_*_key`, `/root/.ssh/id_*` without `.pub`) is resolved to `(dev, ino)` into the `SENSITIVE_INODES` BPF map and re-resolved on inotify changes of the parent directories plus a 30 s tick (rename-over by `passwd`/`useradd` gives a new inode). The `vfs_open` kprobe checks the map after the honeytoken lookup, so ordinary opens never leave the kernel. Hits arrive on `SENSITIVE_READ_EVENTS` and become `filesystem`/`open` `FileOpenData` with `exe`, `process_start_time` (only when provably older than the open), `sensitive_class` and `suppressed_repeats`. Legitimate readers are not filtered; identical `(exe, path)` events are limited to 3 per 60 s and 120/min overall, every suppressed event counted as `rate_limit_applied`, with a 5 min log summary. Kernel ring-buffer drops use `DROPPED` slot `sensitive_read`. Coverage: `ebpf_sensitive_file_read`. Home directories (`/home/<user>`, at most 32, and `/root`) add `~/.ssh/id_*` without `.pub` (at most 8 per home, class `user_ssh_private_key`; root's keys stay `ssh_private_key`) and `.aws/credentials`, `.kube/config`, `.config/gcloud/application_default_credentials.json`, `.git-credentials`, `.netrc` (class `user_credential`). They are listed after the system stores, so they never take their place in the map; a path with a symbolic link in any component is not armed (the owner of the home directory would choose the inode); they have their own rate-limit budget (their owner can read them at will); they are picked up by the 30 s tick only, not by inotify, and their scan runs on the blocking pool with a 2 s wait per round (a home directory on a network filesystem that does not answer never delays the system stores; the last result stands until the scan returns). `/etc/passwd` is out of scope.
 - `agent/src/collectors/linux/writer_image.rs`: names the program behind eBPF file events (write opens, unlink, rename, chmod, chown; issue #306). The kernel appends `mm->exe_file` device and inode after `start_ns` (`task::current_image_into`, an out-of-line call that keeps every intermediate pointer in the record). The consumer loop never waits: `ImageNames::name` answers from a table keyed by (device, inode) (at most 512) and queues a lookup (at most 256 queued, 4 running, 50 ms each on the blocking pool) for an unknown program, so the first event of a new program has no `exe`. A path is kept only while `stat` reports that device and inode, re-checked after 60 s; btrfs/overlayfs and other mount namespaces leave `exe` unset. Path buffers of the path-syscall programs are per-program per-CPU maps with an in-use flag (`trapd-agent-ebpf/src/scratch.rs`); a nested or preempted run that finds it set skips and counts `DROPPED` slot `scratch_busy`. Kernel cost: `scripts/bench_file_hot_path.sh`, see `docs/ebpf-file-hot-path-benchmark.md`.
+- `trapd-agent-ebpf/src/fork.rs`: the fork sensor is a raw tracepoint on `sched_process_fork` that reads parent and child from their tasks (`TASK_LAYOUT`, `task_layout::enable_fork`); the classic tracepoint is the fallback.
 - `agent/src/collectors/linux/tracepoint_layout.rs` + `trapd-agent-ebpf/src/tp.rs`: tracepoint record offsets. The eBPF programs read `sched_process_exec`, `sched_process_fork`, `module_load` fields and the syscall-tracepoint argument base through read-only globals (`TP_*`, upstream offsets as defaults); the agent parses `/sys/kernel/tracing/events/<sys>/<event>/format` (fallback `/sys/kernel/debug/tracing`) and sets them with `EbpfLoader::set_global` before load (`tracepoint_layout::load`, used by every loader of the object). Needed on RHEL 9, whose trace header carries `common_preempt_lazy_count` and moves those fields by 4 bytes. An event whose format is unreadable or unexpected keeps the upstream offsets. Fixtures: `agent/tests/fixtures/tracefs/`.
 - `agent/src/collectors/logs/`: shared log collector — `LogSource → Reader → Framing → Parser → Normalizer → Canonical Event`. File (inode/rotation/truncation/glob), systemd journal, syslog UDP/unix. Parsers for syslog, json, nginx, apache, postgresql, mysql, docker, sshd, sudo, auditd. Checkpoints at `<state>/log_offsets.json`.
 - `agent/src/rootkit/`: cross-view rootkit and host-manipulation detection — `hidden_process.rs` (`/proc` listing vs. direct `/proc/<pid>` vs. `kill(pid,0)` liveness vs. eBPF PIDs), `hidden_socket.rs` (`/proc/net/*` vs. `sock_diag` netlink vs. eBPF binds), `hidden_file.rs` (libc `readdir` vs. raw `getdents64` vs. directory `st_nlink` vs. names harvested from eBPF writes/unlinks/renames, `/proc/<pid>/fd` and `/proc/<pid>/maps`), `hidden_mount.rs` (`/proc/mounts` vs. `/proc/self/mountinfo` vs. `/proc/self/mountstats`, plus file-level mounts that shadow a system file), `hidden_login.rs` (`/var/run/utmp` vs. login sessions rebuilt from `/proc`), `modules.rs` (`/proc/modules` vs. `/sys/module` vs. eBPF module loads vs. `/lib/modules/<release>`), `binaries.rs` (on-disk digest vs. the distribution package database, over a `PATH`-resolved tool set), `kernel_view.rs` (bounded registry of eBPF sightings), `mod.rs` (finding model, corroboration, `diagnostics rootkit`). Driven by `collectors/linux/rootkit.rs`.
@@ -540,11 +541,22 @@ actions that need one are refused; the heartbeat then says `unknown`. Every read
 through `trapd_platform::procstart`. The namespace of the *observed* process does
 not matter. Containerised agents remain out of scope (ADR B-0025).
 
-These events name a process but carry no start time, because their kernel
-records do not: `fork`, `mmap`, `ptrace`, `shmget`/`shmat`, `ns_change`,
-`dns_query`, `write_rate_anomaly`, `kill_attempt`, `setuid`, `memfd_create` and
-the eBPF `module_load`. The process ancestors of a honeytoken alert and the PID
-in a log record have none either. Treat their process as unknown identity.
+The other eBPF events carry the start time of their acting process the same way:
+`setuid`, `mmap`, `ptrace`, `shmget`/`shmat`, `ns_change`, `dns_query`,
+`write_rate_anomaly`, `kill_attempt` (the sender), `memfd_create` and the eBPF
+`module_load`. `fork` names both sides, see `ForkData`. Without the kernel's BTF,
+with an older eBPF object, or for two processes in one tick the field is absent.
+
+These events name a process but carry no start time: `dns_response` (the packet is
+matched to a PID after the fact), the ancestors of a honeytoken alert, and `log`,
+whose PID is a claim of whoever wrote the record. Treat their process as unknown
+identity.
+
+**Time of `exec` and `fork`.** Both are dated to the kernel's record
+(`AgentEvent::observed_at`), not to the end of enrichment: hashing a program can
+take longer than the program runs, and what it did meanwhile would sort before its
+own exec. `sequence_number` stays the order of delivery, so it can disagree
+with `timestamp`.
 
 On Windows, `process_start_time` is the native process-creation FILETIME.
 Network connections, honeytoken accessor lineage and ransomware indicators
@@ -895,9 +907,18 @@ Security/Sysmon records can also report key operations and renames.
   "parent_pid": "i32",
   "child_pid": "i32",
   "parent_comm": "string",
-  "child_comm": "string"
+  "child_comm": "string",
+  "process_start_time": "u64, optional (start time of the child)",
+  "parent_start_time": "u64, optional (start time of the parent)",
+  "thread": "bool, optional (true: child_pid is a thread of parent_pid, not a process)"
 }
 ```
+
+The kernel reports new threads as forks too. Those carry `thread: true` and no
+`process_start_time`. `parent_pid` is the process, also when one of its threads
+forked. Without BTF the classic tracepoint is used: then `parent_pid` is the id of
+the forking *thread* and the three optional fields are absent. That tracepoint yields
+nothing on kernels whose record stores the names as `__data_loc` (seen on 6.18).
 
 ### `FileUnlinkData`
 
@@ -968,7 +989,8 @@ Security/Sysmon records can also report key operations and renames.
   "len": "u64",
   "prot": "u32",
   "flags": "u32",
-  "description": "string"
+  "description": "string",
+  "process_start_time": "u64, optional"
 }
 ```
 
@@ -982,7 +1004,8 @@ Security/Sysmon records can also report key operations and renames.
   "username": "string",
   "comm": "string",
   "request": "u32",
-  "target_pid": "i32"
+  "target_pid": "i32",
+  "process_start_time": "u64, optional"
 }
 ```
 
@@ -996,7 +1019,7 @@ Security/Sysmon records can also report key operations and renames.
   "username": "string",
   "name": "string",
   "taints": "u32",
-  "process_start_time": "u64, optional (start time of the loading process; user-space loads)"
+  "process_start_time": "u64, optional (start time of the loading process)"
 }
 ```
 
@@ -1012,7 +1035,8 @@ Security/Sysmon records can also report key operations and renames.
   "op": "string",
   "key": "i32",
   "size": "u64",
-  "flags": "i32"
+  "flags": "i32",
+  "process_start_time": "u64, optional"
 }
 ```
 
@@ -1027,7 +1051,8 @@ Security/Sysmon records can also report key operations and renames.
   "comm": "string",
   "op": "string",
   "namespaces": "string",
-  "flags": "u64"
+  "flags": "u64",
+  "process_start_time": "u64, optional"
 }
 ```
 
@@ -1041,7 +1066,8 @@ Security/Sysmon records can also report key operations and renames.
   "username": "string",
   "comm": "string",
   "dst_addr": "string",
-  "dst_port": "u16"
+  "dst_port": "u16",
+  "process_start_time": "u64, optional"
 }
 ```
 
@@ -1089,7 +1115,8 @@ Security/Sysmon records can also report key operations and renames.
   "username": "string",
   "comm": "string",
   "write_count": "u64",
-  "burst_threshold": "u64"
+  "burst_threshold": "u64",
+  "process_start_time": "u64, optional"
 }
 ```
 
@@ -1103,7 +1130,8 @@ Security/Sysmon records can also report key operations and renames.
   "sender_comm": "string",
   "target_pid": "i32",
   "signal": "i32",
-  "signal_name": "string"
+  "signal_name": "string",
+  "process_start_time": "u64, optional"
 }
 ```
 

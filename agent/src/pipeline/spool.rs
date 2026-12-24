@@ -3533,7 +3533,11 @@ mod ap011_bench {
     fn fresh(dir: &Path) -> Spool {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).unwrap();
-        Spool::open_at(dir.join("queue.journal"), SPOOL_MAX_DURABLE, SPOOL_MAX_BYTES)
+        Spool::open_at(
+            dir.join("queue.journal"),
+            SPOOL_MAX_DURABLE,
+            SPOOL_MAX_BYTES,
+        )
     }
 
     #[test]
@@ -3615,6 +3619,9 @@ mod segment_tests {
                 child_pid: 2,
                 parent_comm: "a".into(),
                 child_comm: "b".into(),
+                process_start_time: None,
+                parent_start_time: None,
+                thread: None,
             }),
         )
     }

@@ -295,6 +295,73 @@ def kernel_only(agent, shifted=False):
     return same_start(events, start, "unlink")
 
 
+def fork_events(agent, pid, timeout=25):
+    deadline = time.time() + timeout
+    while True:
+        found = [e for e in agent.events()
+                 if e.get("action") == "fork" and e["data"].get("child_pid") == pid]
+        if found or time.time() > deadline:
+            return found
+        time.sleep(0.5)
+
+
+def fork_then_exec(agent):
+    """systemd starts a service by fork, preparation, exec, and at times a
+    second exec: one process, so one start time on every event, and events
+    dated in the order the kernel saw them."""
+    def twice():
+        time.sleep(0.554)
+        os.execvp("sh", ["sh", "-c", "sleep 0.3; exec sleep 600"])
+    pid, start, go = spawn(twice)
+    go()
+    forks = fork_events(agent, pid)
+    if not forks:
+        raise AssertionError("no fork event for pid %d" % pid)
+    if forks[0]["data"].get("thread") is None:
+        raise NotRun("no task layout: forks come from the classic tracepoint")
+    deadline = time.time() + 25
+    execs = []
+    while len(execs) < 2 and time.time() < deadline:
+        execs = agent.find("exec", pid, source="ebpf_exec")
+        time.sleep(0.3)
+    end(pid, start)
+    assert len(execs) == 2, "%d exec events" % len(execs)
+    starts = [e["data"].get("process_start_time") for e in forks + execs]
+    assert starts == [start] * 3, "fork, exec, exec carry %r, /proc shows %d" % (starts, start)
+    fork = forks[0]["data"]
+    assert (fork["parent_pid"], fork.get("parent_start_time")) == (os.getpid(), ticks(os.getpid())), \
+        "parent of the fork %r" % fork
+    at = [e["origin"]["monotonic_timestamp_ns"] for e in forks + execs]
+    assert at == sorted(at) and at[1] - at[0] >= 500000000, "kernel times %r" % at
+    return {"start": start, "fork_to_exec_ms": (at[1] - at[0]) // 1000000}
+
+
+def thread_fork(agent):
+    """A new thread is no process, and a thread that forks is not the parent."""
+    import threading
+    seen = {}
+
+    def forker():
+        seen["tid"] = threading.get_native_id() if hasattr(threading, "get_native_id") else None
+        seen["child"], seen["start"], go = spawn(exec_sleep)
+        go()
+    if not hasattr(threading, "get_native_id"):
+        raise NotRun("needs python 3.8 for the thread id")
+    t = threading.Thread(target=forker)
+    t.start()
+    t.join()
+    thread, child = fork_events(agent, seen["tid"]), fork_events(agent, seen["child"])
+    end(seen["child"], seen["start"])
+    if child and child[0]["data"].get("thread") is None:
+        raise NotRun("no task layout: forks come from the classic tracepoint")
+    assert thread and child, "%d events for the thread, %d for its child" % (len(thread), len(child))
+    assert thread[0]["data"].get("thread") is True, "thread not marked: %r" % thread[0]["data"]
+    assert "process_start_time" not in thread[0]["data"], "a thread with a process start time"
+    assert child[0]["data"]["parent_pid"] == os.getpid(), \
+        "parent %d, the process is %d" % (child[0]["data"]["parent_pid"], os.getpid())
+    return {"tid": seen["tid"], "child": seen["child"]}
+
+
 def reuse(agent):
     """Two processes with one PID, both seen by the poller."""
     if not os.path.exists("/proc/sys/kernel/ns_last_pid"):
@@ -502,6 +569,8 @@ try:
         ("ebpf_exec_ticks_equal_proc", execed),
         ("ebpf_kernel_ticks_equal_proc", kernel_only),
         ("ebpf_process_in_time_namespace", in_namespace(kernel_only)),
+        ("ebpf_fork_and_exec_share_one_start_time", fork_then_exec),
+        ("ebpf_thread_is_no_process", thread_fork),
         ("ebpf_same_tick_reuse_has_no_start_time", same_tick),
     ])
     with_agent("polling-shifted", False, True, [("polling_agent_in_time_namespace", lifetime)])
