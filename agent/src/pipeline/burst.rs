@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use super::{next_batch, try_emit, Spool, CHANNEL_CAPACITY, MAX_BATCH};
+use super::{next_batch_with, overflow, try_emit, Spool, CHANNEL_CAPACITY, MAX_BATCH};
 use crate::schema::{
     AgentEvent, EventAction, EventClass, EventData, ExecEventData, FileOpenData, Severity,
 };
@@ -143,6 +143,16 @@ impl Drop for TempDir {
 /// `consume` = `false` withholds the consumer until the producer has finished,
 /// which is the deterministic worst case (a stalled consumer).
 fn run(kind: Kind, load: Load, capacity: usize, consume: bool) -> Outcome {
+    run_with(kind, load, capacity, consume, false)
+}
+
+fn run_with(
+    kind: Kind,
+    load: Load,
+    capacity: usize,
+    consume: bool,
+    with_overflow: bool,
+) -> Outcome {
     let dir = TempDir::new();
     // Large enough that the spool itself never sheds: this isolates the channel.
     let spool = Spool::durable_at(dir.0.join("queue.journal"), 200_000);
@@ -159,6 +169,7 @@ fn run(kind: Kind, load: Load, capacity: usize, consume: bool) -> Outcome {
         .unwrap();
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(capacity);
+    let overflow = with_overflow.then(|| overflow::enable(&tx));
     let consumed = Arc::new(AtomicU64::new(0));
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let mut go_tx = Some(go_tx);
@@ -170,7 +181,7 @@ fn run(kind: Kind, load: Load, capacity: usize, consume: bool) -> Outcome {
             let _ = go_rx.await;
             let mut checkpoints = crate::detection::CheckpointTracker::default();
             let mut batch = Vec::with_capacity(MAX_BATCH);
-            while next_batch(&mut rx, &mut batch).await {
+            while next_batch_with(&mut rx, overflow.as_deref(), &mut batch).await {
                 let n = batch.len() as u64;
                 crate::consume_batch(
                     std::mem::take(&mut batch),
@@ -383,5 +394,25 @@ fn burst_measurement_table() {
                 o.spool_dropped
             );
         }
+    }
+}
+
+/// A large copy as seen on the lab VM on 2026-12-24: about 13 000 file events
+/// within a second. Run it alone: the overflow is process-wide.
+#[test]
+#[ignore = "measurement; run with --release -- --ignored --exact --nocapture"]
+fn file_burst_with_and_without_overflow() {
+    for with_overflow in [false, true] {
+        let out = run_with(
+            Kind::File,
+            Load::Rate {
+                per_sec: 13_000,
+                secs: 1,
+            },
+            CHANNEL_CAPACITY,
+            true,
+            with_overflow,
+        );
+        println!("overflow={with_overflow}: {out:?}");
     }
 }

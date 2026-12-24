@@ -21,6 +21,7 @@ pub mod exec_repeat;
 pub mod journal;
 #[cfg(any(windows, test))]
 pub mod logical_parent;
+pub mod overflow;
 #[cfg(any(windows, test))]
 pub mod process_merge;
 #[cfg(any(windows, test))]
@@ -60,18 +61,51 @@ pub const MAX_BATCH: usize = 32;
 /// Cancel-safe: the only await is the first `recv`, and `batch` is untouched
 /// until it completes, so dropping this future (e.g. in a `select!`) loses
 /// nothing.
+#[cfg(any(windows, test))]
 pub async fn next_batch(rx: &mut mpsc::Receiver<AgentEvent>, batch: &mut Vec<AgentEvent>) -> bool {
-    let Some(first) = rx.recv().await else {
-        return false;
-    };
-    batch.push(first);
-    while batch.len() < MAX_BATCH {
-        match rx.try_recv() {
-            Ok(event) => batch.push(event),
-            Err(_) => break,
+    next_batch_with(rx, None, batch).await
+}
+
+/// [`next_batch`] for a channel with an [`overflow`]: events of the channel go
+/// first, the batch is filled up with waiting bulk events.
+pub async fn next_batch_with(
+    rx: &mut mpsc::Receiver<AgentEvent>,
+    overflow: Option<&overflow::BulkOverflow>,
+    batch: &mut Vec<AgentEvent>,
+) -> bool {
+    loop {
+        while batch.len() < MAX_BATCH {
+            match rx.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(_) => break,
+            }
+        }
+        if let Some(overflow) = overflow {
+            overflow.drain_into(batch, MAX_BATCH);
+        }
+        if !batch.is_empty() {
+            return true;
+        }
+        let added = async {
+            match overflow {
+                Some(overflow) => overflow.added().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => batch.push(event),
+                None => {
+                    // Closed: only what still waits is left.
+                    if let Some(overflow) = overflow {
+                        overflow.drain_into(batch, MAX_BATCH);
+                    }
+                    return !batch.is_empty();
+                }
+            },
+            () = added => {}
         }
     }
-    true
 }
 
 pub fn create_pipeline() -> (mpsc::Sender<AgentEvent>, mpsc::Receiver<AgentEvent>) {
@@ -121,6 +155,10 @@ pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, mut event: AgentEvent, source: &s
         return true;
     }
     if is_bulk(&event) && tx.capacity() <= RESERVED_CRITICAL_SLOTS && !tx.is_closed() {
+        let event = match overflow::keep(tx, event) {
+            Ok(()) => return true,
+            Err(event) => event,
+        };
         metrics().event_dropped(DropReason::UserspaceChannelFull);
         warn_throttled(DropReason::UserspaceChannelFull, source, &event);
         return false;

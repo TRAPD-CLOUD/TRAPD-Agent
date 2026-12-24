@@ -11,6 +11,14 @@ permissions:
   # unsigned artifact. A called workflow cannot hold more than its caller.
   actions: read
 
+env:
+  # Pinned: a floating `stable` changes on Rust's release day, which empties
+  # every build cache, brings new Clippy lints into unrelated pull requests and
+  # lets a release use another compiler than the CI run that tested its tree.
+  # ci.yml, windows-package.yml and release.yml must name the same version
+  # (scripts/test-workflow-pins.py). Bump it in its own pull request.
+  CI_TOOLCHAIN: "1.100.1"
+
 jobs:
   # Release builds skip the clippy/test steps and rely on CI instead. This job
   # fails unless ci.yml finished successfully for the exact commit the tag
@@ -86,9 +94,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
 
       # The eBPF crate pins its own nightly via trapd-agent-ebpf/rust-toolchain.toml.
       # Trigger rustup to install it (with the rust-src component) up front so the
@@ -103,7 +113,7 @@ jobs:
       # install` requires a matching host LLVM/llvm-config and is explicitly
       # discouraged by the project.
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@v1.21.1
+        uses: cargo-bins/cargo-binstall@e00d2c94cc0067b77737821097a62d91c0301baa # v1.21.1
       - name: Install prebuilt bpf-linker
         run: cargo binstall --no-confirm --version 0.11.0 bpf-linker
 
@@ -127,7 +137,7 @@ jobs:
           # The eBPF crate redirects its target-dir to ../target (root) via
           # trapd-agent-ebpf/.cargo/config.toml, so the artifact lands here:
           cp target/bpfel-unknown-none/release/trapd-agent-exec linux-release/trapd-agent-exec
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: trapd-linux-release
           path: |
@@ -153,21 +163,23 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build static Linux verifier
         if: matrix.arch != 'windows'
         run: |
           scripts/build-verify-release.sh "${{ matrix.arch }}"
           mkdir out && cp "target/verify-release/${{ matrix.arch }}/trapd-verify-release" "out/${{ matrix.asset }}"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: matrix.arch == 'windows'
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
       - name: Build Windows verifier
         if: matrix.arch == 'windows'
         shell: bash
         run: |
           cargo build --release --locked -p trapd-verify-release
           mkdir out && cp target/release/trapd-verify-release.exe "out/${{ matrix.asset }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.asset }}
           path: out/${{ matrix.asset }}
@@ -181,8 +193,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
 
       # cargo metadata on the eBPF crate needs its pinned toolchain.
       - name: Install pinned nightly toolchain (eBPF crate metadata)
@@ -192,7 +206,7 @@ jobs:
       # Prebuilt, checksum-verified binaries at pinned versions (compiling both
       # with `cargo install` took ~4 minutes per release).
       - name: Install SBOM + audit tooling (prebuilt)
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-cyclonedx@0.5.10,cargo-audit@0.22.2
 
@@ -211,7 +225,7 @@ jobs:
           mv "$(find . -path ./target -prune -o -name 'trapd-agent-ebpf.cdx.json' -print | head -n1)" \
              sbom-trapd-agent-ebpf.cdx.json
           ls -l sbom-trapd-agent.cdx.json sbom-trapd-agent-ebpf.cdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: trapd-sbom
           path: |
@@ -241,8 +255,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: trapd-linux-release
           path: linux-release
@@ -251,7 +265,7 @@ jobs:
           chmod 0755 linux-release/trapd-agent-linux-x86_64
           bash agent/tests/compat_events_linux.sh linux-release/trapd-agent-linux-x86_64 \
             linux-release/trapd-agent-exec compat-events-linux.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: compat-events-linux
           path: compat-events-linux.json
@@ -269,15 +283,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: trapd-windows-release
           path: windows-release
       - name: Record the events of the release build
         shell: pwsh
         run: ./agent/tests/compat_events_windows.ps1 -AgentExe windows-release/trapd-agent-windows-x86_64.exe -Output compat-events-windows.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: compat-events-windows
           path: compat-events-windows.json
@@ -313,11 +327,11 @@ jobs:
             fi
           done
           echo "enabled=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.cfg.outputs.enabled == 'true'
       - name: Check out the backend
         if: steps.cfg.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: TRAPD-CLOUD/TRAPD
           ref: ${{ vars.COMPAT_BACKEND_REF || 'dev' }}
@@ -339,8 +353,10 @@ jobs:
             echo "::error::cannot read the support window (HTTP ${code})"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.cfg.outputs.enabled == 'true'
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
       - name: Build the gate
         if: steps.cfg.outputs.enabled == 'true'
         working-directory: trapd-backend/backend
@@ -352,7 +368,7 @@ jobs:
           fi
       - name: Download the recorded events
         if: steps.cfg.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: compat-events-*
           merge-multiple: true
@@ -366,7 +382,7 @@ jobs:
           BACKEND_REVISION="$(git -C trapd-backend rev-parse HEAD)" \
             scripts/compat-gate.sh "${GITHUB_REF_NAME#v}" trapd-backend compat-window.json compat-events compat-proof.json
           echo "proof=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.gate.outputs.proof == 'true'
         with:
           name: compat-proof
@@ -405,7 +421,7 @@ jobs:
       # OIDC for the AWS publisher role (trusts environment `release` only).
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify tag matches agent version
         # The signed release statement carries the version the agent compares
@@ -419,15 +435,17 @@ jobs:
           fi
 
       # Needed for `cargo run -p xtask -- sign-release` below.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
 
       - name: Download Linux release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: trapd-linux-release
           path: .
       - name: Download SBOMs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: trapd-sbom
           path: .
@@ -435,13 +453,13 @@ jobs:
         run: chmod 0755 trapd-agent-linux-x86_64
 
       - name: Download verified native Windows assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: trapd-windows-release
           path: .
 
       - name: Download release verifier binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: trapd-verify-release-*
           merge-multiple: true
@@ -456,14 +474,14 @@ jobs:
       - name: Download the recorded compatibility events
         if: needs.compat-events-linux.result == 'success' || needs.compat-events-windows.result == 'success'
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: compat-events-*
           path: ${{ runner.temp }}/compat-in
       - name: Download the compatibility proof
         if: needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true'
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: compat-proof
           path: ${{ runner.temp }}/compat-in/compat-proof
@@ -791,7 +809,7 @@ jobs:
           done
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           # The title carries the channel; promote-release.yml drops "(Beta)".
           name: TRAPD Agent ${{ github.ref_name }} (Beta)
