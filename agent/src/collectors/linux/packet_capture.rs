@@ -20,6 +20,7 @@
 //! volume low. The handshake is reassembled across TCP segments with hard
 //! per-flow and per-table caps in [`super::tls_flow`], which also derives JA3S.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,7 @@ impl Collector for PacketCaptureCollector {
 
         let mut buf = [0u8; 65_536];
         let mut tracker = TlsTracker::new();
+        let mut dns_seen = DnsSeen::default();
         let mut sweep_tick = tokio::time::interval(Duration::from_secs(1));
         sweep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -100,6 +102,9 @@ impl Collector for PacketCaptureCollector {
                 }
             }
             for ev in ready {
+                if matches!(&ev, CaptureEvent::Dns(d) if dns_seen.is_repeat(d, Instant::now())) {
+                    continue;
+                }
                 let event = match ev {
                     CaptureEvent::Dns(d) => AgentEvent::new(
                         agent_id.clone(),
@@ -158,6 +163,64 @@ fn open_packet_socket() -> Result<PacketSocket> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(PacketSocket(fd))
+}
+
+// ── Repeated DNS responses ────────────────────────────────────────────────────
+
+/// How long an identical response counts as another sighting of the same packet.
+const DNS_REPEAT_WINDOW: Duration = Duration::from_secs(2);
+/// Responses remembered at most; beyond it the oldest is forgotten, so a flood
+/// costs repeated events, never a missing one.
+const DNS_SEEN_CAP: usize = 1024;
+
+/// The socket sees one packet several times: on loopback once leaving and once
+/// arriving, and again on every bridge or virtual interface it crosses. Only an
+/// answer that agrees in everything the event reports (addresses, transaction
+/// id, question, answers, code) is a repeat; any other one is reported.
+#[derive(Default)]
+struct DnsSeen(VecDeque<(Instant, DnsKey)>);
+
+#[derive(PartialEq, Eq)]
+struct DnsKey {
+    client: String,
+    server: String,
+    id: u16,
+    qname: String,
+    qtype: String,
+    rcode: String,
+    ips: Vec<String>,
+    cnames: Vec<String>,
+}
+
+impl DnsSeen {
+    fn is_repeat(&mut self, d: &DnsResolutionData, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= DNS_REPEAT_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let key = DnsKey {
+            client: d.client_addr.clone(),
+            server: d.server_addr.clone(),
+            id: d.transaction_id,
+            qname: d.qname.clone(),
+            qtype: d.qtype.clone(),
+            rcode: d.rcode.clone(),
+            ips: d.resolved_ips.clone(),
+            cnames: d.cnames.clone(),
+        };
+        // Newest first: the copies of a packet follow each other closely.
+        if self.0.iter().rev().any(|(_, seen)| *seen == key) {
+            return true;
+        }
+        if self.0.len() >= DNS_SEEN_CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, key));
+        false
+    }
 }
 
 // ── Parsed-event enum ─────────────────────────────────────────────────────────
@@ -765,6 +828,39 @@ mod tests {
         m.extend_from_slice(&4u16.to_be_bytes()); // rdlength
         m.extend_from_slice(&[93, 184, 216, 34]);
         m
+    }
+
+    #[test]
+    fn copies_of_one_dns_response_are_reported_once() {
+        let (client, server) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from([127, 0, 0, 53]));
+        let parse = |msg: &[u8]| parse_dns_response(msg, client, server, 1).unwrap();
+        let first = parse(&sample_dns_response());
+        let mut seen = DnsSeen::default();
+        let t0 = Instant::now();
+        assert!(!seen.is_repeat(&first, t0));
+        assert!(seen.is_repeat(&first, t0 + Duration::from_millis(3)));
+
+        // The same question asked again, another answer and another client are not repeats.
+        let mut msg = sample_dns_response();
+        msg[1] ^= 1;
+        assert!(!seen.is_repeat(&parse(&msg), t0));
+        let mut other = parse(&sample_dns_response());
+        other.resolved_ips = vec!["203.0.113.7".into()];
+        assert!(!seen.is_repeat(&other, t0));
+        let mut other = parse(&sample_dns_response());
+        other.client_addr = "172.30.4.33".into();
+        assert!(!seen.is_repeat(&other, t0));
+
+        // After the window it is a new response.
+        assert!(!seen.is_repeat(&first, t0 + DNS_REPEAT_WINDOW));
+
+        // Bounded; what is forgotten is reported again.
+        for id in 0..DNS_SEEN_CAP as u16 + 8 {
+            let mut d = parse(&sample_dns_response());
+            (d.transaction_id, d.qname) = (id, "flood.example".into());
+            assert!(!seen.is_repeat(&d, t0 + DNS_REPEAT_WINDOW));
+        }
+        assert_eq!(seen.0.len(), DNS_SEEN_CAP);
     }
 
     #[test]
