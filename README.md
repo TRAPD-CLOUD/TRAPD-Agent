@@ -377,6 +377,8 @@ agent logs which collectors did not start and keeps running.
 | `TRAPD_EXEC_HASH` | on | `off` disables executable hashing |
 | `TRAPD_ROOTKIT*` | on | rootkit sweep knobs, CAPABILITIES.md §2b |
 | `TRAPD_FOLD_FORKS` | off | `1`: a process start is one event instead of two (Linux), see `docs/investigations/event-volume.md` |
+| `TRAPD_FOLD_OPENS` | off | `1`: files opened for writing that no built-in rule needs become one event per process, directory, file type and minute (Linux). Name the directories of your own file rules in the next setting first |
+| `TRAPD_FOLD_OPENS_KEEP` | empty | path prefixes, separated by `:`, whose files stay single events beside the built-in ones |
 | `RUST_LOG` | `info` | log level |
 
 ### Signed backend configuration (selected)

@@ -177,7 +177,13 @@ fn forks_told(events: &[AgentEvent]) -> u64 {
 #[test]
 fn folded_forks_lose_no_finding_and_no_ancestor() {
     let off = replay(recording(), &Settings::default());
-    let on = replay(recording(), &Settings { forks: true });
+    let on = replay(
+        recording(),
+        &Settings {
+            forks: true,
+            ..Default::default()
+        },
+    );
     report("TRAPD_FOLD_FORKS", &off, &on);
     assert_eq!(off.len(), recording().len(), "off means untouched");
     // .bashrc and profile.d written, .bash_history emptied and removed.
@@ -224,6 +230,7 @@ fn keeps_the_minutes(settings: &Settings) {
             "step {step}"
         );
         assert_eq!(forks_told(&shifted), forks_told(&on));
+        assert_eq!(opens_told(&shifted), opens_told(&on));
         assert_eq!(findings(&shifted), findings(&on));
         turned += usize::from(on.len() < shifted.len());
     }
@@ -232,7 +239,10 @@ fn keeps_the_minutes(settings: &Settings) {
 
 #[test]
 fn folded_forks_stay_in_their_minute() {
-    keeps_the_minutes(&Settings { forks: true });
+    keeps_the_minutes(&Settings {
+        forks: true,
+        ..Default::default()
+    });
 }
 
 /// Fork and file events come from separate kernel buffers, so a child's act can be
@@ -251,9 +261,86 @@ fn a_fork_delivered_late_loses_no_ancestor() {
         }
     }
     assert!(swapped >= 5, "{swapped} pairs");
-    let settings = Settings { forks: true };
+    let settings = Settings {
+        forks: true,
+        ..Default::default()
+    };
     let on = replay(events.clone(), &settings);
     assert_eq!(chains(&events), chains(&on));
+}
+
+/// Opens the events tell about, single or counted.
+fn opens_told(events: &[AgentEvent]) -> u64 {
+    events
+        .iter()
+        .map(|e| match &e.data {
+            EventData::FileOpen(d) => 1 + d.suppressed_repeats.unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn counted_opens_lose_no_finding() {
+    let off = replay(recording(), &Settings::default());
+    let on = replay(
+        recording(),
+        &Settings {
+            opens: true,
+            ..Default::default()
+        },
+    );
+    report("TRAPD_FOLD_OPENS", &off, &on);
+    assert_eq!(findings(&off), findings(&on));
+    assert_eq!(opens_told(&off), opens_told(&on), "every open is told");
+    let opens = |e: &[AgentEvent]| per_kind(e)["filesystem/open"];
+    assert!(opens(&on) * 3 < opens(&off), "worth a switch");
+    // Every attack step of the recording is still there as itself.
+    for path in [
+        "/etc/cron.d/zz-probe",
+        "/etc/systemd/system/zz-probe.service",
+        "/etc/profile.d/zz-probe.sh",
+        "/etc/ld.so.preload",
+        "/tmp/wl3/home/probe/.bashrc",
+        "/tmp/wl3/home/probe/.ssh/authorized_keys",
+        "/tmp/wl3/home/probe/.config/autostart/p.desktop",
+        "/tmp/wl3/home/probe/.bash_history",
+        "/tmp/.zz-probe",
+        "crontabs/tmp.1",
+    ] {
+        let single = |e: &AgentEvent| matches!(&e.data, EventData::FileOpen(d) if d.path == path);
+        assert!(off.iter().any(single), "{path} is not in the recording");
+        assert!(on.iter().any(single), "{path} was counted away");
+    }
+}
+
+#[test]
+fn both_switches_together_lose_nothing() {
+    let off = replay(recording(), &Settings::default());
+    let both = Settings {
+        forks: true,
+        opens: true,
+        ..Default::default()
+    };
+    let on = replay(recording(), &both);
+    report("both", &off, &on);
+    assert_eq!(findings(&off), findings(&on));
+    assert_eq!(opens_told(&off), opens_told(&on));
+    assert_eq!(forks_told(&off), forks_told(&on));
+    // Every act that is still sent has the ancestors it had.
+    let before = chains(&off);
+    for (event, chain) in chains(&on) {
+        assert_eq!(before[&event], chain, "{event}");
+    }
+}
+
+#[test]
+fn both_switches_keep_the_minutes() {
+    keeps_the_minutes(&Settings {
+        forks: true,
+        opens: true,
+        ..Default::default()
+    });
 }
 
 /// Reduce any recording, to run the outcome through the backend's rules:
