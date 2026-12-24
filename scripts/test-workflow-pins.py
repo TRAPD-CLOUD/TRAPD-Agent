@@ -40,6 +40,19 @@ class WorkflowPins(unittest.TestCase):
         self.assertEqual({tuple(v) for v in versions.values()}, {tuple(versions["release.yml"])}, versions)
         self.assertEqual(len(versions["release.yml"]), 1, versions)
 
+    def test_jobs_that_run_clippy_install_it(self):
+        # The runner's preinstalled stable has Clippy; a pinned version has only
+        # what the job asks for.
+        checked = 0
+        for name, text in WORKFLOWS.items():
+            for job in re.split(r"^  (?=[\w-]+:$)", text.split("\njobs:\n")[-1], flags=re.M):
+                for tool, component in (("cargo clippy", "clippy"), ("cargo fmt", "rustfmt")):
+                    if re.search(rf"^[^#\n]*{tool}", job, re.M):
+                        checked += 1
+                        with self.subTest(workflow=name, job=job.split(":")[0]):
+                            self.assertRegex(job, rf"components: .*\b{component}\b")
+        self.assertGreater(checked, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
