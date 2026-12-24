@@ -1416,6 +1416,7 @@ fn fork_data(
             .and_then(|ns| ticks(child_pid, ns)),
         parent_start_time: field(FORK_PARENT_START).and_then(|ns| ticks(parent_pid, ns)),
         thread,
+        suppressed_repeats: None,
     }
 }
 

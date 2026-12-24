@@ -650,20 +650,38 @@ async fn main() -> Result<()> {
     let mode = mirror.clone();
     let prev_tx = prev_event_tx.clone();
     let siem_fwd = siem.clone();
+    // Shared, so that shutdown can still send what the stage holds after it
+    // had to abort the consumer.
+    let reduction = pipeline::reduce::Settings::from_env();
+    info!(?reduction, "event reduction (off unless set in agent.env)");
+    let reducer = Arc::new(Mutex::new(pipeline::reduce::Reducer::new(&reduction)));
+    let reducer_for_consumer = Arc::clone(&reducer);
     let mut consumer = tokio::spawn(async move {
+        let reducer = reducer_for_consumer;
         let mut checkpoints = detection::CheckpointTracker::default();
         let mut batch = Vec::with_capacity(pipeline::MAX_BATCH);
-        while pipeline::next_batch_with(&mut rx, Some(&overflow), &mut batch).await {
-            consume_batch(
-                std::mem::take(&mut batch),
-                &mut checkpoints,
-                prev_tx.as_ref(),
-                &mode,
-                &buf_for_consumer,
-                &siem_fwd,
-            )
-            .await;
+        loop {
+            let held_until = lock_reducer(&reducer)
+                .next_deadline()
+                .map(tokio::time::Instant::from_std);
+            tokio::select! {
+                more = pipeline::next_batch_with(&mut rx, Some(&overflow), &mut batch) => {
+                    if !more {
+                        break;
+                    }
+                    let mut seen =
+                        observe_batch(std::mem::take(&mut batch), &mut checkpoints, prev_tx.as_ref(), PreventionTee::All);
+                    seen.fresh = lock_reducer(&reducer).process(seen.fresh, std::time::Instant::now());
+                    deliver_batch(seen, &mode, &buf_for_consumer, &siem_fwd).await;
+                }
+                _ = async { tokio::time::sleep_until(held_until.unwrap()).await }, if held_until.is_some() => {
+                    let due = lock_reducer(&reducer).flush_due(std::time::Instant::now());
+                    deliver_batch(ObservedBatch::of(due), &mode, &buf_for_consumer, &siem_fwd).await;
+                }
+            }
         }
+        let rest = lock_reducer(&reducer).flush_all();
+        deliver_batch(ObservedBatch::of(rest), &mode, &buf_for_consumer, &siem_fwd).await;
     });
 
     // Publish the telemetry report the `diagnostics telemetry` command reads.
@@ -844,6 +862,11 @@ async fn main() -> Result<()> {
             "event consumer still has live senders after the drain window — stopping it"
         );
         consumer.abort();
+        // Wait for the end of the abort, so that nothing enters the stage after
+        // it was emptied.
+        let _ = consumer.await;
+        let rest = lock_reducer(&reducer).flush_all();
+        deliver_batch(ObservedBatch::of(rest), &mirror, &ring_buffer, &siem).await;
     }
 
     mirror.drain().await;
@@ -895,7 +918,7 @@ async fn terminate_signal() {
 ///
 /// A retried checkpoint record skips everything except the spool: it has
 /// already been counted and exported by this consumer.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(crate) async fn consume_batch(
     batch: Vec<schema::AgentEvent>,
     checkpoints: &mut detection::CheckpointTracker,
@@ -920,7 +943,7 @@ pub(crate) async fn consume_batch(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum PreventionTee {
-    /// Used by the Linux consumer ([`consume_batch`]) only.
+    /// Used by the Linux consumer only.
     #[cfg_attr(windows, allow(dead_code))]
     All,
     /// Process creates were already teed, unmerged and without delay, by
@@ -944,6 +967,7 @@ pub(crate) fn tee_process_creates(
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) async fn consume_batch_with(
     batch: Vec<schema::AgentEvent>,
     checkpoints: &mut detection::CheckpointTracker,
@@ -953,6 +977,45 @@ pub(crate) async fn consume_batch_with(
     siem: &output::siem::SiemForwarder,
     tee: PreventionTee,
 ) {
+    let seen = observe_batch(batch, checkpoints, prev_tx, tee);
+    deliver_batch(seen, mode, buf, siem).await;
+}
+
+/// A batch that everything on the host has seen.
+pub(crate) struct ObservedBatch {
+    /// To be mirrored, forwarded and spooled.
+    pub(crate) fresh: Vec<schema::AgentEvent>,
+    /// Retried checkpoint records: spool only.
+    retried: Vec<schema::AgentEvent>,
+}
+
+impl ObservedBatch {
+    /// Events that went through [`observe_batch`] before.
+    #[cfg(target_os = "linux")]
+    fn of(fresh: Vec<schema::AgentEvent>) -> Self {
+        Self {
+            fresh,
+            retried: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_reducer(
+    reducer: &Mutex<pipeline::reduce::Reducer>,
+) -> std::sync::MutexGuard<'_, pipeline::reduce::Reducer> {
+    reducer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// First half of the consumer: everything on the host that looks at events.
+pub(crate) fn observe_batch(
+    batch: Vec<schema::AgentEvent>,
+    checkpoints: &mut detection::CheckpointTracker,
+    prev_tx: Option<&tokio::sync::mpsc::Sender<schema::AgentEvent>>,
+    tee: PreventionTee,
+) -> ObservedBatch {
     let mut fresh = Vec::with_capacity(batch.len());
     let mut to_spool = Vec::with_capacity(batch.len());
     for mut event in batch {
@@ -1029,6 +1092,26 @@ pub(crate) async fn consume_batch_with(
         selfprotect::local_log::record(&event);
         pipeline::accepted(&event);
         fresh.push(event);
+    }
+    ObservedBatch {
+        fresh,
+        retried: to_spool,
+    }
+}
+
+/// Second half: the local mirror, the SIEM forwarder and the spool.
+pub(crate) async fn deliver_batch(
+    seen: ObservedBatch,
+    mode: &OutputMode,
+    buf: &Arc<Mutex<Spool>>,
+    siem: &output::siem::SiemForwarder,
+) {
+    let ObservedBatch {
+        fresh,
+        retried: mut to_spool,
+    } = seen;
+    if fresh.is_empty() && to_spool.is_empty() {
+        return;
     }
     if let Err(err) = write_events(&fresh, mode).await {
         error!("Failed to write events: {err}");

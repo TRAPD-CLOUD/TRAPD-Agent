@@ -31,6 +31,13 @@ pub enum Withheld {
     /// A second sensor's report of a process start, merged into the first.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     MergedReport,
+    /// A fork told by the exec of the same process, or by the event that
+    /// stands for a number of forks (`pipeline::reduce`).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    MergedFork,
+    /// A new thread, told by the event that stands for a number of them.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    MergedThread,
 }
 
 impl Withheld {
@@ -38,6 +45,8 @@ impl Withheld {
         match self {
             Withheld::ShadowRule => ("shadow_rule", "detection", "detected"),
             Withheld::MergedReport => ("merged_report", "process", "create"),
+            Withheld::MergedFork => ("merged_report", "process", "fork"),
+            Withheld::MergedThread => ("merged_report", "thread", "fork"),
         }
     }
 }

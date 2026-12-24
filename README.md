@@ -376,6 +376,7 @@ agent logs which collectors did not start and keeps running.
 | `TRAPD_TLS_ALLOW_SYSTEM_ROOTS` | off | not recommended |
 | `TRAPD_EXEC_HASH` | on | `off` disables executable hashing |
 | `TRAPD_ROOTKIT*` | on | rootkit sweep knobs, CAPABILITIES.md §2b |
+| `TRAPD_FOLD_FORKS` | off | `1`: a process start is one event instead of two (Linux), see `docs/investigations/event-volume.md` |
 | `RUST_LOG` | `info` | log level |
 
 ### Signed backend configuration (selected)

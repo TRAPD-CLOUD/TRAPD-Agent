@@ -965,6 +965,7 @@ impl EbpfExecCollector {
                         ld_preload,
                         exe_sha256,
                         suppressed_repeats: None,
+                        fork: None,
                         loaded_libraries: enrich.loaded_libraries,
                         env: enrich.env,
                         interpreter: enrich.interpreter,

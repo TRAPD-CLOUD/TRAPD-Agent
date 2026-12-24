@@ -577,6 +577,11 @@ pub struct ExecEventData {
     /// key. Absent when nothing was aggregated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppressed_repeats: Option<u64>,
+    /// Present when this event stands for the fork of the process as well
+    /// (`TRAPD_FOLD_FORKS`). In rare cases the fork is sent after all, behind
+    /// this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkOrigin>,
     // ── Telemetry-depth enrichment (P1) ──────────────────────────────────────
     /// Shared objects mapped into the process (the Linux "loaded module"
     /// inventory; the DLL-equivalent), from `/proc/<pid>/maps`.
@@ -1004,6 +1009,24 @@ pub struct ForkData {
     /// then a thread id and names no process. Absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<bool>,
+    /// Forks of the same kind and parent process that this event stands for beside
+    /// its own; the backend weighs the event with them when it counts. Set only
+    /// when the agent sums forks up (`TRAPD_FOLD_FORKS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_repeats: Option<u64>,
+}
+
+/// The fork a process came from, on the `exec` that stands for both. The
+/// parent is the one at the fork; `ppid` of the exec can already name the
+/// process that adopted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    /// Time of the fork; the exec is dated by `timestamp`.
+    pub forked_at: DateTime<Utc>,
+    pub parent_pid: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_start_time: Option<u64>,
+    pub parent_comm: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
