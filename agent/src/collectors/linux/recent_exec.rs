@@ -57,6 +57,9 @@ pub struct ExecSnapshot {
     /// the exec, not something read from `/proc` afterwards, and no argument
     /// was dropped or contains white space: split at its spaces it is the argv.
     pub cmdline_at_exec: bool,
+    /// SHA-256 of the complete argv the kernel read at the exec, also when an
+    /// argument contains white space. `None` when it was not captured whole.
+    pub argv_sha256: Option<String>,
     /// Kernel start time of the process in ns since boot; 0 when the tracer
     /// could not report it. A record without it is never used.
     pub start_ns: u64,
@@ -232,6 +235,8 @@ pub struct Identity {
     /// preceded the access. Without this it was read from `/proc` afterwards,
     /// where the process itself can have written it.
     pub cmdline_at_exec: bool,
+    /// See [`ExecSnapshot::argv_sha256`]; of the exec that preceded the access.
+    pub argv_sha256: Option<String>,
     pub ppid: Option<i32>,
 }
 
@@ -301,6 +306,11 @@ fn identify_from(
         .as_ref()
         .filter(|r| r.cmdline_at_exec && r.cmdline_truncation.is_none() && !r.cmdline.is_empty())
         .map(|r| r.cmdline.clone());
+    // Known by its joined command line below; the hash tells the argv exactly.
+    let argv = record
+        .as_ref()
+        .filter(|r| r.cmdline_truncation.is_none())
+        .and_then(|r| Some((r.cmdline.clone(), r.argv_sha256.clone()?)));
     let (rec_exe, rec_cmdline, rec_ppid) = match record {
         Some(r) => (
             Some(r.exe),
@@ -319,6 +329,15 @@ fn identify_from(
         (None, Some(_)) => true,
         (_, None) => false,
     };
+    // Under the same condition: a process that shows something else now can have
+    // exec'd again without a record.
+    let argv_sha256 = argv
+        .filter(|(captured, _)| {
+            live_cmdline
+                .as_ref()
+                .is_none_or(|(live, _)| live == captured)
+        })
+        .map(|(_, sha256)| sha256);
     let (cmdline, cmdline_truncation) = live_cmdline
         .or(rec_cmdline.filter(|(cmdline, _)| !cmdline.is_empty()))
         .map_or((None, None), |(cmdline, cut)| (Some(cmdline), cut));
@@ -327,6 +346,7 @@ fn identify_from(
         cmdline,
         cmdline_truncation,
         cmdline_at_exec,
+        argv_sha256,
         ppid: live_ppid.or(rec_ppid).filter(|ppid| *ppid > 0),
     }
 }
@@ -464,6 +484,7 @@ mod tests {
             cmdline: cmdline.to_string(),
             cmdline_truncation: None,
             cmdline_at_exec: true,
+            argv_sha256: None,
             start_ns: START_NS,
             exec_ns: EXEC_NS,
         }
@@ -733,6 +754,7 @@ mod tests {
         let mut perl = snapshot(700, "perl", script);
         // An argument with white space: the joined text does not prove the argv.
         perl.cmdline_at_exec = false;
+        perl.argv_sha256 = Some("aa".into());
         table.record(7, perl, now);
         let mut mandb = snapshot(700, "mandb", "/usr/bin/mandb -pq");
         mandb.exec_ns = ACCESS_NS + 5;
@@ -760,6 +782,7 @@ mod tests {
         assert_eq!(reader.exe.as_deref(), Some("/usr/bin/perl"));
         assert_eq!(reader.cmdline.as_deref(), Some(script));
         assert!(!reader.cmdline_at_exec);
+        assert_eq!(reader.argv_sha256.as_deref(), Some("aa"));
 
         // Only an exec before the access, of this process and with its name.
         let earlier = before.unwrap();
@@ -777,7 +800,8 @@ mod tests {
                 ..earlier.clone()
             },
         ] {
-            assert_eq!(id("perl", &last, Some(wrong)).exe, None);
+            let unknown = id("perl", &last, Some(wrong));
+            assert_eq!((unknown.exe, unknown.argv_sha256), (None, None));
         }
         // The later program is described by its own record.
         mandb.exec_ns = ACCESS_NS - 5;
@@ -923,6 +947,33 @@ mod tests {
         let mut later = record();
         later.exec_ns = ACCESS_NS + 1;
         assert!(!id("dpkg-preconfigu", live, Some(later)).cmdline_at_exec);
+    }
+
+    #[test]
+    fn the_argv_hash_is_dropped_when_the_process_shows_another_command_line() {
+        let script = "perl -e one two";
+        let mut record = snapshot(700, "perl", script);
+        record.cmdline_at_exec = false;
+        record.argv_sha256 = Some("aa".into());
+        let hash = |proc: ProcReads, record: &ExecSnapshot| {
+            let record = Some(record.clone());
+            identify_with("perl", START_NS, ACCESS_NS, proc, record, TICK).argv_sha256
+        };
+        let shows = |cmdline| reads(Some(START_TICKS), "/usr/bin/perl", cmdline, 700);
+        assert_eq!(hash(shows(script), &record).as_deref(), Some("aa"));
+        assert_eq!(
+            hash(ProcReads::default(), &record).as_deref(),
+            Some("aa"),
+            "already gone"
+        );
+        // Rewritten, or another exec whose record was lost.
+        assert_eq!(hash(shows("perl -e other"), &record), None);
+        // An exec after the access, and a command line that was cut.
+        let mut later = record.clone();
+        later.exec_ns = ACCESS_NS + 1;
+        assert_eq!(hash(ProcReads::default(), &later), None);
+        record.cmdline_truncation = Some(Truncation::new(9_000, script.len()));
+        assert_eq!(hash(ProcReads::default(), &record), None);
     }
 
     #[test]

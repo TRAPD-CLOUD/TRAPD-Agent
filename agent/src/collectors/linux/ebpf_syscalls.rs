@@ -1977,6 +1977,7 @@ impl Collector for EbpfSyscallCollector {
             process_start_time: start_time_after(ev.pid, &item, FILE_OPEN_FIXED),
             cmdline: None,
             cmdline_evidence: None,
+            argv_sha256: None,
             truncated_fields: None,
             ppid: None,
             parent_exe: None,

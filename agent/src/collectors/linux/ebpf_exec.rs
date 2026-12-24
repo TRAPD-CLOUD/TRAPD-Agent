@@ -219,6 +219,32 @@ fn kernel_argv(raw: &RawExecEvent) -> Option<KernelArgv> {
     })
 }
 
+/// The argument vector as the kernel read it from the new image, every argument
+/// followed by a NUL. `None` when it was cut or captured before the exec.
+fn whole_argv(raw: &RawExecEvent) -> Option<&[u8]> {
+    const PRESENT_FROM_IMAGE: u32 = ARGS_PRESENT | ARGS_FROM_IMAGE;
+    if raw.args_flags & (PRESENT_FROM_IMAGE | ARGS_TRUNCATED) != PRESENT_FROM_IMAGE {
+        return None;
+    }
+    raw.args
+        .get(..raw.args_len as usize)
+        .filter(|bytes| bytes.ends_with(&[0]))
+}
+
+/// SHA-256 of [`whole_argv`]. Unlike the joined command line it stands for one
+/// argv only, whatever the arguments contain.
+///
+/// Only when `cmdline`, the reported command line, shows every argument as it
+/// was: the hash of an argv with a redacted credential would let anyone who
+/// reads the event test guesses of that credential.
+fn argv_sha256(raw: &RawExecEvent, cmdline: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let argv = whole_argv(raw)?;
+    let args = std::str::from_utf8(argv).ok()?.split('\0');
+    let plain = args.filter(|arg| !arg.is_empty()).collect::<Vec<_>>();
+    (plain.join(" ") == cmdline).then(|| hex::encode(Sha256::digest(argv)))
+}
+
 /// Whether the command line built from the kernel's capture stands for
 /// exactly one argument vector: read whole from the new image, and no
 /// argument that the join would drop or blur. [`join_args`] leaves out an
@@ -227,12 +253,7 @@ fn kernel_argv(raw: &RawExecEvent) -> Option<KernelArgv> {
 /// `"perl script"` would both come out as `perl script`. With none of those,
 /// splitting the command line at its spaces gives the argv back.
 fn argv_is_exact(raw: &RawExecEvent) -> bool {
-    const PRESENT_FROM_IMAGE: u32 = ARGS_PRESENT | ARGS_FROM_IMAGE;
-    if raw.args_flags & (PRESENT_FROM_IMAGE | ARGS_TRUNCATED) != PRESENT_FROM_IMAGE {
-        return false;
-    }
-    let len = raw.args_len as usize;
-    let Some(bytes) = raw.args.get(..len).and_then(|b| b.strip_suffix(&[0])) else {
+    let Some(bytes) = whole_argv(raw).and_then(|b| b.strip_suffix(&[0])) else {
         return false;
     };
     bytes.split(|&b| b == 0).all(|arg| {
@@ -847,6 +868,7 @@ impl EbpfExecCollector {
                             let kernel = kernel_argv(&raw).map(|k| k.cmdline).unwrap_or_default();
                             (0, kernel)
                         };
+                    let argv_sha256 = argv_sha256(&raw, &cmdline);
                     super::recent_exec::record(
                         pid as i32,
                         ExecSnapshot {
@@ -856,6 +878,7 @@ impl EbpfExecCollector {
                             cmdline,
                             cmdline_truncation,
                             cmdline_at_exec,
+                            argv_sha256,
                             start_ns,
                             exec_ns: tail_u64(tail, 1).unwrap_or(0),
                         },
@@ -1215,6 +1238,41 @@ mod cmdline_tests {
         let (text, truncation) = super::kernel_argv(&raw).expect("argv captured").cmdline;
         assert_eq!(text, format!("python3 -c {}", "a".repeat(254)));
         assert!(truncation.is_some());
+    }
+
+    #[test]
+    fn the_argv_hash_tells_apart_what_the_joined_command_line_does_not() {
+        const WHOLE: u32 = super::ARGS_PRESENT | super::ARGS_FROM_IMAGE;
+        let hash = |args: &[u8], flags| {
+            let line = super::join_cmdline(args, false).0;
+            super::argv_sha256(&raw_with_args(args, flags), &line)
+        };
+        // printf 'perl\0-e\0a b\0' | sha256sum
+        let one = hash(b"perl\0-e\0a b\0", WHOLE).expect("captured whole");
+        assert_eq!(
+            one,
+            "452f2379cd63b975c5c657a1062c1baa57cd31e45745a6ed0d12dd3af9bb376e"
+        );
+        // The same command line once joined.
+        for other in [
+            &b"perl\0-e\0a\0b\0"[..],
+            b"perl\0-e a b\0",
+            b"perl\0-e\0a b\0\0",
+        ] {
+            assert_ne!(hash(other, WHOLE).as_ref(), Some(&one));
+        }
+        // Cut, read before the exec, or not closed by a NUL.
+        assert_eq!(hash(b"perl\0", WHOLE | super::ARGS_TRUNCATED), None);
+        assert_eq!(hash(b"perl\0", super::ARGS_PRESENT), None);
+        assert_eq!(hash(b"perl", WHOLE), None);
+        // Not all of it is in the reported line: a redacted credential, an
+        // argument that is not UTF-8, another command line.
+        let secret = b"mysql\0--password=hunter2\0";
+        assert!(!super::join_cmdline(secret, false).0.contains("hunter2"));
+        assert_eq!(hash(secret, WHOLE), None);
+        assert_eq!(hash(b"perl\0\xff\0", WHOLE), None);
+        let raw = raw_with_args(b"perl\0-e\0", WHOLE);
+        assert_eq!(super::argv_sha256(&raw, "perl"), None);
     }
 
     #[test]
