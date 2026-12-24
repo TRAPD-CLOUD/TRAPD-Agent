@@ -96,7 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.CI_TOOLCHAIN }}
 
@@ -169,7 +169,7 @@ jobs:
         run: |
           scripts/build-verify-release.sh "${{ matrix.arch }}"
           mkdir out && cp "target/verify-release/${{ matrix.arch }}/trapd-verify-release" "out/${{ matrix.asset }}"
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: matrix.arch == 'windows'
         with:
           toolchain: ${{ env.CI_TOOLCHAIN }}
@@ -194,7 +194,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.CI_TOOLCHAIN }}
 
@@ -353,7 +353,7 @@ jobs:
             echo "::error::cannot read the support window (HTTP ${code})"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.cfg.outputs.enabled == 'true'
         with:
           toolchain: ${{ env.CI_TOOLCHAIN }}
@@ -435,7 +435,7 @@ jobs:
           fi
 
       # Needed for `cargo run -p xtask -- sign-release` below.
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.CI_TOOLCHAIN }}
 
