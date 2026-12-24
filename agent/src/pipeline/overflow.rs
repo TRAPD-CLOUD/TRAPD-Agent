@@ -149,6 +149,9 @@ mod tests {
                 child_pid: child,
                 parent_comm: "make".into(),
                 child_comm: "cc".into(),
+                process_start_time: None,
+                parent_start_time: None,
+                thread: None,
             }),
         )
     }
