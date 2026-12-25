@@ -7,6 +7,7 @@ pub mod ebpf_drops;
 pub mod ebpf_exec;
 pub mod ebpf_syscalls;
 pub mod exehash;
+pub mod file_encryption;
 pub mod filesystem;
 pub mod fim;
 pub mod inet_diag;

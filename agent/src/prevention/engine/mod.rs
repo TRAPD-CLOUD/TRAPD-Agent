@@ -121,6 +121,9 @@ pub struct Engine {
     local_cooldown: tokio::sync::Mutex<HashMap<String, Instant>>,
     /// Combinations that passed the release gate; only tests use another list.
     released: &'static [Release],
+    /// Replaced in tests, which may themselves run in a service.
+    #[cfg(target_os = "linux")]
+    is_service: fn(i32) -> bool,
     /// Shared kick to the eBPF reconciler + health checker, pulsed right after a
     /// honeytoken deploy/revoke so arming and the on-disk verification run
     /// immediately instead of waiting for the next periodic tick. `None` in tests
@@ -158,6 +161,8 @@ impl Engine {
             recorder: Arc::new(FlightRecorder::new(forensics::recorder::DEFAULT_CAPACITY)),
             local_cooldown: tokio::sync::Mutex::new(HashMap::new()),
             released: RELEASED,
+            #[cfg(target_os = "linux")]
+            is_service: super::process::is_service,
             reconcile_signal: None,
             result_outbox: None,
             kernel_blocker: LsmHandle::disabled(),
@@ -260,5 +265,7 @@ mod golden_tests;
 mod ioc_tests;
 #[cfg(test)]
 mod local_prevention_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod ransomware_lab_tests;
 #[cfg(test)]
 mod tests;

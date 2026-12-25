@@ -262,7 +262,7 @@ the configured backend. Retention is set by the backend operator.
 | DNS | queried name, type, answers | **Domain names are collected.** DoH/DoT is not visible. |
 | TLS (Linux) | SNI, version, JA3/JA3S | no certificate contents, no payloads |
 | Logins and logs | usernames, source IPs, log message text | **Log lines can contain personal data.** Limit sources with `logs`. |
-| Files | paths and hashes | Contents are never sent. The ransomware check reads up to 8 MiB locally for entropy and sends only the value. |
+| Files | paths and hashes | Contents are never sent. The ransomware check reads up to 8 MiB locally for entropy and sends only the value. On Linux the encryption check reads up to 12 KiB of a document that was just written and sends nothing of it. |
 | PowerShell script text (Windows) | script blocks | only with `script_block_capture_enabled` (off); can contain credentials |
 | Devices | vendor, product | serial numbers only with `device_serial_capture_enabled` (off) |
 | Inventory | OS, hardware incl. serial and machine ID, packages, users, ports, modules/drivers, posture results | serial and machine ID are persistent identifiers |

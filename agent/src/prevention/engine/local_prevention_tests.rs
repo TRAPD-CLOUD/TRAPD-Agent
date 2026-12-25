@@ -1,5 +1,5 @@
-//! The released combinations are injected here; the real list is empty and
-//! `trapd_response::local_prevention` tests that it stays so.
+//! The released combinations are injected here, except where a test names the
+//! shipped list. `trapd_response::local_prevention` tests what that one holds.
 use std::sync::Arc;
 
 use serde_json::json;
@@ -17,10 +17,10 @@ use crate::schema::{
     AgentEvent, DetectionData, DetectionMode, EventAction, EventClass, EventData, Severity,
 };
 
-const RULE: &str = "ransomware.mass_modification";
+const RULE: &str = "ransomware.file_encryption";
 const KILL: &[Release] = &[Release {
     class: "ransomware",
-    revision: 1,
+    revision: 3,
     action: LocalAction::KillProcess,
     os: Os::CURRENT,
     pilot_only: false,
@@ -60,6 +60,10 @@ fn fixture(released: &'static [Release], settings: Vec<LocalPreventionSetting>) 
     let (engine, rx) = test_engine();
     let mut engine = engine.with_result_outbox(Arc::clone(&outbox));
     engine.released = released;
+    #[cfg(target_os = "linux")]
+    {
+        engine.is_service = |_| false;
+    }
     engine.cfg_handle.write().unwrap().local_prevention = settings;
     Fixture {
         engine,
@@ -152,6 +156,108 @@ async fn a_released_kill_runs_once_and_keeps_a_full_record() {
     assert_eq!(withheld.details["withheld"], "not_permitted");
     assert!(f.rx.try_recv().is_err());
     child.0.wait().unwrap();
+}
+
+/// A release for pilots only: acts inside a running pilot and for no longer.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pilot_kills_until_it_ends() {
+    let pilot = |ends_in: i64| LocalPreventionSetting {
+        pilot: Some(LocalPreventionPilot {
+            id: "p1".into(),
+            expires_at: chrono::Utc::now().timestamp() + ends_in,
+        }),
+        ..setting("prevent", &["kill_process", "isolate_host"])
+    };
+    let mut child = ChildFixture::new();
+    let start = start_of(&child);
+    let event = finding(RULE, DetectionMode::Alert, child.pid(), Some(start));
+
+    let f = fixture(PILOT, vec![pilot(-1)]);
+    f.run(&event).await;
+    assert!(f.records().is_empty());
+    assert!(child.0.try_wait().unwrap().is_none(), "the pilot is over");
+
+    let f = fixture(PILOT, vec![pilot(600)]);
+    f.run(&event).await;
+    let records = f.records();
+    assert_eq!(records.len(), 1, "no isolation");
+    assert_eq!(records[0].kind, "kill_process");
+    let facts = records[0].local.as_ref().unwrap();
+    assert_eq!(facts.pilot_id.as_deref(), Some("p1"));
+    assert!(!child.0.wait().unwrap().success());
+}
+
+/// An installer raises these. They do not act, not even with a full identity
+/// inside a pilot, as a finding or as the older indicator event.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn host_wide_indicators_never_act() {
+    let mut child = ChildFixture::new();
+    let start = start_of(&child);
+    let f = fixture(KILL, vec![setting("prevent", &["kill_process"])]);
+    for indicator in [
+        "high_entropy",
+        "high_write_rate",
+        "mass_modification",
+        "rename_burst",
+        "suspicious_extension",
+    ] {
+        let rule = format!("ransomware.{indicator}");
+        let event = finding(&rule, DetectionMode::Alert, child.pid(), Some(start));
+        f.run(&event).await;
+        let data = crate::schema::RansomwareIndicatorData {
+            indicator_type: indicator.into(),
+            pid: Some(child.pid()),
+            process_start_time: Some(start),
+            path: None,
+            comm: None,
+            entropy: None,
+            write_rate: None,
+            details: String::new(),
+        };
+        f.engine.prevent_ransomware(&event, &data).await;
+    }
+    assert!(f.records().is_empty());
+    assert!(child.0.try_wait().unwrap().is_none());
+}
+
+/// Killing the kernel's own threads or what keeps the host reachable is never
+/// tried, whatever the finding says.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_critical_process_is_withheld_and_said_so() {
+    // Not visible in a container with its own process list.
+    if !crate::prevention::process::is_critical(2) {
+        return;
+    }
+    let mut f = fixture(KILL, vec![setting("prevent", &["kill_process"])]);
+    let start = crate::telemetry::identity::process_start_time(2);
+    f.run(&finding(RULE, DetectionMode::Alert, 2, start)).await;
+    assert!(f.records().is_empty());
+    let EventData::Prevention(audit) = f.rx.try_recv().unwrap().data else {
+        panic!("audit")
+    };
+    assert_eq!(audit.details["withheld"], "critical_process");
+}
+
+/// Ransomware that runs as a service is reported. Stopping a service takes a
+/// person, because someone may have made it look guilty.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_service_is_withheld_and_said_so() {
+    let mut child = ChildFixture::new();
+    let mut f = fixture(KILL, vec![setting("prevent", &["kill_process"])]);
+    f.engine.is_service = |_| true;
+    let start = Some(start_of(&child));
+    f.run(&finding(RULE, DetectionMode::Alert, child.pid(), start))
+        .await;
+    assert!(f.records().is_empty());
+    assert!(child.0.try_wait().unwrap().is_none());
+    let EventData::Prevention(audit) = f.rx.try_recv().unwrap().data else {
+        panic!("audit")
+    };
+    assert_eq!(audit.details["withheld"], "service_process");
 }
 
 /// Everything that must leave the process alone although `prevent` is set.

@@ -1,13 +1,18 @@
 # Local prevention
 
 Local prevention is the agent acting on its own finding, without waiting for the
-backend. The rules come from TRAPD ADR B-0028. **No action is released yet:** the
-list `RELEASED` in `crates/trapd-response/src/local_prevention.rs` is empty, and
-only the release gate K6 may fill it.
+backend. The rules come from TRAPD ADR B-0028. The list `RELEASED` in
+`crates/trapd-response/src/local_prevention.rs` is empty: **no action is released.**
+Every class only reports.
 
-## When an action runs
+The pilot for `ransomware` (kill process, Linux) is built and was measured in the lab, but
+is held back for two reasons: that services are spared was never run on a host with systemd, and
+another user can still have a synchronisation script of root stopped ("Who did it"). What
+ships is detection: `ransomware.file_encryption` raises a finding and nothing else.
 
-All of this has to hold:
+## When an action would run
+
+Nothing below runs while `RELEASED` is empty. For a released class all of this has to hold:
 
 1. The finding is an alert of a rule in one of the detector classes below. Rules
    are listed by their exact id.
@@ -15,8 +20,13 @@ All of this has to hold:
 3. The signed config sets the class to `prevent` and permits the action.
 4. The action is released for this class revision and operating system. A release
    for pilots also needs an unexpired pilot and a proven time.
-5. Process id and start time were observed together. The agent itself and system
-   processes are never targets.
+5. Process id and start time were observed together, and the process may be stopped at
+   all. Never stopped are: the agent; kernel threads; programs a host cannot be used or
+   reached without, such as systemd, sshd, sudo or containerd, known by a root-owned file
+   in a system directory and not by name alone, and programs that cannot be read
+   (`critical_process`); every process of a system service and the first process of a
+   container (`service_process`). **Ransomware that runs as a service, or was started by
+   one such as cron, a web server or a CI runner, would be reported and not stopped.**
 6. No exception names the program, see below.
 7. The intent is stored on disk.
 
@@ -25,8 +35,119 @@ All of this has to hold:
 | `ransomware` | kill process, isolate host | encryption goes on during the round trip |
 | `credential_dump` | kill process (Windows) | secrets that were read are lost |
 
-Host-wide ransomware counters name no process, so they cannot act. Known-bad
+The class `ransomware` holds one rule, `ransomware.file_encryption` (Linux, below).
+The host-wide indicators `high_write_rate`, `high_entropy`, `mass_modification`,
+`rename_burst` and `suspicious_extension` are in no class: an ordinary installer
+raises the first two together, so they only report, alone or combined. Because
+Windows has no rule in the class yet, nothing can act there. Known-bad
 hashes at process start are not a class: they follow `ioc-blocking-authorization.md`.
+
+## `ransomware.file_encryption`
+
+`agent/src/collectors/linux/file_encryption/` names the process that destroys
+documents. Its input are the eBPF records of write opens, unlinks, renames and forks.
+A file counts as destroyed when
+
+- it had the name of a document (`content.rs` lists the types) for more than a second
+  before, and
+- it now holds unstructured bytes instead: overwritten in place, replaced by a rename,
+  or removed with only such bytes left next to it by the same process or its close
+  relatives.
+
+New files never count, however many and however random, nor do files whose name already
+said encrypted (`db.sql.gpg` over yesterday's). Compressors do not count where the format
+can be checked: gzip by unpacking, xz, zstd, bzip2, lz4, zip, 7z, rar, lzip and lzop by
+their header. Brotli, `.lzma`, `.Z`, `.lrz` and `.sz` cannot be checked. Files with such a
+name are left out, **so ransomware that calls its output `.br` is not noticed.** Five
+different files within ten minutes make a finding, for the process, its parent or its
+grandparent; the lowest one that reaches five is named. A run makes one finding. The other
+processes that destroyed a file up to then are in its evidence (`other_pids`, at most 16,
+and `other_processes`, their number); later ones are not reported. All state is bounded.
+What is given up within a minute of its last use is counted in
+`state_capacity_drops_total`, as are documents whose folder could not be found out because
+the process was gone. That happens with short-lived tools on a busy host. If the worker hangs, `stalled_components` in the heartbeat names `file-encryption`.
+
+**Leases.** With `fcntl(F_SETLEASE)` a user can keep others from opening its files. Such a
+file is tried again after 0.1, 1 and 5 seconds and then after each time the kernel has ended
+the lease (`/proc/sys/fs/lease-break-time`, 45 seconds by default), four times, before it is
+given up and counted. A process that keeps leases on five such files for more than five
+seconds is reported under the same rule with the title "Files are locked while they are
+rewritten" and `"unproven_because": ["content_locked"]`. When the leases end and the content
+is unreadable, the usual finding follows.
+
+Files in `/dev/shm` are watched like others; the rest of `/dev`, `/proc` and `/sys` is not.
+
+Not seen: content that keeps a valid document header or is written as text (Base64),
+files under 512 bytes, file types that are not listed (databases, disk images, logs),
+encryption slower than five files in ten minutes, `io_uring` opens, 32-bit system
+calls, and folders a process opened and closed before the agent could look. The
+detector needs the eBPF sensor.
+
+### Who did it
+
+**As shipped, the agent does not prove it.** The finding names the process that opened or
+renamed the files, with `"attribution": "unproven"`, `"unproven_because":
+["writers_not_watched"]`, confidence 70 and no `process_start_time`. Usually that is the
+right process, but another user who kept a descriptor may be the one who wrote. Check the
+process before you act on it.
+
+What follows describes the proof. It is attached only if `RELEASED` has an entry for this
+class on Linux, because it costs time at every system call and 39 MB of kernel memory. If it
+cannot be loaded or attached, nothing of it stays and the other sensors run without it.
+
+An open, an unlink or a rename in the records only says where to look. `proof.rs` then asks
+the kernel's own records (`trapd-agent-ebpf/src/file_proof.rs`) who wrote. The finding says
+`"attribution": "proven"`, has confidence 95 and carries `process_start_time`, without which
+nothing acts, only if for **each** counted file
+
+- one process alone wrote this inode since the open (or since its birth), and at that
+  moment nobody else had it open for writing or mapped,
+- no other user and no container ever wrote it, as far back as records go,
+- it, its parent or a child of the same parent had read the original,
+- none of them had read a file of the same name that belongs to another user, and the
+  writer is no installed mirror program (rsync, rclone, restic, git and others),
+- user, user namespace and depth of the process list are the same along the chain; it
+  ends where they change,
+- the file is on ext4, xfs, f2fs, tmpfs, bcachefs or zfs. On overlayfs and btrfs the
+  device numbers may not match; then nothing is proven,
+- no record was lost or evicted meanwhile, and no program moved content between files with
+  an ioctl (`EXT4_IOC_MOVE_EXT` and the like).
+
+Otherwise `unproven_because` lists what was missing for the files: `writer_not_seen`,
+`not_one_writer`, `open_for_others`, `written_by_other_user`, `user_not_known`,
+`original_not_read`, `copied_from_other_user`, `controlled_by_other_user`,
+`mirror_program`, `remover_not_seen`, `remover_not_related`, `file_system`,
+`records_incomplete` or, if each file is proven but not five for one process,
+`not_one_process`. The kernel also forgets what was read when more than 65,536 files were
+read since. That is not counted and shows as `original_not_read`.
+
+Files controlled by one other user (by owner, folder, or write permission) do not suffice:
+the largest share of a single one is left out of the five. **So ransomware that runs as
+root and finds only the files of one user would be reported and not stopped.** Neither is
+anything on arm64 or without kernel BTF, where there is no proof; the detector
+`ebpf:file_encryption/proof` says so.
+
+Known ways that remain to have a process of somebody else stopped, all of which need that
+process to destroy five files of its own:
+
+- A program of root that fetches content over the network, compares it with its own copy
+  and overwrites that, and is neither part of a service nor on the list of mirrors: a
+  synchronisation script of one's own, started from a login session.
+- A process that hands a writable descriptor or mapping to a process of another user. Its
+  direct writes are seen, those through `io_uring` or a race with the descriptor table may
+  not be.
+- Content prepared by another user in files that belong to root by now, if it was written
+  before the agent started or the inode version was changed afterwards.
+- Access given by POSIX ACLs to files with a group of one member is not looked at.
+- Another user who can feed input to a job that encrypts files of root and removes the
+  originals. Such a job would be stopped anyway, see next.
+
+**Encryption a user wants can look the same.** A loop of `gpg`, `age` or `openssl` that
+removes five or more originals is reported, and a pilot would stop it. restic, borg,
+duplicity and encrypted archives leave the originals alone and are not. For the first
+kind set an exception before the pilot. It must name the process that is named in the
+finding. For a script that is the interpreter, and then *every* script it runs is
+excepted, so give such a job a program of its own, or leave the host out of the pilot.
 
 ## Config
 
@@ -84,7 +205,103 @@ record is stored before the action runs and sent until the backend confirms it:
 `process_start_time` is text, because Windows times do not fit a JSON number. 400, 404,
 409 and 413 are final; the telemetry event of the action was sent anyway.
 
+## Validation as shipped (report only)
+
+Measured on 2026-12-25 on the virtual machine described below, with the shipped `RELEASED`
+list, a `--release` build, real eBPF records and real processes:
+
+| Runs | Result |
+|---|---|
+| 54 attacks: 27 variants, twice each, 200 documents per attack | 54 found with exactly one finding each, nothing acted on |
+| Encryption by a user who holds leases on 30 files | reported as locked within 12 seconds, as encryption after the kernel had ended the leases |
+| 57 everyday programs, 60 documents each | 0 findings |
+| 5 kinds of encryption a user may want | `age` loop and `git-crypt lock` reported; gocryptfs (two ways) and `zip -P` not |
+
+Cost of the sensor as shipped, compared with the agent that attached the proof (best of 15
+runs, one thread, other work on the machine):
+
+| | No agent | With proof | As shipped |
+|---|---|---|---|
+| `getppid` | 89 ns | 119 ns | 112 ns |
+| `pread` | 223 ns | 326 ns | 251 ns |
+| `pwrite` | 248 ns | 420 ns | 272 ns |
+| Memory of all eBPF maps | | 63.8 MB | 24.9 MB |
+
+This says nothing about real workstations, see "Not tested" below.
+
+## Validation of the pilot (not released)
+
+Measured on 2026-12-25 on one virtual machine: Linux 6.18 (Firecracker, x86-64, 4 cores
+shared with other builds, ext4, no systemd), agent code built with `--release`. Real were
+the eBPF sensor, the detector, the classification, the prevention engine, the processes,
+the users and the SIGKILL. The release of the pilot and its setting were put in directly,
+so signature and transport of the config were not part of the runs.
+
+| Runs | Result |
+|---|---|
+| 216 attacks: 27 variants, 8 times each, 200 documents (22 MB) per attack, in two series | 216 stopped |
+| Files lost before the kill | median 9 in both series; 95 % at most 39 and 47; worst 185 and 95 |
+| 27 attacks from outside the mount namespace of the agent, as with the shipped unit | 27 stopped, median 9, worst 141 |
+| 52 attacks with only the capabilities of the shipped unit | 52 stopped, median 9, worst 181 |
+| 10 ways in which a user without rights tries to have a process of root stopped, 5 times each | the process of root survived all 50 and was never named with proof |
+| 57 everyday programs, 60 documents each | 0 kills, 0 findings |
+| 5 kinds of encryption a user may want | `age` loop killed; `git-crypt lock` reported; gocryptfs (two ways) and `zip -P` neither |
+
+These runs were made before findings of one run were merged. Since then only the named
+process is stopped, no longer its workers one by one. A short series with that code stopped
+54 of 54 attacks (median 9 files lost, worst 159), and the process of root survived all 10
+ways once. Repeat the full series before a release. A series before these missed 2 of 108: one attack
+because of a fault that is fixed since, and one because **a compiled program was through
+with all 200 files in about 26 ms.** That can happen again: a fast program is through with
+a small folder before any reaction after the fact. Expect the loss of five files at least,
+about ten usually, and up to all files that can be written in some tens of milliseconds.
+Programs that split the work among processes without a common parent lose the most,
+because each of them is judged alone. The kill waits until its intent is on disk. That
+took 3 to 7 ms here; a separate measurement of a synced 4 KB write while 3 GB were being
+written gave 22 ms median and 127 ms at most.
+
+The attacks: overwriting in place, truncating, new file and unlink, random names, rename
+before or after, replace by rename, restored times, `mmap`, every second block only,
+slow, threads, forked workers, orphaned workers, one process per file, relative paths,
+directory descriptors, shell loops with `openssl` and `gpg`, `xargs -P`, Perl, an own
+mount namespace, a compiled program.
+
+The user without rights: a parent of root with one process of the user per file, and with
+one for all files; descriptors and mappings kept from before the files went to root, while
+root only opens, writes too, or writes later; noise in files that root then edits, mirrors
+with `rsync --checksum --inplace` or with a script of its own; uploads that root encrypts.
+One process of the user per file is not reported at all, because nobody reaches five.
+
+The everyday programs: tar, gzip, bzip2, xz, zstd, zip, lzma, brotli, rsync, cp, git, git-lfs,
+gpg and openssl on one file, signing, encrypted dumps over yesterday's, sed, shred, rm,
+sqlite with `VACUUM`, logs, logrotate, image conversion in place, a web build with
+precompressed assets twice, a folder shared by two users, installers (dpkg, pip, npm,
+self-extracting, each also over an existing installation), cargo, restic, borg, duplicity.
+
+**Not tested:** any other kernel, distribution or file system (the eBPF programs have
+passed the verifier of this kernel only), a host with systemd, where `service_process` is
+decided by the control group (unit tests only), containers, `io_uring` and AIO writers,
+network file systems, remote rsync, real ransomware, real workstations, and hosts under
+sustained load.
+
+**This is not the gate K6.** K6 asks for 30 benign endpoint-days in the lab and 300
+endpoint-days in shadow on the fleet. Neither was measured, so there is no figure here for
+the misfire rate.
+
+To repeat (root; about 60 s for the attacks with `TRAPD_LAB_REPEAT=4`, 170 s for the
+everyday programs, 45 s for the other user):
+
+```sh
+cargo xtask build-ebpf --release
+cargo test --release -p trapd-agent --bin trapd-agent --no-run   # prints the binary
+sudo TRAPD_EBPF_PATH=$PWD/target/bpfel-unknown-none/release/trapd-agent-exec \
+  <binary> --ignored --nocapture --test-threads 1 ransomware_lab
+```
+
 ## Reversal
+
+A pilot ends by itself: from `expires_at` on, without a proven time, or when the config
+no longer holds it, the class only reports. The finding stays.
 
 A kill cannot be undone. Isolation stays until a signed `deisolate_network`
 command or an offline recovery (`deploy/OFFLINE-RECOVERY.md`) lifts it, also

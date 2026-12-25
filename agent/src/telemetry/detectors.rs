@@ -847,6 +847,8 @@ mod tests {
             "collectors/windows/sensor_supervisor.rs",
             // Hooks its nested FimCollector itself (started/finished/report_failure).
             "collectors/linux/filesystem.rs",
+            // Compiled for tests only: the lab run needs the real sensor.
+            "prevention/engine/ransomware_lab_tests.rs",
             // This test's own pattern literal.
             "telemetry/detectors.rs",
         ];

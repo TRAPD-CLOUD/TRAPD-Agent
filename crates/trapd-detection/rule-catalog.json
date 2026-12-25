@@ -1173,6 +1173,19 @@
    "window_s": 3600
   },
   {
+   "base": "critical",
+   "base_from_event": false,
+   "container_bump": false,
+   "dedup": "subject",
+   "id": "ransomware.file_encryption",
+   "max": "critical",
+   "mode": "alert",
+   "root_bump": false,
+   "tactic": "TA0040 Impact",
+   "technique": "T1486",
+   "window_s": 900
+  },
+  {
    "base": "high",
    "base_from_event": false,
    "container_bump": false,
