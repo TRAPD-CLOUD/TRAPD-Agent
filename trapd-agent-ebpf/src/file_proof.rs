@@ -235,8 +235,13 @@ fn file_of(fd: u64) -> Option<(usize, usize)> {
     is_regular(inode).then_some((file, inode))
 }
 
+/// Not an `Option`: the compiler reads the fields of a `None` from the stack
+/// before it looks whether there are any, which verifiers before Linux 6.3 (and
+/// without the backport) reject as a read of uninitialised memory.
 #[derive(Clone, Copy)]
 struct Users {
+    /// Without it the rest means nothing.
+    known: bool,
     uids: [u32; 3],
     user_ns: usize,
     pid_ns: usize,
@@ -244,14 +249,12 @@ struct Users {
 }
 
 #[inline(always)]
-fn users(task: usize) -> Option<Users> {
+fn users(task: usize) -> Users {
     let cred: usize = read(task, TASK_CRED);
     let pid: usize = read(task, TASK_PID);
     let user_ns: usize = read(cred, CRED_USER_NS);
-    if cred == 0 || pid == 0 || user_ns == 0 {
-        return None;
-    }
-    Some(Users {
+    Users {
+        known: cred != 0 && pid != 0 && user_ns != 0,
         uids: [
             read(cred, CRED_UID),
             read(cred, CRED_EUID),
@@ -260,12 +263,14 @@ fn users(task: usize) -> Option<Users> {
         user_ns,
         pid_ns: read(read(task, TASK_PROXY), PROXY_PID_NS),
         level: read(pid, PID_LEVEL),
-    })
+    }
 }
 
 #[inline(always)]
 fn same(a: &Users, b: &Users) -> bool {
-    a.uids[0] == b.uids[0]
+    a.known
+        && b.known
+        && a.uids[0] == b.uids[0]
         && a.uids[1] == b.uids[1]
         && a.uids[2] == b.uids[2]
         && a.user_ns == b.user_ns
@@ -298,16 +303,17 @@ fn emit(kind: u32, inode: usize) -> i32 {
     ev.flags = 0;
     ev.pid_ns = 0;
     ev.level = u64::MAX;
-    if let Some(own) = users(task) {
+    let own = users(task);
+    if own.known {
         ev.uids[0] = own.uids[0];
         ev.uids[1] = own.uids[1];
         ev.uids[2] = own.uids[2];
         ev.pid_ns = own.pid_ns as u64;
         ev.level = own.level as u64;
         ev.flags |= USERS_KNOWN;
-        if parent != 0 && users(parent).is_some_and(|p| same(&own, &p)) {
+        if same(&own, &users(parent)) {
             ev.flags |= SAME_PARENT;
-            if grandparent != 0 && users(grandparent).is_some_and(|p| same(&own, &p)) {
+            if same(&own, &users(grandparent)) {
                 ev.flags |= SAME_GRANDPARENT;
             }
         }
@@ -408,10 +414,7 @@ fn note_read(file: usize, inode: usize) -> i32 {
     let task = unsafe { bpf_get_current_task() } as usize;
     let (parent, ppid, parent_start) = crate::task::parent_of(task);
     // What another user reads says nothing about the parent.
-    let own = match (users(task), users(parent)) {
-        (Some(own), Some(above)) => same(&own, &above),
-        _ => false,
-    };
+    let own = same(&users(task), &users(parent));
     if ppid > 1 && own {
         key.pid = ppid as u64;
         value.start_ns = parent_start;
