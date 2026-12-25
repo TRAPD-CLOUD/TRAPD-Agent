@@ -2227,7 +2227,9 @@ mod tests {
     #[test]
     fn a_program_on_a_silent_mount_is_not_looked_at() {
         let dir = PathBuf::from(format!("/opt/trapd-test-{}", uuid::Uuid::new_v4()));
-        if std::fs::create_dir(&dir).is_err() {
+        // The program must be one of root. Others can write to `/opt` on some hosts.
+        // SAFETY: only returns a number.
+        if unsafe { libc::geteuid() } != 0 || std::fs::create_dir(&dir).is_err() {
             eprintln!("skipped: needs root");
             return;
         }

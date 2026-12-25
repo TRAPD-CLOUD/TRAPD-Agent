@@ -872,13 +872,19 @@ pub(super) mod tests {
             let _ = ended.send((before, refused, kept, is_open()));
         });
         let looks = end.recv_timeout(Duration::from_secs(5));
-        // SAFETY: the child from above, not yet waited for.
+        let mut status = 0;
+        // SAFETY: the child from above, not yet waited for, and a valid number.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
+            libc::waitpid(pid, &mut status, 0);
         }
         drop(daemon);
         std::fs::remove_dir_all(dir).unwrap();
+        // Everybody can open `/dev/fuse` on some hosts, but not mount.
+        if libc::WIFEXITED(status) {
+            eprintln!("skipped: needs the right to mount");
+            return;
+        }
         let missing = std::io::ErrorKind::NotFound;
         assert_eq!(
             looks,
