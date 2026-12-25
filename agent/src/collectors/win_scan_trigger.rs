@@ -32,8 +32,11 @@ pub const REMOTE_THREAD: &str = "remote_thread";
 pub const FOLLOW_UPS_MS: [u64; 4] = [0, 3_000, 10_000, 30_000];
 /// Process generations with scans ahead of them.
 const MAX_PLANS: usize = 64;
-/// Scans handed out per call of [`take_due`], that is per second.
+/// Scans handed out per second.
 pub const MAX_PER_TICK: usize = 4;
+/// Least time between two handouts. A little under a second, so that a timer
+/// that fires slightly early is not turned away.
+const TICK_MS: u64 = 900;
 
 /// One scan that is due now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,8 @@ impl Plan {
 #[derive(Debug, Default)]
 struct Scheduler {
     plans: Vec<Plan>,
+    /// Time of the last handout.
+    handed_out: Option<u64>,
     counters: BTreeMap<&'static str, u64>,
 }
 
@@ -143,6 +148,22 @@ impl Scheduler {
         out
     }
 
+    /// As [`Self::take_due`] at the fixed rate, however often it is asked: a
+    /// sweep asks after every process.
+    fn take_paced(&mut self, now_ms: u64) -> Vec<ScanRequest> {
+        if self
+            .handed_out
+            .is_some_and(|last| now_ms.saturating_sub(last) < TICK_MS)
+        {
+            return Vec::new();
+        }
+        let due = self.take_due(now_ms, MAX_PER_TICK);
+        if !due.is_empty() {
+            self.handed_out = Some(now_ms);
+        }
+        due
+    }
+
     fn forget(&mut self, pid: i32, start: u64) {
         self.plans
             .retain(|p| p.request.pid != pid || p.request.process_start_time != start);
@@ -174,9 +195,10 @@ pub fn request_scan(pid: i32, start_time: u64, reason: &'static str) -> bool {
     .unwrap_or(false)
 }
 
-/// Scans due at `now_ms` (any monotonic clock, always the same one).
+/// Scans due at `now_ms` (any monotonic clock, always the same one), at most
+/// [`MAX_PER_TICK`] per second. Cheap when nothing is due.
 pub fn take_due(now_ms: u64) -> Vec<ScanRequest> {
-    with(|s| s.take_due(now_ms, MAX_PER_TICK)).unwrap_or_default()
+    with(|s| s.take_paced(now_ms)).unwrap_or_default()
 }
 
 /// Drop the remaining scans of a process that is gone.
@@ -273,6 +295,22 @@ mod tests {
         seen.extend(pids(s.take_due(4_000, 2)));
         seen.sort_unstable();
         assert_eq!(seen, (100..110).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn asking_more_often_does_not_raise_the_rate() {
+        let mut s = Scheduler::default();
+        for pid in 100..110 {
+            s.request(req(pid));
+        }
+        let handed: Vec<usize> = (0..=20).map(|i| s.take_paced(i * 100).len()).collect();
+        assert_eq!((handed[0], handed[9], handed[18]), (4, 4, 2));
+        assert_eq!(handed.iter().sum::<usize>(), 10);
+        // An empty answer does not delay a request that arrives right after.
+        s.plans.clear();
+        assert!(s.take_paced(50_000).is_empty());
+        s.request(req(200));
+        assert_eq!(pids(s.take_paced(50_001)), [200]);
     }
 
     #[test]

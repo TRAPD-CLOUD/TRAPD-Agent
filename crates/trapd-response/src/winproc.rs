@@ -274,14 +274,14 @@ struct Committed {
     protect: u32,
 }
 
-/// Walk the address space of `p` and return every committed region that is not
-/// `PAGE_NOACCESS` / `PAGE_GUARD`. The walk is bounded: a pathological address
-/// space must not spin the caller.
-fn committed_regions(p: &Process) -> Vec<Committed> {
-    use windows_sys::Win32::System::Memory::{
-        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
-    };
-    let mut out = Vec::new();
+/// Call `f` for every region of the address space of `p` until it returns
+/// `false`. Whether the walk reached the end: it is bounded, a pathological
+/// address space must not spin the caller.
+fn walk_regions(
+    p: &Process,
+    mut f: impl FnMut(&windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION) -> bool,
+) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION};
     let mut address: usize = 0;
     for _ in 0..200_000 {
         // SAFETY: zeroed POD out-parameter; `p.0` is a valid handle.
@@ -295,27 +295,42 @@ fn committed_regions(p: &Process) -> Vec<Committed> {
             )
         };
         if got == 0 {
-            break;
+            return true;
         }
-        let base = info.BaseAddress as usize;
-        let size = info.RegionSize;
-        if info.State == MEM_COMMIT
-            && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
-            && info.Protect != 0
-        {
-            out.push(Committed {
-                base,
-                size,
-                kind: info.Type,
-                protect: info.Protect,
-            });
+        if !f(&info) {
+            return false;
         }
-        match base.checked_add(size) {
+        match (info.BaseAddress as usize).checked_add(info.RegionSize) {
             Some(next) if next > address => address = next,
-            _ => break,
+            _ => return true,
         }
     }
+    false
+}
+
+/// Every committed region that is not `PAGE_NOACCESS` / `PAGE_GUARD`.
+fn committed_regions(p: &Process) -> Vec<Committed> {
+    let mut out = Vec::new();
+    walk_regions(p, |info| {
+        out.extend(accessible(info));
+        true
+    });
     out
+}
+
+fn accessible(
+    info: &windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION,
+) -> Option<Committed> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    (info.State == MEM_COMMIT
+        && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && info.Protect != 0)
+        .then_some(Committed {
+            base: info.BaseAddress as usize,
+            size: info.RegionSize,
+            kind: info.Type,
+            protect: info.Protect,
+        })
 }
 
 /// Read up to `buf.len()` bytes at `address`; returns the number read.
@@ -405,32 +420,71 @@ pub struct InspectedRegion {
 /// whole process table; unlike [`dump_memory`] it is read-only inspection, so
 /// it is not subject to the destructive-action guard.
 pub fn inspect_unbacked_executable(pid: i32, max_regions: usize) -> Result<Vec<InspectedRegion>> {
-    use crate::winmem::{looks_like_pe, WinRegion};
     use windows_sys::Win32::System::Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
     let p = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
-    let mut out = Vec::new();
-    for r in committed_regions(&p) {
-        let region = WinRegion {
-            base: r.base as u64,
-            size: r.size as u64,
-            kind: r.kind,
-            protect: r.protect,
-        };
-        if !region.is_unbacked_executable() {
-            continue;
+    Ok(survey(&p, max_regions, std::time::Duration::MAX).unbacked)
+}
+
+/// What one walk over an address space found.
+pub struct Survey {
+    /// See [`inspect_unbacked_executable`].
+    pub unbacked: Vec<InspectedRegion>,
+    /// Bases of all mapped image sections, whatever the loader list says.
+    pub images: Vec<u64>,
+    /// `false` when a limit (regions, time) ended the walk or left some out.
+    pub complete: bool,
+}
+
+/// Bound on image bases collected in one process.
+const MAX_IMAGES: usize = 8192;
+
+fn survey(p: &Process, max_regions: usize, time: std::time::Duration) -> Survey {
+    use crate::winmem::{looks_like_pe, WinRegion};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE};
+    let started = std::time::Instant::now();
+    let mut unbacked = Vec::new();
+    let mut images: Vec<u64> = Vec::new();
+    let mut left_out = false;
+    let finished = walk_regions(p, |info| {
+        if info.State == MEM_COMMIT && info.Type == MEM_IMAGE {
+            let base = info.AllocationBase as u64;
+            // The regions of one image follow each other.
+            if images.last() != Some(&base) {
+                if images.len() < MAX_IMAGES {
+                    images.push(base);
+                } else {
+                    left_out = true;
+                }
+            }
         }
-        let mut head = [0u8; 1024];
-        let n = read_at(&p, r.base, &mut head);
-        out.push(InspectedRegion {
-            region,
-            header_is_pe: looks_like_pe(&head[..n]),
-        });
-        if out.len() >= max_regions {
-            break;
+        if let Some(r) = accessible(info) {
+            let region = WinRegion {
+                base: r.base as u64,
+                size: r.size as u64,
+                kind: r.kind,
+                protect: r.protect,
+            };
+            if region.is_unbacked_executable() {
+                if unbacked.len() < max_regions {
+                    let mut head = [0u8; 1024];
+                    let n = read_at(p, r.base, &mut head);
+                    unbacked.push(InspectedRegion {
+                        region,
+                        header_is_pe: looks_like_pe(&head[..n]),
+                    });
+                } else {
+                    left_out = true;
+                }
+            }
         }
+        started.elapsed() < time
+    });
+    Survey {
+        unbacked,
+        images,
+        complete: finished && !left_out,
     }
-    Ok(out)
 }
 
 /// Win32 start address of every thread in the system, grouped by owning
@@ -524,6 +578,14 @@ pub struct MappedImage {
     pub base: u64,
 }
 
+/// The loader list of a process.
+pub struct ModuleList {
+    pub modules: Vec<LoadedModule>,
+    /// `false` when it has more than [`MAX_MODULES`] entries or some of them
+    /// could not be read.
+    pub complete: bool,
+}
+
 /// Bounded upper limit on modules enumerated in one process.
 const MAX_MODULES: usize = 4096;
 
@@ -603,8 +665,15 @@ impl ProcessReader {
         })
     }
 
+    /// One walk over the address space: executable memory without an image, at
+    /// most `max_regions`, and all mapped images. Ends after `time`.
+    pub fn survey(&self, max_regions: usize, time: std::time::Duration) -> Survey {
+        survey(&self.p, max_regions, time)
+    }
+
     /// Modules loaded in the process (full paths), at most [`MAX_MODULES`].
-    pub fn modules(&self) -> Vec<LoadedModule> {
+    /// The list lives in the process, which can change it.
+    pub fn modules(&self) -> ModuleList {
         use windows_sys::Win32::System::ProcessStatus::{
             EnumProcessModulesEx, GetModuleFileNameExW, GetModuleInformation, LIST_MODULES_ALL,
             MODULEINFO,
@@ -623,13 +692,14 @@ impl ProcessReader {
                 )
             };
             if ok == 0 {
-                return Vec::new();
+                break;
             }
             let count = needed as usize / std::mem::size_of::<*mut core::ffi::c_void>();
-            if count > handles.len() && count <= MAX_MODULES {
-                handles.resize(count + 64, std::ptr::null_mut());
+            if count > handles.len() && handles.len() < MAX_MODULES {
+                handles.resize((count + 64).min(MAX_MODULES), std::ptr::null_mut());
                 continue;
             }
+            let mut complete = count <= handles.len();
             let mut out = Vec::with_capacity(count.min(handles.len()));
             for &m in &handles[..count.min(handles.len())] {
                 let mut name = [0u16; 1024];
@@ -653,11 +723,19 @@ impl ProcessReader {
                         base: mi.lpBaseOfDll as u64,
                         size: u64::from(mi.SizeOfImage),
                     });
+                } else {
+                    complete = false;
                 }
             }
-            return out;
+            return ModuleList {
+                modules: out,
+                complete,
+            };
         }
-        Vec::new()
+        ModuleList {
+            modules: Vec::new(),
+            complete: false,
+        }
     }
 
     /// Exactly `len` bytes at `address`, or `None` when any of them is unreadable.

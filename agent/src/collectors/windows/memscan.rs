@@ -31,7 +31,7 @@ use crate::collectors::etw_map::{device_to_dos, DeviceMap};
 use crate::collectors::mem_finding::{
     finding_to_detection, windows_context_dedup_key, MemFindingKey,
 };
-use crate::collectors::win_api_check::{self as check, Checker, Mapped, Subject};
+use crate::collectors::win_api_check::{self as check, Checker, Limits, Mapped, Subject};
 use crate::collectors::win_api_integrity::{self as api, HookTrust, TrustRoots};
 use crate::collectors::win_mem_rules::{classify, is_jit_module, is_jit_process, RegionContext};
 use crate::collectors::win_scan_trigger::{self as trigger, ScanRequest};
@@ -86,6 +86,13 @@ impl ScanState {
 const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 /// Module files kept in memory for the duration of one scan.
 const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
+/// Time for the entry points of one process, and for walking its memory. Both
+/// are far above what an ordinary process needs; they bound what a process can
+/// cost that is built to be expensive.
+const PROCESS_TIME: Duration = Duration::from_secs(2);
+/// Time after which a sweep no longer compares `amsi.dll` and `ntdll.dll`
+/// copies from outside the system directories.
+const SWEEP_TIME: Duration = Duration::from_secs(10);
 
 /// Where hooks of other security products may lead: the operator's list and
 /// the program directories of this host.
@@ -142,6 +149,8 @@ impl check::Target for LiveProcess<'_> {
 /// asks for the same module again and again.
 struct Disk<'a> {
     roots: &'a TrustRoots,
+    /// Start of the scan these answers belong to.
+    started: std::time::Instant,
     files: RefCell<HashMap<String, Rc<Vec<u8>>>>,
     signed: RefCell<HashMap<String, bool>>,
 }
@@ -150,6 +159,7 @@ impl<'a> Disk<'a> {
     fn new(roots: &'a TrustRoots) -> Self {
         Self {
             roots,
+            started: std::time::Instant::now(),
             files: RefCell::default(),
             signed: RefCell::default(),
         }
@@ -183,53 +193,100 @@ impl check::Files for Disk<'_> {
                 .or_insert_with(|| super::sweeper_identity::signed_and_protected(p))
         })
     }
+
+    fn is_system(&self, path: &str) -> bool {
+        api::is_system_module(path, &self.roots.windows)
+    }
 }
 
-/// AMSI/ETW findings for one process generation. A sweep looks only at
-/// processes that loaded `amsi.dll`; a trigger is reason enough by itself.
-fn check_entry_points(
+/// What one look at a process found.
+struct Inspection {
+    /// AMSI/ETW findings, each proven through the open handle.
+    patched: SweepFindings,
+    unbacked: Vec<winproc::InspectedRegion>,
+}
+
+/// AMSI/ETW findings and executable memory of one process generation, through
+/// one handle. A sweep compares the entry points only in processes that loaded
+/// `amsi.dll`; a trigger is reason enough by itself. `None` when the process
+/// cannot be opened.
+fn inspect(
     checker: &mut Checker,
-    subject: &Subject<'_>,
+    subject: &mut Subject<'_>,
     devices: &DeviceMap,
     disk: &Disk<'_>,
     budget: usize,
-) -> SweepFindings {
+) -> Option<Inspection> {
     let reader = match winproc::ProcessReader::open(subject.pid, subject.start) {
         Ok(reader) => reader,
         Err(winproc::ReadError::AccessDenied) => {
             checker.count("access_denied");
-            return Vec::new();
+            return None;
         }
         Err(winproc::ReadError::Gone) => {
             checker.count("process_gone");
             trigger::forget(subject.pid, subject.start);
-            return Vec::new();
+            return None;
         }
     };
-    let modules: Vec<(String, u64)> = reader
-        .modules()
-        .into_iter()
-        .map(|m| (m.path, m.base))
-        .collect();
-    if modules.is_empty() {
-        // Exiting, or so young that its loader list does not exist yet.
-        checker.count("modules_unreadable");
-        return Vec::new();
-    }
-    if subject.trigger.is_none() && !api::loads_amsi(modules.iter().map(|(p, _)| p.as_str())) {
-        return Vec::new();
-    }
+    let list = reader.modules();
+    let modules: Vec<(String, u64)> = list.modules.into_iter().map(|m| (m.path, m.base)).collect();
     let process = LiveProcess { reader, devices };
-    let mut found = checker.check(subject, &modules, &process, disk, budget);
-    if !found.is_empty() {
-        // The process can rewrite what its loader data says about its image;
-        // suppressions match on this path, so it comes from the kernel.
-        let exe = crate::telemetry::identity::windows_process_image(subject.pid);
-        for corr in found.iter_mut().filter_map(|(_, d)| d.correlation.as_mut()) {
-            corr.exe = exe.clone();
+    let started = std::time::Instant::now();
+    let over = || {
+        if started.elapsed() >= PROCESS_TIME {
+            Some("process_time_used_up")
+        } else if disk.started.elapsed() >= SWEEP_TIME {
+            Some("sweep_time_used_up")
+        } else {
+            None
+        }
+    };
+    let limits = |findings| Limits {
+        findings,
+        over: &over,
+    };
+    // `subject.exe` below: the process can rewrite what its loader data says
+    // about its image, and suppressions match on this path, so it comes from
+    // the kernel. Asked for before the check, because the process may be gone
+    // by the time a patch is proven.
+    let mut patched = Vec::new();
+    let mut checked = false;
+    if modules.is_empty() {
+        // Exiting, so young that its loader list does not exist yet, or the
+        // list was destroyed; the memory map below still names the modules.
+        checker.count("modules_unreadable");
+    } else {
+        if !list.complete {
+            checker.count("module_list_incomplete");
+        }
+        checked =
+            subject.trigger.is_some() || api::loads_amsi(modules.iter().map(|(p, _)| p.as_str()));
+        if checked {
+            subject.exe = crate::telemetry::identity::windows_process_image(subject.pid);
+            patched = checker.check(subject, &modules, &process, disk, limits(budget));
         }
     }
-    found
+
+    let survey = process.reader.survey(MAX_REGIONS_PER_PROCESS, PROCESS_TIME);
+    if !survey.complete {
+        checker.count("memory_walk_incomplete");
+    }
+    let hidden = check::unlisted(&survey.images, &modules, &process);
+    if !modules.is_empty() && !hidden.is_empty() {
+        checker.count("unlisted_modules");
+    }
+    let checked = checked || (modules.is_empty() && subject.trigger.is_some());
+    let rest = check::after_unlisted(checked, modules, hidden);
+    if !rest.is_empty() {
+        subject.exe = crate::telemetry::identity::windows_process_image(subject.pid);
+        let left = budget.saturating_sub(patched.len());
+        patched.extend(checker.check(subject, &rest, &process, disk, limits(left)));
+    }
+    Some(Inspection {
+        patched,
+        unbacked: survey.unbacked,
+    })
 }
 
 /// Whether only SYSTEM, Administrators and TrustedInstaller can modify the
@@ -289,7 +346,15 @@ fn image_path(known: Option<&std::path::Path>, pid: i32) -> Option<String> {
 
 /// One blocking sweep over every process. Returns the new findings and the set
 /// of live generations (to forget findings of exited or reused PIDs).
-fn sweep(own_pid: i32, state: &mut ScanState) -> (SweepFindings, LiveGenerations) {
+///
+/// `between` runs after every process. It serves the triggered scans, which
+/// must not wait until a sweep with expensive processes is through, and
+/// returns the generations it scanned.
+fn sweep(
+    own_pid: i32,
+    state: &mut ScanState,
+    between: &mut dyn FnMut(&mut ScanState) -> Vec<(i32, u64)>,
+) -> (SweepFindings, LiveGenerations) {
     let sys = snapshot_processes();
     let mut findings = Vec::new();
     let mut live = HashSet::new();
@@ -337,6 +402,9 @@ fn sweep(own_pid: i32, state: &mut ScanState) -> (SweepFindings, LiveGenerations
         ) {
             live.insert((pid, start));
         }
+        // Processes younger than the snapshot are alive as well; forgetting
+        // them would report them again.
+        live.extend(between(state));
     }
     (findings, live)
 }
@@ -377,8 +445,10 @@ fn scan_triggered(own_pid: i32, due: Vec<ScanRequest>, state: &mut ScanState) ->
     findings
 }
 
-/// Scan one process generation and append what is new. `false` when the PID
-/// belongs to another generation by the end; nothing is reported then.
+/// Scan one process generation and append what is new. `false` when the
+/// process is gone by the end. A patched entry point was proven through the
+/// open handle and is reported all the same; what depends on data gathered by
+/// PID is not.
 fn scan_process(
     mut subject: Subject<'_>,
     known_image: Option<&std::path::Path>,
@@ -391,15 +461,18 @@ fn scan_process(
     let (pid, process_start_time) = (subject.pid, subject.start);
     let same_generation =
         || crate::telemetry::identity::process_start_time(pid) == Some(process_start_time);
-    subject.exe = image_path(known_image, pid);
-    let image = subject.exe.clone();
+    let image = image_path(known_image, pid);
     let name = subject.name;
     let budget = MAX_SWEEP_FINDINGS.saturating_sub(findings.len());
-    let patched = check_entry_points(&mut state.api, &subject, devices, disk, budget);
-    // Unreadable (protected / exited) processes are skipped silently: a
+    // Unreadable (protected / exited) processes are skipped (counted): a
     // sweep that fails per process must not fail as a whole.
-    let regions =
-        winproc::inspect_unbacked_executable(pid, MAX_REGIONS_PER_PROCESS).unwrap_or_default();
+    let regions = match inspect(&mut state.api, &mut subject, devices, disk, budget) {
+        Some(found) => {
+            findings.extend(found.patched);
+            found.unbacked
+        }
+        None => Vec::new(),
+    };
     let mut process_findings = Vec::new();
     // Resolve the (more expensive) module list only when a rule would
     // actually fire for the process name alone.
@@ -440,7 +513,6 @@ fn scan_process(
     if !same_generation() {
         return false;
     }
-    findings.extend(patched);
     // Hash the on-disk image once per process, and only when a finding is
     // actually new, so suppressions can match `sha256` as well as `exe`.
     // This identifies the file at that path, not the in-memory image of a
@@ -563,8 +635,21 @@ impl Collector for MemScanCollector {
             last_sweep = Some(tokio::time::Instant::now());
 
             let mut state = self.state.clone();
+            let (sender, agent, host) = (tx.clone(), agent_id.clone(), hostname.clone());
             let swept = tokio::task::spawn_blocking(move || {
-                let (findings, live) = sweep(own_pid, &mut state);
+                let mut between = |state: &mut ScanState| {
+                    let due = trigger::take_due(started.elapsed().as_millis() as u64);
+                    if due.is_empty() {
+                        return Vec::new();
+                    }
+                    let scanned = due.iter().map(|r| (r.pid, r.process_start_time)).collect();
+                    for (severity, det) in scan_triggered(own_pid, due, state) {
+                        // Fails only when the agent stops.
+                        let _ = sender.blocking_send(event(&agent, &host, severity, det));
+                    }
+                    scanned
+                };
+                let (findings, live) = sweep(own_pid, &mut state, &mut between);
                 (findings, live, state)
             })
             .await;
@@ -592,19 +677,31 @@ async fn emit(
     findings: SweepFindings,
 ) -> bool {
     for (severity, det) in findings {
-        let event = AgentEvent::new(
-            agent_id.to_string(),
-            hostname.to_string(),
-            EventClass::Detection,
-            EventAction::Detected,
-            severity,
-            EventData::Detection(Box::new(det)),
-        );
-        if tx.send(event).await.is_err() {
+        if tx
+            .send(event(agent_id, hostname, severity, det))
+            .await
+            .is_err()
+        {
             return false;
         }
     }
     true
+}
+
+fn event(
+    agent_id: &str,
+    hostname: &str,
+    severity: Severity,
+    det: crate::schema::DetectionData,
+) -> AgentEvent {
+    AgentEvent::new(
+        agent_id.to_string(),
+        hostname.to_string(),
+        EventClass::Detection,
+        EventAction::Detected,
+        severity,
+        EventData::Detection(Box::new(det)),
+    )
 }
 
 #[cfg(test)]
@@ -810,6 +907,22 @@ mod tests {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
+    fn check_entry_points(
+        checker: &mut Checker,
+        subject: &Subject<'_>,
+        devices: &DeviceMap,
+        disk: &Disk<'_>,
+        budget: usize,
+    ) -> SweepFindings {
+        let mut subject = Subject {
+            exe: None,
+            ..*subject
+        };
+        inspect(checker, &mut subject, devices, disk, budget)
+            .expect("the process can be opened")
+            .patched
+    }
+
     /// Native: the real ntdll.dll of this Windows build must compare equal, or
     /// every PowerShell would be reported.
     #[test]
@@ -831,7 +944,13 @@ mod tests {
         assert!(etw.is_empty(), "{etw:?}");
         let counters = checker.counters();
         assert!(counters["functions"] >= 2, "{counters:?}");
-        for label in ["export_missing", "image_updated", "file_unreadable"] {
+        for label in [
+            "export_missing",
+            "image_updated",
+            "file_unreadable",
+            "header_damaged",
+            "memory_walk_incomplete",
+        ] {
             assert_eq!(counters.get(label), None, "{counters:?}");
         }
     }

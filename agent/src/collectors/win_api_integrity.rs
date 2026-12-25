@@ -43,8 +43,38 @@ pub fn prologue_len(function: &str) -> usize {
 pub const RULE_AMSI: &str = "evasion.amsi_patched";
 pub const RULE_ETW: &str = "evasion.etw_patched";
 
+/// Stand in for a function in findings about the damaged headers of a module.
+pub const AMSI_HEADER: &str = "amsi.dll image header";
+pub const NTDLL_HEADER: &str = "ntdll.dll image header";
+
+/// The header "function" of a watched module.
+pub fn header_of(module: &str) -> &'static str {
+    if module == "amsi.dll" {
+        AMSI_HEADER
+    } else {
+        NTDLL_HEADER
+    }
+}
+
+/// `patch` values of findings about a header (see `win_api_check`).
+pub const HEADER_DAMAGED: &str = "header_damaged";
+pub const EXPORTS_DAMAGED: &str = "export_table_damaged";
+
+/// Whether `path` is a module of that name in the system directories, given
+/// the Windows directory in the form of [`TrustRoots::windows`].
+pub fn is_system_module(path: &str, windows: &str) -> bool {
+    let n = normalize(path);
+    let Some(rest) = n.strip_prefix(windows).filter(|_| !windows.is_empty()) else {
+        return false;
+    };
+    ["system32\\", "syswow64\\"]
+        .iter()
+        .filter_map(|d| rest.strip_prefix(d))
+        .any(|name| WATCHED.iter().any(|(m, _)| *m == name))
+}
+
 pub fn rule_for(function: &str) -> &'static str {
-    if function == "AmsiScanBuffer" {
+    if function == "AmsiScanBuffer" || function == AMSI_HEADER {
         RULE_AMSI
     } else {
         RULE_ETW
@@ -329,6 +359,9 @@ pub enum Landing {
     Unbacked,
     /// Code of the hooked module itself.
     SameModule,
+    /// Another module, but the time for this process was used up before its
+    /// file could be checked.
+    Unchecked { path: String },
     /// Another module. `returns`: the code there returns at once.
     Module {
         path: String,
@@ -368,6 +401,7 @@ pub fn judge(
         Landing::Unresolved => tampered("jump_unresolved", None),
         Landing::Unbacked => tampered("jump_to_unbacked_memory", None),
         Landing::SameModule => tampered("jump_inside_module", None),
+        Landing::Unchecked { path } => tampered("jump_target_unchecked", Some(path)),
         Landing::Module {
             path,
             returns: true,
@@ -493,7 +527,7 @@ fn confidence(patch: &str) -> u8 {
     match patch {
         "early_return" | "jump_to_unbacked_memory" | "jump_to_return" | "jump_inside_module" => 90,
         "jump_to_module" => 65,
-        "jump_to_system_module" => 45,
+        "jump_to_system_module" | "jump_target_unchecked" => 45,
         _ => 75,
     }
 }
@@ -510,6 +544,7 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
     let rule = rule_for(f.function);
     let amsi = rule == RULE_AMSI;
     let module = file_name(f.module_path);
+    let header = matches!(f.function, AMSI_HEADER | NTDLL_HEADER);
     let differs = if f.expected.is_some() {
         "differ from the file on disk"
     } else {
@@ -519,11 +554,13 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
         Severity::High,
         DetectionData {
             rule_id: rule.into(),
-            title: if amsi {
-                "AMSI scan function patched in memory".into()
-            } else {
-                "ETW write function patched in memory".into()
-            },
+            title: match (header, amsi) {
+                (true, true) => "Header of amsi.dll damaged in memory",
+                (true, false) => "Header of ntdll.dll damaged in memory",
+                (false, true) => "AMSI scan function patched in memory",
+                (false, false) => "ETW write function patched in memory",
+            }
+            .into(),
             category: "evasion".into(),
             mitre_tactic: Some("TA0005 Defense Evasion".into()),
             // T1562.001 (disable security tools: AMSI), T1562.006 (indicator
@@ -531,10 +568,17 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
             mitre_technique: Some(if amsi { "T1562.001" } else { "T1562.006" }.into()),
             confidence: confidence(patch),
             subject: format!("pid {} ({})", f.pid, f.process_name),
-            detail: format!(
-                "PID {} ({}): the first bytes of {}!{} {} ({})",
-                f.pid, f.process_name, module, f.function, differs, patch
-            ),
+            detail: if header {
+                format!(
+                    "PID {} ({}): the headers of {} in memory are no longer valid ({})",
+                    f.pid, f.process_name, module, patch
+                )
+            } else {
+                format!(
+                    "PID {} ({}): the first bytes of {}!{} {} ({})",
+                    f.pid, f.process_name, module, f.function, differs, patch
+                )
+            },
             evidence: serde_json::json!({
                 "pid": f.pid,
                 "comm": f.process_name,
@@ -852,6 +896,10 @@ mod tests {
             (Landing::Unbacked, tampered("jump_to_unbacked_memory", None)),
             (Landing::SameModule, tampered("jump_inside_module", None)),
             (
+                Landing::Unchecked { path: edr.into() },
+                tampered("jump_target_unchecked", Some(edr)),
+            ),
+            (
                 Landing::Module {
                     path: edr.into(),
                     intact: Some(true),
@@ -964,17 +1012,58 @@ mod tests {
             };
             (event.severity, d.mode)
         };
-        for patch in ["early_return", "modified", "jump_to_module"] {
+        for patch in [
+            "early_return",
+            "modified",
+            "jump_to_module",
+            HEADER_DAMAGED,
+            EXPORTS_DAMAGED,
+        ] {
             assert_eq!(
                 classify(patch),
                 (Severity::High, Some(DetectionMode::Alert)),
                 "{patch}"
             );
         }
-        assert_eq!(
-            classify("jump_to_system_module"),
-            (Severity::Low, Some(DetectionMode::Signal))
-        );
+        for patch in ["jump_to_system_module", "jump_target_unchecked"] {
+            assert_eq!(
+                classify(patch),
+                (Severity::Low, Some(DetectionMode::Signal)),
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_system_directories_hold_system_modules() {
+        let windows = roots("").windows;
+        for path in [
+            r"C:\Windows\System32\amsi.dll",
+            r"\\?\C:\WINDOWS\SysWOW64\NTDLL.dll",
+        ] {
+            assert!(is_system_module(path, &windows), "{path}");
+        }
+        for path in [
+            r"C:\Windows\Temp\amsi.dll",
+            r"C:\Windows\System32\x\amsi.dll",
+            r"C:\Windows\System32\kernel32.dll",
+            r"C:\x\Windows\System32\amsi.dll",
+            r"D:\Windows\System32\amsi.dll",
+        ] {
+            assert!(!is_system_module(path, &windows), "{path}");
+        }
+        assert!(!is_system_module(r"System32\amsi.dll", ""));
+    }
+
+    #[test]
+    fn header_findings_belong_to_the_rule_of_their_module() {
+        let v = tampered(HEADER_DAMAGED, None);
+        for (module, rule) in [("amsi.dll", RULE_AMSI), ("ntdll.dll", RULE_ETW)] {
+            let (_, d) = detection(&facts(header_of(module), &[0; 16]), &v).unwrap();
+            assert_eq!(d.rule_id, rule);
+            assert!(d.title.contains(module), "{}", d.title);
+            assert_eq!(d.evidence["patch"], "header_damaged");
+        }
     }
 
     #[test]
