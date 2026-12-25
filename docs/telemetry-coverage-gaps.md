@@ -103,8 +103,12 @@ It does **not** see:
   first. With more copies each scan goes on where the last one of that process
   stopped, so all are reached within `ceil(copies / limit)` scans. A process with
   thousands of copies still delays a finding that long: 3000 views of the system
-  file take 188 scans, over 90 minutes at a sweep every 30 s;
-  `modules_over_limit` shows it. Copies from elsewhere are left out after 2 s per
+  file take 188 scans, over 90 minutes at a sweep every 30 s, and one that maps
+  16 new views in front of the patched one before each scan delays it without
+  end. Therefore more than 16 system copies leave a low context signal, once per
+  process: `patch: many_copies` (confidence 40, `copies` holds the number). An
+  ordinary process has at most four: `amsi.dll` and `ntdll.dll`, 64 and 32 bit.
+  Too many copies from elsewhere only count as `modules_over_limit`. Copies from elsewhere are left out after 2 s per
   process or 10 s per sweep and keep their turn. A jump target that could not be
   verified within the 2 s is a context signal (`jump_target_unchecked`).
 - **A jump to a harmless function of a signed product module.** The target must
@@ -143,6 +147,11 @@ of the first, and `NtTraceEvent` would look modified. Such a view is not compare
 (`relocated_elsewhere`) if every difference is explained by one other base and
 the kernel confirms the same file mapped there. If it is not, the finding stays
 (`modified`): skipping it would hide a redirected call in the module really used.
+For the same reason a module from the loader list is never excused, nor a view at
+a base where the loader list of any process seen so far has the same file. All
+processes have the real `ntdll.dll` at one base, so taking it off the own list
+does not help once another 32-bit process was scanned; until then only
+`relocated_elsewhere` and `unlisted_modules` show it.
 Only checked with synthetic images; one more reason to keep the backend rules in
 **shadow** until measured.
 
