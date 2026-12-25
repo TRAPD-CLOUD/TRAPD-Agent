@@ -77,16 +77,21 @@ const MAX_CWDS: usize = 8;
 /// How long after the open a file is looked at. The first looks catch a writer
 /// that is done at once, the last ones a slow or a large file.
 const LOOKS_MS: [u64; 8] = [0, 2, 10, 40, 150, 500, 2000, 6000];
+/// Then an existing file is looked at as often as time has passed again, at least
+/// this often: a program can open files long before it encrypts them.
+const LATE: Duration = Duration::from_secs(60);
+const LOOK_LATE: Duration = Duration::from_secs(6);
 /// Records of a process or parent not known yet are tried again.
 const RETRY: Duration = Duration::from_millis(8);
 const RETRIES: u8 = 3;
 /// How long the removal of an original and a new file next to it belong
 /// together.
 const PAIR: Duration = Duration::from_secs(60);
-/// Key, nonce, checksum and the like that encryption adds to a file.
-const MAX_ADDED: u64 = 1024;
-/// How old a read counter may be that is taken for the present one.
-const READ_VALID: Duration = Duration::from_millis(20);
+/// Key, nonce, checksum and the like that encryption adds to a file, and to each
+/// chunk of it.
+fn most_added(bytes: u64) -> u64 {
+    1024 + bytes / 1024
+}
 /// A second open within this time belongs to the first one.
 const REOPENED: Duration = Duration::from_millis(500);
 /// A file younger than this at its open was created by that open.
@@ -574,9 +579,10 @@ struct Watched {
     generation: u64,
     at: SystemTime,
     opened: Instant,
-    write_only: bool,
-    /// What the processes above had read by then, if `write_only`.
-    read_before: Vec<(Key, u64)>,
+    /// Opened as a shredder does ([`is_blind`]).
+    blind: bool,
+    /// What the process had read by then, if `blind`.
+    read: Option<u64>,
     creating: bool,
     looks: usize,
     /// When the next look is due. A look scheduled for another time is void.
@@ -644,8 +650,6 @@ struct Tracker {
     parents: HashMap<Key, Key>,
     parents_order: VecDeque<(Instant, Key)>,
     views: HashMap<Key, View>,
-    /// Bytes read by processes that start others.
-    read: HashMap<Key, (Instant, u64)>,
     /// The file each process opened last.
     last: HashMap<Key, FileId>,
     retries: VecDeque<(Instant, u8, Record)>,
@@ -691,6 +695,13 @@ fn host_namespace() -> Option<(u64, bool)> {
 
 fn runs(key: Key) -> bool {
     process_start_time(key.pid) == Some(key.start)
+}
+
+/// Whether a file is opened to write over what is there without a look at it. A
+/// shredder does; it encrypts nothing.
+fn is_blind(flags: u64) -> bool {
+    let over = O_ACCMODE | libc::O_TRUNC as u64;
+    flags & over == libc::O_WRONLY as u64
 }
 
 /// Bytes a process has read, with those of the children it waited for.
@@ -826,25 +837,6 @@ impl Tracker {
             }
         }
         chain
-    }
-
-    /// What the processes above `who` have read until now.
-    fn read_above(&mut self, who: Key, now: Instant) -> Vec<(Key, u64)> {
-        let above = self.chain(who).into_iter().skip(1);
-        let read = above.filter_map(|key| {
-            let known = self.read.get(&key);
-            let known = known.filter(|(at, _)| now.saturating_duration_since(*at) < READ_VALID);
-            let bytes = known.map(|(_, bytes)| *bytes).or_else(|| {
-                let bytes = bytes_read(key)?;
-                if self.read.len() >= MAX_VIEWS {
-                    self.read.clear();
-                }
-                self.read.insert(key, (now, bytes));
-                Some(bytes)
-            })?;
-            Some((key, bytes))
-        });
-        read.collect()
     }
 
     /// Whether two processes work together: the same one, parent and child, or
@@ -1015,7 +1007,7 @@ impl Tracker {
             let looked_at =
                 known.looks >= LOOKS_MS.len() || now.duration_since(known.opened) > REOPENED;
             if known.who == who && !known.done && !looked_at {
-                known.write_only &= flags & O_ACCMODE == libc::O_WRONLY as u64;
+                known.blind &= is_blind(flags);
                 return Ok(());
             }
         }
@@ -1023,12 +1015,7 @@ impl Tracker {
             .files
             .get(&file)
             .is_some_and(|known| known.fresh && known.who == who);
-        let write_only = flags & O_ACCMODE == libc::O_WRONLY as u64;
-        let read_before = if write_only {
-            self.read_above(who, now)
-        } else {
-            Vec::new()
-        };
+        let blind = is_blind(flags);
         let mut watched = Watched {
             who,
             renamed_by: None,
@@ -1038,8 +1025,8 @@ impl Tracker {
             generation: 0,
             at,
             opened: now,
-            write_only,
-            read_before,
+            blind,
+            read: blind.then(|| bytes_read(who)).flatten(),
             creating: flags & O_CREAT != 0,
             looks: 0,
             due: None,
@@ -1288,7 +1275,7 @@ impl Tracker {
             // What still waits for a look is a loss, the rest is over.
             if self
                 .forget(&old)
-                .is_some_and(|w| !w.done && w.due.is_some())
+                .is_some_and(|w| !w.done && w.due.is_some() && w.looks < LOOKS_MS.len())
             {
                 gap("a file to be looked at");
             }
@@ -1377,10 +1364,11 @@ impl Tracker {
         }
         watched.refused = None;
         watched.looks += 1;
-        let looks = watched.looks;
+        let (looks, opened) = (watched.looks, watched.opened);
         let mut again = looks < LOOKS_MS.len();
+        let mut late = None;
         match state {
-            State::Unchanged | State::Locked => {}
+            State::Unchanged | State::Locked => late = Some(watched.who),
             // The kernel has long made it. Moved with its folder, for example.
             State::Absent => again &= looks <= 4,
             State::Intact { fresh } => {
@@ -1389,6 +1377,7 @@ impl Tracker {
                 let of = watched.document.as_ref().map(|(_, original)| original);
                 let of = of.filter(|_| watched.fresh).cloned();
                 let most = if self.busy { 2 } else { 5 };
+                late = (!watched.fresh).then_some(watched.who);
                 again &= looks <= most && !of.is_some_and(|of| self.is_harmless(&file, &of));
             }
             State::Unreadable {
@@ -1402,8 +1391,8 @@ impl Tracker {
                 let fresh = watched.fresh;
                 let who = watched.who;
                 let writers = (who, watched.renamed_by);
-                let write_only = watched.write_only;
-                let read_before = watched.read_before.clone();
+                // Whoever wrote a new file did not write over the original.
+                let (blind, read) = (watched.blind && !fresh, watched.read);
                 let document = watched.document.clone();
                 let was_document = watched.was_document;
                 let lost = if fresh {
@@ -1438,8 +1427,8 @@ impl Tracker {
                         chain: &[],
                         original: &original.to_string_lossy(),
                         bytes,
-                        write_only,
-                        read_before: &read_before,
+                        blind,
+                        read,
                         owner: Owner::Own,
                         doubt: None,
                     };
@@ -1457,6 +1446,9 @@ impl Tracker {
         if again {
             let due = now + Duration::from_millis(LOOKS_MS[looks]);
             self.schedule(file, due);
+        } else if late.is_some_and(runs) {
+            let waited = now.saturating_duration_since(opened);
+            self.schedule(file, now + waited.clamp(LOOK_LATE, LATE));
         }
     }
 
@@ -1491,7 +1483,7 @@ impl Tracker {
             .filter(|(_, r)| match &document {
                 Some((_, original)) => r.file.0 == file.0 && r.file.1 == *original,
                 None => {
-                    let fits = |was: u64| (was..=was + MAX_ADDED).contains(&bytes);
+                    let fits = |was: u64| (was..=was + most_added(was)).contains(&bytes);
                     is_same(&r.dir, &dir) && r.bytes.is_some_and(fits)
                 }
             })
@@ -1545,8 +1537,8 @@ impl Tracker {
             chain: &[who],
             original: &original,
             bytes: 0,
-            write_only: false,
-            read_before: &[],
+            blind: false,
+            read: None,
             owner: Owner::Own,
             doubt: Some("content_locked"),
         };
@@ -1572,7 +1564,7 @@ impl Tracker {
         let harm = Harm {
             chain: &chain,
             // The kernel saw it read the original.
-            write_only: false,
+            blind: false,
             owner: proven.owner,
             ..*harm
         };
@@ -2000,6 +1992,37 @@ mod tests {
             }
             assert_eq!(f.found(), findings, "{bytes}");
         }
+    }
+
+    /// Opened, and written to long after the usual looks are over.
+    #[test]
+    fn an_open_file_is_looked_at_while_its_process_runs() {
+        let mut f = Fixture::new();
+        for i in 0..FILES {
+            f.open(f.path(&format!("{i}.txt")), RDWR);
+        }
+        let start = Instant::now();
+        let mut now = start;
+        let mut until = |f: &mut Fixture, secs| {
+            while now < start + Duration::from_secs(secs) {
+                now += Duration::from_millis(500);
+                f.tracker.look(now);
+            }
+        };
+        until(&mut f, 600);
+        assert_eq!(f.tracker.findings.len(), 0);
+        for i in 0..FILES {
+            std::fs::write(f.path(&format!("{i}.txt")), noise()).unwrap();
+        }
+        until(&mut f, 600 + LATE.as_secs() + 1);
+        assert_eq!(f.tracker.findings.len(), 1);
+        // Nobody can write to the others any more.
+        f.open(f.path("0.txt"), RDWR);
+        std::fs::write(f.path("0.txt"), "text").unwrap();
+        let _ = f._child.0.kill();
+        let _ = f._child.0.wait();
+        until(&mut f, 900);
+        assert!(f.tracker.looks.is_empty());
     }
 
     /// `git clone` writes many files that cost nothing. They are not even opened.

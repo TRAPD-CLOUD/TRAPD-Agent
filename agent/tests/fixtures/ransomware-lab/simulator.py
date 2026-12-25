@@ -195,6 +195,28 @@ def directory_descriptor():
         os.close(folder)
 
 
+def write_only():
+    """One descriptor to read and one to write, without truncating."""
+    for path in FILES:
+        data = cipher(read(path), path)
+        target = os.open(path, os.O_WRONLY)
+        os.write(target, data)
+        os.close(target)
+
+
+def opened_long_before():
+    """All files are open, and nothing happens for longer than files are watched
+    closely."""
+    targets = [(path, open(path, "r+b")) for path in FILES]
+    time.sleep(12)
+    for path, target in targets:
+        data = target.read()
+        target.seek(0)
+        target.write(cipher(data, path))
+        target.flush()
+    time.sleep(12)
+
+
 def shell_per_file():
     for path in FILES:
         subprocess.run(
@@ -210,6 +232,8 @@ MODES = {
     "one_process_per_file": one_process_per_file,
     "relative": relative,
     "directory_descriptor": directory_descriptor,
+    "write_only": write_only,
+    "opened_long_before": opened_long_before,
     "shell_per_file": shell_per_file,
 }
 

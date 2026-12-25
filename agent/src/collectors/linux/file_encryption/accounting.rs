@@ -50,11 +50,10 @@ pub struct Harm<'a> {
     /// The name the file had before.
     pub original: &'a str,
     pub bytes: u64,
-    /// The file was opened such that its writer could not read it.
-    pub write_only: bool,
-    /// Bytes the processes above the first one had read when the file was
-    /// opened.
-    pub read_before: &'a [(Key, u64)],
+    /// The file was written over as a shredder does.
+    pub blind: bool,
+    /// Bytes its writer had read when it opened the file.
+    pub read: Option<u64>,
     pub owner: Owner,
     /// Why it is not certain who did it.
     pub doubt: Option<Doubt>,
@@ -76,9 +75,8 @@ struct File {
     seen: Instant,
     name: u64,
     bytes: u64,
-    write_only: bool,
-    /// Bytes the charged process had read when the file was opened, if known.
-    read_before: Option<u64>,
+    blind: bool,
+    read: Option<u64>,
     owner: Owner,
     writer: Key,
     doubt: Option<Doubt>,
@@ -159,8 +157,7 @@ impl Accounting {
     }
 
     /// Charge `harm`. Returns the process to report now, once for a run.
-    /// `bytes_read` says how much a process and the children it waited for
-    /// have read: whoever only overwrites (a shredder) encrypts nothing.
+    /// `bytes_read` says how much a process has read until now.
     pub fn charge(
         &mut self,
         harm: &Harm<'_>,
@@ -194,12 +191,8 @@ impl Accounting {
                 seen: now,
                 name,
                 bytes: harm.bytes,
-                write_only: harm.write_only,
-                read_before: harm
-                    .read_before
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, bytes)| *bytes),
+                blind: harm.blind,
+                read: harm.read,
                 owner: harm.owner,
                 writer,
                 doubt: harm.doubt,
@@ -207,7 +200,7 @@ impl Accounting {
         }
         let found = harm.chain.iter().find_map(|key| {
             let entry = self.entries.get(key)?;
-            (entry.counted() >= THRESHOLD && has_read(*key, entry, &bytes_read))
+            (entry.counted() >= THRESHOLD && has_read(entry, &bytes_read))
                 .then(|| (*key, entry.files.len(), entry.taking_part()))
         });
         let (key, files, mut others) = found?;
@@ -265,29 +258,25 @@ impl Accounting {
     }
 }
 
-/// Encrypting takes reading. A file opened for reading and writing proves
-/// nothing against it; otherwise the read counters must cover half the bytes.
-///
-/// A process above has often read a lot that has nothing to do with these files,
-/// so of its counter only what was added since the first of them counts. It gets
-/// the reads of each child that has ended.
-fn has_read(key: Key, entry: &Entry, bytes_read: impl Fn(Key) -> Option<u64>) -> bool {
-    let blind = || entry.files.iter().filter(|f| f.write_only);
+/// Encrypting takes reading. Those who wrote over files blindly must have read
+/// half as many bytes since the first of them, or they are shredders. What the
+/// processes above read does not count: a script may copy each file before it
+/// has it shredded.
+fn has_read(entry: &Entry, bytes_read: impl Fn(Key) -> Option<u64>) -> bool {
+    let blind = || entry.files.iter().filter(|f| f.blind);
     let bytes: u64 = blind().map(|f| f.bytes).sum();
-    if bytes == 0 {
-        return true;
-    }
+    let read = |writer: Key| {
+        let known = || {
+            blind()
+                .filter(|f| f.writer == writer)
+                .filter_map(|f| f.read)
+        };
+        let now = known().max().max(bytes_read(writer));
+        Some(now?.saturating_sub(known().min()?))
+    };
     let writers = entry.taking_part();
-    let mut read: u64 = writers
-        .iter()
-        .filter_map(|k| bytes_read(*k))
-        .fold(0, u64::saturating_add);
-    if !writers.contains(&key) {
-        let before = blind().filter_map(|f| f.read_before).min();
-        let since = bytes_read(key).zip(before);
-        read = read.saturating_add(since.map_or(0, |(now, before)| now.saturating_sub(before)));
-    }
-    read >= bytes / 2
+    let read = writers.into_iter().filter_map(read);
+    read.fold(0, u64::saturating_add) >= bytes / 2
 }
 
 #[cfg(test)]
@@ -305,8 +294,8 @@ mod tests {
             chain: &chain,
             original: &original,
             bytes: 100,
-            write_only: false,
-            read_before: &[],
+            blind: false,
+            read: None,
             owner: Owner::Own,
             doubt: Some(if file.is_multiple_of(2) {
                 "even"
@@ -394,8 +383,8 @@ mod tests {
                 chain: &chain,
                 original: &original,
                 bytes: 1,
-                write_only: false,
-                read_before: &[],
+                blind: false,
+                read: None,
                 owner: Owner::Own,
                 doubt: None,
             };
@@ -403,51 +392,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn whoever_only_writes_must_have_read_as_much() {
-        let run = |read: Option<u64>| {
-            let mut a = Accounting::default();
-            (0..THRESHOLD)
-                .map(|file| {
-                    let harm = Harm {
-                        chain: &[key(10)],
-                        original: &file.to_string(),
-                        bytes: 1000,
-                        write_only: true,
-                        read_before: &[],
-                        owner: Owner::Own,
-                        doubt: None,
-                    };
-                    a.charge(&harm, Instant::now(), |_| read)
-                })
-                .filter(Option::is_some)
-                .count()
-        };
-        assert_eq!([run(None), run(Some(100)), run(Some(5000))], [0, 0, 1]);
+    /// How many of the runs are reported if `writer_of` writes blindly over each
+    /// file, having read `before` when it opened it and `end` when it is judged.
+    fn blind_run(
+        writer_of: impl Fn(usize) -> i32,
+        before: impl Fn(usize) -> Option<u64>,
+        end: Option<u64>,
+    ) -> usize {
+        let mut a = Accounting::default();
+        let named = (0..THRESHOLD).filter_map(|file| {
+            let harm = Harm {
+                chain: &[key(writer_of(file)), key(5)],
+                original: &file.to_string(),
+                bytes: 1000,
+                blind: true,
+                read: before(file),
+                owner: Owner::Own,
+                doubt: None,
+            };
+            // The shell has read a lot, among it a copy of each file.
+            let read = |k| if k == key(5) { Some(8_000_000) } else { end };
+            a.charge(&harm, Instant::now(), read)
+        });
+        named.count()
     }
 
-    /// A shell that has read a lot before it starts a shredder, or a cipher.
     #[test]
-    fn what_a_parent_read_before_does_not_count() {
-        for (read_in_the_run, found) in [(100, 0), (5000, 1)] {
-            let mut a = Accounting::default();
-            let (shell, before) = (key(5), 8_000_000);
-            let named = (0..THRESHOLD).filter_map(|file| {
-                let harm = Harm {
-                    chain: &[key(10 + file as i32), shell],
-                    original: &file.to_string(),
-                    bytes: 1000,
-                    write_only: true,
-                    read_before: &[(shell, before + file as u64)],
-                    owner: Owner::Own,
-                    doubt: None,
-                };
-                // The children are gone.
-                let read = |k| (k == shell).then_some(before + read_in_the_run);
-                a.charge(&harm, Instant::now(), read)
-            });
-            assert_eq!(named.count(), found);
-        }
+    fn whoever_writes_blindly_must_have_read_as_much() {
+        let start = |_| Some(4000); // what starting a program takes
+        assert_eq!(blind_run(|_| 10, start, Some(4100)), 0, "shred all");
+        assert_eq!(blind_run(|_| 10, start, Some(9000)), 1, "a cipher");
+        let each = |file| Some(4000 + 1000 * file as u64);
+        assert_eq!(blind_run(|_| 10, each, None), 1, "a cipher that is gone");
+        assert_eq!(
+            blind_run(|file| 10 + file as i32, start, None),
+            0,
+            "shred each"
+        );
+        assert_eq!(blind_run(|_| 10, |_| None, None), 0, "not known");
     }
 
     #[test]
@@ -462,8 +444,8 @@ mod tests {
                         chain: &[key(10)],
                         original: &file.to_string(),
                         bytes: 1,
-                        write_only: false,
-                        read_before: &[],
+                        blind: false,
+                        read: None,
                         owner: *owner,
                         doubt: None,
                     };

@@ -225,7 +225,10 @@ fn is_packed_inner(head: &[u8]) -> bool {
         let next = word(4).and_then(|len| head.get(8 + len as usize..));
         return next.is_some_and(is_packed_inner);
     }
-    head.get(4..10) == Some(b"1AY&SY") && head.starts_with(b"BZh")
+    // Files of a locked git-crypt repository keep their names, and were unreadable
+    // before they are replaced by unreadable ones.
+    head.starts_with(b"\0GITCRYPT\0")
+        || head.get(4..10) == Some(b"1AY&SY") && head.starts_with(b"BZh")
         || head.starts_with(&[0x04, 0x22, 0x4d, 0x18])
         || head.starts_with(b"7z\xbc\xaf\x27\x1c")
         || head.starts_with(b"Rar!\x1a\x07")
@@ -458,6 +461,14 @@ mod tests {
         let mut fake = random(4096);
         fake[..3].copy_from_slice(&[0x1f, 0x8b, 8]);
         assert!(!is_packed(&fake), "only the magic");
+    }
+
+    #[test]
+    fn git_crypt_says_so_itself() {
+        let mut data = random(4096);
+        data[..10].copy_from_slice(b"\0GITCRYPT\0");
+        assert!(!contradicts(Kind::Text, &head(&data)));
+        assert!(!contradicts(Kind::Document, &head(&data)));
     }
 
     #[test]

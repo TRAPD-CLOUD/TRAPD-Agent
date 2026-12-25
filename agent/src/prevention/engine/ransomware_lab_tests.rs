@@ -352,6 +352,8 @@ fn attacks(lab: &Path) -> Vec<Attack> {
         "one_process_per_file",
         "relative",
         "directory_descriptor",
+        "write_only",
+        "opened_long_before",
         "shell_per_file",
     ] {
         let simulator = lab.join("simulator.py");
@@ -695,6 +697,9 @@ const BENIGN: &[(&str, &str)] = &[
     // The shell has read some megabytes before, by itself and through a program.
     ("shred_from_a_used_shell", "for i in $(seq 40); do cat $(cat .manifest) > /dev/null; done; shred -u $(cat .manifest); true"),
     ("shred_one_each_from_a_used_shell", "for i in $(seq 40); do cat $(cat .manifest) > /dev/null; done; for f in $(cat .manifest); do shred -u $f; done; true"),
+    ("copy_then_shred_each", "mkdir ../backup; for f in $(cat .manifest); do cp $f ../backup/; shred -u $f; done"),
+    ("checksum_then_shred_each", "for f in $(cat .manifest); do sha256sum $f; shred -u $f; done > ../sums"),
+    ("shred_small_notes", "mkdir n; for i in $(seq 12); do seq $((200+i)) > n/$i.txt; done; sleep 1.3; for i in 1 2 3 4 5 6; do shred -u n/$i.txt; done; shred n/*.txt"),
     ("rm_all", "rm -r Documents Pictures projects"),
     ("editor_saves", "python3 -c \"\nimport os,json\nfor f in open('.manifest').read().split():\n    if f.endswith('json'):\n        d=open(f).read(); open(f+'~','w').write(d); os.replace(f+'~',f)\n\""),
     ("downloads_random_data", "for i in $(seq 40); do head -c 50000 /dev/urandom > new$i.bin; done"),
@@ -730,6 +735,8 @@ const BENIGN: &[(&str, &str)] = &[
     ("logrotate", "mkdir l; for i in $(seq 8); do seq 5000 > l/a$i.log; done; chmod 755 . l; printf '%s/l/*.log {\\n su root root\\n rotate 3\\n compress\\n copytruncate\\n}\\n' \"$PWD\" > ../lr.conf; chmod 644 ../lr.conf; for r in 1 2 3; do logrotate -f -s ../lr.state ../lr.conf || exit 1; for i in $(seq 8); do seq 5000 >> l/a$i.log; done; sleep 1.2; done"),
     ("images_converted_in_place", "for i in $(seq 12); do convert -size 300x200 plasma: i$i.jpg; done; sleep 1.3; mogrify -resize 50% i*.jpg; sleep 1.2; mogrify -format png i*.jpg; python3 -c \"\nfrom PIL import Image\nimport glob\nfor n in glob.glob('i*.jpg'):\n    im=Image.open(n); im.load(); im.save(n,'WEBP')\n\""),
     ("git_lfs", "git init -q . && git lfs install --local && git lfs track '*.pdf' '*.docx' '*.jpg' '*.csv' && git add . && git -c user.name=a -c user.email=a@b commit -qm 1 && sleep 1.3 && git lfs uninstall --local; git lfs install --local --skip-smudge && rm -r Documents Pictures && git checkout -q . && sleep 1.3 && git lfs checkout"),
+    // Ciphertext over ciphertext, under names that say nothing of it.
+    ("git_pull_in_a_locked_git_crypt_repository", "export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b; git init -q -b m ../o && cd ../o && git-crypt init && echo '*.yaml filter=git-crypt diff=git-crypt' > .gitattributes && for i in 1 2 3 4 5 6; do seq 900 > c$i.yaml; done && git add . && git commit -qm 1 && cd .. && git clone -q o l && cd o && for i in 1 2 3 4 5 6; do seq 901 > c$i.yaml; done && git commit -qam 2 && sleep 1.3 && cd ../l && git pull -q"),
     ("shared_folder_two_users", "chown -R 65534:65534 . && chmod -R a+rwX . && for r in 1 2; do sleep 1.2; setpriv --reuid=65534 --clear-groups sh -c 'for f in $(grep -E \"txt|csv\" .manifest); do echo changed >> $f; gzip -kf $f; done'; for f in $(grep -E 'txt|csv' .manifest); do sed -i s/changed/again/ $f; done; done"),
     ("encrypts_copies_keeps_originals", "while read -r f; do openssl enc -aes-256-ctr -pbkdf2 -iter 1 -pass pass:x -in \"$f\" -out \"$f.enc\"; done < .manifest"),
 ];
@@ -741,8 +748,6 @@ const WANTED_ENCRYPTION: &[(&str, &str)] = &[
     ("gocryptfs_plain_names", "mkdir ../c ../p && gocryptfs -init -q -plaintextnames -extpass 'echo x' ../c && gocryptfs -q -extpass 'echo x' ../c ../p && cp -r Documents ../p/ && sleep 1.5 && for f in ../p/Documents/*.*; do echo more >> \"$f\"; done; sleep 1; fusermount3 -u ../p"),
     ("gocryptfs_default", "mkdir ../c2 ../p2 && gocryptfs -init -q -extpass 'echo x' ../c2 && gocryptfs -q -extpass 'echo x' ../c2 ../p2 && mv Documents ../p2/ && sleep 1.5 && for f in ../p2/Documents/*.*; do echo more >> \"$f\"; done; sleep 1; fusermount3 -u ../p2"),
     ("git_crypt_lock", "git init -q . && git-crypt init && echo '*.txt filter=git-crypt diff=git-crypt' > .gitattributes && echo '*.csv filter=git-crypt diff=git-crypt' >> .gitattributes && git add . && git -c user.name=a -c user.email=a@b commit -qm 1 && sleep 1.2 && git-crypt lock"),
-    // Ciphertext over ciphertext, under names that say nothing of it.
-    ("git_pull_in_a_locked_git_crypt_repository", "export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b; git init -q -b m ../o && cd ../o && git-crypt init && echo '*.yaml filter=git-crypt diff=git-crypt' > .gitattributes && for i in 1 2 3 4 5 6; do seq 900 > c$i.yaml; done && git add . && git commit -qm 1 && cd .. && git clone -q o l && cd o && for i in 1 2 3 4 5 6; do seq 901 > c$i.yaml; done && git commit -qam 2 && sleep 1.3 && cd ../l && git pull -q"),
     ("7z_or_zip_with_password", "while read -r f; do zip -qm -P x \"$f.zip\" \"$f\"; done < .manifest"),
 ];
 
