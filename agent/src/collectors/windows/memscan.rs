@@ -197,6 +197,55 @@ impl check::Files for Disk<'_> {
     fn is_system(&self, path: &str) -> bool {
         api::is_system_module(path, &self.roots.windows)
     }
+
+    fn changed_at(&self, path: &str) -> Option<u64> {
+        file_changed_at(std::path::Path::new(path))
+    }
+
+    fn booted_at(&self) -> u64 {
+        let up = crate::selfprotect::posture::clock::monotonic_ms();
+        filetime(std::time::SystemTime::now()).saturating_sub(up.saturating_mul(10_000))
+    }
+}
+
+/// As FILETIME, the unit of process start times.
+fn filetime(t: std::time::SystemTime) -> u64 {
+    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    let since = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        / 100;
+    UNIX_EPOCH.saturating_add(u64::try_from(since).unwrap_or(u64::MAX))
+}
+
+/// Latest of creation, write and change time (FILETIME). An update links a
+/// file that is much older into place; only the change time shows when.
+fn file_changed_at(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` keeps the handle open during the call; the out-struct is
+    // plain data of the size given.
+    let info = unsafe {
+        let mut info: FILE_BASIC_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        );
+        (ok != 0).then_some(info)
+    }?;
+    // A file system without a change time reports 0: then nothing is known.
+    let changed = u64::try_from(info.ChangeTime).ok().filter(|t| *t > 0)?;
+    [info.CreationTime, info.LastWriteTime]
+        .into_iter()
+        .filter_map(|t| u64::try_from(t).ok())
+        .chain([changed])
+        .max()
 }
 
 /// What one look at a process found.
@@ -281,7 +330,7 @@ fn inspect(
     if !rest.is_empty() {
         subject.exe = crate::telemetry::identity::windows_process_image(subject.pid);
         let left = budget.saturating_sub(patched.len());
-        patched.extend(checker.check(subject, &rest, &process, disk, limits(left)));
+        patched.extend(checker.check_rest(subject, &rest, &process, disk, limits(left)));
     }
     Some(Inspection {
         patched,
@@ -949,6 +998,7 @@ mod tests {
             "image_updated",
             "file_unreadable",
             "header_damaged",
+            "relocated_elsewhere",
             "memory_walk_incomplete",
         ] {
             assert_eq!(counters.get(label), None, "{counters:?}");
@@ -1052,6 +1102,29 @@ mod tests {
             .to_ascii_lowercase()
             .contains("trapd-amsi-"));
         assert!(again.is_empty(), "once per process generation");
+    }
+
+    /// Native: file times and the boot time are on the clock of process start
+    /// times, and a new hard link (how updates put files in place) shows.
+    #[test]
+    fn file_and_boot_times_are_comparable_with_process_starts() {
+        const MINUTE: u64 = 60 * 10_000_000;
+        let roots = trust_roots();
+        let disk = Disk::new(&roots);
+        let start = own_subject().start;
+        assert!(check::Files::booted_at(&disk) < start);
+        assert!(start <= filetime(std::time::SystemTime::now()));
+        let dir = std::env::temp_dir().join(format!("trapd-times-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a");
+        std::fs::write(&path, b"x").unwrap();
+        let before = file_changed_at(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::hard_link(&path, dir.join("b")).unwrap();
+        let after = file_changed_at(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(before + MINUTE > start, "{before} {start}");
+        assert!(after > before, "{before} {after}");
     }
 
     #[test]

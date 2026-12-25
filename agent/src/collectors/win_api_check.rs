@@ -23,6 +23,9 @@
 //!   the original is reported (it returns at once, or jumps to memory no image
 //!   backs). A process that forges its own header to look updated therefore
 //!   still gets caught with the usual patches;
+//!   The mismatch itself is a context signal (`build_mismatch`) if the file
+//!   was in place before the process started, so that no update explains it;
+//! * a 32-bit view that is relocated for another base ([`Module`]);
 //! * the bytes change between two reads (a hook being installed right now);
 //! * memory or files that cannot be read, exports that are forwarded.
 //!
@@ -62,6 +65,11 @@ pub trait Files {
     fn trust(&self, path: &str, intact: Option<bool>) -> api::HookTrust;
     /// See [`api::is_system_module`].
     fn is_system(&self, path: &str) -> bool;
+    /// When the file came to its place or last changed, whichever is later;
+    /// same clock and unit as [`Subject::start`].
+    fn changed_at(&self, path: &str) -> Option<u64>;
+    /// Start of the running kernel; same clock and unit.
+    fn booted_at(&self) -> u64;
 }
 
 /// What one check may use.
@@ -106,6 +114,9 @@ const MAX_EXPORT_DIR: usize = 256 * 1024;
 const HEADER_BYTES: usize = 4096;
 /// Unit of the reads of an export directory.
 const READ_CHUNK: usize = 4096;
+/// Tolerance when a file time is compared with a start time (100 ns units):
+/// the clock may be corrected between the two, above all shortly after boot.
+const CLOCK_SLACK: u64 = 10 * 60 * 10_000_000;
 
 /// What the file prescribes for one export.
 #[derive(Debug, Clone)]
@@ -121,7 +132,7 @@ enum Image {
     Functions(ImageStamp, HashMap<&'static str, Expected>),
     /// The file belongs to another build than the loaded image; where that
     /// build has the functions.
-    Updated(HashMap<&'static str, u32>),
+    Updated(ImageStamp, HashMap<&'static str, u32>),
     Unreadable,
 }
 
@@ -135,14 +146,33 @@ const UNKNOWN_BUILD: ImageStamp = ImageStamp {
 
 /// A reported function: `(pid, start, function, alert)`.
 type SeenKey = (i32, u64, &'static str, bool);
+/// A list longer than its limit: `(pid, start, second pass, system)`.
+type WindowKey = (i32, u64, bool, bool);
 
 #[derive(Debug, Clone, Default)]
 pub struct Checker {
     images: HashMap<(String, u64, ImageStamp), Image>,
     seen: HashSet<SeenKey>,
     counters: BTreeMap<&'static str, u64>,
-    /// Moves the window over modules past the limits from scan to scan.
-    rotation: usize,
+    /// Lists past a limit: base of the copy looked at last.
+    windows: HashMap<WindowKey, u64>,
+}
+
+/// A module chosen for comparison.
+struct Selected {
+    name: String,
+    mapped: Mapped,
+    system: bool,
+    window: Option<WindowKey>,
+}
+
+/// What stays the same while one process is checked.
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    start: u64,
+    target: &'a dyn Target,
+    files: &'a dyn Files,
+    limits: Limits<'a>,
 }
 
 struct Tampered {
@@ -171,6 +201,8 @@ impl Checker {
     pub fn end_sweep(&mut self, live: &HashSet<(i32, u64)>) {
         self.seen
             .retain(|(pid, start, _, _)| live.contains(&(*pid, *start)));
+        self.windows
+            .retain(|(pid, start, _, _), _| live.contains(&(*pid, *start)));
         self.images.retain(|_, i| matches!(i, Image::Functions(..)));
     }
 
@@ -184,32 +216,69 @@ impl Checker {
         files: &dyn Files,
         limits: Limits<'_>,
     ) -> Vec<(Severity, DetectionData)> {
+        self.pass(false, subject, modules, target, files, limits)
+    }
+
+    /// As [`Self::check`] for what [`after_unlisted`] left. The two passes of
+    /// one scan see different lists, so each has its own place in them.
+    pub fn check_rest(
+        &mut self,
+        subject: &Subject<'_>,
+        modules: &[(String, u64)],
+        target: &dyn Target,
+        files: &dyn Files,
+        limits: Limits<'_>,
+    ) -> Vec<(Severity, DetectionData)> {
+        self.pass(true, subject, modules, target, files, limits)
+    }
+
+    fn pass(
+        &mut self,
+        rest: bool,
+        subject: &Subject<'_>,
+        modules: &[(String, u64)],
+        target: &dyn Target,
+        files: &dyn Files,
+        limits: Limits<'_>,
+    ) -> Vec<(Severity, DetectionData)> {
         self.count("processes");
+        let scan = Scan {
+            start: subject.start,
+            target,
+            files,
+            limits,
+        };
         let mut out = Vec::new();
-        let (system, other) = self.select(modules, target, files);
-        let system = system.into_iter().map(|m| (true, m));
-        for (is_system, (name, mapped)) in system.chain(other.into_iter().map(|m| (false, m))) {
+        for m in self.select((subject.pid, subject.start, rest), modules, scan) {
             // What was reported needs no second look, whatever it costs.
-            let functions: Vec<_> = api::WATCHED
-                .iter()
-                .filter(|(m, _)| *m == name)
-                .map(|(_, f)| *f)
+            let functions: Vec<_> = functions_of(&m.name)
                 .filter(|f| !self.seen.contains(&(subject.pid, subject.start, *f, true)))
                 .collect();
-            if functions.is_empty() {
-                continue;
-            }
-            if !is_system {
-                if let Some(label) = (limits.over)() {
-                    self.count(label);
-                    break;
+            if !functions.is_empty() {
+                if !m.system {
+                    if let Some(label) = (limits.over)() {
+                        self.count(label);
+                        break;
+                    }
+                }
+                for t in self.module(&m.name, &m.mapped, &functions, scan) {
+                    self.report(subject, t, limits.findings, &mut out);
                 }
             }
-            for t in self.module(&name, &mapped, functions, target, files, limits) {
-                self.report(subject, t, limits.findings, &mut out);
+            if let Some(key) = m.window {
+                self.advance(key, m.mapped.base);
             }
         }
         out
+    }
+
+    /// The next scan goes on behind `base`.
+    fn advance(&mut self, key: WindowKey, base: u64) {
+        if self.windows.len() >= MAX_SEEN && !self.windows.contains_key(&key) {
+            self.windows.clear();
+            crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+        }
+        self.windows.insert(key, base);
     }
 
     fn report(
@@ -253,16 +322,16 @@ impl Checker {
         out.push((severity, det));
     }
 
-    /// The watched modules to compare, `(name, image)`: those from the system
-    /// directories, and the others. Past a limit the window moves with every
-    /// scan, so that no place in the list is safe.
-    #[allow(clippy::type_complexity)]
+    /// The watched modules to compare: those from the system directories, then
+    /// the others. Past a limit each scan goes on, in address order, where the
+    /// previous one of this process stopped. So every copy has its turn within
+    /// `ceil(copies / limit)` scans.
     fn select(
         &mut self,
+        (pid, start, rest): (i32, u64, bool),
         modules: &[(String, u64)],
-        target: &dyn Target,
-        files: &dyn Files,
-    ) -> (Vec<(String, Mapped)>, Vec<(String, Mapped)>) {
+        scan: Scan<'_>,
+    ) -> Vec<Selected> {
         let (mut system, mut other) = (Vec::new(), Vec::new());
         let mut bases = HashSet::new();
         for (loader_path, base) in modules {
@@ -270,40 +339,48 @@ impl Checker {
             if !is_watched(&name) || !bases.insert(*base) {
                 continue;
             }
-            let Some(mapped) = target.image_at(*base).filter(|m| m.base == *base) else {
+            let Some(mapped) = scan.target.image_at(*base).filter(|m| m.base == *base) else {
                 self.count("module_not_mapped");
                 continue;
             };
-            if files.is_system(&mapped.path) {
-                system.push((name, mapped));
-            } else {
-                other.push((name, mapped));
-            }
+            let is_system = scan.files.is_system(&mapped.path);
+            let list = if is_system { &mut system } else { &mut other };
+            list.push(Selected {
+                name,
+                mapped,
+                system: is_system,
+                window: None,
+            });
         }
-        for (list, limit) in [
-            (&mut system, MAX_SYSTEM_MODULES),
-            (&mut other, MAX_OTHER_MODULES),
+        for (list, limit, is_system) in [
+            (&mut system, MAX_SYSTEM_MODULES, true),
+            (&mut other, MAX_OTHER_MODULES, false),
         ] {
             if list.len() > limit {
                 self.count("modules_over_limit");
-                let start = self.rotation % list.len();
-                list.rotate_left(start);
+                let key = (pid, start, rest, is_system);
+                list.sort_by_key(|m| m.mapped.base);
+                let first = self.windows.get(&key).map_or(0, |last| {
+                    list.partition_point(|m| m.mapped.base <= *last) % list.len()
+                });
+                list.rotate_left(first);
                 list.truncate(limit);
-                self.rotation = self.rotation.wrapping_add(1);
+                list.iter_mut().for_each(|m| m.window = Some(key));
             }
         }
-        (system, other)
+        system.extend(other);
+        system
     }
 
+    /// `functions`: those to compare, a subset of [`functions_of`] `name`.
     fn module(
         &mut self,
         name: &str,
         mapped: &Mapped,
-        functions: Vec<&'static str>,
-        target: &dyn Target,
-        files: &dyn Files,
-        limits: Limits<'_>,
+        functions: &[&'static str],
+        scan: Scan<'_>,
     ) -> Vec<Tampered> {
+        let Scan { target, files, .. } = scan;
         let mut out = Vec::new();
         let header = target.read(mapped.base, HEADER_BYTES);
         let parsed = header
@@ -314,16 +391,16 @@ impl Checker {
             stamp: parsed.map_or(UNKNOWN_BUILD, |(stamp, _)| stamp),
             target,
             files,
-            limits,
+            limits: scan.limits,
         };
         let Some((stamp, exports)) = parsed else {
-            let image = load_image(mapped, None, functions.clone(), files);
+            let image = load_image(mapped, None, files);
             let expected = match image {
                 Image::Functions(stamp, expected) => {
                     ctx.stamp = stamp;
                     expected
                 }
-                Image::Updated(_) | Image::Unreadable => {
+                Image::Updated(..) | Image::Unreadable => {
                     self.count("file_unreadable");
                     HashMap::new()
                 }
@@ -344,22 +421,22 @@ impl Checker {
                 header_difference(file.as_ref().map(|f| f.as_slice()), header.as_deref());
             out.push(ctx.damaged(name, api::HEADER_DAMAGED, difference));
             if !expected.is_empty() {
-                self.compare_all(&ctx, &functions, &expected, &mut out);
+                self.compare_all(&ctx, functions, &expected, &mut out);
             }
             return out;
         };
-        let in_file = match self.image(mapped, stamp, functions.clone(), files) {
+        let (file_stamp, in_file) = match self.image(mapped, stamp, files) {
             Image::Functions(_, expected) => {
-                self.compare_all(&ctx, &functions, &expected, &mut out);
+                self.compare_all(&ctx, functions, &expected, &mut out);
                 return out;
             }
-            Image::Updated(rvas) => {
+            Image::Updated(file_stamp, rvas) => {
                 self.count("image_updated");
-                rvas
+                (Some(file_stamp), rvas)
             }
             Image::Unreadable => {
                 self.count("file_unreadable");
-                HashMap::new()
+                (None, HashMap::new())
             }
         };
         let directory = read_directory(target, mapped.base, exports);
@@ -391,6 +468,21 @@ impl Checker {
             let start = directory.into_iter().take(SHOWN_BYTES).collect();
             out.push(ctx.damaged(name, api::EXPORTS_DAMAGED, (0, None, start)));
         }
+        // A finding, now or earlier, already says more than this signal.
+        let nothing_found = out.is_empty() && functions.len() == functions_of(name).count();
+        if let Some(file_stamp) = file_stamp.filter(|_| nothing_found) {
+            match files.changed_at(&mapped.path) {
+                None => self.count("file_time_unknown"),
+                Some(changed) => {
+                    let own_name = file_name(&mapped.path);
+                    if !may_predate(&own_name, scan.start, files.booted_at(), changed) {
+                        self.count(api::BUILD_MISMATCH);
+                        let difference = stamp_difference(file_stamp, stamp);
+                        out.push(ctx.damaged(name, api::BUILD_MISMATCH, difference));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -412,19 +504,15 @@ impl Checker {
     }
 
     /// What the file behind `mapped` prescribes, from the cache if possible.
-    fn image(
-        &mut self,
-        mapped: &Mapped,
-        stamp: ImageStamp,
-        functions: Vec<&'static str>,
-        files: &dyn Files,
-    ) -> Image {
+    /// All processes share an entry, so it holds every watched function and
+    /// depends on nothing one process decides.
+    fn image(&mut self, mapped: &Mapped, stamp: ImageStamp, files: &dyn Files) -> Image {
         let system = files.is_system(&mapped.path);
         let key = (mapped.path.to_ascii_lowercase(), mapped.base, stamp);
         if let Some(known) = self.images.get(&key) {
             return known.clone();
         }
-        let image = load_image(mapped, Some(stamp), functions, files);
+        let image = load_image(mapped, Some(stamp), files);
         if self.images.len() >= MAX_CACHE {
             if !system {
                 return image; // must not push out the modules every process has
@@ -452,6 +540,10 @@ impl Checker {
         if m.target.read(at, want.bytes.len()).as_ref() != Some(&now) {
             // Being written this moment; the next scan sees the result.
             self.count("unstable");
+            return None;
+        }
+        if m.relocated_elsewhere(rva, want, &now, offset) {
+            self.count("relocated_elsewhere");
             return None;
         }
         let verdict = api::judge(&now, &m.landing(at, &now), &|p, i| m.files.trust(p, i));
@@ -508,6 +600,67 @@ impl Module<'_> {
             let at = self.mapped.base.checked_add(u64::from(rva));
             at.is_some_and(|a| self.target.read(a, 1).is_some())
         })
+    }
+
+    /// Whether the code is what the file prescribes for a load at another
+    /// base, where the same file is mapped in this process as well.
+    ///
+    /// The kernel relocates an image once, for the base it chose. A second
+    /// view that is mapped without the loader keeps the addresses of the
+    /// first. 32-bit code holds absolute addresses, also in `NtTraceEvent`.
+    ///
+    /// The other base is taken from the bytes, thus from the process, and
+    /// counts only if the kernel confirms the same file there. Otherwise the
+    /// difference stays a finding: a changed address in the module really used
+    /// is also what a redirected call looks like.
+    fn relocated_elsewhere(
+        &self,
+        rva: u32,
+        want: &ExpectedBytes,
+        now: &[u8],
+        offset: usize,
+    ) -> bool {
+        let other_base = |file: &[u8], info: &pe::PeInfo| -> Option<u64> {
+            let (kind, width) = if self.stamp.pe32_plus {
+                (10, 8)
+            } else {
+                (3, 4)
+            };
+            let field = pe::relocations_in(file, info, rva, want.bytes.len())
+                .into_iter()
+                .filter(|r| r.kind == kind)
+                .map(|r| r.offset..r.offset + width)
+                .find(|r| r.contains(&offset))?;
+            let value = |b: &[u8]| -> Option<u64> {
+                let mut v = [0u8; 8];
+                v[..width].copy_from_slice(b.get(field.clone())?);
+                Some(u64::from_le_bytes(v))
+            };
+            let shift = value(now)?.wrapping_sub(value(&want.bytes)?);
+            let base = self.mapped.base.wrapping_add(shift);
+            Some(if self.stamp.pe32_plus {
+                base
+            } else {
+                base & u64::from(u32::MAX)
+            })
+        };
+        if api::is_early_return(now) {
+            return false; // no need to look at the file
+        }
+        let check = || -> Option<bool> {
+            let file = is_local_path(&self.mapped.path)
+                .then(|| self.files.read(&self.mapped.path))
+                .flatten()?;
+            let info = pe::parse_any(&file).ok()?;
+            let base = other_base(&file, &info).filter(|_| info.stamp == self.stamp)?;
+            let there = self.target.image_at(base)?;
+            let same = there.base == base
+                && base != self.mapped.base
+                && there.path.eq_ignore_ascii_case(&self.mapped.path);
+            let moved = pe::expected_range(&file, &info, rva, want.bytes.len(), base)?;
+            Some(same && moved.first_difference(now).is_none())
+        };
+        check().unwrap_or(false)
     }
 
     fn tampered(
@@ -642,6 +795,40 @@ pub fn after_unlisted(
     }
 }
 
+fn functions_of(module: &str) -> impl Iterator<Item = &'static str> + '_ {
+    api::WATCHED
+        .iter()
+        .filter(move |(m, _)| *m == module)
+        .map(|(_, f)| *f)
+}
+
+/// Whether an image in a process started at `start` may have been loaded
+/// before its file was `changed`, so that another build is what an update
+/// leaves behind. All processes share the `ntdll.dll` the kernel mapped at
+/// boot. Another module counts as loaded when the process started: when it
+/// really was is not known.
+fn may_predate(module: &str, start: u64, booted: u64, changed: u64) -> bool {
+    let loaded = if module == "ntdll.dll" {
+        start.min(booted)
+    } else {
+        start
+    };
+    changed.saturating_add(CLOCK_SLACK) >= loaded
+}
+
+/// First difference between two build stamps, and both: time stamp, image size
+/// and checksum, four bytes each, as in the header.
+fn stamp_difference(file: ImageStamp, memory: ImageStamp) -> (usize, Option<Vec<u8>>, Vec<u8>) {
+    let bytes = |s: ImageStamp| {
+        [s.time_date_stamp, s.size_of_image, s.checksum]
+            .map(u32::to_le_bytes)
+            .concat()
+    };
+    let (file, memory) = (bytes(file), bytes(memory));
+    let at = file.iter().zip(&memory).position(|(a, b)| a != b);
+    (at.unwrap_or(0), Some(file), memory)
+}
+
 fn is_watched(name: &str) -> bool {
     api::WATCHED.iter().any(|(m, _)| *m == name)
 }
@@ -673,13 +860,9 @@ fn is_local_path(path: &str) -> bool {
 }
 
 /// `stamp`: of the loaded image; `None` when its header is damaged. The file is
-/// then taken for the one that was loaded.
-fn load_image(
-    mapped: &Mapped,
-    stamp: Option<ImageStamp>,
-    functions: Vec<&'static str>,
-    files: &dyn Files,
-) -> Image {
+/// then taken for the one that was loaded. Always for every watched function,
+/// whatever the caller compares or the process calls the module.
+fn load_image(mapped: &Mapped, stamp: Option<ImageStamp>, files: &dyn Files) -> Image {
     let file = is_local_path(&mapped.path)
         .then(|| files.read(&mapped.path))
         .flatten();
@@ -689,9 +872,10 @@ fn load_image(
     let Ok(info) = pe::parse_any(&file) else {
         return Image::Unreadable;
     };
+    let functions = api::WATCHED.iter().map(|(_, f)| *f);
     if stamp.is_some_and(|s| s != info.stamp) {
         let rva = |f: &'static str| pe::export_rva(&file, &info, f).map(|rva| (f, rva));
-        return Image::Updated(functions.into_iter().filter_map(rva).collect());
+        return Image::Updated(info.stamp, functions.filter_map(rva).collect());
     }
     let expected = |f: &'static str| match pe::find_export(&file, &info, f) {
         Export::Rva(rva) => {
@@ -703,7 +887,7 @@ fn load_image(
         Export::Forwarded => Expected::Forwarded,
         Export::Missing => Expected::Missing,
     };
-    let expected = functions.into_iter().map(|f| (f, expected(f))).collect();
+    let expected = functions.map(|f| (f, expected(f))).collect();
     Image::Functions(info.stamp, expected)
 }
 
@@ -742,6 +926,19 @@ mod tests {
     const FIRST: u32 = 0x1100;
     const SECOND: u32 = 0x1200;
 
+    const WOW: &str = r"C:\Windows\SysWOW64\ntdll.dll";
+
+    /// A PE32 ntdll.dll with an absolute address in EtwEventWrite.
+    fn ntdll32() -> Vec<u8> {
+        let mut file = build(&code(), &[(0x104, 3)], &[("EtwEventWrite", FIRST)]);
+        let opt = 0x84 + 20;
+        file[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        file[opt + 28..opt + 32].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        let dirs = file[opt + 112..opt + 160].to_vec();
+        file[opt + 96..opt + 144].copy_from_slice(&dirs);
+        file
+    }
+
     fn code() -> Vec<u8> {
         // Distinct bytes that decode neither as a jump nor as a return.
         (0..0x2000u32).map(|i| 0x40 + (i % 13) as u8).collect()
@@ -774,6 +971,9 @@ mod tests {
         memory: RefCell<Vec<Region>>,
         disk: HashMap<String, Vec<u8>>,
         trusted: Option<HookTrust>,
+        /// Time of every file, and of the boot.
+        changed: Option<u64>,
+        booted: u64,
         disk_reads: Cell<usize>,
         /// Flip a byte of every read at this address.
         flicker: Cell<Option<u64>>,
@@ -819,6 +1019,12 @@ mod tests {
         }
         fn is_system(&self, path: &str) -> bool {
             api::is_system_module(path, "c:\\windows\\")
+        }
+        fn changed_at(&self, _: &str) -> Option<u64> {
+            self.changed
+        }
+        fn booted_at(&self) -> u64 {
+            self.booted
         }
     }
 
@@ -1148,16 +1354,9 @@ mod tests {
 
     #[test]
     fn thirty_two_bit_modules_are_compared_and_their_hooks_followed() {
-        const WOW: &str = r"C:\Windows\SysWOW64\ntdll.dll";
         let base = 0x7700_0000u64;
-        let mut file = build(&code(), &[(0x104, 3)], &[("EtwEventWrite", FIRST)]);
-        let opt = 0x84 + 20;
-        file[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
-        file[opt + 28..opt + 32].copy_from_slice(&0x1000_0000u32.to_le_bytes());
-        let dirs = file[opt + 112..opt + 160].to_vec();
-        file[opt + 96..opt + 144].copy_from_slice(&dirs);
         let mut w = World::default();
-        w.load(WOW, base, file);
+        w.load(WOW, base, ntdll32());
         let list = [(r"C:\Windows\System32\ntdll.dll".to_string(), base)];
         let mut c = Checker::default();
         assert!(c.check(&subject(), &list, &w, &w, limits(16)).is_empty());
@@ -1419,5 +1618,253 @@ mod tests {
         // A hidden ntdll.dll without any amsi.dll is no reason to look.
         let ntdll = vec![(NTDLL.to_string(), NTDLL_BASE)];
         assert!(after_unlisted(false, listed, ntdll).is_empty());
+    }
+
+    fn other_process() -> Subject<'static> {
+        Subject {
+            pid: 5151,
+            ..subject()
+        }
+    }
+
+    #[test]
+    fn one_process_cannot_remove_a_function_from_the_shared_cache() {
+        let etw = NTDLL_BASE + u64::from(FIRST);
+        let trace = NTDLL_BASE + u64::from(SECOND);
+        let check = |c: &mut Checker, s: &Subject<'_>, list: &[(String, u64)], w: &World| {
+            let found = c.check(s, list, w, w, limits(16));
+            found.into_iter().map(|(_, d)| d).collect::<Vec<_>>()
+        };
+        // Evicted after EtwEventWrite was reported, then rebuilt by a scan of
+        // the same process, which compares only NtTraceEvent.
+        let (a, mut c) = (world(), Checker::default());
+        a.write(etw, &[0xC3]);
+        assert_eq!(check(&mut c, &subject(), &modules(), &a).len(), 1);
+        c.images.clear();
+        assert!(check(&mut c, &subject(), &modules(), &a).is_empty());
+        let b = world();
+        b.write(etw, &[0xC3]);
+        b.write(trace, &[0xC3]);
+        let found = check(&mut c, &other_process(), &modules(), &b);
+        assert_eq!(
+            patches(&found),
+            [
+                ("EtwEventWrite", "early_return"),
+                ("NtTraceEvent", "early_return")
+            ]
+        );
+        assert_eq!(count(&c, "export_missing"), 0);
+
+        // Never written: the first scan went through the damaged header.
+        let (a, mut c) = (world(), Checker::default());
+        a.write(etw, &[0xC3]);
+        a.write(NTDLL_BASE, &[0, 0]);
+        assert_eq!(check(&mut c, &subject(), &modules(), &a).len(), 2);
+        a.write(NTDLL_BASE, b"MZ");
+        assert!(check(&mut c, &subject(), &modules(), &a).is_empty());
+        assert_eq!(check(&mut c, &other_process(), &modules(), &b).len(), 2);
+        assert_eq!(count(&c, "export_missing"), 0);
+
+        // The process lists ntdll.dll under the name of the other module.
+        let (a, mut c) = (world(), Checker::default());
+        let forged = [("amsi.dll".to_string(), NTDLL_BASE)];
+        assert!(check(&mut c, &subject(), &forged, &a).is_empty());
+        assert_eq!(count(&c, "export_missing"), 1);
+        assert_eq!(check(&mut c, &other_process(), &modules(), &b).len(), 2);
+        assert_eq!(count(&c, "export_missing"), 1);
+    }
+
+    /// A process with `n` views of one file, of which one is patched.
+    struct Views {
+        n: u64,
+        image: Vec<u8>,
+        path: &'static str,
+        patched: u64,
+    }
+
+    impl Views {
+        const FIRST_BASE: u64 = 0x1_0000_0000;
+
+        fn list(&self) -> Vec<(String, u64)> {
+            (0..self.n)
+                .map(|i| ("amsi.dll".into(), Self::FIRST_BASE + (i << 20)))
+                .collect()
+        }
+        fn at(&self, address: u64) -> Option<(u64, usize)> {
+            let offset = address.checked_sub(Self::FIRST_BASE)?;
+            let (view, offset) = (offset >> 20, (offset & 0xf_ffff) as usize);
+            (view < self.n && offset < self.image.len()).then_some((view, offset))
+        }
+    }
+
+    impl Target for Views {
+        fn read(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+            let (view, offset) = self.at(address)?;
+            let mut out = self.image.get(offset..offset + len)?.to_vec();
+            if view == self.patched && offset == FIRST as usize {
+                out[0] = 0xC3;
+            }
+            Some(out)
+        }
+        fn image_at(&self, address: u64) -> Option<Mapped> {
+            let (view, _) = self.at(address)?;
+            Some(Mapped {
+                path: self.path.into(),
+                base: Self::FIRST_BASE + (view << 20),
+            })
+        }
+    }
+
+    #[test]
+    fn thousands_of_copies_are_all_reached_in_as_few_scans_as_possible() {
+        const N: u64 = 3000;
+        for (path, limit) in [
+            (AMSI, MAX_SYSTEM_MODULES as u64),
+            (r"C:\Users\bob\amsi.dll", MAX_OTHER_MODULES as u64),
+        ] {
+            let file = build(&code(), &[], &[("AmsiScanBuffer", FIRST)]);
+            let mut w = World::default();
+            w.disk.insert(path.into(), file.clone());
+            for patched in [0, 17, N - 1] {
+                let views = Views {
+                    n: N,
+                    image: map(&file, Views::FIRST_BASE),
+                    path,
+                    patched,
+                };
+                let (list, mut c) = (views.list(), Checker::default());
+                // Another process that does the same does not disturb it, nor
+                // does the second pass of the same scan.
+                let clean = Views {
+                    patched: u64::MAX,
+                    image: views.image.clone(),
+                    ..views
+                };
+                let scans = (1..=N).find(|_| {
+                    c.check(&other_process(), &list[..40], &clean, &w, limits(16));
+                    c.check_rest(&subject(), &list[..40], &clean, &w, limits(16));
+                    !c.check(&subject(), &list, &views, &w, limits(16))
+                        .is_empty()
+                });
+                assert_eq!(scans, Some(patched / limit + 1), "{path} {patched}");
+                assert!(scans.unwrap() <= N.div_ceil(limit));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_ran_out_of_time_does_not_skip_copies() {
+        let (mut w, mut c) = (world(), Checker::default());
+        let list = with_copies(&mut w, 30);
+        w.write(list[0].1 + u64::from(FIRST), &[0xC3]);
+        let none_left = Limits {
+            findings: 16,
+            over: &|| Some("sweep_time_used_up"),
+        };
+        for _ in 0..3 {
+            assert!(c.check(&subject(), &list, &w, &w, none_left).is_empty());
+        }
+        assert_eq!(c.check(&subject(), &list, &w, &w, limits(16)).len(), 1);
+        assert_eq!(c.windows.len(), 1);
+        c.end_sweep(&HashSet::new());
+        assert!(c.windows.is_empty());
+    }
+
+    const MINUTE: u64 = 60 * 10_000_000;
+
+    /// amsi.dll with a forged stamp whose export leads to clean code.
+    fn forged_build(changed: Option<u64>) -> World {
+        let mut w = world();
+        w.changed = changed;
+        w.write(AMSI_BASE + 0x84 + 4, &[1, 2, 3, 4]);
+        w.write(AMSI_BASE + 0x3100, &0x1500u32.to_le_bytes());
+        w.write(AMSI_BASE + u64::from(FIRST), &[0xC3]);
+        w
+    }
+
+    #[test]
+    fn a_build_that_no_update_explains_leaves_a_context_signal() {
+        let s = Subject {
+            start: 1000 * MINUTE,
+            ..subject()
+        };
+        let check = |c: &mut Checker, w: &World| c.check(&s, &modules(), w, w, limits(16));
+        let (w, mut c) = (forged_build(Some(900 * MINUTE)), Checker::default());
+        let found = check(&mut c, &w);
+        assert_eq!(found.len(), 1);
+        let d = &found[0].1;
+        assert_eq!(d.rule_id, "evasion.amsi_patched");
+        assert_eq!(d.evidence["patch"], "build_mismatch");
+        assert_eq!(d.evidence["function"], "amsi.dll image header");
+        assert_eq!(d.evidence["actual"].as_str().unwrap()[..8], *"01020304");
+        assert!(d.confidence < 50);
+        assert!(check(&mut c, &w).is_empty(), "once");
+        // It does not hide a real finding, and is not added to one.
+        w.write(AMSI_BASE + 0x1500, &[0xC3]);
+        let found = check(&mut c, &w);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.evidence["patch"], "early_return");
+        assert_eq!(check(&mut Checker::default(), &w).len(), 1);
+
+        // Replaced after the process started, or about then: an update.
+        for changed in [Some(2000 * MINUTE), Some(995 * MINUTE)] {
+            let mut c = Checker::default();
+            assert!(check(&mut c, &forged_build(changed)).is_empty());
+            assert_eq!(count(&c, "image_updated"), 1);
+        }
+        let mut c = Checker::default();
+        assert!(check(&mut c, &forged_build(None)).is_empty());
+        assert_eq!(count(&c, "file_time_unknown"), 1);
+    }
+
+    #[test]
+    fn ntdll_is_as_old_as_the_boot() {
+        // Replaced after boot, before the process: still the old image.
+        let (boot, start) = (1000 * MINUTE, 5000 * MINUTE);
+        assert!(may_predate("ntdll.dll", start, boot, 3000 * MINUTE));
+        assert!(!may_predate("amsi.dll", start, boot, 3000 * MINUTE));
+        assert!(!may_predate("ntdll.dll", start, boot, 900 * MINUTE));
+        assert!(may_predate("amsi.dll", start, boot, u64::MAX));
+    }
+
+    #[test]
+    fn a_second_32_bit_view_with_the_addresses_of_the_first_is_no_patch() {
+        let (first, second) = (0x7700_0000u64, 0x0500_0000u64);
+        let mut w = World::default();
+        w.load(WOW, first, ntdll32());
+        let bytes = w.memory.borrow()[0].1.clone();
+        w.memory
+            .borrow_mut()
+            .push((second, bytes, Some(WOW.to_uppercase().replace("C:", "c:"))));
+        w.disk
+            .insert(w.memory.borrow()[1].2.clone().unwrap(), ntdll32());
+        let list = [(NTDLL.to_string(), first), (NTDLL.to_string(), second)];
+        let check = |w: &World| {
+            let mut c = Checker::default();
+            let found = c.check(&subject(), &list, w, w, limits(16));
+            let found: Vec<_> = found.into_iter().map(|(_, d)| d).collect();
+            (found, count(&c, "relocated_elsewhere"))
+        };
+        assert!(check(&w).0.is_empty());
+        assert_eq!(check(&w).1, 1);
+        // Any other change next to the address is one.
+        let at = second + u64::from(FIRST);
+        let old = Target::read(&w, at + 12, 1).unwrap();
+        w.write(at + 12, &[0xCC]);
+        assert_eq!(patches(&check(&w).0), [("EtwEventWrite", "modified")]);
+        w.write(at + 12, &old);
+        // So is an address that leads to no other view of the file, here in
+        // the module that is really used.
+        let address = first + u64::from(FIRST) + 4;
+        let value = u32::from_le_bytes(Target::read(&w, address, 4).unwrap().try_into().unwrap());
+        w.write(address, &value.wrapping_sub(0x10_0000).to_le_bytes());
+        let (found, _) = check(&w);
+        assert_eq!(patches(&found), [("EtwEventWrite", "modified")]);
+        w.write(address, &value.to_le_bytes());
+        // Another file at that base does not explain it either.
+        w.memory.borrow_mut()[0].2 = Some(EDR.into());
+        let only = [(NTDLL.to_string(), second)];
+        let found = Checker::default().check(&subject(), &only, &w, &w, limits(16));
+        assert_eq!(found.len(), 1);
     }
 }
