@@ -259,6 +259,54 @@
       ]
     },
     {
+      "id": "lnx.privesc.setuid_in_command",
+      "version": 1,
+      "platform": "linux",
+      "title": "setuid bit requested on a command line",
+      "description": "The real chmod is started with a mode that sets the setuid bit. The path lies below /nonexistent and --version makes chmod stop before it touches anything; no file mode changes. Needs the eBPF exec sensor: the program ends before the 3-second poller can see it.",
+      "technique": "T1548.001",
+      "tactic": "TA0004 Privilege Escalation",
+      "risk": 0,
+      "method": "behavior",
+      "min_agent_version": "0.8.7",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "requires": [
+        "any_program:/usr/bin/chmod,/bin/chmod"
+      ],
+      "variants": [
+        {
+          "steps": [
+            {
+              "exec": {
+                "program": "$require",
+                "args": [
+                  "--version",
+                  "4755",
+                  "/nonexistent/trapd-validation"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "steps": [
+            {
+              "exec": {
+                "program": "$require",
+                "args": [
+                  "--version",
+                  "u+s",
+                  "/nonexistent/trapd-validation"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "lnx.creds.file_in_command",
       "version": 1,
       "platform": "linux",
