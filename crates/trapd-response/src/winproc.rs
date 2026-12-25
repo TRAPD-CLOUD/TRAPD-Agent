@@ -437,6 +437,15 @@ pub fn inspect_unbacked_executable(pid: i32, max_regions: usize) -> Result<Vec<I
 /// process. One snapshot serves a whole sweep. A thread whose start address
 /// cannot be read (it exited, or access is denied) is simply absent.
 pub fn thread_start_addresses() -> std::collections::HashMap<i32, Vec<u64>> {
+    thread_starts(None)
+}
+
+/// As [`thread_start_addresses`] for one process; opens only its threads.
+pub fn thread_start_addresses_of(pid: i32) -> Vec<u64> {
+    thread_starts(Some(pid)).remove(&pid).unwrap_or_default()
+}
+
+fn thread_starts(only: Option<i32>) -> std::collections::HashMap<i32, Vec<u64>> {
     use std::collections::HashMap;
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
@@ -460,6 +469,10 @@ pub fn thread_start_addresses() -> std::collections::HashMap<i32, Vec<u64>> {
         entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
         let mut more = Thread32First(snapshot, &mut entry);
         while more != 0 {
+            if only.is_some_and(|pid| entry.th32OwnerProcessID as i32 != pid) {
+                more = Thread32Next(snapshot, &mut entry);
+                continue;
+            }
             // ThreadQuerySetWin32StartAddress needs QUERY_INFORMATION; a
             // limited handle can open successfully and still reject the query.
             let thread = OpenThread(THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
@@ -494,6 +507,23 @@ pub struct LoadedModule {
     pub size: u64,
 }
 
+/// Why a process could not be opened for reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// Protected (PPL) or otherwise off limits, also for SYSTEM.
+    AccessDenied,
+    /// It exited, or the PID belongs to another generation by now.
+    Gone,
+}
+
+/// The image section mapped at an address, as the kernel knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedImage {
+    /// NT device path (`\Device\HarddiskVolume3\...`).
+    pub device_path: String,
+    pub base: u64,
+}
+
 /// Bounded upper limit on modules enumerated in one process.
 const MAX_MODULES: usize = 4096;
 
@@ -507,13 +537,70 @@ pub struct ProcessReader {
 impl ProcessReader {
     /// Open `pid` for reading. Fails for reserved PIDs, a vanished process or
     /// a PID that now belongs to another generation than `expected_start`.
-    pub fn open(pid: i32, expected_start: u64) -> Result<Self> {
+    pub fn open(pid: i32, expected_start: u64) -> Result<Self, ReadError> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
-        let p = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+        if winguard::is_reserved_pid(pid) {
+            return Err(ReadError::AccessDenied);
+        }
+        // SAFETY: plain FFI calls; the error is read right after the failure.
+        let p = unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid as u32,
+            );
+            if handle.is_null() {
+                return Err(if GetLastError() == ERROR_ACCESS_DENIED {
+                    ReadError::AccessDenied
+                } else {
+                    ReadError::Gone
+                });
+            }
+            Process(handle)
+        };
         if creation_time(&p) != Some(expected_start) {
-            bail!("pid {pid} is not the expected process generation");
+            return Err(ReadError::Gone);
         }
         Ok(Self { p })
+    }
+
+    /// The image section `address` lies in. `None` for private memory, for
+    /// files mapped as data, and when the kernel does not name the file. Asks
+    /// the memory manager, not the loader list inside the process.
+    pub fn image_at(&self, address: u64) -> Option<MappedImage> {
+        use windows_sys::Win32::System::Memory::{
+            VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE,
+        };
+        use windows_sys::Win32::System::ProcessStatus::GetMappedFileNameW;
+        let address = usize::try_from(address).ok()?;
+        // SAFETY: zeroed POD out-parameter of the stated size; valid handle.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe {
+            VirtualQueryEx(
+                self.p.0,
+                address as *const _,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.State != MEM_COMMIT || info.Type != MEM_IMAGE {
+            return None;
+        }
+        let mut name = [0u16; 1024];
+        // SAFETY: `name` is 1024 writable UTF-16 units.
+        let n = unsafe {
+            GetMappedFileNameW(
+                self.p.0,
+                address as *const _,
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        } as usize;
+        (n > 0 && n < name.len()).then(|| MappedImage {
+            device_path: String::from_utf16_lossy(&name[..n]),
+            base: info.AllocationBase as u64,
+        })
     }
 
     /// Modules loaded in the process (full paths), at most [`MAX_MODULES`].

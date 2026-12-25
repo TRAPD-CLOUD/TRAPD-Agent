@@ -124,6 +124,12 @@ pub struct Coverage {
     /// omitted.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub process_access_counters: BTreeMap<String, u64>,
+    /// AMSI/ETW entry-point check of the memory scanner: processes and
+    /// functions compared, hooks excused, and every reason for not comparing,
+    /// plus the triggered scans (`trigger_*`), by label (see
+    /// `collectors::win_api_check` and `collectors::win_scan_trigger`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_integrity_counters: BTreeMap<String, u64>,
     /// Last read status of each configured native Event Log channel.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub eventlog_channels: BTreeMap<&'static str, bool>,
@@ -490,6 +496,18 @@ mod tests {
                 "registry_writer_sensor": "shed",
                 "registry_writer_counters": {"events_lost": 5001}
             })
+        );
+    }
+
+    #[test]
+    fn api_integrity_counters_reach_the_heartbeat() {
+        let c = Coverage {
+            api_integrity_counters: [("access_denied".to_string(), 3)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({"api_integrity_counters": {"access_denied": 3}})
         );
     }
 

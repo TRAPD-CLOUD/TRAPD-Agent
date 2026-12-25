@@ -9,31 +9,47 @@
 //! the same question for any process that loaded `amsi.dll` (the ones that
 //! run script content: PowerShell, the CLR, WSH, Office macros).
 //!
-//! Pure: the Windows memory scanner reads the module list, the on-disk image
-//! and the in-memory bytes; the decisions here are unit-tested on every CI
-//! host. Also home of the small queue that lets other collectors ask for an
-//! immediate scan of one process (instead of a shorter sweep interval).
+//! Pure: `win_api_check` compares the bytes, `windows/memscan.rs` reads the
+//! process and the files; the decisions here are unit-tested on every CI host.
 //!
 //! Hooks of other security products: an EDR that inline-hooks
-//! `AmsiScanBuffer` also changes its prologue, always to a jump into its own
-//! DLL. Such a change is excused only when the jump target lies in a module
-//! whose full path starts with an operator-listed prefix
-//! (`TRAPD_API_HOOK_ALLOW`, `;`-separated) and that is not in a
-//! user-writable location. A jump into unbacked memory, an early return, or
-//! any other byte change is never excused.
+//! `AmsiScanBuffer` also changes its prologue, always to a jump that ends in
+//! its own DLL. Such a change is excused by the module the jump *lands in*
+//! ([`hook_trust`]): a signed file in a protected program directory, or an
+//! operator-listed directory (`TRAPD_API_HOOK_ALLOW`, `;`-separated) only
+//! administrators can write. The module's name alone never counts. A jump into
+//! unbacked memory, into code that returns at once, into the hooked module
+//! itself, an early return, or any other byte change is never excused.
 
 // Compiled everywhere so the rules are tested on every CI platform; only the
 // Windows scanner calls them.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::hash::Hash;
-use std::sync::{Mutex, OnceLock};
 
 use crate::schema::{DetectionData, Severity};
 
-/// Bytes of each prologue compared with the image on disk.
-pub const PROLOGUE: usize = 16;
+/// Bytes of `function` compared with the image on disk. `NtTraceEvent` is a
+/// system call stub: 24 bytes cover it up to its `ret`.
+pub fn prologue_len(function: &str) -> usize {
+    if function == "NtTraceEvent" {
+        24
+    } else {
+        16
+    }
+}
+
+pub const RULE_AMSI: &str = "evasion.amsi_patched";
+pub const RULE_ETW: &str = "evasion.etw_patched";
+
+pub fn rule_for(function: &str) -> &'static str {
+    if function == "AmsiScanBuffer" {
+        RULE_AMSI
+    } else {
+        RULE_ETW
+    }
+}
 
 /// `(module file name, exported function)` pairs that are compared.
 pub const WATCHED: &[(&str, &str)] = &[
@@ -64,7 +80,7 @@ pub fn loads_amsi<'a>(mut module_paths: impl Iterator<Item = &'a str>) -> bool {
 pub enum Jump {
     /// Target address encoded in the instruction.
     Direct(u64),
-    /// `jmp [rip+disp32]`: the target is the 8-byte pointer at `slot`.
+    /// The target is the pointer stored at `slot`.
     Indirect { slot: u64 },
 }
 
@@ -100,33 +116,70 @@ pub fn decode_jump(code: &[u8], at: u64) -> Option<Jump> {
         [0x49, 0xBB, ..] if code.get(10..13) == Some(&[0x41, 0xFF, 0xE3]) => {
             Some(Jump::Direct(u64_at(2)?))
         }
-        // push imm32 ; ret
-        [0x68, _, _, _, _, 0xC3, ..] => Some(Jump::Direct(i32_at(1)? as u32 as u64)),
+        // push imm32 ; mov dword [rsp+4], imm32 ; ret
+        [0x68, _, _, _, _, 0xC7, 0x44, 0x24, 0x04, ..] if code.get(13) == Some(&0xC3) => Some(
+            Jump::Direct((i32_at(9)? as u32 as u64) << 32 | i32_at(1)? as u32 as u64),
+        ),
+        // push imm32 ; ret (the immediate is sign-extended)
+        [0x68, _, _, _, _, 0xC3, ..] => Some(Jump::Direct(i32_at(1)? as u64)),
+        _ => None,
+    }
+}
+
+/// As [`decode_jump`] for 32-bit code.
+pub fn decode_jump32(code: &[u8], at: u64) -> Option<Jump> {
+    let u32_at = |o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(code.get(o..o + 4)?.try_into().ok()?))
+    };
+    let rel = |len: u32, d: u32| u64::from((at as u32).wrapping_add(len).wrapping_add(d));
+    match code {
+        [0xE9, ..] => Some(Jump::Direct(rel(5, u32_at(1)?))),
+        [0xEB, d, ..] => Some(Jump::Direct(rel(2, i32::from(*d as i8) as u32))),
+        // jmp dword [disp32]: absolute, unlike in 64-bit code
+        [0xFF, 0x25, ..] => Some(Jump::Indirect {
+            slot: u64::from(u32_at(2)?),
+        }),
+        // mov eax, imm32 ; jmp eax
+        [0xB8, _, _, _, _, 0xFF, 0xE0, ..] | [0x68, _, _, _, _, 0xC3, ..] => {
+            Some(Jump::Direct(u64::from(u32_at(1)?)))
+        }
         _ => None,
     }
 }
 
 /// The function returns before doing its work: `ret`, `ret n`, or a result
 /// register set to a constant followed by `ret` (the classic
-/// `mov eax, 0x80070057 ; ret` AMSI bypass and `xor eax, eax ; ret`).
+/// `mov eax, 0x80070057 ; ret` AMSI bypass and `xor eax, eax ; ret`), also
+/// behind leading `nop`s. Valid for 32- and 64-bit code.
 pub fn is_early_return(code: &[u8]) -> bool {
-    let rest_is_ret = |o: usize| matches!(code.get(o), Some(0xC3) | Some(0xC2));
+    let nops = code.iter().take_while(|b| **b == 0x90).count();
+    let code = &code[nops..];
+    let rest_is_ret = |o: usize| {
+        matches!(code.get(o), Some(0xC3) | Some(0xC2)) || code.get(o..o + 2) == Some(&[0xF3, 0xC3])
+    };
+    if rest_is_ret(0) {
+        return true;
+    }
     match code {
-        [0xC3, ..] | [0xC2, ..] => true,
-        // xor eax, eax (31 C0 / 33 C0)
-        [0x31, 0xC0, ..] | [0x33, 0xC0, ..] => rest_is_ret(2),
-        // xor rax, rax (48 31 C0 / 48 33 C0)
-        [0x48, 0x31, 0xC0, ..] | [0x48, 0x33, 0xC0, ..] => rest_is_ret(3),
+        // xor eax, eax (31 C0 / 33 C0), sub eax, eax (29 C0 / 2B C0)
+        [0x31 | 0x33 | 0x29 | 0x2B, 0xC0, ..] => rest_is_ret(2),
+        // the same on rax
+        [0x48, 0x31 | 0x33 | 0x29 | 0x2B, 0xC0, ..] => rest_is_ret(3),
+        // push imm8 ; pop rax
+        [0x6A, _, 0x58, ..] => rest_is_ret(3),
         // mov eax, imm32
         [0xB8, ..] => rest_is_ret(5),
+        // mov rax, imm32 (sign-extended) / mov rax, imm64
+        [0x48, 0xC7, 0xC0, ..] => rest_is_ret(7),
+        [0x48, 0xB8, ..] => rest_is_ret(10),
         _ => false,
     }
 }
 
 /// Normalized lower-case directory prefixes from the operator allowlist.
 ///
-/// Secure default: unset or empty means **no** hook is ever excused. Customers
-/// opt in per security product. Each entry must be an absolute directory with
+/// Unset or empty means only signed modules in protected program directories are
+/// excused. Customers opt in per product whose hook module is not signed. Each entry must be an absolute directory with
 /// at least two path components below a drive (`C:\Program Files\VendorEDR`)
 /// or a UNC share; a trailing `\` is added so `...\VendorEDR` never matches
 /// `...\VendorEDR-evil\`. Drive roots, relative paths, `..` and entries
@@ -189,14 +242,106 @@ fn user_writable(path: &str) -> bool {
     .any(|d| p.contains(d))
 }
 
+/// Whether a hook into a module is another product's business.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookTrust {
+    /// Security product: excused.
+    Product,
+    /// A write-protected, signed file below the Windows directory. Some
+    /// products and Windows hot patches live there, but so do thousands of
+    /// functions an attacker could jump to instead of the scan: reported as
+    /// context, not as an alert.
+    System,
+    Untrusted,
+}
+
+/// Places the trust decision depends on.
+#[derive(Debug, Clone, Default)]
+pub struct TrustRoots {
+    /// Operator allowlist ([`parse_hook_allow`]).
+    pub allow: Vec<String>,
+    /// Program directories, lower case with a trailing `\`.
+    pub programs: Vec<String>,
+    /// The Windows directory, same form.
+    pub windows: String,
+}
+
+impl TrustRoots {
+    pub fn new(allow: Vec<String>, programs: &[Option<String>], windows: Option<String>) -> Self {
+        let dir = |p: &String| {
+            let p = normalize(p);
+            let p = p.trim_end_matches('\\');
+            (p.len() > 3).then(|| format!("{p}\\"))
+        };
+        Self {
+            allow,
+            programs: programs.iter().flatten().filter_map(dir).collect(),
+            windows: windows.as_ref().and_then(dir).unwrap_or_default(),
+        }
+    }
+}
+
+/// Trust in the module file at `path` as the target of a hook.
+///
+/// * `intact`: the code at the jump target equals the file (`None`: the file
+///   could not be read). Trust in a file says nothing about overwritten memory.
+/// * `write_locked`: only administrators can change the file and its directory.
+/// * `signed_protected`: the file carries a valid signature and it and every
+///   directory above it are write-protected.
+pub fn hook_trust(
+    path: &str,
+    intact: Option<bool>,
+    roots: &TrustRoots,
+    write_locked: &dyn Fn(&str) -> bool,
+    signed_protected: &dyn Fn(&str) -> bool,
+) -> HookTrust {
+    let n = normalize(path);
+    if intact == Some(false) || n.split('\\').any(|c| c == "..") {
+        return HookTrust::Untrusted;
+    }
+    let below = |dirs: &[String]| {
+        dirs.iter()
+            .any(|d| !d.is_empty() && n.starts_with(d.as_str()))
+    };
+    if !user_writable(path) && below(&roots.allow) && write_locked(path) {
+        return HookTrust::Product;
+    }
+    let program = below(&roots.programs);
+    let system = !roots.windows.is_empty() && n.starts_with(&roots.windows);
+    if intact != Some(true) || !(program || system) || !signed_protected(path) {
+        return HookTrust::Untrusted;
+    }
+    if program {
+        HookTrust::Product
+    } else {
+        HookTrust::System
+    }
+}
+
+/// Where the code at the start of a function goes, after following jumps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    /// It does not start with a jump.
+    NoJump,
+    /// Too many jumps, or a circle.
+    Unresolved,
+    /// Memory no image backs (or none at all).
+    Unbacked,
+    /// Code of the hooked module itself.
+    SameModule,
+    /// Another module. `returns`: the code there returns at once.
+    Module {
+        path: String,
+        intact: Option<bool>,
+        returns: bool,
+    },
+}
+
 /// What a prologue difference means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    Intact,
-    /// Inline hook into an allowlisted security product module.
-    ExcusedHook {
-        module: String,
-    },
+    /// Inline hook into a trusted security product module.
+    ExcusedHook { module: String },
     Tampered {
         patch: &'static str,
         /// Module the jump lands in (`None`: not a jump, or unbacked memory).
@@ -204,53 +349,37 @@ pub enum Verdict {
     },
 }
 
-/// Decides one prologue. `jump_target_module` is the full path of the module
-/// that contains the resolved jump target, if the change is a jump and the
-/// target lies in a loaded module.
+/// Decides one prologue whose bytes differ from the file. `trust` is asked
+/// only for a jump that lands in another module (see [`hook_trust`]).
 pub fn judge(
-    expected: &[u8],
     actual: &[u8],
-    jump: Option<Jump>,
-    jump_target_module: Option<&str>,
-    allow: &[String],
-    write_locked: &dyn Fn(&str) -> bool,
+    landing: &Landing,
+    trust: &dyn Fn(&str, Option<bool>) -> HookTrust,
 ) -> Verdict {
-    if expected == actual {
-        return Verdict::Intact;
-    }
+    let tampered = |patch, target: Option<&String>| Verdict::Tampered {
+        patch,
+        target_module: target.cloned(),
+    };
     if is_early_return(actual) {
-        return Verdict::Tampered {
-            patch: "early_return",
-            target_module: None,
-        };
+        return tampered("early_return", None);
     }
-    if jump.is_none() {
-        return Verdict::Tampered {
-            patch: "modified",
-            target_module: None,
-        };
-    }
-    match jump_target_module {
-        None => Verdict::Tampered {
-            patch: "jump_to_unbacked_memory",
-            target_module: None,
+    match landing {
+        Landing::NoJump => tampered("modified", None),
+        Landing::Unresolved => tampered("jump_unresolved", None),
+        Landing::Unbacked => tampered("jump_to_unbacked_memory", None),
+        Landing::SameModule => tampered("jump_inside_module", None),
+        Landing::Module {
+            path,
+            returns: true,
+            ..
+        } => tampered("jump_to_return", Some(path)),
+        Landing::Module { path, intact, .. } => match trust(path, *intact) {
+            HookTrust::Product => Verdict::ExcusedHook {
+                module: path.clone(),
+            },
+            HookTrust::System => tampered("jump_to_system_module", Some(path)),
+            HookTrust::Untrusted => tampered("jump_to_module", Some(path)),
         },
-        Some(m) => {
-            let n = normalize(m);
-            if !user_writable(m)
-                && allow.iter().any(|a| n.starts_with(a.as_str()))
-                && write_locked(m)
-            {
-                Verdict::ExcusedHook {
-                    module: m.to_string(),
-                }
-            } else {
-                Verdict::Tampered {
-                    patch: "jump_to_module",
-                    target_module: Some(m.to_string()),
-                }
-            }
-        }
     }
 }
 
@@ -348,9 +477,25 @@ pub struct TamperFacts<'a> {
     pub process_name: &'a str,
     pub module_path: &'a str,
     pub function: &'static str,
-    pub expected: &'a [u8],
+    /// Bytes the file prescribes; `None` when no matching file was found and
+    /// the patch was recognised by its form alone.
+    pub expected: Option<&'a [u8]>,
+    /// Offset of the first differing byte.
+    pub offset: usize,
     pub actual: &'a [u8],
+    pub wow64: bool,
     pub trigger: Option<&'static str>,
+}
+
+/// Confidence of a patch form. Below 50 the finding is a context signal, not
+/// an alert (`sensor_policy`).
+fn confidence(patch: &str) -> u8 {
+    match patch {
+        "early_return" | "jump_to_unbacked_memory" | "jump_to_return" | "jump_inside_module" => 90,
+        "jump_to_module" => 65,
+        "jump_to_system_module" => 45,
+        _ => 75,
+    }
 }
 
 /// Detection for a [`Verdict::Tampered`]; `None` for any other verdict.
@@ -362,32 +507,33 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
     else {
         return None;
     };
-    let (severity, confidence) = match *patch {
-        "early_return" | "jump_to_unbacked_memory" => (Severity::High, 90),
-        "jump_to_module" => (Severity::Medium, 65),
-        _ => (Severity::High, 75),
-    };
-    let amsi = f.function == "AmsiScanBuffer";
+    let rule = rule_for(f.function);
+    let amsi = rule == RULE_AMSI;
     let module = file_name(f.module_path);
+    let differs = if f.expected.is_some() {
+        "differ from the file on disk"
+    } else {
+        "are not those of the original function"
+    };
     Some((
-        severity,
+        Severity::High,
         DetectionData {
-            rule_id: "memory.api_patched".into(),
+            rule_id: rule.into(),
             title: if amsi {
                 "AMSI scan function patched in memory".into()
             } else {
                 "ETW write function patched in memory".into()
             },
-            category: "memory".into(),
+            category: "evasion".into(),
             mitre_tactic: Some("TA0005 Defense Evasion".into()),
             // T1562.001 (disable security tools: AMSI), T1562.006 (indicator
             // blocking: ETW).
             mitre_technique: Some(if amsi { "T1562.001" } else { "T1562.006" }.into()),
-            confidence,
+            confidence: confidence(patch),
             subject: format!("pid {} ({})", f.pid, f.process_name),
             detail: format!(
-                "PID {} ({}): the first bytes of {}!{} differ from the file on disk ({})",
-                f.pid, f.process_name, module, f.function, patch
+                "PID {} ({}): the first bytes of {}!{} {} ({})",
+                f.pid, f.process_name, module, f.function, differs, patch
             ),
             evidence: serde_json::json!({
                 "pid": f.pid,
@@ -396,76 +542,15 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
                 "function": f.function,
                 "patch": patch,
                 "jump_target_module": target_module,
-                "expected": hex(f.expected),
+                "first_difference": f.offset,
+                "expected": f.expected.map(hex),
                 "actual": hex(f.actual),
+                "wow64": f.wow64,
                 "trigger": f.trigger,
             }),
             ..Default::default()
         },
     ))
-}
-
-// ── Triggered single-process scans ─────────────────────────────────────────
-
-/// Why a single process should be scanned now.
-pub const TRIGGER_COMPILER_UNDER_POWERSHELL: &str = "csc_under_powershell";
-
-/// Pending triggered scans are bounded; extra requests are dropped (counted).
-const MAX_PENDING: usize = 32;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScanRequest {
-    pub pid: i32,
-    pub process_start_time: u64,
-    pub reason: &'static str,
-}
-
-fn queue() -> &'static Mutex<VecDeque<ScanRequest>> {
-    static Q: OnceLock<Mutex<VecDeque<ScanRequest>>> = OnceLock::new();
-    Q.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn push(q: &mut VecDeque<ScanRequest>, r: ScanRequest, cap: usize) -> bool {
-    if r.pid <= 4 || r.process_start_time == 0 {
-        return false;
-    }
-    if q.iter()
-        .any(|p| p.pid == r.pid && p.process_start_time == r.process_start_time)
-    {
-        return true;
-    }
-    if q.len() >= cap {
-        return false;
-    }
-    q.push_back(r);
-    true
-}
-
-/// Ask the memory scanner to scan one process generation soon. Returns
-/// whether the request is queued (false: invalid or the queue is full).
-pub fn request_scan(r: ScanRequest) -> bool {
-    let Ok(mut q) = queue().lock() else {
-        return false;
-    };
-    let ok = push(&mut q, r, MAX_PENDING);
-    if !ok {
-        crate::telemetry::metrics::metrics().state_capacity_dropped(1);
-    }
-    ok
-}
-
-fn pop(q: &mut VecDeque<ScanRequest>, max: usize) -> Vec<ScanRequest> {
-    let n = q.len().min(max);
-    q.drain(..n).collect()
-}
-
-/// Takes at most `max` pending requests (oldest first); the rest stay queued
-/// for the next call.
-pub fn take_requests(max: usize) -> Vec<ScanRequest> {
-    queue()
-        .lock()
-        .map(|mut q| pop(&mut q, max))
-        .unwrap_or_default()
 }
 
 /// Whether a finding with `key` is emitted. A key already in `seen` is not.
@@ -496,15 +581,6 @@ pub fn admit<K: Eq + Hash>(
     true
 }
 
-/// `csc.exe` started by PowerShell: `Add-Type` compiling C#, the usual way
-/// to load an AMSI/ETW patch. The PowerShell parent is the process to scan.
-pub fn is_compiler_under_powershell(child_exe: &str, parent_exe: Option<&str>) -> bool {
-    file_name(child_exe) == "csc.exe"
-        && parent_exe
-            .map(file_name)
-            .is_some_and(|p| p == "powershell.exe" || p == "pwsh.exe" || p == "powershell_ise.exe")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,39 +596,73 @@ mod tests {
         v
     }
 
-    #[test]
-    fn identical_bytes_are_intact() {
-        assert_eq!(
-            judge(&AMSI_ORIG, &AMSI_ORIG, None, None, &[], &|_| true),
-            Verdict::Intact
-        );
+    fn tampered(patch: &'static str, target: Option<&str>) -> Verdict {
+        Verdict::Tampered {
+            patch,
+            target_module: target.map(str::to_string),
+        }
+    }
+
+    fn into(path: &str) -> Landing {
+        Landing::Module {
+            path: path.into(),
+            intact: Some(true),
+            returns: false,
+        }
+    }
+
+    /// Verdict on a hook into `path` with these roots; the file is signed and
+    /// locked as stated.
+    fn hook(path: &str, roots: &TrustRoots, locked: bool, signed: bool) -> Verdict {
+        let hooked = with_prefix(&[0xE9, 0, 0, 0, 0]);
+        judge(&hooked, &into(path), &|p, intact| {
+            hook_trust(p, intact, roots, &|_| locked, &|_| signed)
+        })
+    }
+
+    fn roots(allow: &str) -> TrustRoots {
+        TrustRoots::new(
+            parse_hook_allow(Some(allow)),
+            &[
+                Some(r"C:\Program Files".into()),
+                None,
+                Some(r"C:\Program Files (x86)\".into()),
+            ],
+            Some(r"C:\WINDOWS".into()),
+        )
     }
 
     #[test]
     fn classic_amsi_bypass_is_an_early_return() {
         // mov eax, 0x80070057 ; ret
         let patched = with_prefix(&[0xB8, 0x57, 0x00, 0x07, 0x80, 0xC3]);
-        let jump = decode_jump(&patched, 0x7ff0_0000_1000);
-        assert_eq!(jump, None);
-        let v = judge(&AMSI_ORIG, &patched, jump, None, &[], &|_| true);
+        assert_eq!(decode_jump(&patched, 0x7ff0_0000_1000), None);
         assert_eq!(
-            v,
-            Verdict::Tampered {
-                patch: "early_return",
-                target_module: None
-            }
+            judge(&patched, &Landing::NoJump, &|_, _| HookTrust::Product),
+            tampered("early_return", None)
         );
         for p in [
             &[0xC3][..],
             &[0x31, 0xC0, 0xC3],
             &[0x48, 0x33, 0xC0, 0xC3],
             &[0xC2, 0x14, 0x00],
+            &[0x90, 0x90, 0xC3],
+            &[0x2B, 0xC0, 0xC3],
+            &[0x6A, 0x00, 0x58, 0xC3],
+            &[0xF3, 0xC3],
+            &[0x48, 0xC7, 0xC0, 1, 0, 0, 0, 0xC3],
+            &[0x48, 0xB8, 1, 0, 0, 0, 0, 0, 0, 0, 0xC3],
+            // 32-bit: mov eax, 0x80070057 ; ret 0x18
+            &[0xB8, 0x57, 0x00, 0x07, 0x80, 0xC2, 0x18, 0x00],
         ] {
             assert!(is_early_return(&with_prefix(p)), "{p:x?}");
         }
         // `mov eax, imm` without a following ret is ordinary code.
         assert!(!is_early_return(&with_prefix(&[0xB8, 1, 0, 0, 0, 0x90])));
         assert!(!is_early_return(&AMSI_ORIG));
+        assert!(!is_early_return(&[]));
+        assert!(!is_early_return(&[0x90; 16]));
+        assert!(!is_early_return(&[0xB8, 1]));
     }
 
     #[test]
@@ -586,6 +696,18 @@ mod tests {
             decode_jump(&[0x68, 0x00, 0x10, 0x40, 0x00, 0xC3], at),
             Some(Jump::Direct(0x0040_1000))
         );
+        // The immediate of `push` is sign-extended to 64 bits.
+        assert_eq!(
+            decode_jump(&[0x68, 0, 0, 0, 0x80, 0xC3], at),
+            Some(Jump::Direct(0xffff_ffff_8000_0000))
+        );
+        assert_eq!(
+            decode_jump(
+                &[0x68, 0x78, 0x56, 0x34, 0x12, 0xC7, 0x44, 0x24, 0x04, 0xfa, 0x7f, 0, 0, 0xC3],
+                at
+            ),
+            Some(Jump::Direct(0x7ffa_1234_5678))
+        );
         // Truncated or ordinary code.
         assert_eq!(decode_jump(&[0xE9, 0x00], at), None);
         assert_eq!(decode_jump(&[0x48, 0xB8, 0, 0], at), None);
@@ -593,70 +715,157 @@ mod tests {
     }
 
     #[test]
+    fn decodes_32_bit_jump_forms() {
+        let at = 0x7700_1000u64;
+        for (code, want) in [
+            (&[0xE9, 0xFB, 0x0F, 0, 0][..], Jump::Direct(at + 5 + 0xFFB)),
+            (&[0xE9, 0, 0, 0, 0x90], Jump::Direct(0x0700_1005)),
+            (&[0xEB, 0xF9], Jump::Direct(at - 5)),
+            (
+                &[0xFF, 0x25, 0, 0x20, 0x40, 0],
+                Jump::Indirect { slot: 0x40_2000 },
+            ),
+            (
+                &[0xB8, 0, 0x20, 0x40, 0x80, 0xFF, 0xE0],
+                Jump::Direct(0x8040_2000),
+            ),
+            (
+                &[0x68, 0, 0x20, 0x40, 0x80, 0xC3],
+                Jump::Direct(0x8040_2000),
+            ),
+        ] {
+            assert_eq!(decode_jump32(code, at), Some(want), "{code:x?}");
+        }
+        for code in [
+            &[][..],
+            &[0xE9, 0],
+            &[0xFF, 0x25, 1],
+            &[0xB8, 0, 0, 0, 0, 0xC3],
+        ] {
+            assert_eq!(decode_jump32(code, at), None, "{code:x?}");
+        }
+    }
+
+    #[test]
     fn only_allowlisted_security_product_hooks_are_excused() {
-        let allow = parse_hook_allow(Some(r" C:\Program Files\VendorEDR\ ; x ;D:/Sec/Hooks"));
-        assert_eq!(allow, [r"c:\program files\vendoredr\", r"d:\sec\hooks\"]);
-        let hooked = with_prefix(&[0xE9, 0, 0, 0, 0]);
-        let jump = decode_jump(&hooked, 0x1000);
-        let edr = r"C:\Program Files\VendorEDR\hook64.dll";
+        let allow = r" D:\Vendor\EDR\ ; x ;D:/Sec/Hooks";
         assert_eq!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &allow, &|_| true),
+            parse_hook_allow(Some(allow)),
+            [r"d:\vendor\edr\", r"d:\sec\hooks\"]
+        );
+        let listed = roots(allow);
+        let edr = r"D:\Vendor\EDR\hook64.dll";
+        // Listed and locked: no signature needed.
+        assert_eq!(
+            hook(edr, &listed, true, false),
             Verdict::ExcusedHook { module: edr.into() }
         );
         // Same jump into an unlisted module, or into a user-writable copy.
-        let other = r"C:\Program Files\Other\x.dll";
+        let other = r"D:\Other\x.dll";
         assert_eq!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(other), &allow, &|_| true),
-            Verdict::Tampered {
-                patch: "jump_to_module",
-                target_module: Some(other.into())
-            }
+            hook(other, &listed, true, true),
+            tampered("jump_to_module", Some(other))
         );
         let planted = r"C:\Users\bob\AppData\Local\x.dll";
-        let allow_all = vec![r"c:\".to_string()];
-        assert!(matches!(
-            judge(
-                &AMSI_ORIG,
-                &hooked,
-                jump,
-                Some(planted),
-                &allow_all,
-                &|_| true
-            ),
-            Verdict::Tampered { .. }
-        ));
+        let allow_all = TrustRoots {
+            allow: vec![r"c:\".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            hook(planted, &allow_all, true, true),
+            tampered("jump_to_module", Some(planted))
+        );
         // An allowlisted path whose file or directory non-admins can write
         // is not trusted.
-        assert!(matches!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &allow, &|_| false),
-            Verdict::Tampered {
-                patch: "jump_to_module",
-                ..
-            }
-        ));
-        // Jump into memory no module backs is never excused.
         assert_eq!(
-            judge(&AMSI_ORIG, &hooked, jump, None, &allow, &|_| true),
-            Verdict::Tampered {
-                patch: "jump_to_unbacked_memory",
-                target_module: None
-            }
+            hook(edr, &listed, false, false),
+            tampered("jump_to_module", Some(edr))
         );
-        // An early return is never excused, whatever the allowlist says.
-        assert!(matches!(
-            judge(
-                &AMSI_ORIG,
-                &with_prefix(&[0xC3]),
-                None,
-                Some(edr),
-                &allow,
-                &|_| true
+    }
+
+    #[test]
+    fn signed_modules_in_protected_program_directories_are_excused() {
+        let none = roots("");
+        let edr = r"C:\Program Files\VendorEDR\hook64.dll";
+        assert_eq!(
+            hook(edr, &none, false, true),
+            Verdict::ExcusedHook { module: edr.into() }
+        );
+        // The name and the place are not enough.
+        assert_eq!(
+            hook(edr, &none, true, false),
+            tampered("jump_to_module", Some(edr))
+        );
+        // A signature is not enough either.
+        for elsewhere in [
+            r"C:\Users\bob\hook64.dll",
+            r"C:\Program FilesX\VendorEDR\hook64.dll",
+            r"C:\Program Files\..\Users\bob\hook64.dll",
+            r"\\server\Program Files\VendorEDR\hook64.dll",
+        ] {
+            assert_eq!(
+                hook(elsewhere, &none, true, true),
+                tampered("jump_to_module", Some(elsewhere))
+            );
+        }
+        // Windows' own files hold functions an attacker can jump to.
+        let system = r"C:\Windows\System32\kernel32.dll";
+        assert_eq!(
+            hook(system, &none, true, true),
+            tampered("jump_to_system_module", Some(system))
+        );
+        // Unknown roots excuse nothing.
+        assert_eq!(
+            hook(
+                edr,
+                &TrustRoots::new(vec![], &[None, Some("C:\\".into())], None),
+                true,
+                true
             ),
-            Verdict::Tampered {
-                patch: "early_return",
-                ..
-            }
-        ));
+            tampered("jump_to_module", Some(edr))
+        );
+    }
+
+    #[test]
+    fn overwritten_code_of_a_trusted_module_is_not_trusted() {
+        let listed = roots(r"C:\Program Files\VendorEDR");
+        let edr = r"C:\Program Files\VendorEDR\hook64.dll";
+        let trust = |intact| hook_trust(edr, intact, &listed, &|_| true, &|_| true);
+        assert_eq!(trust(Some(true)), HookTrust::Product);
+        assert_eq!(trust(Some(false)), HookTrust::Untrusted);
+        // A product may deny reading its file; the operator vouches for it.
+        assert_eq!(trust(None), HookTrust::Product);
+        assert_eq!(
+            hook_trust(edr, None, &roots(""), &|_| true, &|_| true),
+            HookTrust::Untrusted
+        );
+    }
+
+    #[test]
+    fn landings_that_no_trust_excuses() {
+        let hooked = with_prefix(&[0xE9, 0, 0, 0, 0]);
+        let all = |_: &str, _: Option<bool>| HookTrust::Product;
+        let edr = r"C:\Program Files\VendorEDR\hook64.dll";
+        for (landing, want) in [
+            (Landing::NoJump, tampered("modified", None)),
+            (Landing::Unresolved, tampered("jump_unresolved", None)),
+            (Landing::Unbacked, tampered("jump_to_unbacked_memory", None)),
+            (Landing::SameModule, tampered("jump_inside_module", None)),
+            (
+                Landing::Module {
+                    path: edr.into(),
+                    intact: Some(true),
+                    returns: true,
+                },
+                tampered("jump_to_return", Some(edr)),
+            ),
+        ] {
+            assert_eq!(judge(&hooked, &landing, &all), want);
+        }
+        assert_eq!(
+            judge(&with_prefix(&[0xC3]), &into(edr), &all),
+            tampered("early_return", None)
+        );
     }
 
     #[test]
@@ -683,62 +892,93 @@ mod tests {
             [r"\\srv\share\edr\"]
         );
         // Prefix match stops at a directory boundary.
-        let allow = parse_hook_allow(Some(r"C:\Program Files\VendorEDR"));
-        let hooked = with_prefix(&[0xE9, 0, 0, 0, 0]);
-        let jump = decode_jump(&hooked, 0x1000);
-        let sibling = r"C:\Program Files\VendorEDR-evil\x.dll";
-        assert!(matches!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(sibling), &allow, &|_| true),
-            Verdict::Tampered { .. }
-        ));
-        // With the default (empty) list even a real vendor hook is reported.
+        let sibling = r"D:\Vendor\EDR-evil\x.dll";
+        assert_eq!(
+            hook(sibling, &roots(r"D:\Vendor\EDR"), true, true),
+            tampered("jump_to_module", Some(sibling))
+        );
+        // With the default (empty) list an unsigned vendor hook is reported.
         let edr = r"C:\Program Files\VendorEDR\hook64.dll";
-        assert!(matches!(
-            judge(&AMSI_ORIG, &hooked, jump, Some(edr), &[], &|_| true),
-            Verdict::Tampered { .. }
-        ));
+        assert_eq!(
+            hook(edr, &roots(""), true, false),
+            tampered("jump_to_module", Some(edr))
+        );
+    }
+
+    fn facts<'a>(function: &'static str, actual: &'a [u8]) -> TamperFacts<'a> {
+        TamperFacts {
+            pid: 4242,
+            process_name: "powershell.exe",
+            module_path: r"C:\Windows\System32\amsi.dll",
+            function,
+            expected: Some(&AMSI_ORIG),
+            offset: 0,
+            actual,
+            wow64: false,
+            trigger: Some("csc_under_powershell"),
+        }
     }
 
     #[test]
     fn detection_carries_evidence_and_technique() {
         let patched = with_prefix(&[0xC3]);
-        let v = judge(&AMSI_ORIG, &patched, None, None, &[], &|_| true);
-        let (sev, d) = detection(
-            &TamperFacts {
-                pid: 4242,
-                process_name: "powershell.exe",
-                module_path: r"C:\Windows\System32\amsi.dll",
-                function: "AmsiScanBuffer",
-                expected: &AMSI_ORIG,
-                actual: &patched,
-                trigger: Some(TRIGGER_COMPILER_UNDER_POWERSHELL),
-            },
-            &v,
-        )
-        .expect("tampered");
+        let v = judge(&patched, &Landing::NoJump, &|_, _| HookTrust::Untrusted);
+        let (sev, d) = detection(&facts("AmsiScanBuffer", &patched), &v).expect("tampered");
         assert_eq!(sev, Severity::High);
-        assert_eq!(d.rule_id, "memory.api_patched");
+        assert_eq!(d.rule_id, "evasion.amsi_patched");
         assert_eq!(d.mitre_technique.as_deref(), Some("T1562.001"));
         assert_eq!(d.evidence["pid"], 4242);
         assert_eq!(d.evidence["patch"], "early_return");
+        assert_eq!(d.evidence["function"], "AmsiScanBuffer");
+        assert_eq!(d.evidence["first_difference"], 0);
         assert_eq!(d.evidence["actual"].as_str().unwrap()[..2], *"c3");
-        assert!(detection(
-            &TamperFacts {
-                pid: 1,
-                process_name: "",
-                module_path: "",
-                function: "EtwEventWrite",
-                expected: &[],
-                actual: &[],
-                trigger: None
-            },
-            &Verdict::Intact
-        )
-        .is_none());
+        assert_eq!(d.evidence["expected"].as_str().unwrap()[..2], *"4c");
+        for function in ["EtwEventWrite", "NtTraceEvent"] {
+            let (_, d) = detection(&facts(function, &patched), &v).unwrap();
+            assert_eq!(d.rule_id, "evasion.etw_patched");
+            assert_eq!(d.mitre_technique.as_deref(), Some("T1562.006"));
+        }
+        let excused = Verdict::ExcusedHook { module: "x".into() };
+        assert!(detection(&facts("EtwEventWrite", &[]), &excused).is_none());
+    }
+
+    /// What the local policy makes of the findings: an uncatalogued rule would
+    /// silently become a low signal.
+    #[test]
+    fn findings_are_alerts_except_jumps_into_windows_files() {
+        use crate::schema::DetectionMode;
+        let classify = |patch| {
+            let v = tampered(patch, None);
+            let (severity, d) = detection(&facts("NtTraceEvent", &[0xE9]), &v).unwrap();
+            let mut event = crate::schema::AgentEvent::new(
+                "a".into(),
+                "h".into(),
+                crate::schema::EventClass::Detection,
+                crate::schema::EventAction::Detected,
+                severity,
+                crate::schema::EventData::Detection(Box::new(d)),
+            );
+            crate::detection::sensor_policy::classify(&mut event);
+            let crate::schema::EventData::Detection(d) = event.data else {
+                unreachable!()
+            };
+            (event.severity, d.mode)
+        };
+        for patch in ["early_return", "modified", "jump_to_module"] {
+            assert_eq!(
+                classify(patch),
+                (Severity::High, Some(DetectionMode::Alert)),
+                "{patch}"
+            );
+        }
+        assert_eq!(
+            classify("jump_to_system_module"),
+            (Severity::Low, Some(DetectionMode::Signal))
+        );
     }
 
     #[test]
-    fn amsi_presence_and_trigger_rule() {
+    fn amsi_presence() {
         assert!(loads_amsi(
             [
                 r"C:\Windows\System32\ntdll.dll",
@@ -747,23 +987,6 @@ mod tests {
             .into_iter()
         ));
         assert!(!loads_amsi([r"C:\Windows\System32\ntdll.dll"].into_iter()));
-        assert!(is_compiler_under_powershell(
-            r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
-            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        ));
-        assert!(is_compiler_under_powershell(
-            r"csc.exe",
-            Some(r"C:\Program Files\PowerShell\7\pwsh.exe")
-        ));
-        assert!(!is_compiler_under_powershell(
-            r"csc.exe",
-            Some(r"C:\x\devenv.exe")
-        ));
-        assert!(!is_compiler_under_powershell(r"csc.exe", None));
-        assert!(!is_compiler_under_powershell(
-            r"cmd.exe",
-            Some("powershell.exe")
-        ));
     }
 
     const TI: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -813,53 +1036,5 @@ mod tests {
         // Cap bounds the set.
         assert!(admit(&mut seen, 3, 0, 9, 2));
         assert_eq!(seen.len(), 1);
-    }
-
-    #[test]
-    fn taking_requests_keeps_the_remainder_queued() {
-        let mut q = VecDeque::new();
-        for pid in 100..106 {
-            assert!(push(
-                &mut q,
-                ScanRequest {
-                    pid,
-                    process_start_time: 1,
-                    reason: TRIGGER_COMPILER_UNDER_POWERSHELL
-                },
-                32
-            ));
-        }
-        let first: Vec<i32> = pop(&mut q, 4).iter().map(|r| r.pid).collect();
-        assert_eq!(first, [100, 101, 102, 103]);
-        assert_eq!(q.len(), 2);
-        let rest: Vec<i32> = pop(&mut q, 4).iter().map(|r| r.pid).collect();
-        assert_eq!(rest, [104, 105]);
-        assert!(q.is_empty());
-    }
-
-    #[test]
-    fn scan_queue_is_bounded_and_deduplicated() {
-        let mut q = VecDeque::new();
-        let r = |pid| ScanRequest {
-            pid,
-            process_start_time: 7,
-            reason: TRIGGER_COMPILER_UNDER_POWERSHELL,
-        };
-        assert!(push(&mut q, r(100), 2));
-        assert!(push(&mut q, r(100), 2));
-        assert_eq!(q.len(), 1);
-        assert!(push(&mut q, r(101), 2));
-        assert!(!push(&mut q, r(102), 2));
-        assert!(!push(&mut q, r(4), 2), "reserved pid");
-        assert!(!push(
-            &mut q,
-            ScanRequest {
-                pid: 500,
-                process_start_time: 0,
-                reason: ""
-            },
-            8
-        ));
-        assert_eq!(q.len(), 2);
     }
 }
