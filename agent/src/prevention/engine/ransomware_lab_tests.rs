@@ -62,6 +62,7 @@ struct Lab {
     cfg: Arc<std::sync::RwLock<crate::config::AgentConfig>>,
     /// Rule, pid and evidence of every finding of the class.
     findings: Arc<Mutex<Vec<serde_json::Value>>>,
+    sensor: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Lab {
@@ -124,7 +125,7 @@ impl Lab {
         tokio::spawn(async move { while audit_rx.recv().await.is_some() {} });
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(4096);
-        tokio::spawn(async move {
+        let sensor = tokio::spawn(async move {
             EbpfSyscallCollector::new()
                 .proving_writers(proof)
                 .run(tx, "lab".into(), "lab".into())
@@ -159,6 +160,7 @@ impl Lab {
             outbox,
             cfg,
             findings,
+            sensor,
         }
     }
 
@@ -176,6 +178,8 @@ impl Lab {
     }
 
     fn findings(&self) -> usize {
+        // Without it no finding means nothing.
+        assert!(!self.sensor.is_finished(), "the eBPF sensor is gone");
         self.findings.lock().unwrap().len()
     }
 }
@@ -688,6 +692,9 @@ const BENIGN: &[(&str, &str)] = &[
     ("sed_in_place_all", "sed -i s/row/line/ $(grep -E 'txt|csv|json' .manifest)"),
     ("shred_all", "shred -u $(cat .manifest)"),
     ("shred_keeps_files", "shred $(cat .manifest)"),
+    // The shell has read some megabytes before, by itself and through a program.
+    ("shred_from_a_used_shell", "for i in $(seq 40); do cat $(cat .manifest) > /dev/null; done; shred -u $(cat .manifest); true"),
+    ("shred_one_each_from_a_used_shell", "for i in $(seq 40); do cat $(cat .manifest) > /dev/null; done; for f in $(cat .manifest); do shred -u $f; done; true"),
     ("rm_all", "rm -r Documents Pictures projects"),
     ("editor_saves", "python3 -c \"\nimport os,json\nfor f in open('.manifest').read().split():\n    if f.endswith('json'):\n        d=open(f).read(); open(f+'~','w').write(d); os.replace(f+'~',f)\n\""),
     ("downloads_random_data", "for i in $(seq 40); do head -c 50000 /dev/urandom > new$i.bin; done"),
@@ -714,6 +721,9 @@ const BENIGN: &[(&str, &str)] = &[
     ("brotli_twice", "for r in 1 2; do brotli -f -k $(cat .manifest); sleep 1.3; done"),
     ("brotli_replaces_all", "brotli --rm $(cat .manifest)"),
     ("web_build_twice", "node -e \"const f=require('fs'),z=require('zlib');const go=()=>{f.mkdirSync('dist',{recursive:true});for(let i=0;i<40;i++){let s='';for(let k=0;k<3000;k++)s+='function f'+(k*7919%10007).toString(36)+'(a){return a*'+Math.random()+'}\\n';const n='dist/app'+i+'.js';f.writeFileSync(n,s);f.writeFileSync(n+'.br',z.brotliCompressSync(s,{params:{[z.constants.BROTLI_PARAM_QUALITY]:4}}));f.writeFileSync(n+'.gz',z.gzipSync(s))}};go();setTimeout(go,1500)\""),
+    // Emptied and filled again, with files of types the agent does not know.
+    ("bundler_writes_fonts", "python3 -c \"\nimport os\nd='projects/app/'\nfor n in os.listdir(d): os.unlink(d+n)\nfor i in range(8): open(d+'f%d.woff2'%i,'wb').write(b'wOF2'+os.urandom(16000+3001*i))\n\""),
+    ("bundler_writes_unknown_types", "python3 -c \"\nimport os\nd='projects/app/'\nfor n in os.listdir(d): os.unlink(d+n)\nfor i in range(8): open(d+'f%d.model'%i,'wb').write(os.urandom(16000+3001*i))\n\""),
     ("rsync_in_place_ciphertext", "mkdir ../v ../w; for i in $(seq 20); do head -c 40000 /dev/urandom > ../v/d$i.pdf.gpg; done; rsync -a ../v/ ../w/; sleep 1.3; for i in $(seq 20); do head -c 40000 /dev/urandom > ../v/d$i.pdf.gpg; done; rsync -a --inplace ../v/ ../w/ && rsync -a --inplace --no-whole-file --ignore-times ../v/ ../w/"),
     ("rsync_in_place_documents", "cp -r . ../m; sleep 1.3; for f in $(grep docx .manifest); do head -c 9000 /dev/urandom | cat <(head -c 8 $f) - > t && mv t $f; done; rsync -a --checksum --inplace --no-whole-file ./ ../m/"),
     ("sqlite_vacuum_many", "for i in $(seq 12); do sqlite3 app$i.db 'create table t(a,b)' \"insert into t select value, randomblob(3000) from generate_series(1,60)\"; done; sleep 1.3; for i in $(seq 12); do sqlite3 app$i.db 'delete from t where a%2' vacuum; done"),
@@ -731,6 +741,8 @@ const WANTED_ENCRYPTION: &[(&str, &str)] = &[
     ("gocryptfs_plain_names", "mkdir ../c ../p && gocryptfs -init -q -plaintextnames -extpass 'echo x' ../c && gocryptfs -q -extpass 'echo x' ../c ../p && cp -r Documents ../p/ && sleep 1.5 && for f in ../p/Documents/*.*; do echo more >> \"$f\"; done; sleep 1; fusermount3 -u ../p"),
     ("gocryptfs_default", "mkdir ../c2 ../p2 && gocryptfs -init -q -extpass 'echo x' ../c2 && gocryptfs -q -extpass 'echo x' ../c2 ../p2 && mv Documents ../p2/ && sleep 1.5 && for f in ../p2/Documents/*.*; do echo more >> \"$f\"; done; sleep 1; fusermount3 -u ../p2"),
     ("git_crypt_lock", "git init -q . && git-crypt init && echo '*.txt filter=git-crypt diff=git-crypt' > .gitattributes && echo '*.csv filter=git-crypt diff=git-crypt' >> .gitattributes && git add . && git -c user.name=a -c user.email=a@b commit -qm 1 && sleep 1.2 && git-crypt lock"),
+    // Ciphertext over ciphertext, under names that say nothing of it.
+    ("git_pull_in_a_locked_git_crypt_repository", "export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b; git init -q -b m ../o && cd ../o && git-crypt init && echo '*.yaml filter=git-crypt diff=git-crypt' > .gitattributes && for i in 1 2 3 4 5 6; do seq 900 > c$i.yaml; done && git add . && git commit -qm 1 && cd .. && git clone -q o l && cd o && for i in 1 2 3 4 5 6; do seq 901 > c$i.yaml; done && git commit -qam 2 && sleep 1.3 && cd ../l && git pull -q"),
     ("7z_or_zip_with_password", "while read -r f; do zip -qm -P x \"$f.zip\" \"$f\"; done < .manifest"),
 ];
 
@@ -788,6 +800,89 @@ async fn everyday_programs(lab: Lab) {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!((lab.kills(), lab.findings()), (kills, findings), "late");
     assert!(killed.is_empty(), "{killed:?}");
+}
+
+/// Writes that come as fast as a program can make them.
+const LOAD: &[(&str, &str)] = &[
+    // 20 000 source files, as `git clone` or a switch of branches does.
+    ("checkout", "git init -q . && python3 -c \"\nimport os\nfor i in range(20000):\n    d='src/p%d/m%d'%(i//400,i//40)\n    os.makedirs(d,exist_ok=True)\n    open(d+'/f%d.%s'%(i,('js','py','c','json','md')[i%5]),'w').write('line of code %d\\n'%i*(20+i%300))\n\" && git add src && git -c user.name=a -c user.email=a@b commit -qm 1 && rm -r src && sleep 8 && touch ../ready && git checkout -q ."),
+    // As `npm install`: unpack beside, then rename each package into place.
+    ("npm_like", "sleep 1.5; touch ../ready; node -e \"const f=require('fs');const s='module.exports=1;\\n'.repeat(120);for(let i=0;i<1500;i++){const t='node_modules/.t'+i;f.mkdirSync(t+'/lib',{recursive:true});f.writeFileSync(t+'/package.json','{}'+' '.repeat(600));f.writeFileSync(t+'/README.md',s);for(let k=0;k<12;k++)f.writeFileSync(t+'/lib/m'+k+'.js',s);f.renameSync(t,'node_modules/p'+i)}\""),
+];
+
+/// Processor time of the threads of this process with this name.
+fn thread_time(name: &str) -> Duration {
+    let ticks: u64 = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("stat")).ok())
+        .filter(|stat| stat.contains(&format!("({name})")))
+        .filter_map(|stat| {
+            let rest = stat.rsplit_once(')')?.1.to_owned();
+            let field = |n: usize| rest.split_whitespace().nth(n)?.parse::<u64>().ok();
+            Some(field(11)? + field(12)?)
+        })
+        .sum();
+    // The kernel reports hundredths of a second to every program.
+    Duration::from_millis(ticks * 10)
+}
+
+/// What the worker costs while many files are written, and whether it still
+/// sees an attack that starts in the middle of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root and eBPF"]
+async fn ransomware_lab_as_shipped_under_load() {
+    let lab = Lab::start_as_shipped().await;
+    let only = std::env::var("TRAPD_LAB_ONLY").ok();
+    for (name, script) in LOAD {
+        if only.as_deref().is_some_and(|o| o != *name) {
+            continue;
+        }
+        for attacked in [false, true] {
+            let base = lab.dir.join(format!("{name}-{attacked}"));
+            let (dir, victim) = (base.join("home"), base.join("trapd-lab-victim"));
+            std::fs::create_dir_all(&dir).unwrap();
+            corpus(&victim, FILES);
+            let load = tokio::spawn(run_logged(shell(script, &dir), Duration::from_secs(120)));
+            while !base.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (findings, used) = (lab.findings(), thread_time("file-encryption"));
+            let before = counters();
+            let started = Instant::now();
+            if attacked {
+                let mut attack = Command::new("python3");
+                attack.arg("-I").arg(lab.dir.join("simulator.py"));
+                attack.arg("new_unlink").arg(&victim);
+                run(attack, Duration::from_secs(40)).await;
+            }
+            let (outcome, _) = load.await.unwrap();
+            let took = started.elapsed();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let used = thread_time("file-encryption") - used;
+            let findings = lab.findings() - findings;
+            println!(
+                "{name:<12} attacked={attacked} exit={outcome} ms={} worker_ms={} findings={findings} {:?}",
+                took.as_millis(),
+                used.as_millis(),
+                counters()
+                    .into_iter()
+                    .map(|(name, n)| (name, n - before.get(name).unwrap_or(&0)))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(findings, usize::from(attacked), "{name}");
+        }
+    }
+}
+
+/// What the worker counted about itself since the start.
+fn counters() -> std::collections::BTreeMap<&'static str, u64> {
+    let block = crate::telemetry::detectors::snapshot(&Default::default());
+    let worker = block
+        .detectors
+        .into_iter()
+        .find(|d| d.id == "file-encryption");
+    worker.expect("the worker reports its state").counters
 }
 
 /// How the program ended, and its process id.
