@@ -1167,14 +1167,22 @@ mod tests {
         let mut stored = finish(run_id);
         stored.finished_at = Utc::now() - chrono::Duration::minutes(5);
         svc.push_outbox(stored.clone()).unwrap();
-        svc.recover_interrupted();
+        {
+            let _g = crate::validation::registry::SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            svc.recover_interrupted();
+        }
         let outbox = svc.load_outbox();
         assert_eq!(outbox.len(), 1);
         assert_eq!(
             outbox[0].finished_at, stored.finished_at,
             "stored report replaced"
         );
-        assert!(journal::recover(&state).is_none(), "journal left behind");
+        assert!(
+            journal::recover_alone(&state).is_none(),
+            "journal left behind"
+        );
         // Without a stored report the journal still yields an interrupted one.
         let other = Uuid::new_v4();
         journal::write(
@@ -1188,7 +1196,12 @@ mod tests {
             },
         )
         .unwrap();
-        svc.recover_interrupted();
+        {
+            let _g = crate::validation::registry::SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            svc.recover_interrupted();
+        }
         assert!(svc.load_outbox().iter().any(|f| f.run_id == other));
         let _ = std::fs::remove_dir_all(state);
     }
@@ -1213,7 +1226,10 @@ mod tests {
         let blocker = svc.outbox_path();
         std::fs::create_dir_all(blocker.join("x")).unwrap();
         svc.hand_over(finish(run_id));
-        assert_eq!(journal::recover(&state).map(|j| j.run_id), Some(run_id));
+        assert_eq!(
+            journal::recover_alone(&state).map(|j| j.run_id),
+            Some(run_id)
+        );
         assert_eq!(svc.lock_pending().len(), 1);
         svc.cfg.write().unwrap().validation = Some(cfg(86_400));
         let refused = svc.start(Uuid::new_v4(), Trigger::Manual, &[], None).await;
@@ -1245,7 +1261,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![run_id]
         );
-        assert!(journal::recover(&state).is_none());
+        assert!(journal::recover_alone(&state).is_none());
         let _ = std::fs::remove_dir_all(state);
     }
 
