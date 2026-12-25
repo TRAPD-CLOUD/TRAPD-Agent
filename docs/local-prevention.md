@@ -53,19 +53,20 @@ A file counts as destroyed when
   before, and
 - it now holds unstructured bytes instead: overwritten in place, replaced by a rename,
   or removed with only such bytes left next to it by the same process or its close
-  relatives. If the new name does not contain the old one, the new file must also be as
-  large as the original or up to 1 KiB larger. Otherwise a bundler that empties a folder
+  relatives. If the new name does not contain the old one (`enc_a.txt` for `a.txt` too),
+  the new file must also be as large as the original or larger by at most 1 KiB and a
+  thousandth. Otherwise a bundler that empties a folder
   and fills it with files of an unknown type would count.
 
-Who opens the files only for writing must also have read half as many bytes, or it is a
-shredder. For the processes that destroyed the files their whole read counter counts, for a
-process above them only what it and its ended children read since the first of these files.
+Who writes over files without having opened them for reading, truncated or replaced them must
+have read half as many bytes since it opened the first of them, or it is a shredder. What the
+processes above it read does not count: a script may copy each file before it shreds it.
 
 New files never count, however many and however random, nor do files whose name already
 said encrypted (`db.sql.gpg` over yesterday's). **Only the name says so.** The content from
 before is gone when the agent looks, so ciphertext that replaces ciphertext under a plain
-name is reported: `git pull` in a repository locked with git-crypt that changes five
-`.yaml` files is a known false finding. Compressors do not count where the format
+name is reported. Files of git-crypt are the exception, because they begin with a mark
+(`\0GITCRYPT\0`): `git pull` in a locked repository is no finding. Compressors do not count where the format
 can be checked: gzip by unpacking, xz, zstd, bzip2, lz4, zip, 7z, rar, lzip and lzop by
 their header. Brotli, `.lzma`, `.Z`, `.lrz` and `.sz` cannot be checked. Files with such a
 name are left out, **so ransomware that calls its output `.br` is not noticed.** Five
@@ -95,13 +96,19 @@ a restart of the agent.
 a FUSE daemon that hangs holds a request, the kernel cannot end the agent, not even with
 SIGKILL. So the worker reads the mount table before each access and leaves out NFS, CIFS/SMB,
 AFS, Ceph, Lustre, GPFS, BeeGFS, OrangeFS, 9p, virtiofs, vboxsf, everything on FUSE
-(sshfs, rclone, also ntfs-3g) and autofs, also where a symbolic link leads there. **Encryption
+(sshfs, rclone, also ntfs-3g) and autofs, also where a symbolic link leads there. Local disks
+mounted below such a file system, as the volumes of a container whose root is on
+fuse-overlayfs, are left out with it, and so are containers with a mount table of more than
+1 MiB. **Encryption
 of files on a share is not seen by this detector on the client, and a user can hide a folder by
 mounting a FUSE file system over it.** On the file server it is
 seen only if a process there opens the files, as Samba does; the finding then names the
 server process. The servers in the kernel (nfsd, ksmbd) make no system calls. Neither was
-tested. A mount made in the instant between the check and the access can still
-block the worker.
+tested. The worker enters a path folder by folder and follows links itself, so a folder
+that is swapped for a link does not lead it there. With `openat2` (Linux 5.6) it does not
+enter a mount made after it read the table either. On older kernels, or if the service filter
+refuses the call, a mount made in that instant can still block it, and so can an
+overlay file system with a layer on a share, which the table does not show.
 
 **Leases.** With `fcntl(F_SETLEASE)` a user can keep others from opening its files. Such a
 file is tried again after 0.1, 1 and 5 seconds and then after each time the kernel has ended
@@ -120,9 +127,16 @@ Not seen:
   the first 4 KB of those are looked at;
 - ciphertext that starts with the few magic bytes of LZ4, 7z, RAR or bzip2, or, under a name
   that says nothing, of WOFF, JPEG XL, JPEG 2000, WavPack, Monkey's Audio or Parquet;
-- new names that do not contain the old one, if the size changes by more than 1 KiB or
-  becomes smaller (compressed first, larger padding); the first document removed from each
-  folder, and those beyond 512 per folder, because their size is not known;
+- new names that do not contain the old one, if the size changes by more than 1 KiB and a
+  thousandth or becomes smaller (compressed first, larger padding); the first document removed
+  from each folder, those beyond 512 per folder and those made or resized after the folder
+  was listed (at most ten minutes ago), because their size is not known;
+- files encrypted in place by one process each that opens them only for writing and has the
+  data read by another (`openssl enc -in f | dd of=f conv=notrunc`), or that had read it all
+  before the agent handled its record: it looks like a shredder;
+- files encrypted later than nine seconds after they were opened, if they were closed by then
+  and changed through a mapping. While a file stays open it is looked at again, at last once
+  a minute, so such a finding can come a minute late;
 - originals deleted more than 60 seconds after the ciphertext was written;
 - ciphertext written to another folder or into one archive;
 - a chain in which every process handles one file and starts the next: nobody in reach
@@ -265,10 +279,10 @@ list, a `--release` build, real eBPF records and real processes:
 
 | Runs | Result |
 |---|---|
-| 54 attacks: 27 variants, twice each, 200 documents per attack | 54 found with exactly one finding each, nothing acted on |
+| 62 attacks: 31 variants, twice each, 200 documents per attack | 62 found with exactly one finding each, nothing acted on |
 | Encryption by a user who holds leases on 30 files | reported as locked within 12 seconds, as encryption after the kernel had ended the leases |
-| 61 everyday programs, 60 documents each | 0 findings |
-| 6 kinds of encryption a user may want | `age` loop and `git pull` in a locked git-crypt repository reported; `git-crypt lock`, gocryptfs (two ways) and `zip -P` not |
+| 68 everyday programs, 60 documents each | 0 findings |
+| 5 kinds of encryption a user may want | `age` loop reported; `git-crypt lock`, gocryptfs (two ways) and `zip -P` not |
 
 Load before and after the worker was made lighter (2 and 6 runs per row, `--release`, 4
 cores). "Lost" are the records it had to drop, at about 50 000 files per second:
