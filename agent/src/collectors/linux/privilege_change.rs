@@ -14,6 +14,11 @@
 //! Bounds: events are deduplicated per process generation and rate limited;
 //! both shed paths are counted as `rate_limit_applied`.
 //!
+//! The program is the one that made the call, as the kernel saw it (`Caller`).
+//! `/proc/<pid>/exe` read afterwards may already name another file: sudo
+//! becomes root and execs the command within a millisecond, and the event then
+//! blamed `apt-get` for an unexplained uid change (lab VM, 2026-12-25).
+//!
 //! Known limitation: the hook only sees the *real* uid before the call, not the
 //! old effective uid. A setuid-root binary (already euid 0) calling `setuid(0)`
 //! is therefore reported; `setuid_binary` lets consumers filter it.
@@ -168,6 +173,26 @@ impl ProcSource for RealProc {
     }
 }
 
+/// The program that made the call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// Its path, if one provably names the file the kernel saw.
+    pub exe: Option<String>,
+    /// Whether that file is setuid root; `None` from an older eBPF object or a
+    /// kernel whose layout is unknown.
+    pub setuid_root: Option<bool>,
+}
+
+/// The `setuid_root` word of a setuid record (`task::SETUID_ROOT_*` in
+/// trapd-agent-ebpf) at byte offset `at`.
+pub fn setuid_root_at(bytes: &[u8], at: usize) -> Option<bool> {
+    match u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Effective uid 0 observed on a provably unchanged process generation.
@@ -186,6 +211,7 @@ pub fn verify(
     start_before: u64,
     old_uid: u32,
     comm: &str,
+    caller: &Caller,
 ) -> Verdict {
     let Some(status) = src.status(pid) else {
         return Verdict::Unprovable;
@@ -198,8 +224,12 @@ pub fn verify(
             Verdict::Unprovable
         };
     }
-    let exe = src.exe(pid);
-    let setuid_binary = src.exe_is_setuid_root(pid);
+    // With the kernel's word on the program, `/proc` is not asked: it may show
+    // what the caller has exec'd since. An unknown path stays unknown.
+    let (exe, setuid_binary) = match caller.setuid_root {
+        Some(setuid_root) => (caller.exe.clone(), setuid_root),
+        None => (src.exe(pid), src.exe_is_setuid_root(pid)),
+    };
     if src.start_time(pid) != Some(start_before) {
         return Verdict::Unprovable;
     }
@@ -337,7 +367,7 @@ mod tests {
             start: RefCell::new(vec![Some(55)]),
             status: st(0),
         };
-        match verify(&f, 9, 55, 1000, "x") {
+        match verify(&f, 9, 55, 1000, "x", &Caller::default()) {
             Verdict::Escalated(d) => {
                 assert_eq!(d.process_start_time, Some(55));
                 assert_eq!((d.old_uid, d.new_euid, d.ppid), (1000, 0, Some(7)));
@@ -348,12 +378,61 @@ mod tests {
     }
 
     #[test]
+    fn the_program_is_the_one_that_made_the_call() {
+        // `/proc` (the fake) already shows /tmp/x, which is not setuid.
+        let f = Fake {
+            start: RefCell::new(vec![Some(55)]),
+            status: st(0),
+        };
+        let sudo = Caller {
+            exe: Some("/usr/bin/sudo".into()),
+            setuid_root: Some(true),
+        };
+        match verify(&f, 9, 55, 1000, "sudo", &sudo) {
+            Verdict::Escalated(d) => {
+                assert_eq!(d.exe.as_deref(), Some("/usr/bin/sudo"));
+                assert!(d.setuid_binary);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A name is no proof: a program called sudo that is not setuid root
+        // stays an unexplained escalation, and a path nobody proved is not
+        // replaced by what `/proc` shows now.
+        let fake_sudo = Caller {
+            exe: None,
+            setuid_root: Some(false),
+        };
+        match verify(&f, 9, 55, 1000, "sudo", &fake_sudo) {
+            Verdict::Escalated(d) => {
+                assert_eq!(d.exe, None);
+                assert!(!d.setuid_binary);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_kernel_word_on_the_program_is_optional() {
+        let mut bytes = vec![0u8; 56];
+        assert_eq!(setuid_root_at(&bytes, 56), None, "older, shorter record");
+        bytes.extend(0u32.to_ne_bytes());
+        assert_eq!(setuid_root_at(&bytes, 56), None, "kernel could not read it");
+        bytes[56..60].copy_from_slice(&1u32.to_ne_bytes());
+        assert_eq!(setuid_root_at(&bytes, 56), Some(false));
+        bytes[56..60].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(setuid_root_at(&bytes, 56), Some(true));
+    }
+
+    #[test]
     fn failed_syscall_is_not_an_event() {
         let f = Fake {
             start: RefCell::new(vec![Some(55)]),
             status: st(1000),
         };
-        assert_eq!(verify(&f, 9, 55, 1000, "x"), Verdict::NotEscalated);
+        assert_eq!(
+            verify(&f, 9, 55, 1000, "x", &Caller::default()),
+            Verdict::NotEscalated
+        );
     }
 
     #[test]
@@ -362,16 +441,25 @@ mod tests {
             start: RefCell::new(vec![None]),
             status: None,
         };
-        assert_eq!(verify(&gone, 9, 55, 1000, "x"), Verdict::Unprovable);
+        assert_eq!(
+            verify(&gone, 9, 55, 1000, "x", &Caller::default()),
+            Verdict::Unprovable
+        );
         let recycled = Fake {
             start: RefCell::new(vec![Some(99)]),
             status: st(0),
         };
-        assert_eq!(verify(&recycled, 9, 55, 1000, "x"), Verdict::Unprovable);
+        assert_eq!(
+            verify(&recycled, 9, 55, 1000, "x", &Caller::default()),
+            Verdict::Unprovable
+        );
         let no_start = Fake {
             start: RefCell::new(vec![None]),
             status: st(0),
         };
-        assert_eq!(verify(&no_start, 9, 55, 1000, "x"), Verdict::Unprovable);
+        assert_eq!(
+            verify(&no_start, 9, 55, 1000, "x", &Caller::default()),
+            Verdict::Unprovable
+        );
     }
 }

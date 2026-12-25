@@ -76,6 +76,10 @@ struct RawExecEvent {
     args: [u8; ARGS_BUF],
 }
 
+/// What `ExecEvent` appends to the fixed part after start time, exec time and
+/// mount namespace: the start time of `ppid`, as an index of `tail_u64`.
+const EXEC_PARENT_START: usize = 3;
+
 /// Members `sched_process_exec` needs to read argv from the new process image,
 /// in `EXEC_LAYOUT` slot order (trapd-agent-ebpf/src/exec.rs). The bounds match
 /// the eBPF side, which ignores larger offsets.
@@ -468,6 +472,23 @@ impl ParentReads {
     }
 }
 
+/// The parent the kernel recorded with the exec, else what `/proc` says. The
+/// kernel read it while the child ran the exec, so it holds for a child that is
+/// gone by now, and for one whose parent exited since and which `/proc` shows
+/// under another one. Its start time stays unknown where it names two
+/// processes; `/proc` cannot tell them apart either.
+fn parent_at_exec(
+    kernel_ppid: u32,
+    kernel_start_ns: Option<u64>,
+    ticks: impl FnOnce(i32, u64) -> Option<u64>,
+    from_proc: impl FnOnce() -> (Option<u32>, Option<u64>),
+) -> (Option<u32>, Option<u64>) {
+    match kernel_start_ns.filter(|_| kernel_ppid > 0) {
+        Some(ns) => (Some(kernel_ppid), ticks(kernel_ppid as i32, ns)),
+        None => from_proc(),
+    }
+}
+
 /// Read full argv from `/proc/<pid>/cmdline` (NUL-separated, joined with spaces).
 ///
 /// Capped at [`MAX_CMDLINE_BYTES`]; the returned [`Truncation`] is `Some` when
@@ -812,14 +833,22 @@ impl EbpfExecCollector {
                     Ok(ppid) if ppid > 0 => start_of(ppid as i32),
                     _ => None,
                 };
-                let (bound_ppid, parent_start_time) = ParentReads {
-                    child_before: raw_start_before,
-                    ppid: ppid.ok(),
-                    parent_start,
-                    ppid_again: proc_ppid(pid).ok(),
-                    child_after: raw_start_time(pid as i32),
-                }
-                .bind(process_start_time, canonical_start_time);
+                let from_proc = || {
+                    ParentReads {
+                        child_before: raw_start_before,
+                        ppid: ppid.ok(),
+                        parent_start,
+                        ppid_again: proc_ppid(pid).ok(),
+                        child_after: raw_start_time(pid as i32),
+                    }
+                    .bind(process_start_time, canonical_start_time)
+                };
+                let (bound_ppid, parent_start_time) = parent_at_exec(
+                    raw.ppid,
+                    super::recent_exec::tail_u64(tail, EXEC_PARENT_START),
+                    super::recent_exec::start_ticks,
+                    from_proc,
+                );
                 if bound_ppid.is_none() {
                     notes.fail("ppid", ppid.err().unwrap_or(EnrichmentError::ProcessExited));
                 }
@@ -1024,7 +1053,42 @@ impl EbpfExecCollector {
 
 #[cfg(test)]
 mod parent_tests {
-    use super::ParentReads;
+    use super::{parent_at_exec, ParentReads};
+
+    #[test]
+    fn the_parent_the_kernel_saw_at_the_exec_wins_over_proc() {
+        let ticks = |pid, ns| (pid == 7).then_some(ns / 10);
+        // The child is gone: /proc knows nothing.
+        let gone = || (None, None);
+        assert_eq!(
+            parent_at_exec(7, Some(400), ticks, gone),
+            (Some(7), Some(40))
+        );
+        // The parent exited since: /proc shows the process that took over.
+        let adopted = || (Some(1), Some(1));
+        assert_eq!(
+            parent_at_exec(7, Some(400), ticks, adopted),
+            (Some(7), Some(40))
+        );
+        // A start time that names two processes names none.
+        assert_eq!(
+            parent_at_exec(7, Some(400), |_, _| None, adopted),
+            (Some(7), None)
+        );
+    }
+
+    #[test]
+    fn without_a_parent_from_the_kernel_proc_answers() {
+        let proc = || (Some(9), Some(30));
+        let ticks = |_, ns| Some(ns / 10);
+        // An older eBPF object, or no BTF.
+        assert_eq!(parent_at_exec(0, None, ticks, proc), (Some(9), Some(30)));
+        assert_eq!(
+            parent_at_exec(0, Some(400), ticks, proc),
+            (Some(9), Some(30))
+        );
+        assert_eq!(parent_at_exec(7, None, ticks, proc), (Some(9), Some(30)));
+    }
 
     /// Child started at tick 100, parent PID 7 at tick 40, nothing changed.
     const STEADY: ParentReads = ParentReads {
@@ -1521,5 +1585,55 @@ mod tests {
         println!("{hashed} of {starts} starts have a hash");
         assert!(starts >= STARTS * 9 / 10, "{starts} starts seen");
         assert_eq!(hashed, starts);
+    }
+
+    /// Programs that exit at once are gone before `/proc` can be read, and so
+    /// may be their parent:
+    ///   systemd-run --pipe --wait -E TRAPD_EBPF_PATH=... \
+    ///     <test binary> --ignored --nocapture short_programs_name_their_parent
+    #[tokio::test]
+    #[ignore = "needs root and eBPF"]
+    async fn short_programs_name_their_parent() {
+        use crate::collectors::Collector;
+        use crate::schema::EventData;
+        const STARTS: usize = 200;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(65_536);
+        tokio::spawn(async move {
+            super::EbpfExecCollector::new()
+                .run(tx, "agent".into(), "host".into())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // Each shell starts one program in the background and exits before it.
+        let mut parents = std::collections::HashSet::new();
+        for _ in 0..STARTS {
+            let mut shell = std::process::Command::new("/bin/sh")
+                .args(["-c", "/usr/bin/true trapd-parent-probe & :"])
+                .spawn()
+                .unwrap();
+            parents.insert(shell.id() as i32);
+            shell.wait().unwrap();
+        }
+        let (mut starts, mut named, mut dated) = (0, 0, 0);
+        // A fixed time: other programs of the host keep starting.
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Ok(Some(event)) = tokio::time::timeout_at(end, rx.recv()).await {
+            let EventData::ProcessExec(exec) = event.data else {
+                continue;
+            };
+            if exec.cmdline.ends_with("trapd-parent-probe") && exec.exe == "/usr/bin/true" {
+                starts += 1;
+                // 1 or a subreaper when the shell was gone before the exec.
+                named += usize::from(exec.ppid > 0);
+                dated += usize::from(exec.parent_start_time.is_some());
+                if exec.ppid > 1 && !parents.contains(&exec.ppid) {
+                    println!("adopted by {}", exec.ppid);
+                }
+            }
+        }
+        println!("{starts} starts, {named} with a parent, {dated} with its start time");
+        assert!(starts >= STARTS * 9 / 10, "{starts} starts seen");
+        assert_eq!((named, dated), (starts, starts));
     }
 }

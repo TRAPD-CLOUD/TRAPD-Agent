@@ -1767,7 +1767,8 @@ pub struct PrivilegeChangeData {
     pub new_euid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_suid: Option<u32>,
-    /// The executable carries the setuid bit and is owned by root.
+    /// The program that made the call carries the setuid bit and is owned by
+    /// root.
     #[serde(default)]
     pub setuid_binary: bool,
 }

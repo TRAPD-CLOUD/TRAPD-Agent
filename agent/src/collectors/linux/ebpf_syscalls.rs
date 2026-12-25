@@ -937,6 +937,14 @@ fn parse_passwd(text: &str) -> StdHashMap<u32, String> {
     map
 }
 
+/// A call that set the uid to 0, as the kernel reported it.
+struct SetuidCall {
+    pid: i32,
+    old_uid: u32,
+    comm: String,
+    caller: privilege_change::Caller,
+}
+
 /// Verify a setuid-to-0 candidate off the ring-buffer loop and emit
 /// `process/privilege_change` only for a proven escalation (see
 /// [`privilege_change`]). Shed candidates are counted, never silent.
@@ -945,12 +953,17 @@ fn spawn_privilege_check(
     tx: Sender<AgentEvent>,
     agent_id: String,
     hostname: String,
-    pid: i32,
-    old_uid: u32,
-    comm: String,
+    call: SetuidCall,
+    names: Option<(writer_image::ImageNames, (u64, u64))>,
 ) {
     use crate::telemetry::{metrics::metrics, DropReason};
     use privilege_change::{Admission, ProcSource, Verdict};
+    let SetuidCall {
+        pid,
+        old_uid,
+        comm,
+        mut caller,
+    } = call;
     let Some(start) = privilege_change::RealProc.start_time(pid) else {
         metrics().event_dropped(DropReason::EnrichmentTimeout);
         return;
@@ -968,8 +981,21 @@ fn spawn_privilege_check(
         let mut verdict = Verdict::Unprovable;
         for _ in 0..privilege_change::VERIFY_ATTEMPTS {
             tokio::time::sleep(privilege_change::VERIFY_DELAY).await;
-            verdict =
-                privilege_change::verify(&privilege_change::RealProc, pid, start, old_uid, &comm);
+            // A program not seen before is looked up in the background; the
+            // answer is there by now if its path could be proven.
+            if caller.exe.is_none() {
+                caller.exe = names
+                    .as_ref()
+                    .and_then(|(names, image)| names.name(pid as u32, *image));
+            }
+            verdict = privilege_change::verify(
+                &privilege_change::RealProc,
+                pid,
+                start,
+                old_uid,
+                &comm,
+                &caller,
+            );
             if !matches!(verdict, Verdict::NotEscalated) {
                 break;
             }
@@ -2290,10 +2316,23 @@ impl Collector for EbpfSyscallCollector {
                                                process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawSetuidEvent>()),
                                            }));
                                        if privilege_change::is_candidate(ev.old_uid, ev.new_uid) {
+                                           // start_ns, program file (16 bytes), setuid_root
+                                           let fixed = std::mem::size_of::<RawSetuidEvent>();
+                                           let image = writer_image::image_at(&item, fixed + 8);
+                                           let caller = privilege_change::Caller {
+                                               exe: image.and_then(|image| image_names.name(ev.pid, image)),
+                                               setuid_root: privilege_change::setuid_root_at(&item, fixed + 24),
+                                           };
                                            spawn_privilege_check(
                                                &priv_tracker, tx.clone(), agent_id.clone(),
-                                               hostname.clone(), ev.pid as i32, ev.old_uid,
-                                               cstr(&ev.comm).to_string(),
+                                               hostname.clone(),
+                                               SetuidCall {
+                                                   pid: ev.pid as i32,
+                                                   old_uid: ev.old_uid,
+                                                   comm: cstr(&ev.comm).to_string(),
+                                                   caller,
+                                               },
+                                               image.map(|image| (image_names.clone(), image)),
                                            );
                                        }
                                    }),
@@ -2597,5 +2636,55 @@ mod fork_tests {
         );
         record.extend((900_000 * TICK).to_ne_bytes());
         assert!(start_time_after(3_900_003, &record, 36).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// sudo becomes root and execs the command at once; the event must name
+    /// sudo, not the command:
+    ///   systemd-run --pipe --wait -E TRAPD_EBPF_PATH=... \
+    ///     <test binary> --ignored --nocapture setuid_programs_are_told_apart
+    // The commands below block a thread; the collector needs another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs root, eBPF and sudo without a password for TRAPD_TEST_USER"]
+    async fn setuid_programs_are_told_apart() {
+        use crate::collectors::Collector;
+        use crate::schema::EventData;
+        const CALLS: usize = 20;
+        let user = std::env::var("TRAPD_TEST_USER").expect("TRAPD_TEST_USER");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(65_536);
+        tokio::spawn(async move {
+            super::EbpfSyscallCollector::new()
+                .run(tx, "agent".into(), "host".into())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        for _ in 0..CALLS {
+            let status = std::process::Command::new("runuser")
+                .args(["-u", &user, "--", "sudo", "-n", "sleep", "0.3"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let mut wrong = Vec::new();
+        let mut seen = 0;
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while let Ok(Some(event)) = tokio::time::timeout_at(end, rx.recv()).await {
+            if let EventData::PrivilegeChange(change) = event.data {
+                println!("{change:?}");
+                seen += 1;
+                if !change.setuid_binary {
+                    wrong.push(change);
+                }
+            }
+        }
+        println!(
+            "{seen} privilege changes, {} without a setuid program",
+            wrong.len()
+        );
+        assert!(seen >= CALLS, "{seen} privilege changes seen");
+        assert!(wrong.is_empty(), "sudo is a setuid program: {wrong:?}");
     }
 }

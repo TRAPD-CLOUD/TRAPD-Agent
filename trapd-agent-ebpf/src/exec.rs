@@ -33,6 +33,8 @@ const ARGS_FROM_IMAGE: u32 = 4;
 #[repr(C)]
 pub struct ExecEvent {
     pub pid:            u32,
+    /// The parent at the exec (see `task::current_parent`), 0 when unknown and
+    /// for the record sent at execve entry.
     pub ppid:           u32,
     pub uid:            u32,
     pub gid:            u32,
@@ -58,6 +60,8 @@ pub struct ExecEvent {
     /// when unknown and for the record sent at execve entry. It tells whether
     /// `filename` names the same file for the agent once the process is gone.
     pub mnt_ns:         [u8; 8],
+    /// Start time of `ppid`, same encoding; all zero when unknown.
+    pub parent_start_ns: [u8; 8],
 }
 
 /// argv captured at execve entry, waiting for `sched_process_exec`.
@@ -279,7 +283,9 @@ fn try_exec(ctx: &TracePointContext) -> Result<(), i64> {
     };
     let ev = unsafe { entry.assume_init_mut() };
     ev.pid            = pid;
-    ev.ppid           = 0;
+    let (ppid, parent_start_ns) = crate::task::current_parent();
+    ev.ppid           = ppid;
+    ev.parent_start_ns = parent_start_ns.to_ne_bytes();
     ev.uid            = uid;
     ev.gid            = gid;
     ev.comm           = comm;
@@ -527,6 +533,7 @@ fn try_execve_ld_preload(ctx: &TracePointContext) -> Result<(), i64> {
     // Dates the event only: in front of the record of the exec itself.
     ev.exec_ns        = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     ev.mnt_ns         = [0; 8];
+    ev.parent_start_ns = [0; 8];
 
     entry.submit(0);
     Ok(())
