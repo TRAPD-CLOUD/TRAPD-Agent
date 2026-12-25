@@ -284,17 +284,18 @@ list, a `--release` build, real eBPF records and real processes:
 | 68 everyday programs, 60 documents each | 0 findings |
 | 5 kinds of encryption a user may want | `age` loop reported; `git-crypt lock`, gocryptfs (two ways) and `zip -P` not |
 
-Load before and after the worker was made lighter (2 and 6 runs per row, `--release`, 4
-cores). "Lost" are the records it had to drop, at about 50 000 files per second:
+Load of the worker (`--release`, 4 cores, 6 runs of the first row and 14 of the second).
+"Lost" are the records it had to drop, at about 50 000 files per second:
 
-| | Worker CPU before | after | Lost before | after |
-|---|---|---|---|---|
-| `git checkout` of 20 000 files in about 0.5 s | 1.3 s | 0.8 to 1.1 s | 36 000 | 1 700 to 6 200 |
-| 21 000 files as `npm install` writes them, in about 0.4 s | 0.6 s | 0.9 to 1.1 s | 39 000 to 40 000 | 8 300 to 10 700 |
+| | Worker CPU | Lost |
+|---|---|---|
+| `git checkout` of 20 000 files in about 0.6 s | 0.8 to 1.1 s | 0 to 5 700 |
+| 21 000 files as `npm install` writes them, in about 0.5 s | 0.6 to 0.9 s | 6 500 to 11 900 |
 
-An attack on 200 files that began together with the load was found in all of these runs. That
-is no guarantee: as long as records are lost, an attack can be missed. The second row costs
-more than before because less is dropped.
+An attack on 200 files that began together with the load and was over with it was found in 3
+of 3 runs of the first kind and in 6 of 11 of the second. **While that many files are written,
+an attack can be missed**: its records are dropped, or its process is gone before they are
+handled and nobody can say what its relative paths meant (`queue_full`, `given_up`).
 
 Cost of the sensor as shipped, compared with the agent that attached the proof (best of 15
 runs, one thread, other work on the machine):
@@ -345,7 +346,9 @@ The attacks: overwriting in place, truncating, new file and unlink, random names
 before or after, replace by rename, restored times, `mmap`, every second block only,
 slow, threads, forked workers, orphaned workers, one process per file, relative paths,
 directory descriptors, shell loops with `openssl` and `gpg`, `xargs -P`, Perl, an own
-mount namespace, a compiled program.
+mount namespace, a compiled program. Added after the pilot: writing without opening for
+reading, `openssl` under names such as `enc_a.txt`, and files opened twelve seconds before
+they are encrypted. A later look finds the last one only after all files are lost.
 
 The user without rights: a parent of root with one process of the user per file, and with
 one for all files; descriptors and mappings kept from before the files went to root, while
