@@ -170,6 +170,7 @@ impl Classes {
 
     /// Classes of an access mask for a process handle. Empty when the mask
     /// asks for nothing this sensor looks at.
+    #[cfg(test)]
     pub fn of(mask: u32) -> Self {
         Self::of_kind(mask, Kind::OpenProcess)
     }
