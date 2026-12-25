@@ -463,13 +463,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("trapd-critical-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let fake = dir.join("sshd");
-        std::fs::copy("/bin/sleep", &fake).unwrap();
-        let mut child = std::process::Command::new(&fake).arg("30").spawn().unwrap();
+        // A shell that waits for input. Not `sleep`: where that is one program
+        // with the other tools, it does nothing under another name.
+        std::fs::copy("/bin/sh", &fake).unwrap();
+        let mut child = std::process::Command::new(&fake)
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let critical = is_critical(child.id() as i32);
+        let ended = child.try_wait().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ended, None);
         assert!(!critical);
     }
 }
