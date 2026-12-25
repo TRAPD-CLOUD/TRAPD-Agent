@@ -31,8 +31,10 @@ mod mounts;
 mod proof;
 
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -45,7 +47,7 @@ use crate::telemetry::detectors;
 pub use accounting::Key;
 use accounting::{Accounting, Harm, Named, Owner};
 use content::{Kind, Sample};
-use mounts::Mounts;
+use mounts::{Mounts, Reached};
 use proof::{Doubt, Inode, Loss, Proofs};
 pub use proof::{Source, PROOF_MAPS};
 
@@ -339,6 +341,7 @@ fn run(
         tracker.busy = records.are_many();
         tracker.proofs.drain();
         tracker.look(Instant::now());
+        tracker.mounts.let_go();
         let after = std::mem::take(&mut tracker.suspected.after);
         if after > 0 {
             detectors::count(COMPONENT, "files_after_finding", after);
@@ -485,50 +488,53 @@ impl Place {
         (tree, self.path.clone())
     }
 
-    /// Where the agent finds it. `None` on a file system that may never answer.
-    /// Every access goes through here, because mounts come and go.
-    fn real_path(&self, mounts: &Mounts) -> Option<PathBuf> {
-        let process = match self.root {
+    /// Its folder. Every access goes through here: [`Mounts`] enters no file
+    /// system that may never answer.
+    fn folder(&self, mounts: &Mounts) -> std::io::Result<Rc<Reached>> {
+        let inside = match self.root {
             Root::Host => None,
             Root::Of(key, tree) => Some((key, tree)),
         };
-        mounts.resolve(process, &self.path)
+        mounts.folder_of(inside, &self.path)
+    }
+
+    /// A handle that says what is there and cannot read. Links are not followed.
+    fn find(&self, mounts: &Mounts) -> std::io::Result<File> {
+        let name = self.path.file_name().unwrap_or_default();
+        self.folder(mounts)?.find(name)
     }
 
     /// Open a regular file and nothing else: opening a device or a pipe can
-    /// have effects. `O_PATH` has none, and what it found is what is opened.
-    fn open(&self, mounts: &Mounts) -> std::io::Result<std::fs::File> {
-        use std::os::fd::AsRawFd;
-        let with = |path: &Path, flags: i32| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(flags)
-                .open(path)
-        };
-        let Some(path) = self.real_path(mounts) else {
-            detectors::count(COMPONENT, SKIPPED, 1);
-            return Err(std::io::ErrorKind::Unsupported.into());
-        };
-        let found = with(&path, libc::O_PATH | libc::O_NOFOLLOW)?;
+    /// have effects. What was found is what is opened.
+    fn open(&self, mounts: &Mounts) -> std::io::Result<File> {
+        let found = self.find(mounts)?;
         if !found.metadata()?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        let path = PathBuf::from(format!("/proc/self/fd/{}", found.as_raw_fd()));
-        with(&path, libc::O_NONBLOCK | libc::O_NOATIME).or_else(|_| with(&path, libc::O_NONBLOCK))
+        let with = |flags: i32| {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).custom_flags(flags).open(handle(&found))
+        };
+        with(libc::O_NONBLOCK | libc::O_NOATIME).or_else(|_| with(libc::O_NONBLOCK))
     }
 
     /// It is there, and was not before `at`.
     fn is_new(&self, at: SystemTime, mounts: &Mounts) -> bool {
-        let meta = self.real_path(mounts).map(std::fs::symlink_metadata);
-        let born = meta.and_then(|meta| meta.ok()?.created().ok());
-        born.is_some_and(|born| !is_before(born, EXISTED, at))
+        let meta = self.find(mounts).and_then(|found| found.metadata());
+        let born = meta.and_then(|meta| meta.created());
+        born.is_ok_and(|born| !is_before(born, EXISTED, at))
     }
 
     fn is_absent(&self, mounts: &Mounts) -> bool {
-        self.real_path(mounts).is_some_and(|path| {
-            std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        })
+        self.find(mounts)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     }
+}
+
+/// The way back from a handle to what it stands for.
+fn handle(file: &File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 /// Counts records of files on a file system that is not looked at.
@@ -954,9 +960,9 @@ impl Tracker {
             Some(at(&dir.join(path)))
         };
         let place = place.ok_or(Missing::Unknown)?;
-        match place.real_path(&self.mounts) {
-            Some(_) => Ok(place),
-            None => Err(Missing::Remote),
+        match place.folder(&self.mounts) {
+            Err(e) if mounts::is_refused(&e) => Err(Missing::Remote),
+            _ => Ok(place),
         }
     }
 
@@ -1085,12 +1091,10 @@ impl Tracker {
         if self.folders.get(&dir).is_some_and(valid) {
             return;
         }
-        let Some(entries) = place
-            .real_path(&self.mounts)
-            .as_deref()
-            .and_then(Path::parent)
-            .and_then(|p| std::fs::read_dir(p).ok())
-        else {
+        let Ok(folder) = place.folder(&self.mounts) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(handle(&folder.folder)) else {
             return;
         };
         let now = SystemTime::now();
@@ -1100,7 +1104,8 @@ impl Tracker {
             .filter(|e| document_at(Path::new(&e.file_name())).is_some())
             .take(MAX_DOCUMENTS)
             .filter_map(|e| {
-                let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
+                let meta = folder.find(&e.file_name()).ok()?.metadata().ok()?;
+                let meta = Some(meta).filter(std::fs::Metadata::is_file)?;
                 let old = meta
                     .created()
                     .map_or(true, |born| is_before(born, EXISTED, now));
@@ -1639,7 +1644,7 @@ fn lease_break_time() -> Duration {
 
 fn lease_holder(place: &Place, mounts: &Mounts) -> Option<Key> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(place.real_path(mounts)?).ok()?;
+    let meta = place.find(mounts).ok()?.metadata().ok()?;
     let mut locks = String::new();
     let all = std::fs::File::open("/proc/locks").ok()?;
     all.take(4 << 20).read_to_string(&mut locks).ok()?;
@@ -1704,6 +1709,10 @@ fn judge(watched: &Watched, mounts: &Mounts) -> State {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return State::Locked,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::Absent,
+        Err(e) if mounts::is_refused(&e) => {
+            detectors::count(COMPONENT, SKIPPED, 1);
+            return State::Unchanged;
+        }
         Err(_) => return State::Unchanged,
     };
     let Ok(meta) = file.metadata() else {
@@ -1736,9 +1745,8 @@ fn judge(watched: &Watched, mounts: &Mounts) -> State {
         None => fresh && content::is_unknown_noise(&sample),
     };
     if unreadable {
-        let real = watched.place.real_path(mounts);
-        let folder = real.as_deref().and_then(Path::parent);
-        let Some(folder) = folder.and_then(|p| std::fs::metadata(p).ok()) else {
+        let folder = watched.place.folder(mounts);
+        let Ok(folder) = folder.and_then(|f| f.folder.metadata()) else {
             return State::Unchanged;
         };
         // A file made here was written from its birth on.
