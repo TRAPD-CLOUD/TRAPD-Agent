@@ -286,16 +286,16 @@ list, a `--release` build, real eBPF records and real processes:
 | 68 everyday programs, 60 documents each | 0 findings |
 | 5 kinds of encryption a user may want | `age` loop reported; `git-crypt lock`, gocryptfs (two ways) and `zip -P` not |
 
-Load of the worker (`--release`, 4 cores, 6 runs of the first row and 14 of the second).
+Load of the worker (`--release`, 4 cores, runs without other load on the machine).
 "Lost" are the records it had to drop, at about 50 000 files per second:
 
 | | Worker CPU | Lost |
 |---|---|---|
 | `git checkout` of 20 000 files in about 0.6 s | 0.8 to 1.1 s | 0 to 5 700 |
-| 21 000 files as `npm install` writes them, in about 0.5 s | 0.6 to 0.9 s | 6 500 to 11 900 |
+| 21 000 files as `npm install` writes them, in about 0.5 s | 0.6 to 0.9 s | 5 300 to 11 900 |
 
-An attack on 200 files that began together with the load and was over with it was found in 3
-of 3 runs of the first kind and in 6 of 11 of the second. **While that many files are written,
+An attack on 200 files that began together with the load and was over with it was found in all 6
+runs of the first kind and in 10 of 15 of the second. **While that many files are written,
 an attack can be missed**: its records are dropped, or its process is gone before they are
 handled and nobody can say what its relative paths meant (`queue_full`, `given_up`).
 
