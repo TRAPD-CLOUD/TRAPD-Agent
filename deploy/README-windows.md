@@ -99,6 +99,10 @@ TRAPD_API_HOOK_ALLOW=C:\Program Files\VendorEDR;C:\Program Files\OtherAV\bin
   location and whose file and directory only administrators, SYSTEM or
   TrustedInstaller can write. Early returns, jumps into unbacked memory and any
   other byte change are never excused.
+- The list cannot excuse a hook that runs through private memory which does more
+  than jump: there is no module to match. Such hooks are reported as
+  `jump_to_unbacked_memory`; the backend keeps both rules in shadow until they
+  were measured with real products.
 - Add only directories of products you have verified. Every entry is a place
   where an attacker with admin rights could hide an AMSI/ETW bypass.
 

@@ -94,19 +94,46 @@ It does **not** see:
 - **Few triggers.** `csc.exe` below PowerShell raises one, and a remote thread
   does while the process access sensor is on (off by default). PowerShell 7
   compiles `Add-Type` in its own process and starts no `csc.exe`.
-- **`amsi.dll` hidden from the loader list** of the process, and a planted
-  `amsi.dll` that equals its own file.
+- **A renamed loader entry.** Modules missing from the loader list are found
+  through the memory map, but an entry that carries another name is not
+  recognised as `amsi.dll`. A planted `amsi.dll` that equals its own file is no
+  difference either.
+- **Every copy at once.** Per process and scan at most 16 watched modules from
+  `System32`/`SysWOW64` and 8 from elsewhere are compared, system directories
+  first; the window moves with every scan. Copies from elsewhere are left out
+  after 2 s per process or 10 s per sweep. A jump target that could not be
+  verified within the 2 s is a context signal (`jump_target_unchecked`).
 - **A jump to a harmless function of a signed product module.** The target must
   equal its file and must not return at once, but what it does is not judged.
 - **Processes that deny reading** (protected processes), and changes that only
   the original bytes could prove when the file was updated since the load. In
   that case an early return and a jump into unbacked memory are still reported.
 
+**Hooks of security products are reported in one common case.** A hook that ends
+in a signed product module is excused. A hook that first runs through private
+memory which does more than jump (saves registers, calls a filter) ends, as far
+as this check can tell, in memory no image backs: `jump_to_unbacked_memory`,
+confidence 90. That is also exactly what an attacker's hook looks like, so it is
+not excused, and `TRAPD_API_HOOK_ALLOW` does not apply: there is no module to
+match. For this reason the backend keeps `evasion.amsi_patched` and
+`evasion.etw_patched` in **shadow** until they were measured on hosts with real
+products. The agent itself classifies them as alerts.
+
+**A damaged header is a finding.** The loader leaves valid headers behind. When
+the header of a mapped `amsi.dll` or `ntdll.dll` cannot be parsed
+(`patch: header_damaged`) or its export table lost a function the file exports
+(`export_table_damaged`), that is reported under the rule of the module, with
+`function` set to `amsi.dll image header` or `ntdll.dll image header`. The
+functions are then located through the file and compared all the same.
+
 What was not compared is counted, not reported, in the coverage field
 `api_integrity_counters`: `access_denied`, `process_gone`, `modules_unreadable`,
 `module_not_mapped`, `read_failed`, `unstable` (bytes changed between two
 reads), `image_updated`, `file_unreadable`, `export_forwarded`,
-`export_missing`; for triggers `trigger_dropped_queue_full`,
+`export_missing`, `modules_over_limit`, `process_time_used_up`,
+`sweep_time_used_up`, `module_list_incomplete` (more than 4096 entries, or
+unreadable ones), `memory_walk_incomplete`; `unlisted_modules` counts processes
+with a watched module missing from the loader list. For triggers `trigger_dropped_queue_full`,
 `trigger_follow_ups_dropped` and `trigger_invalid`.
 
 ## C. Decision taken without the user: script-block text
