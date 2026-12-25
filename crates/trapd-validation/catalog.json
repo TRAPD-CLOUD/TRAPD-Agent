@@ -1,5 +1,5 @@
 {
-  "catalog_version": 4,
+  "catalog_version": 5,
   "scenarios": [
     {
       "id": "lnx.exec.revshell_dev_tcp",
@@ -251,6 +251,52 @@
                 "args": [
                   "-c",
                   ": 'systemctl disable --now rsyslog'; sleep 4; :"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.creds.file_in_command",
+      "version": 1,
+      "platform": "linux",
+      "title": "Credential file named on a command line",
+      "description": "The real cat is started with the path of a cloud or cluster credential file as an argument. The path lies below /nonexistent and --version makes cat stop before it opens anything; nothing is read. Needs the eBPF exec sensor: the program ends before the 3-second poller can see it.",
+      "technique": "T1552.001",
+      "tactic": "TA0006 Credential Access",
+      "risk": 0,
+      "method": "behavior",
+      "min_agent_version": "0.8.7",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "requires": [
+        "any_program:/usr/bin/cat,/bin/cat"
+      ],
+      "variants": [
+        {
+          "steps": [
+            {
+              "exec": {
+                "program": "$require",
+                "args": [
+                  "--version",
+                  "/nonexistent/.aws/credentials"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "steps": [
+            {
+              "exec": {
+                "program": "$require",
+                "args": [
+                  "--version",
+                  "/nonexistent/.kube/config"
                 ]
               }
             }
