@@ -59,6 +59,9 @@ pub fn header_of(module: &str) -> &'static str {
 /// `patch` values of findings about a header (see `win_api_check`).
 pub const HEADER_DAMAGED: &str = "header_damaged";
 pub const EXPORTS_DAMAGED: &str = "export_table_damaged";
+/// The loaded build is not that of the file, and the file was not replaced
+/// since: context, not proof.
+pub const BUILD_MISMATCH: &str = "build_mismatch";
 
 /// Whether `path` is a module of that name in the system directories, given
 /// the Windows directory in the form of [`TrustRoots::windows`].
@@ -528,6 +531,7 @@ fn confidence(patch: &str) -> u8 {
         "early_return" | "jump_to_unbacked_memory" | "jump_to_return" | "jump_inside_module" => 90,
         "jump_to_module" => 65,
         "jump_to_system_module" | "jump_target_unchecked" => 45,
+        BUILD_MISMATCH => 40,
         _ => 75,
     }
 }
@@ -555,6 +559,10 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
         DetectionData {
             rule_id: rule.into(),
             title: match (header, amsi) {
+                _ if *patch == BUILD_MISMATCH && amsi => {
+                    "Loaded amsi.dll is another build than its file"
+                }
+                _ if *patch == BUILD_MISMATCH => "Loaded ntdll.dll is another build than its file",
                 (true, true) => "Header of amsi.dll damaged in memory",
                 (true, false) => "Header of ntdll.dll damaged in memory",
                 (false, true) => "AMSI scan function patched in memory",
@@ -568,7 +576,12 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
             mitre_technique: Some(if amsi { "T1562.001" } else { "T1562.006" }.into()),
             confidence: confidence(patch),
             subject: format!("pid {} ({})", f.pid, f.process_name),
-            detail: if header {
+            detail: if *patch == BUILD_MISMATCH {
+                format!(
+                    "PID {} ({}): the header of {} in memory names another build than the file, which was not replaced since ({})",
+                    f.pid, f.process_name, module, patch
+                )
+            } else if header {
                 format!(
                     "PID {} ({}): the headers of {} in memory are no longer valid ({})",
                     f.pid, f.process_name, module, patch
@@ -1025,7 +1038,11 @@ mod tests {
                 "{patch}"
             );
         }
-        for patch in ["jump_to_system_module", "jump_target_unchecked"] {
+        for patch in [
+            "jump_to_system_module",
+            "jump_target_unchecked",
+            BUILD_MISMATCH,
+        ] {
             assert_eq!(
                 classify(patch),
                 (Severity::Low, Some(DetectionMode::Signal)),
