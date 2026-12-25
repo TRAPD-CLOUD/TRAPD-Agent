@@ -278,6 +278,13 @@ fn open_root(path: &Path) -> std::io::Result<File> {
 
 /// Enter `folder` as a process does whose root is `root`.
 fn walk(table: &Rc<Table>, root: File, folder: &Path) -> std::io::Result<Reached> {
+    if let Some(entered) = leap(table, &root, folder) {
+        return Ok(Reached {
+            at: folder.to_owned(),
+            folder: entered,
+            table: Rc::clone(table),
+        });
+    }
     let top = PathBuf::from("/");
     // Every folder on the way, for `..` and links.
     let mut way = vec![root];
@@ -330,35 +337,78 @@ fn enter(table: &Table, folder: &File, path: &Path, flags: i32) -> std::io::Resu
     if known == Some(&true) {
         return Err(refused());
     }
-    let name = path.file_name().unwrap_or_default().as_bytes();
-    let name = std::ffi::CString::new(name)?;
-    let flags = flags | libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let name = Path::new(path.file_name().unwrap_or_default());
+    let resolve = if known.is_none() {
+        libc::RESOLVE_NO_XDEV
+    } else {
+        0
+    };
+    match openat2(folder, name, flags | libc::O_NOFOLLOW, resolve) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Err(refused()),
+        // Not known to the kernel, or to the filter of the service.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+            let name = std::ffi::CString::new(name.as_os_str().as_bytes())?;
+            let flags = flags | libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: a valid descriptor and string.
+            opened(unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags) })
+        }
+        other => other,
+    }
+}
+
+/// Enter a folder with one call for each mount on the way, which is what most
+/// paths take. `None` if that is not possible, for whatever reason.
+fn leap(table: &Table, root: &File, folder: &Path) -> Option<File> {
+    let straight = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    let mut here: Option<File> = None;
+    let mut at = PathBuf::from("/");
+    let mut below = PathBuf::new();
+    let go = |here: &Option<File>, below: &Path| {
+        let here = here.as_ref().unwrap_or(root);
+        openat2(here, below, libc::O_DIRECTORY, straight).ok()
+    };
+    for part in folder.strip_prefix("/").ok()?.components() {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        at.push(name);
+        if table.contains_key(&at) {
+            if !below.as_os_str().is_empty() {
+                here = Some(go(&here, &below)?);
+                below.clear();
+            }
+            let from = here.as_ref().unwrap_or(root);
+            here = Some(enter(table, from, &at, libc::O_DIRECTORY).ok()?);
+        } else {
+            below.push(name);
+        }
+    }
+    if below.as_os_str().is_empty() {
+        return here;
+    }
+    go(&here, &below)
+}
+
+fn openat2(folder: &File, path: &Path, flags: i32, resolve: u64) -> std::io::Result<File> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: all fields are numbers, for which 0 is valid.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = flags as u64;
-    if known.is_none() {
-        how.resolve = libc::RESOLVE_NO_XDEV;
-    }
+    how.flags = (flags | libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = resolve;
     // SAFETY: a valid descriptor, string and structure with its size.
-    let fd = unsafe {
+    opened(unsafe {
         libc::syscall(
             libc::SYS_openat2,
             folder.as_raw_fd(),
-            name.as_ptr(),
+            path.as_ptr(),
             &how,
             std::mem::size_of_val(&how),
         )
-    } as i32;
-    let fd = match std::io::Error::last_os_error().raw_os_error() {
-        _ if fd >= 0 => fd,
-        Some(libc::EXDEV) => return Err(refused()),
-        // Not known to the kernel, or to the filter of the service.
-        Some(libc::ENOSYS | libc::EPERM) => {
-            // SAFETY: a valid descriptor and string.
-            unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags) }
-        }
-        _ => fd,
-    };
+    } as i32)
+}
+
+/// The result of a call that opens something. Call it right after.
+fn opened(fd: i32) -> std::io::Result<File> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -468,7 +518,9 @@ pub(super) mod tests {
         link(dir.join("relative").to_str().unwrap(), "absolute");
         link("disk/below/../../disk", "harmless");
         link("loop", "loop");
-        let table = Rc::new(Table::from([(dir.join("net"), true)]));
+        let mut table = parse(&std::fs::read("/proc/self/mountinfo").unwrap());
+        table.insert(dir.join("net"), true);
+        let table = Rc::new(table);
         let walk = |name: &str| super::walk(&table, root(), &dir.join(name));
         for name in ["net", "net/deep", "relative", "absolute", "disk/../net"] {
             assert!(is_refused(&walk(name).err().unwrap()), "{name}");
