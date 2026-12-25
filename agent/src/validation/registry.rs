@@ -281,9 +281,12 @@ fn keys(data: &EventData) -> Option<Keys> {
         // Findings of the agent's own memory scan (`memory.memfd_exec` of the
         // memfd scenario) name the scanned process in `evidence`, read from
         // `/proc` by the agent, never from anything the process says about
-        // itself. Other findings may name a victim or an actor in `pid`, so
-        // they are not attributed by it.
-        EventData::Detection(d) if d.category == "memory" => {
+        // itself. The start-up file finding names the process that wrote the
+        // file, as the kernel saw it. Other findings may name a victim or an
+        // actor in `pid`, so they are not attributed by it.
+        EventData::Detection(d)
+            if d.category == "memory" || d.rule_id == "persistence.shell_init_modified" =>
+        {
             let pid = d
                 .evidence
                 .get("pid")
@@ -647,6 +650,27 @@ mod tests {
         let mut not_memory = memory_finding("credential_access", 600, Some(60));
         stamp(&mut not_memory);
         assert!(not_memory.validation.is_none(), "only memory-scan findings");
+    }
+
+    #[test]
+    fn startup_file_findings_are_attributed_to_the_writer() {
+        let _g = guard();
+        let run = Uuid::new_v4();
+        assert!(arm(run, "lnx.persistence.startup_file", 0));
+        assert!(add_child(600, 60));
+        let finding = |rule: &str, pid, start| {
+            let mut e = memory_finding("persistence", pid, Some(start));
+            if let EventData::Detection(d) = &mut e.data {
+                d.rule_id = rule.into();
+            }
+            stamp(&mut e);
+            e.validation.map(|m| m.run_id)
+        };
+        let rule = "persistence.shell_init_modified";
+        assert_eq!(finding(rule, 600, 60), Some(run));
+        assert_eq!(finding(rule, 600, 61), None, "other process generation");
+        assert_eq!(finding(rule, 601, 60), None, "other process");
+        assert_eq!(finding("persistence.other", 600, 60), None, "other finding");
     }
 
     #[test]

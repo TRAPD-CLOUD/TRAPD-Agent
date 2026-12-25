@@ -347,6 +347,10 @@ pub fn memfd_ready() -> Result<(), String> {
     Err("memfd_linux_only".into())
 }
 
+pub fn stage_dir(_name: &str) -> Result<Decoy, String> {
+    Err("runner_unavailable".into())
+}
+
 pub fn stage_decoy(_name: &str) -> Result<Decoy, String> {
     Err("decoy_linux_only".into())
 }

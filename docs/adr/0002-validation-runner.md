@@ -427,6 +427,17 @@ echte `curl`/`wget` mit `--version` (kein Netz), dann die Attrappe aus
 3-s-Poller sieht sie nicht, nötig ist der eBPF-Exec-Sensor. Nicht auf einem
 Host mit eBPF und Backend geprüft.
 
+**Startdatei (2026-12-25, TRAPD#929).** `Step::StartupFile` lässt das Kind
+eine leere Datei mit dem Namen einer Shell-Startdatei in
+`/dev/shm/trapd-validation` anlegen (`sh -c ': > "$1"'`). Erlaubt sind nur die
+Namen aus `STARTUP_FILES`; `exec_decoy` verweigert Punktnamen weiterhin.
+Schreiber ist hier das Kind, weil der Sensor die eigenen Zugriffe des Agents
+auslässt. `RLIMIT_FSIZE = 0` bleibt: Anlegen geht, hineinschreiben nicht.
+Verzeichnisprüfung und Aufräumen sind dieselben wie bei der Attrappe. Der
+Agent meldet denselben Zugriff auch als Fund `persistence.shell_init_modified`;
+der Fund nennt dafür jetzt PID und Startzeit des Schreibers und wird darüber
+dem Lauf zugeordnet, sonst entstünde bei jedem Lauf ein echter Alarm.
+
 **memfd (Plan 6.3).** `Step::MemfdExec` ist so gebaut, dass das Kind nichts
 schreibt:
 

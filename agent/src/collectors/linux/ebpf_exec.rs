@@ -256,11 +256,17 @@ fn argv_sha256(raw: &RawExecEvent, cmdline: &str) -> Option<String> {
 /// reads like several, so `perl -e <code>\xff script` and an `argv[0]` of
 /// `"perl script"` would both come out as `perl script`. With none of those,
 /// splitting the command line at its spaces gives the argv back.
+///
+/// Empty arguments at the very end are the exception: the join drops them too,
+/// but what is left still names the same program, script and arguments before
+/// them. `dpkg` starts a package script this way on a first installation
+/// (`postinst configure ""`).
 fn argv_is_exact(raw: &RawExecEvent) -> bool {
-    let Some(bytes) = whole_argv(raw).and_then(|b| b.strip_suffix(&[0])) else {
+    let Some(bytes) = whole_argv(raw).filter(|b| b.ends_with(&[0])) else {
         return false;
     };
-    bytes.split(|&b| b == 0).all(|arg| {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    bytes[..end].split(|&b| b == 0).all(|arg| {
         std::str::from_utf8(arg).is_ok_and(|arg| {
             !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c.is_control())
         })
@@ -1345,6 +1351,11 @@ mod cmdline_tests {
         let exact = |args: &[u8], flags| super::argv_is_exact(&raw_with_args(args, flags));
         let real = b"/usr/bin/perl\0/usr/sbin/dpkg-preconfigure\0--apt\0";
         assert!(exact(real, image));
+        // Empty arguments at the end do not change what runs.
+        let configure = b"/usr/bin/perl\0/usr/share/debconf/frontend\0x.postinst\0configure\0\0";
+        assert!(exact(configure, image));
+        assert!(exact(b"/usr/bin/perl\0script\0\0\0", image));
+        assert!(!exact(configure, image | super::ARGS_TRUNCATED));
         // The joined text of each of these is the same command line.
         assert_eq!(
             super::kernel_argv(&raw_with_args(
@@ -1360,6 +1371,10 @@ mod cmdline_tests {
             // An argument the join drops: not UTF-8, or empty.
             &b"/usr/bin/perl\0-eopen(F,q{/etc/shadow})\xff\0/usr/sbin/dpkg-preconfigure\0--apt\0"[..],
             b"/usr/bin/perl\0\0/usr/sbin/dpkg-preconfigure\0--apt\0",
+            b"\0/usr/sbin/dpkg-preconfigure\0",
+            b"/usr/bin/perl\0\0/usr/sbin/dpkg-preconfigure\0--apt\0\0",
+            b"\0",
+            b"\0\0",
             // An argv[0] that reads like the whole command line.
             b"/usr/bin/perl /usr/sbin/dpkg-preconfigure --apt\0-e\0code\0",
             b"/usr/bin/perl\0/usr/sbin/dpkg-preconfigure\t--apt\0",

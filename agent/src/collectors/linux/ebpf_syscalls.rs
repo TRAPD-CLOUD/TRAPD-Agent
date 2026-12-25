@@ -1905,7 +1905,7 @@ impl Collector for EbpfSyscallCollector {
         // sensor policy sets the final severity and mode from the rule catalog;
         // the event severity here is a placeholder it overrides.
         macro_rules! emit_fs_rule {
-            ($path:expr, $change:expr, $exe:expr, $uid:expr) => {{
+            ($path:expr, $change:expr, $exe:expr, $uid:expr, $pid:expr, $start:expr) => {{
                 if let Some(hit) = trapd_detection::fs_rules::classify($path, $change, $exe) {
                     emit!(
                         EventClass::Detection,
@@ -1924,6 +1924,8 @@ impl Collector for EbpfSyscallCollector {
                                 "path": $path,
                                 "writer_exe": $exe,
                                 "uid": $uid,
+                                "pid": $pid,
+                                "process_start_time": $start,
                             }),
                             ..Default::default()
                         }))
@@ -1989,7 +1991,7 @@ impl Collector for EbpfSyscallCollector {
                                        let path = cstr(&ev.filename).to_string();
                                        let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
                                        if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
-                                           emit_fs_rule!(&path, change, exe.as_deref(), ev.uid);
+                                           emit_fs_rule!(&path, change, exe.as_deref(), ev.uid, ev.pid, start_time_after(ev.pid, &item, FILE_OPEN_FIXED));
                                        }
                                        emit!(EventClass::Filesystem, EventAction::Open, Severity::Info, EventData::FileOpen(FileOpenData {
                                                pid: ev.pid as i32,
@@ -2068,7 +2070,7 @@ impl Collector for EbpfSyscallCollector {
                                        record_rotated_log_unlink(&ev, &item);
                                        let path = cstr(&ev.path).to_string();
                                        let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
-                                       emit_fs_rule!(&path, trapd_detection::fs_rules::FileChange::Unlink, exe.as_deref(), ev.uid);
+                                       emit_fs_rule!(&path, trapd_detection::fs_rules::FileChange::Unlink, exe.as_deref(), ev.uid, ev.pid, start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()));
                                        emit!(EventClass::Filesystem, EventAction::Unlink, Severity::Low, EventData::FileUnlink(FileUnlinkData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,

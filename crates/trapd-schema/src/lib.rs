@@ -921,7 +921,8 @@ pub enum CmdlineEvidence {
     /// Set only when the command line stands for exactly one argv: every
     /// argument is non-empty UTF-8 without white space or control characters,
     /// so splitting `cmdline` at its spaces gives the arguments back. A
-    /// command line with a quoted argument therefore never has this.
+    /// command line with a quoted argument therefore never has this. The one
+    /// exception are empty arguments at the very end, which `cmdline` omits.
     Exec,
 }
 
