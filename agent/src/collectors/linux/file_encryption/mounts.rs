@@ -279,7 +279,7 @@ fn open_root(path: &Path) -> std::io::Result<File> {
 /// Enter `folder` as a process does whose root is `root`.
 fn walk(table: &Rc<Table>, root: File, folder: &Path) -> std::io::Result<Reached> {
     if let Some(entered) = leap(table, &root, folder) {
-        return Ok(Reached {
+        return entered.map(|entered| Reached {
             at: folder.to_owned(),
             folder: entered,
             table: Rc::clone(table),
@@ -357,36 +357,47 @@ fn enter(table: &Table, folder: &File, path: &Path, flags: i32) -> std::io::Resu
 }
 
 /// Enter a folder with one call for each mount on the way, which is what most
-/// paths take. `None` if that is not possible, for whatever reason.
-fn leap(table: &Table, root: &File, folder: &Path) -> Option<File> {
+/// paths take. `None` if there is a link on the way or the kernel cannot do it.
+fn leap(table: &Table, root: &File, folder: &Path) -> Option<std::io::Result<File>> {
     let straight = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
-    let mut here: Option<File> = None;
     let mut at = PathBuf::from("/");
     let mut below = PathBuf::new();
-    let go = |here: &Option<File>, below: &Path| {
-        let here = here.as_ref().unwrap_or(root);
-        openat2(here, below, libc::O_DIRECTORY, straight).ok()
-    };
+    let mut steps = Vec::new();
     for part in folder.strip_prefix("/").ok()?.components() {
         let Component::Normal(name) = part else {
             return None;
         };
         at.push(name);
         if table.contains_key(&at) {
-            if !below.as_os_str().is_empty() {
-                here = Some(go(&here, &below)?);
-                below.clear();
-            }
-            let from = here.as_ref().unwrap_or(root);
-            here = Some(enter(table, from, &at, libc::O_DIRECTORY).ok()?);
+            steps.push((std::mem::take(&mut below), Some(at.clone())));
         } else {
             below.push(name);
         }
     }
-    if below.as_os_str().is_empty() {
-        return here;
+    steps.push((below, None));
+    let mut here: Option<File> = None;
+    for (below, mount) in &steps {
+        let mut go = || -> std::io::Result<()> {
+            if !below.as_os_str().is_empty() {
+                let from = here.as_ref().unwrap_or(root);
+                here = Some(openat2(from, below, libc::O_DIRECTORY, straight)?);
+            }
+            if let Some(mount) = mount {
+                let from = here.as_ref().unwrap_or(root);
+                here = Some(enter(table, from, mount, libc::O_DIRECTORY)?);
+            }
+            Ok(())
+        };
+        match go() {
+            Ok(()) => {}
+            // Before any link was met.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || is_refused(&e) => {
+                return Some(Err(e));
+            }
+            Err(_) => return None,
+        }
     }
-    go(&here, &below)
+    here.map(Ok)
 }
 
 fn openat2(folder: &File, path: &Path, flags: i32, resolve: u64) -> std::io::Result<File> {
