@@ -675,11 +675,9 @@ pub(super) async fn run_agent(
                     // Prevention gets every live create now; the merger
                     // only shapes the telemetry sent upstream.
                     crate::tee_process_creates(&batch, prev_tx.as_ref());
-                    // Without the ETW process provider the poller is the
-                    // live sensor; give it the chance to meet 4688.
-                    merger.set_audit_hold(
-                        !crate::telemetry::coverage::snapshot().etw_process_active(),
-                    );
+                    use crate::pipeline::process_merge::{AUDIT_GRACE, ETW_GRACE};
+                    let etw = crate::telemetry::coverage::snapshot().etw_process_active();
+                    merger.hold_audit_for(if etw { ETW_GRACE } else { AUDIT_GRACE });
                     let mut ready = merger.process(
                         std::mem::take(&mut batch),
                         std::time::Instant::now(),
