@@ -29,6 +29,9 @@ pub enum FieldType {
     Int(u32),
     /// An embedded struct of this name.
     Struct(&'static str),
+    /// An embedded struct of 4 bytes without a name of its own, as `kuid_t` is
+    /// (`typedef struct { uid_t val; } kuid_t`).
+    Anonymous32,
 }
 
 impl FieldType {
@@ -36,6 +39,7 @@ impl FieldType {
         match self {
             // An embedded struct that holds pointers is aligned like one.
             FieldType::Pointer | FieldType::Struct(_) => 8,
+            FieldType::Anonymous32 => 4,
             FieldType::Int(bytes) => bytes,
         }
     }
@@ -260,6 +264,9 @@ impl<'a> Btf<'a> {
             FieldType::Pointer => ty.kind == KIND_PTR,
             FieldType::Int(bytes) => ty.kind == KIND_INT && ty.size_or_type == bytes,
             FieldType::Struct(name) => ty.kind == KIND_STRUCT && self.name(ty.name)? == name,
+            FieldType::Anonymous32 => {
+                ty.kind == KIND_STRUCT && ty.size_or_type == 4 && self.name(ty.name)?.is_empty()
+            }
         };
         if !matches {
             return Err("unexpected field type");

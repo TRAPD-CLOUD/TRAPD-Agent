@@ -73,6 +73,35 @@ fn enable_image(bpf: &mut Ebpf) -> bool {
         && layout.set(11, 1, 0).is_ok()
 }
 
+/// Mode and owner of the program file, slots 14 and 15.
+const IMAGE_OWNER: [Field; 2] = [
+    field("inode", "i_mode", FieldType::Int(2)),
+    // `kuid_t`
+    Field {
+        structure: "inode",
+        member: "i_uid",
+        ty: FieldType::Anonymous32,
+        max_offset: 16384,
+    },
+];
+
+/// Let setuid events say whether the calling program was setuid root. Needs
+/// the image fields; an older object has no slots 14 to 16.
+fn enable_image_owner(bpf: &mut Ebpf) -> bool {
+    let Some([mode, uid]) = kernel_btf::running_offsets(&IMAGE_OWNER) else {
+        return false;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("TASK_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return false;
+    };
+    layout.set(14, mode, 0).is_ok()
+        && layout.set(15, uid, 0).is_ok()
+        && layout.set(16, 1, 0).is_ok()
+}
+
 /// The task id, which differs from `tgid` for a thread.
 const PID: [Field; 1] = [field("task_struct", "pid", FieldType::Int(4))];
 
@@ -130,7 +159,7 @@ pub fn enable_start_time(bpf: &mut Ebpf) -> bool {
     let enabled = layout.set(0, offset, 0).is_ok()
         && layout.set(2, leader, 0).is_ok()
         && layout.set(1, 1, 0).is_ok();
-    if enabled && !enable_image(bpf) {
+    if enabled && !(enable_image(bpf) && enable_image_owner(bpf)) {
         tracing::debug!("program file identity not available for eBPF events");
     }
     enabled
@@ -159,6 +188,7 @@ mod tests {
             let offsets = kernel_btf::running_offsets(&IMAGE).expect("all eight fields");
             // mm and real_parent lie well inside task_struct, never at its start.
             assert!(offsets[0] != 0 && offsets[6] != 0 && offsets[7] != 0);
+            kernel_btf::running_offsets(&IMAGE_OWNER).expect("inode mode and owner");
             let [pid] = kernel_btf::running_offsets(&PID).expect("pid");
             assert!(pid != 0 && pid != offsets[7]);
         }

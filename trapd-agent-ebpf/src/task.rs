@@ -22,8 +22,11 @@ use aya_ebpf::{
 ///
 /// Slot 12: `task_struct.pid`. Slot 13: 1 once the slots 0, 2, 10 and 12 that
 /// [`fork_identity`] needs are set.
+///
+/// Slots 14 and 15: `inode.i_mode`, `inode.i_uid`. Slot 16: 1 once both and
+/// the slots 3 to 5 are set (see [`current_image_setuid_root`]).
 #[map]
-static TASK_LAYOUT: Array<u32> = Array::with_max_entries(14, 0);
+static TASK_LAYOUT: Array<u32> = Array::with_max_entries(17, 0);
 
 /// Bound the agent enforces too; anything larger is treated as unset.
 const MAX_TASK_OFFSET: u32 = 16384;
@@ -57,6 +60,36 @@ pub(crate) fn current_start_ns() -> u64 {
         return 0;
     }
     unsafe { bpf_probe_read_kernel(leader.wrapping_add(offset as usize) as *const u64) }.unwrap_or(0)
+}
+
+/// Process id and start time (as [`current_start_ns`]) of the process that is
+/// the parent of the current one right now; `(0, 0)` when unknown, a start time
+/// of 0 when only that could not be read. The parent may be a worker thread, so
+/// both are read by process. A parent that exits cannot be freed meanwhile:
+/// tracepoint programs run inside an RCU read section.
+#[inline(always)]
+pub(crate) fn current_parent() -> (u32, u64) {
+    if TASK_LAYOUT.get(1).copied() != Some(1) || TASK_LAYOUT.get(11).copied() != Some(1) {
+        return (0, 0);
+    }
+    let (Some(start), Some(leader), Some(real_parent), Some(tgid)) =
+        (layout(0), layout(2), layout(9), layout(10))
+    else {
+        return (0, 0);
+    };
+    let parent = read_ptr(unsafe { bpf_get_current_task() } as usize, real_parent);
+    if parent == 0 {
+        return (0, 0);
+    }
+    let pid = unsafe { bpf_probe_read_kernel(parent.wrapping_add(tgid) as *const u32) }.unwrap_or(0);
+    let parent_leader = read_ptr(parent, leader);
+    if pid == 0 || parent_leader == 0 {
+        return (pid, 0);
+    }
+    let started = unsafe {
+        bpf_probe_read_kernel(parent_leader.wrapping_add(start) as *const u64)
+    };
+    (pid, started.unwrap_or(0))
 }
 
 /// Both sides of a fork, by process rather than by thread.
@@ -158,6 +191,40 @@ pub(crate) fn current_image() -> Image {
         image.ino = ino;
     }
     image
+}
+
+/// [`current_image_setuid_root`]: the program file could not be read.
+pub(crate) const SETUID_ROOT_UNKNOWN: u32 = 0;
+/// The program file is not setuid root.
+pub(crate) const SETUID_ROOT_NO: u32 = 1;
+/// The program file has the setuid bit and belongs to root.
+pub(crate) const SETUID_ROOT_YES: u32 = 2;
+
+/// Whether the program the current process runs at this moment is setuid root.
+/// sudo becomes root and execs the command within a millisecond; from `/proc`
+/// userspace then reads the command's file, not sudo's.
+#[inline(always)]
+pub(crate) fn current_image_setuid_root() -> u32 {
+    if TASK_LAYOUT.get(16).copied() != Some(1) {
+        return SETUID_ROOT_UNKNOWN;
+    }
+    let (Some(mm), Some(exe_file), Some(f_inode), Some(i_mode), Some(i_uid)) =
+        (layout(3), layout(4), layout(5), layout(14), layout(15))
+    else {
+        return SETUID_ROOT_UNKNOWN;
+    };
+    let task = unsafe { bpf_get_current_task() } as usize;
+    let inode = read_ptr(read_ptr(read_ptr(task, mm), exe_file), f_inode);
+    if inode == 0 {
+        return SETUID_ROOT_UNKNOWN;
+    }
+    let mode = unsafe { bpf_probe_read_kernel(inode.wrapping_add(i_mode) as *const u16) };
+    let owner = unsafe { bpf_probe_read_kernel(inode.wrapping_add(i_uid) as *const u32) };
+    match (mode, owner) {
+        (Ok(mode), Ok(0)) if mode & 0o4000 != 0 => SETUID_ROOT_YES,
+        (Ok(_), Ok(_)) => SETUID_ROOT_NO,
+        _ => SETUID_ROOT_UNKNOWN,
+    }
 }
 
 /// Read 8 bytes of kernel memory at `base + offset` into `slot` and return
