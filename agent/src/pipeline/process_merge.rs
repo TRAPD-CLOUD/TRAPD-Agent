@@ -20,6 +20,11 @@
 //! * a second report of an already-forwarded or held process is dropped (the
 //!   raw event-log record stays available as its own `Log` event).
 //!
+//! While one is held, later starts overtake it, and the backend evaluates in
+//! order of arrival: `curl` held for its command line arrived after the program
+//! it had downloaded. So the consumer asks the event-log collector to read at
+//! once ([`ProcessCreateMerger::take_audit_wanted`], [`audit_wanted`]).
+//!
 //! A `process.terminate` for a held process is queued behind it, so a consumer
 //! never sees a stop before its start. A stop that names its start time is
 //! queued only behind that generation; one that does not goes to the newest
@@ -69,6 +74,13 @@ const SEEN_CAP: usize = 4096;
 /// rather than growing without limit under a process storm.
 const HELD_CAP: usize = 1024;
 
+/// Wakes the event-log collector before its next regular poll.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn audit_wanted() -> &'static tokio::sync::Notify {
+    static WANTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &WANTED
+}
+
 struct Held {
     event: AgentEvent,
     deadline: Instant,
@@ -99,6 +111,8 @@ pub struct ProcessCreateMerger {
     seen: VecDeque<Seen>,
     /// Hold audit creates for the poller (no ETW process provider).
     audit_hold: bool,
+    /// A create was held for its audit record since the last question.
+    audit_wanted: bool,
 }
 
 fn create_of(event: &AgentEvent) -> Option<&ProcessCreateData> {
@@ -236,6 +250,12 @@ impl ProcessCreateMerger {
     /// this on while the poller is the live process sensor.
     pub fn set_audit_hold(&mut self, on: bool) {
         self.audit_hold = on;
+    }
+
+    /// Whether a create started to wait for its audit record since the last
+    /// call. Once per create, so a record that never comes asks only once.
+    pub fn take_audit_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.audit_wanted)
     }
 
     /// When the next held create must be released, if any.
@@ -417,6 +437,7 @@ impl ProcessCreateMerger {
                 let oldest = self.held.remove(0);
                 self.release(oldest, now, out);
             }
+            self.audit_wanted |= precise;
             self.held.push(Held {
                 event,
                 deadline: now + if precise { MERGE_GRACE } else { AUDIT_GRACE },
@@ -1033,5 +1054,20 @@ mod tests {
         assert_eq!(creates(&m.flush_due(t0 + AUDIT_GRACE)).len(), 1);
         let out = m.process(vec![polled(7, "x")], t0 + AUDIT_GRACE);
         assert_eq!(creates(&out).len(), 1);
+    }
+
+    #[test]
+    fn only_a_sensor_create_without_command_line_asks_for_the_audit_record_once() {
+        let t0 = Instant::now();
+        let mut m = ProcessCreateMerger::new();
+        m.set_audit_hold(true);
+        m.process(vec![precise(7, "certutil x")], t0);
+        assert!(!m.take_audit_wanted(), "complete");
+        m.process(vec![audit(8, "certutil y")], t0);
+        assert!(!m.take_audit_wanted(), "waits for the poller, not the log");
+        m.process(vec![precise(9, "")], t0);
+        assert!(m.take_audit_wanted());
+        m.process(vec![precise(10, "certutil z")], t0);
+        assert!(!m.take_audit_wanted(), "still held, but already asked");
     }
 }

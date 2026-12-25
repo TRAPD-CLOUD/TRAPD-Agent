@@ -121,6 +121,11 @@ const CHANNELS: [&str; 6] = windows_native::EVENTLOG_CHANNELS;
 fn fits_batch(retained: usize, next: usize) -> bool {
     next <= MAX_BATCH_BYTES.saturating_sub(retained)
 }
+/// A process start waits for its audit record (`pipeline::process_merge`): give
+/// Windows this long to write it before reading.
+const EARLY_READ_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+/// Early reads are at least this far apart, however many starts wait.
+const EARLY_READ_SPACING: std::time::Duration = std::time::Duration::from_secs(1);
 /// Events drained per channel in one tick before yielding to the other
 /// channels and persisting the cursor. A backlog continues on the next pass
 /// without waiting for the timer.
@@ -590,13 +595,27 @@ impl Collector for EventLogCollector {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // A channel hit the per-tick cap: read again without waiting.
         let mut backlog = false;
+        let mut last_read = tokio::time::Instant::now();
         let mut policy_read_at: Option<std::time::Instant> = None;
         crate::telemetry::liveness::expect(self.name(), std::time::Duration::from_secs(120));
         loop {
             crate::telemetry::liveness::beat("WindowsEventLogCollector");
+            // An early read looks only where process starts are recorded.
+            let mut early = false;
             if !backlog {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = async {
+                        crate::pipeline::process_merge::audit_wanted().notified().await;
+                        let now = tokio::time::Instant::now();
+                        tokio::time::sleep_until(
+                            (now + EARLY_READ_DELAY).max(last_read + EARLY_READ_SPACING),
+                        )
+                        .await;
+                    } => early = true,
+                }
             }
+            last_read = tokio::time::Instant::now();
             backlog = false;
             let logs_enabled = self.config.read().map(|c| c.logs_enabled).unwrap_or(true);
             crate::telemetry::detectors::set_policy_enabled(
@@ -649,6 +668,9 @@ impl Collector for EventLogCollector {
                 });
             }
             for channel in CHANNELS {
+                if early && !windows_native::PROCESS_START_CHANNELS.contains(&channel) {
+                    continue;
+                }
                 let previous_cursor = cursors.get(channel).copied();
                 let mut drained = 0usize;
                 loop {

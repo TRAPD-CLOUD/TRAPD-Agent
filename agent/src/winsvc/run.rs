@@ -684,6 +684,9 @@ pub(super) async fn run_agent(
                         std::mem::take(&mut batch),
                         std::time::Instant::now(),
                     );
+                    if merger.take_audit_wanted() {
+                        crate::pipeline::process_merge::audit_wanted().notify_one();
+                    }
                     logical.annotate(&mut ready);
                     crate::consume_batch_with(
                         ready,
