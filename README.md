@@ -233,7 +233,7 @@ after the 0.7.7 changes, distributions other than Debian/Ubuntu.
 | Kernel-side exec blocking of any kind (needs a driver) | Windows |
 | Memory-injection prevention (detection only today) | both |
 | Rootkit cross-view detection | Windows (not planned) |
-| LSASS handle-access telemetry without Sysmon | Windows |
+| LSASS handle-access telemetry without Sysmon on by default (opt-in today, `TRAPD_ETW_PROCESS_ACCESS=1`) | Windows |
 | TLS SNI/JA3 and network byte/RTT depth | Windows |
 | DNS client/server address and transaction ID (ETW does not provide them) | Windows |
 | Package install/remove/upgrade commands | Windows |
