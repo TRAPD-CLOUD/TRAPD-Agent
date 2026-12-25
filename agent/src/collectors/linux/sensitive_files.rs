@@ -20,7 +20,10 @@
 //! Package tools replace these files (`passwd`, `useradd`, `ssh-keygen` write a
 //! temp file and `rename(2)` it over the target), which gives the path a new
 //! inode. The armed set is therefore re-resolved on every change of the watched
-//! directories (inotify) and on a periodic safety tick.
+//! directories (inotify) and on a periodic safety tick. The file system hands
+//! the old inode number out again at once (`useradd` replaces `/etc/shadow`,
+//! and the new `/etc/passwd` gets its number), so a hit is checked against the
+//! file the path names now before it is reported ([`still_the_file`]).
 //!
 //! Legitimate readers (sshd, login, sudo, unix_chkpwd, ...) are **not**
 //! filtered here: the detection layer decides. Volume is bounded instead by a
@@ -51,6 +54,11 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay between a directory change and the re-resolution, so a rename burst
 /// (`passwd` touches several files) is handled once.
 const DEBOUNCE: Duration = Duration::from_millis(200);
+/// How long a replaced inode is remembered for hits still in the ring buffer.
+const RETIRED_FOR: Duration = Duration::from_secs(10);
+/// A file's change time comes from the kernel's coarse clock, which runs up to
+/// one timer tick (10 ms at 100 Hz) behind the clock of the open.
+const CHANGE_TIME_LAG_NS: i128 = 10_000_000;
 /// Per-directory cap on enumerated entries (bounds map use and stat cost).
 const MAX_DIR_ENTRIES: usize = 64;
 /// How long one reconciliation waits for the scan of the home directories.
@@ -464,6 +472,75 @@ pub fn plan(
         }
     }
     p
+}
+
+/// The armed files by inode, and the ones replaced a moment ago: a hit is
+/// looked up after the kernel matched it, when the set may have moved on.
+#[derive(Default)]
+struct ArmedIndex {
+    armed: BTreeMap<[u64; 2], Armed>,
+    retired: BTreeMap<[u64; 2], (Armed, Instant)>,
+}
+
+/// What a kernel match stands for.
+#[derive(Debug, PartialEq, Eq)]
+enum Hit {
+    File(Armed),
+    /// The inode number belongs to another file by now, and did when it was
+    /// opened. Nothing sensitive was read.
+    Reused,
+    /// No armed file has or recently had this inode.
+    Unknown,
+}
+
+impl ArmedIndex {
+    fn replace(&mut self, armed: BTreeMap<[u64; 2], Armed>, now: Instant) {
+        self.retired
+            .retain(|_, (_, since)| now.duration_since(*since) < RETIRED_FOR);
+        for (key, old) in std::mem::replace(&mut self.armed, armed) {
+            if self.armed.get(&key) != Some(&old) {
+                self.retired.insert(key, (old, now));
+            }
+        }
+    }
+
+    /// `is_file` says whether an armed file is the one that was opened.
+    fn lookup(&self, key: &[u64; 2], is_file: impl Fn(&Armed) -> bool) -> Hit {
+        let known = [
+            self.armed.get(key),
+            self.retired.get(key).map(|(armed, _)| armed),
+        ];
+        match known.iter().flatten().find(|armed| is_file(armed)) {
+            Some(armed) => Hit::File((*armed).clone()),
+            None if known.iter().any(Option::is_some) => Hit::Reused,
+            None => Hit::Unknown,
+        }
+    }
+}
+
+/// Whether the inode `key`, opened at `opened_ns` (wall clock), was the file
+/// at `path` at that moment.
+///
+/// It was not when the path names another inode that was put there before the
+/// open: replacing a file by `rename(2)` sets the change time of the new one.
+/// Every doubt counts as a read of the file: the path is gone, its change time
+/// is later than the open or too close to it to tell.
+fn still_the_file(path: &Path, key: [u64; 2], opened_ns: i128) -> bool {
+    let Ok(now) = std::fs::metadata(path) else {
+        return true;
+    };
+    let changed_ns = i128::from(now.ctime()) * 1_000_000_000 + i128::from(now.ctime_nsec());
+    super::honeytoken_layout::inode_key(now.dev(), now.ino()) == key
+        || opened_ns < changed_ns + CHANGE_TIME_LAG_NS
+}
+
+/// Wall-clock time of a kernel timestamp (`bpf_ktime_get_ns`).
+fn wall_clock_ns(monotonic_ns: u64) -> Option<i128> {
+    let age = i128::from(crate::telemetry::identity::monotonic_ns()) - i128::from(monotonic_ns);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(i128::try_from(now.as_nanos()).ok()? - age)
 }
 
 // ── Rate limit ───────────────────────────────────────────────────────────────
@@ -912,7 +989,7 @@ fn build_event(
 // ── Wiring ───────────────────────────────────────────────────────────────────
 
 type InodeMap = BpfHashMap<MapData, [u64; 2], u32>;
-type Index = Arc<RwLock<BTreeMap<[u64; 2], Armed>>>;
+type Index = Arc<RwLock<ArmedIndex>>;
 
 fn enabled(cfg: &Option<Arc<RwLock<AgentConfig>>>) -> bool {
     // No live config (minimal/test wiring) keeps the compiled-in default.
@@ -978,7 +1055,7 @@ pub fn spawn(
     crate::telemetry::coverage::update(|c| c.ebpf_sensitive_file_read = Some(true));
     info!("sensitive-file read sensor active");
 
-    let index: Index = Arc::new(RwLock::new(BTreeMap::new()));
+    let index: Index = Arc::new(RwLock::new(ArmedIndex::default()));
 
     // Reconciler.
     {
@@ -992,6 +1069,7 @@ pub fn spawn(
                 let mut home_scan: Option<tokio::task::JoinHandle<BTreeMap<[u64; 2], Armed>>> =
                     None;
                 let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
+                let mut settling = false;
                 loop {
                     let on = enabled(&cfg);
                     // The home directories are scanned on the blocking pool
@@ -1006,7 +1084,14 @@ pub fn spawn(
                                 resolve(&home_candidates(Path::new("/")))
                             })
                         });
-                        if let Ok(done) = tokio::time::timeout(HOME_SCAN_WAIT, &mut *scan).await {
+                        // The first round after a change is for the system
+                        // stores and does not wait.
+                        let wait = if settling {
+                            Duration::ZERO
+                        } else {
+                            HOME_SCAN_WAIT
+                        };
+                        if let Ok(done) = tokio::time::timeout(wait, &mut *scan).await {
                             home_scan = None;
                             if let Ok(found) = done {
                                 home = found;
@@ -1021,17 +1106,22 @@ pub fn spawn(
                     // Index only what the kernel actually holds, so an event is
                     // never attributed to a path that was not armed.
                     if let Ok(mut idx) = index.write() {
-                        *idx = desired
+                        let held = desired
                             .into_iter()
                             .filter(|(k, _)| armed.contains_key(k))
                             .collect();
+                        idx.replace(held, Instant::now());
+                    }
+                    // A change is taken over at once, because the new file is
+                    // not armed until then, and again when the burst is over.
+                    if std::mem::take(&mut settling) {
+                        tokio::time::sleep(DEBOUNCE).await;
+                        watcher.drain();
+                        continue;
                     }
                     tokio::select! {
                         _ = ticker.tick() => {}
-                        _ = watcher.changed() => {
-                            tokio::time::sleep(DEBOUNCE).await;
-                            watcher.drain();
-                        }
+                        _ = watcher.changed() => settling = true,
                     }
                 }
             })
@@ -1092,13 +1182,27 @@ pub fn spawn(
                                 continue;
                             }
                             let key = [ev.dev, ev.ino];
-                            let armed = index.read().ok().and_then(|i| i.get(&key).cloned());
-                            let Some(armed) = armed else {
-                                // Inode rotated out between the kernel match and
-                                // this lookup: the event cannot be attributed to
-                                // a path. Counted, never silent.
-                                metrics().event_dropped(DropReason::InternalError);
-                                continue;
+                            let opened_ns = wall_clock_ns(ev.observed_monotonic_ns);
+                            let hit = index.read().map_or(Hit::Unknown, |index| {
+                                index.lookup(&key, |armed| {
+                                    // No stat in home directories: one on a
+                                    // network filesystem could block here.
+                                    armed.class.user_level()
+                                        || opened_ns.is_none_or(|opened_ns| {
+                                            still_the_file(Path::new(&armed.path), key, opened_ns)
+                                        })
+                                })
+                            });
+                            let armed = match hit {
+                                Hit::File(armed) => armed,
+                                // Another file, so there is no event to lose.
+                                Hit::Reused => continue,
+                                // The event cannot be attributed to a path.
+                                // Counted, never silent.
+                                Hit::Unknown => {
+                                    metrics().event_dropped(DropReason::InternalError);
+                                    continue;
+                                }
                             };
                             // With the task's start time the opener is
                             // identified against it. Without (no kernel BTF,
@@ -1426,6 +1530,82 @@ mod tests {
         assert_eq!(p.add, vec![(*k2, SensitiveClass::Shadow as u32)]);
         assert_eq!(p.remove, vec![*k1]);
         let _ = fs::remove_dir_all(r);
+    }
+
+    fn key_of(path: &Path) -> ([u64; 2], i128) {
+        let m = fs::metadata(path).unwrap();
+        (
+            super::super::honeytoken_layout::inode_key(m.dev(), m.ino()),
+            i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
+        )
+    }
+
+    /// `useradd` renames a new file over `/etc/shadow`; the next file written
+    /// gets the old inode number while it is still armed.
+    #[test]
+    fn an_inode_that_was_handed_on_is_no_read_of_the_old_file() {
+        const MS: i128 = 1_000_000;
+        let r = tmp("reuse");
+        touch(&r, "etc/shadow");
+        let path = r.join("etc/shadow");
+        let (old, _) = key_of(&path);
+        touch(&r, "etc/shadow+");
+        fs::rename(r.join("etc/shadow+"), &path).unwrap();
+        let (new, replaced) = key_of(&path);
+        assert_ne!(old, new);
+
+        assert!(!still_the_file(&path, old, replaced + 30 * MS));
+        // Read before the replacement, or too close to it to tell.
+        assert!(still_the_file(&path, old, replaced - 5 * MS));
+        assert!(still_the_file(&path, old, replaced + 5 * MS));
+        // The current file, whenever it was opened.
+        assert!(still_the_file(&path, new, replaced + 30 * MS));
+        // Moved away: whoever holds the inode may be reading the hashes.
+        fs::remove_file(&path).unwrap();
+        assert!(still_the_file(&path, old, replaced + 30 * MS));
+        let _ = fs::remove_dir_all(r);
+    }
+
+    #[test]
+    fn a_replaced_file_stays_attributable_until_its_hits_are_read() {
+        let file = |path: &str, class| Armed {
+            path: path.to_string(),
+            class,
+        };
+        let shadow = file("/etc/shadow", SensitiveClass::Shadow);
+        let gshadow = file("/etc/gshadow", SensitiveClass::Gshadow);
+        let start = Instant::now();
+        let mut index = ArmedIndex::default();
+        index.replace([([1, 10], shadow.clone())].into(), start);
+        index.replace([([1, 11], shadow.clone())].into(), start);
+        assert_eq!(index.lookup(&[1, 10], |_| true), Hit::File(shadow.clone()));
+        assert_eq!(index.lookup(&[1, 10], |_| false), Hit::Reused);
+        assert_eq!(index.lookup(&[1, 12], |_| true), Hit::Unknown);
+
+        // The number went to another armed file: both readings are tried.
+        index.replace(
+            [([1, 11], shadow.clone()), ([1, 10], gshadow.clone())].into(),
+            start,
+        );
+        assert_eq!(index.lookup(&[1, 10], |_| true), Hit::File(gshadow));
+        assert_eq!(
+            index.lookup(&[1, 10], |a| a.class == SensitiveClass::Shadow),
+            Hit::File(shadow.clone())
+        );
+
+        index.replace([([1, 11], shadow)].into(), start + RETIRED_FOR * 2);
+        index.replace(BTreeMap::new(), start + RETIRED_FOR * 4);
+        assert_eq!(index.lookup(&[1, 10], |_| true), Hit::Unknown);
+    }
+
+    #[test]
+    fn a_kernel_timestamp_becomes_wall_clock_time() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let opened = wall_clock_ns(crate::telemetry::identity::monotonic_ns()).unwrap();
+        let apart = opened - i128::try_from(now.as_nanos()).unwrap();
+        assert!((0..1_000_000_000).contains(&apart), "{apart}");
     }
 
     #[test]
