@@ -95,6 +95,8 @@ jobs:
           }
       - name: Native ETW session restart acceptance
         run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_etw_two_sessions -- --ignored --nocapture --test-threads=1
+      - name: Native process access and remote thread acceptance
+        run: cargo test --target x86_64-pc-windows-msvc --manifest-path agent/Cargo.toml native_process_access_ -- --ignored --nocapture --test-threads=1
 
   package:
     runs-on: windows-latest

@@ -115,8 +115,10 @@ pub struct Coverage {
     /// Cumulative since agent start; zero counters are omitted.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub registry_writer_counters: BTreeMap<String, u64>,
-    /// Process access sensor (spike #302, Kernel-Audit-API-Calls): `etw`
-    /// (session running), `off` (not switched on), `unavailable` or `shed`.
+    /// Process access sensor (#302, Kernel-Audit-API-Calls): `etw` (both
+    /// providers deliver), `off` (not switched on), `unavailable` (could not
+    /// start, ended, or a provider fell silent) or `shed` (stopped itself
+    /// after losing events).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process_access_sensor: Option<String>,
     /// What that sensor saw, dropped and matched, and its CPU cost, by label
