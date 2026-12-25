@@ -156,6 +156,8 @@ pub struct Checker {
     counters: BTreeMap<&'static str, u64>,
     /// Lists past a limit: base of the copy looked at last.
     windows: HashMap<WindowKey, u64>,
+    /// `(path, base)` of system modules in the loader list of any process.
+    loaded: HashSet<(String, u64)>,
 }
 
 /// A module chosen for comparison.
@@ -170,6 +172,8 @@ struct Selected {
 #[derive(Clone, Copy)]
 struct Scan<'a> {
     start: u64,
+    /// The modules are not in the loader list.
+    unlisted: bool,
     target: &'a dyn Target,
     files: &'a dyn Files,
     limits: Limits<'a>,
@@ -183,6 +187,7 @@ struct Tampered {
     actual: Vec<u8>,
     wow64: bool,
     verdict: Verdict,
+    copies: Option<usize>,
 }
 
 impl Checker {
@@ -219,8 +224,38 @@ impl Checker {
         self.pass(false, subject, modules, target, files, limits)
     }
 
-    /// As [`Self::check`] for what [`after_unlisted`] left. The two passes of
-    /// one scan see different lists, so each has its own place in them.
+    /// Remember where the loader of this process has its system modules. To be
+    /// called for every process with a readable list: see
+    /// [`Module::relocated_elsewhere`]. A forged entry can only make other
+    /// processes be judged more strictly.
+    pub fn note_loaded(
+        &mut self,
+        listed: &[(String, u64)],
+        target: &dyn Target,
+        files: &dyn Files,
+    ) {
+        for (_, base) in listed
+            .iter()
+            .filter(|(path, _)| is_watched(&file_name(path)))
+            .take(MAX_SYSTEM_MODULES)
+        {
+            let Some(m) = target
+                .image_at(*base)
+                .filter(|m| m.base == *base && files.is_system(&m.path))
+            else {
+                continue;
+            };
+            if self.loaded.len() >= MAX_SEEN {
+                self.loaded.clear(); // the next processes fill it again
+                crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+            }
+            self.loaded.insert((m.path.to_ascii_lowercase(), m.base));
+        }
+    }
+
+    /// As [`Self::check`] for modules that are not in the loader list. The two
+    /// passes of one scan see different lists, so each has its own place in
+    /// them.
     pub fn check_rest(
         &mut self,
         subject: &Subject<'_>,
@@ -234,7 +269,7 @@ impl Checker {
 
     fn pass(
         &mut self,
-        rest: bool,
+        unlisted: bool,
         subject: &Subject<'_>,
         modules: &[(String, u64)],
         target: &dyn Target,
@@ -244,12 +279,14 @@ impl Checker {
         self.count("processes");
         let scan = Scan {
             start: subject.start,
+            unlisted,
             target,
             files,
             limits,
         };
         let mut out = Vec::new();
-        for m in self.select((subject.pid, subject.start, rest), modules, scan) {
+        let (selected, crowd) = self.select((subject.pid, subject.start), modules, scan);
+        for m in selected {
             // What was reported needs no second look, whatever it costs.
             let functions: Vec<_> = functions_of(&m.name)
                 .filter(|f| !self.seen.contains(&(subject.pid, subject.start, *f, true)))
@@ -268,6 +305,14 @@ impl Checker {
             if let Some(key) = m.window {
                 self.advance(key, m.mapped.base);
             }
+        }
+        // After the findings, which may need the budget. Once per process,
+        // also when the module with the most copies changes.
+        let known = [api::AMSI_COPIES, api::NTDLL_COPIES]
+            .iter()
+            .any(|f| self.seen.contains(&(subject.pid, subject.start, *f, false)));
+        if let Some(crowd) = crowd.filter(|_| !known) {
+            self.report(subject, crowd, limits.findings, &mut out);
         }
         out
     }
@@ -298,6 +343,7 @@ impl Checker {
             actual: &t.actual,
             wow64: t.wow64,
             trigger: subject.trigger,
+            copies: t.copies,
         };
         let Some((severity, mut det)) = api::detection(&facts, &t.verdict) else {
             return;
@@ -308,7 +354,11 @@ impl Checker {
         if !api::admit(&mut self.seen, key, out.len(), budget, MAX_SEEN) {
             return;
         }
-        self.count("patched");
+        self.count(if t.copies.is_some() {
+            api::MANY_COPIES
+        } else {
+            "patched"
+        });
         det.evidence["process_start_time"] = subject.start.into();
         det.correlation = Some(crate::schema::CorrelationKeys {
             pid: Some(subject.pid),
@@ -325,13 +375,16 @@ impl Checker {
     /// The watched modules to compare: those from the system directories, then
     /// the others. Past a limit each scan goes on, in address order, where the
     /// previous one of this process stopped. So every copy has its turn within
-    /// `ceil(copies / limit)` scans.
+    /// `ceil(copies / limit)` scans, unless the process keeps mapping new ones
+    /// in front of it. That cannot be prevented, but it needs more system
+    /// copies than the limit, which no ordinary process has (one `amsi.dll` and
+    /// one `ntdll.dll` per bitness): then a signal is returned as well.
     fn select(
         &mut self,
-        (pid, start, rest): (i32, u64, bool),
+        (pid, start): (i32, u64),
         modules: &[(String, u64)],
         scan: Scan<'_>,
-    ) -> Vec<Selected> {
+    ) -> (Vec<Selected>, Option<Tampered>) {
         let (mut system, mut other) = (Vec::new(), Vec::new());
         let mut bases = HashSet::new();
         for (loader_path, base) in modules {
@@ -352,13 +405,16 @@ impl Checker {
                 window: None,
             });
         }
+        let crowd = (system.len() > MAX_SYSTEM_MODULES)
+            .then(|| crowd(&system))
+            .flatten();
         for (list, limit, is_system) in [
             (&mut system, MAX_SYSTEM_MODULES, true),
             (&mut other, MAX_OTHER_MODULES, false),
         ] {
             if list.len() > limit {
                 self.count("modules_over_limit");
-                let key = (pid, start, rest, is_system);
+                let key = (pid, start, scan.unlisted, is_system);
                 list.sort_by_key(|m| m.mapped.base);
                 let first = self.windows.get(&key).map_or(0, |last| {
                     list.partition_point(|m| m.mapped.base <= *last) % list.len()
@@ -369,7 +425,7 @@ impl Checker {
             }
         }
         system.extend(other);
-        system
+        (system, crowd)
     }
 
     /// `functions`: those to compare, a subset of [`functions_of`] `name`.
@@ -392,6 +448,10 @@ impl Checker {
             target,
             files,
             limits: scan.limits,
+            by_loader: !scan.unlisted
+                || self
+                    .loaded
+                    .contains(&(mapped.path.to_ascii_lowercase(), mapped.base)),
         };
         let Some((stamp, exports)) = parsed else {
             let image = load_image(mapped, None, files);
@@ -577,6 +637,9 @@ struct Module<'a> {
     target: &'a dyn Target,
     files: &'a dyn Files,
     limits: Limits<'a>,
+    /// In the loader list of this process, or where the loader of some process
+    /// has the same file.
+    by_loader: bool,
 }
 
 impl Module<'_> {
@@ -613,6 +676,11 @@ impl Module<'_> {
     /// counts only if the kernel confirms the same file there. Otherwise the
     /// difference stays a finding: a changed address in the module really used
     /// is also what a redirected call looks like.
+    ///
+    /// Never for a module of the loader, which relocates what it loads: there
+    /// the address can lead to a second view whose code was patched. The
+    /// process can take its real `ntdll.dll` off the loader list, but all
+    /// processes have that at the same base, so another one gives it away.
     fn relocated_elsewhere(
         &self,
         rva: u32,
@@ -644,7 +712,7 @@ impl Module<'_> {
                 base & u64::from(u32::MAX)
             })
         };
-        if api::is_early_return(now) {
+        if self.by_loader || api::is_early_return(now) {
             return false; // no need to look at the file
         }
         let check = || -> Option<bool> {
@@ -679,6 +747,7 @@ impl Module<'_> {
             actual,
             wow64: !self.stamp.pe32_plus,
             verdict,
+            copies: None,
         }
     }
 
@@ -778,21 +847,42 @@ pub fn unlisted(
         .collect()
 }
 
-/// What is left to compare once the unlisted modules are known. `checked`: the
-/// listed ones were compared already. A process that hides `amsi.dll` is
-/// compared as if it were listed.
+/// What is left to compare once the unlisted modules are known, `(listed,
+/// unlisted)`. `checked`: the listed ones were compared already. A process that
+/// hides `amsi.dll` is compared as if it were listed.
+#[allow(clippy::type_complexity)]
 pub fn after_unlisted(
     checked: bool,
     listed: Vec<(String, u64)>,
     unlisted: Vec<(String, u64)>,
-) -> Vec<(String, u64)> {
+) -> (Vec<(String, u64)>, Vec<(String, u64)>) {
     if checked {
-        unlisted
+        (Vec::new(), unlisted)
     } else if api::loads_amsi(unlisted.iter().map(|(p, _)| p.as_str())) {
-        listed.into_iter().chain(unlisted).collect()
+        (listed, unlisted)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     }
+}
+
+/// The signal about too many system copies, for the module with the most.
+fn crowd(system: &[Selected]) -> Option<Tampered> {
+    let copies = |name: &str| system.iter().filter(|m| m.name == name).count();
+    let (module, _) = api::WATCHED.iter().max_by_key(|(name, _)| copies(name))?;
+    let first = system.iter().find(|m| m.name == *module)?;
+    Some(Tampered {
+        function: api::copies_of(module),
+        module: first.mapped.path.clone(),
+        expected: None,
+        offset: 0,
+        actual: Vec::new(),
+        wow64: false,
+        verdict: Verdict::Tampered {
+            patch: api::MANY_COPIES,
+            target_module: None,
+        },
+        copies: Some(copies(module)),
+    })
 }
 
 fn functions_of(module: &str) -> impl Iterator<Item = &'static str> + '_ {
@@ -1605,19 +1695,24 @@ mod tests {
         let hidden = unlisted(&images, &listed, &w);
         assert_eq!(hidden, [(AMSI.to_string(), AMSI_BASE)]);
         let rest = after_unlisted(false, listed.clone(), hidden.clone());
-        assert_eq!(rest.len(), 3, "ntdll.dll is compared as well");
+        assert_eq!(rest, (listed.clone(), hidden.clone()), "ntdll.dll as well");
         w.write(AMSI_BASE + u64::from(FIRST), &[0xC3]);
         w.write(NTDLL_BASE + u64::from(FIRST), &[0xC3]);
-        assert_eq!(c.check(&subject(), &rest, &w, &w, limits(16)).len(), 2);
+        assert_eq!(c.check(&subject(), &rest.0, &w, &w, limits(16)).len(), 1);
+        let hidden_found = c.check_rest(&subject(), &rest.1, &w, &w, limits(16));
+        assert_eq!(hidden_found.len(), 1);
         // Already compared: only the hidden ones are left.
-        assert_eq!(after_unlisted(true, listed.clone(), hidden.clone()), hidden);
+        assert_eq!(
+            after_unlisted(true, listed.clone(), hidden.clone()),
+            (vec![], hidden)
+        );
         // A destroyed loader list hides nothing.
         let all = unlisted(&images, &[], &w);
         assert_eq!(all.len(), 2);
-        assert_eq!(after_unlisted(false, vec![], all).len(), 2);
+        assert_eq!(after_unlisted(false, vec![], all).1.len(), 2);
         // A hidden ntdll.dll without any amsi.dll is no reason to look.
         let ntdll = vec![(NTDLL.to_string(), NTDLL_BASE)];
-        assert!(after_unlisted(false, listed, ntdll).is_empty());
+        assert_eq!(after_unlisted(false, listed, ntdll), (vec![], vec![]));
     }
 
     fn other_process() -> Subject<'static> {
@@ -1743,8 +1838,9 @@ mod tests {
                 let scans = (1..=N).find(|_| {
                     c.check(&other_process(), &list[..40], &clean, &w, limits(16));
                     c.check_rest(&subject(), &list[..40], &clean, &w, limits(16));
-                    !c.check(&subject(), &list, &views, &w, limits(16))
-                        .is_empty()
+                    c.check(&subject(), &list, &views, &w, limits(16))
+                        .iter()
+                        .any(|(_, d)| d.evidence["patch"] == "early_return")
                 });
                 assert_eq!(scans, Some(patched / limit + 1), "{path} {patched}");
                 assert!(scans.unwrap() <= N.div_ceil(limit));
@@ -1838,10 +1934,13 @@ mod tests {
             .push((second, bytes, Some(WOW.to_uppercase().replace("C:", "c:"))));
         w.disk
             .insert(w.memory.borrow()[1].2.clone().unwrap(), ntdll32());
-        let list = [(NTDLL.to_string(), first), (NTDLL.to_string(), second)];
+        let listed = [(NTDLL.to_string(), first)];
+        let hidden = [(NTDLL.to_string(), second)];
         let check = |w: &World| {
             let mut c = Checker::default();
-            let found = c.check(&subject(), &list, w, w, limits(16));
+            c.note_loaded(&listed, w, w);
+            let mut found = c.check(&subject(), &listed, w, w, limits(16));
+            found.extend(c.check_rest(&subject(), &hidden, w, w, limits(16)));
             let found: Vec<_> = found.into_iter().map(|(_, d)| d).collect();
             (found, count(&c, "relocated_elsewhere"))
         };
@@ -1863,8 +1962,128 @@ mod tests {
         w.write(address, &value.to_le_bytes());
         // Another file at that base does not explain it either.
         w.memory.borrow_mut()[0].2 = Some(EDR.into());
-        let only = [(NTDLL.to_string(), second)];
-        let found = Checker::default().check(&subject(), &only, &w, &w, limits(16));
+        let found = Checker::default().check_rest(&subject(), &hidden, &w, &w, limits(16));
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn the_real_ntdll_is_never_excused_by_a_second_view() {
+        // The real function points into a second view of the file, where the
+        // code behind the address is patched.
+        let (real, second) = (0x7700_0000u64, 0x0500_0000u64);
+        let mut w = World::default();
+        w.load(WOW, real, ntdll32());
+        let copy = map(&ntdll32(), second);
+        w.memory.borrow_mut().push((second, copy, Some(WOW.into())));
+        w.write(second + 0x1800, &[0xC3]);
+        let function = u64::from(FIRST);
+        let redirected = Target::read(&w, second + function, 16).unwrap();
+        w.write(real + function, &redirected);
+        let entry = |base| [(NTDLL.to_string(), base)];
+        let etw = |found: Vec<(Severity, DetectionData)>| {
+            let found: Vec<_> = found.into_iter().map(|(_, d)| d).collect();
+            assert_eq!(patches(&found), [("EtwEventWrite", "modified")]);
+            assert!(found[0].confidence >= 50);
+        };
+
+        let mut c = Checker::default();
+        etw(c.check(&subject(), &entry(real), &w, &w, limits(16)));
+        assert_eq!(count(&c, "relocated_elsewhere"), 0);
+
+        // The process forges its loader list as well: the second view is
+        // listed, the real one is not. Another process gives it away.
+        let mut c = Checker::default();
+        let mut other = World::default();
+        other.load(WOW, real, ntdll32());
+        c.note_loaded(&entry(second), &w, &w);
+        c.note_loaded(&entry(real), &other, &other);
+        assert!(c
+            .check(&subject(), &entry(second), &w, &w, limits(16))
+            .is_empty());
+        etw(c.check_rest(&subject(), &entry(real), &w, &w, limits(16)));
+        assert_eq!(count(&c, "relocated_elsewhere"), 0);
+    }
+
+    #[test]
+    fn a_starved_window_leaves_one_context_signal() {
+        const N: u64 = 2000;
+        let file = build(&code(), &[], &[("AmsiScanBuffer", FIRST)]);
+        let mut w = World::default();
+        w.disk.insert(AMSI.into(), file.clone());
+        let views = Views {
+            n: N,
+            image: map(&file, Views::FIRST_BASE),
+            path: AMSI,
+            patched: N - 1,
+        };
+        let all = views.list();
+        let limit = MAX_SYSTEM_MODULES;
+        // Before each scan as many new views as one scan compares, all in
+        // front of the patched one.
+        let mut c = Checker::default();
+        let mut found = Vec::new();
+        for scan in 1..=100 {
+            let mut list = all[..scan * limit].to_vec();
+            list.push(all[N as usize - 1].clone());
+            found.extend(c.check(&subject(), &list, &views, &w, limits(16)));
+            // The second pass does not repeat it.
+            found.extend(c.check_rest(&subject(), &list, &views, &w, limits(16)));
+        }
+        assert_eq!(found.len(), 1, "the patch is out of reach");
+        let d = &found[0].1;
+        assert_eq!(d.rule_id, "evasion.amsi_patched");
+        assert_eq!(d.evidence["patch"], "many_copies");
+        assert_eq!(d.evidence["function"], "amsi.dll image copies");
+        assert_eq!(d.evidence["copies"], limit + 1);
+        assert!(d.confidence < 50);
+        assert_eq!(count(&c, "many_copies"), 1);
+        assert_eq!(count(&c, "patched"), 0);
+
+        // The limit itself is no reason, and a full budget only delays it.
+        let mut c = Checker::default();
+        let check = |c: &mut Checker, n: usize, budget: usize| {
+            c.check(&subject(), &all[..n], &views, &w, limits(budget))
+                .len()
+        };
+        assert_eq!(check(&mut c, limit, 16), 0);
+        assert_eq!(check(&mut c, limit + 1, 0), 0);
+        assert_eq!(check(&mut c, limit + 1, 16), 1);
+        // Copies from elsewhere are no system modules.
+        let (mut w, mut c) = (world(), Checker::default());
+        let list = with_copies(&mut w, 40);
+        assert!(c.check(&subject(), &list, &w, &w, limits(16)).is_empty());
+    }
+
+    #[test]
+    fn neither_signal_stands_in_for_the_other() {
+        // Too many copies, each with a build that no update explains.
+        let mut w = World {
+            changed: Some(900 * MINUTE),
+            ..World::default()
+        };
+        let file = build(&code(), &[], &[("AmsiScanBuffer", FIRST)]);
+        w.disk.insert(AMSI.into(), file.clone());
+        let mut image = map(&file, Views::FIRST_BASE);
+        image[0x84 + 4] = 0x77;
+        let views = Views {
+            n: 17,
+            image,
+            path: AMSI,
+            patched: u64::MAX,
+        };
+        let s = Subject {
+            start: 1000 * MINUTE,
+            ..subject()
+        };
+        let mut c = Checker::default();
+        let found = c.check(&s, &views.list(), &views, &w, limits(16));
+        let found: Vec<_> = found.into_iter().map(|(_, d)| d).collect();
+        assert_eq!(
+            patches(&found),
+            [
+                ("amsi.dll image header", "build_mismatch"),
+                ("amsi.dll image copies", "many_copies")
+            ]
+        );
     }
 }

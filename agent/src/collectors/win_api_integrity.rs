@@ -56,6 +56,23 @@ pub fn header_of(module: &str) -> &'static str {
     }
 }
 
+/// The same for a signal about the number of copies. Names of their own, so
+/// that a signal about a header does not stand in for it.
+pub const AMSI_COPIES: &str = "amsi.dll image copies";
+pub const NTDLL_COPIES: &str = "ntdll.dll image copies";
+
+/// The copies "function" of a watched module.
+pub fn copies_of(module: &str) -> &'static str {
+    if module == "amsi.dll" {
+        AMSI_COPIES
+    } else {
+        NTDLL_COPIES
+    }
+}
+
+/// `patch` value for more copies of a system module than one scan compares:
+/// context, not proof.
+pub const MANY_COPIES: &str = "many_copies";
 /// `patch` values of findings about a header (see `win_api_check`).
 pub const HEADER_DAMAGED: &str = "header_damaged";
 pub const EXPORTS_DAMAGED: &str = "export_table_damaged";
@@ -77,7 +94,7 @@ pub fn is_system_module(path: &str, windows: &str) -> bool {
 }
 
 pub fn rule_for(function: &str) -> &'static str {
-    if function == "AmsiScanBuffer" || function == AMSI_HEADER {
+    if matches!(function, "AmsiScanBuffer" | AMSI_HEADER | AMSI_COPIES) {
         RULE_AMSI
     } else {
         RULE_ETW
@@ -522,6 +539,8 @@ pub struct TamperFacts<'a> {
     pub actual: &'a [u8],
     pub wow64: bool,
     pub trigger: Option<&'static str>,
+    /// For [`MANY_COPIES`]: how many.
+    pub copies: Option<usize>,
 }
 
 /// Confidence of a patch form. Below 50 the finding is a context signal, not
@@ -531,7 +550,7 @@ fn confidence(patch: &str) -> u8 {
         "early_return" | "jump_to_unbacked_memory" | "jump_to_return" | "jump_inside_module" => 90,
         "jump_to_module" => 65,
         "jump_to_system_module" | "jump_target_unchecked" => 45,
-        BUILD_MISMATCH => 40,
+        BUILD_MISMATCH | MANY_COPIES => 40,
         _ => 75,
     }
 }
@@ -559,6 +578,8 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
         DetectionData {
             rule_id: rule.into(),
             title: match (header, amsi) {
+                _ if *patch == MANY_COPIES && amsi => "Unusually many copies of amsi.dll mapped",
+                _ if *patch == MANY_COPIES => "Unusually many copies of ntdll.dll mapped",
                 _ if *patch == BUILD_MISMATCH && amsi => {
                     "Loaded amsi.dll is another build than its file"
                 }
@@ -576,7 +597,16 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
             mitre_technique: Some(if amsi { "T1562.001" } else { "T1562.006" }.into()),
             confidence: confidence(patch),
             subject: format!("pid {} ({})", f.pid, f.process_name),
-            detail: if *patch == BUILD_MISMATCH {
+            detail: if *patch == MANY_COPIES {
+                format!(
+                    "PID {} ({}): {} system copies of {} are mapped, more than one scan compares ({})",
+                    f.pid,
+                    f.process_name,
+                    f.copies.unwrap_or(0),
+                    module,
+                    patch
+                )
+            } else if *patch == BUILD_MISMATCH {
                 format!(
                     "PID {} ({}): the header of {} in memory names another build than the file, which was not replaced since ({})",
                     f.pid, f.process_name, module, patch
@@ -604,6 +634,7 @@ pub fn detection(f: &TamperFacts<'_>, verdict: &Verdict) -> Option<(Severity, De
                 "actual": hex(f.actual),
                 "wow64": f.wow64,
                 "trigger": f.trigger,
+                "copies": f.copies,
             }),
             ..Default::default()
         },
@@ -977,6 +1008,7 @@ mod tests {
             actual,
             wow64: false,
             trigger: Some("csc_under_powershell"),
+            copies: None,
         }
     }
 
@@ -1042,6 +1074,7 @@ mod tests {
             "jump_to_system_module",
             "jump_target_unchecked",
             BUILD_MISMATCH,
+            MANY_COPIES,
         ] {
             assert_eq!(
                 classify(patch),

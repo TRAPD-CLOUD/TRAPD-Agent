@@ -309,6 +309,7 @@ fn inspect(
         if !list.complete {
             checker.count("module_list_incomplete");
         }
+        checker.note_loaded(&modules, &process, disk);
         checked =
             subject.trigger.is_some() || api::loads_amsi(modules.iter().map(|(p, _)| p.as_str()));
         if checked {
@@ -326,11 +327,17 @@ fn inspect(
         checker.count("unlisted_modules");
     }
     let checked = checked || (modules.is_empty() && subject.trigger.is_some());
-    let rest = check::after_unlisted(checked, modules, hidden);
-    if !rest.is_empty() {
+    let (listed, hidden) = check::after_unlisted(checked, modules, hidden);
+    if !hidden.is_empty() {
         subject.exe = crate::telemetry::identity::windows_process_image(subject.pid);
+    }
+    if !listed.is_empty() {
         let left = budget.saturating_sub(patched.len());
-        patched.extend(checker.check_rest(subject, &rest, &process, disk, limits(left)));
+        patched.extend(checker.check(subject, &listed, &process, disk, limits(left)));
+    }
+    if !hidden.is_empty() {
+        let left = budget.saturating_sub(patched.len());
+        patched.extend(checker.check_rest(subject, &hidden, &process, disk, limits(left)));
     }
     Some(Inspection {
         patched,
