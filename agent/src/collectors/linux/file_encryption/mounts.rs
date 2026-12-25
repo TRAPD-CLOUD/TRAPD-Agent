@@ -607,6 +607,7 @@ pub(super) mod tests {
     fn kernel_has_openat2() -> bool {
         // SAFETY: the kernel refuses the size before it reads anything.
         unsafe { libc::syscall(libc::SYS_openat2, 0, 0, 0, 0) };
-        std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+        let error = std::io::Error::last_os_error().raw_os_error();
+        !matches!(error, Some(libc::ENOSYS | libc::EPERM))
     }
 }

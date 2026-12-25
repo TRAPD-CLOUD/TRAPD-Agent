@@ -711,6 +711,7 @@ const BENIGN: &[(&str, &str)] = &[
     ("shred_small_notes", "mkdir n; for i in $(seq 12); do seq $((200+i)) > n/$i.txt; done; sleep 1.3; for i in 1 2 3 4 5 6; do shred -u n/$i.txt; done; shred n/*.txt"),
     ("rename_and_convert", "i=0; while read -r f; do i=$((i+1)); iconv -f latin1 -t utf-16 $f > $(dirname $f)/new_$i.${f##*.} && rm $f; done < .manifest"),
     ("rename_and_rewrite", "while read -r f; do cp $f $(dirname $f)/final_$(basename $f) && rm $f; done < .manifest"),
+    ("shred_each_while_the_shell_reads", "for f in $(cat .manifest); do cat /usr/bin/* 2>/dev/null | head -c 3000000 >/dev/null; shred -u $f; done"),
     ("rm_all", "rm -r Documents Pictures projects"),
     ("editor_saves", "python3 -c \"\nimport os,json\nfor f in open('.manifest').read().split():\n    if f.endswith('json'):\n        d=open(f).read(); open(f+'~','w').write(d); os.replace(f+'~',f)\n\""),
     ("downloads_random_data", "for i in $(seq 40); do head -c 50000 /dev/urandom > new$i.bin; done"),
