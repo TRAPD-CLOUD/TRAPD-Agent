@@ -151,6 +151,7 @@ async fn link_loop() {
             // Stop notice sent; nothing more to supervise.
             return;
         }
+        monitor.begin_round(Instant::now());
         let stop = STOP.lock().ok().and_then(|g| g.clone());
         let ping = Ping {
             v: PROTOCOL_VERSION,

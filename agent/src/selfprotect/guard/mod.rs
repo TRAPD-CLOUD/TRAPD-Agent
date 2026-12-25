@@ -67,6 +67,12 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(2);
 /// made each side kill the other in a loop (PC44, 2026-12-14, 36 kills in two
 /// hours). A process that is really suspended stays silent far longer.
 pub const HUNG_AFTER: Duration = Duration::from_secs(30);
+/// The most one round of the watch loop adds to the silence of the peer. A
+/// longer round means that this side did not run either: the host was in
+/// standby, or was woken only for moments (PC44, 2026-12-14). What it could not
+/// hear then says nothing about the peer. Rounds take 1 to 4 s; the rest is
+/// room for a loaded host.
+pub const MAX_ROUND: Duration = Duration::from_secs(10);
 /// A peer that announced a stop and then goes quiet is shutting down, not
 /// hung; it gets this long to actually die before it counts as hung.
 pub const SHUTDOWN_HANG_AFTER: Duration = Duration::from_secs(60);
@@ -323,6 +329,7 @@ pub struct PeerMonitor {
     lost_since: Option<Instant>,
     last_loss: Option<Instant>,
     stopped_since: Option<Instant>,
+    last_round: Instant,
 }
 
 impl PeerMonitor {
@@ -336,7 +343,28 @@ impl PeerMonitor {
             lost_since: None,
             last_loss: None,
             stopped_since: None,
+            last_round: now,
         }
+    }
+
+    /// Call once per round of the watch loop, before [`Self::poll`]. Takes the
+    /// time this side itself did not run (see [`MAX_ROUND`]) out of every
+    /// running window. Time it did run always counts, so short pauses cannot
+    /// keep a silent peer from being reported.
+    pub fn begin_round(&mut self, now: Instant) {
+        let frozen = now
+            .duration_since(self.last_round)
+            .saturating_sub(MAX_ROUND);
+        self.last_round = now;
+        if frozen.is_zero() {
+            return;
+        }
+        // Never past now: the peer may have answered since the last round.
+        let later = |t: Instant| (t + frozen).min(now);
+        self.born = later(self.born);
+        self.last_seen = self.last_seen.map(later);
+        self.stopped_since = self.stopped_since.map(later);
+        self.lost_since = self.lost_since.map(later);
     }
 
     pub fn pid(&self) -> Option<u32> {
