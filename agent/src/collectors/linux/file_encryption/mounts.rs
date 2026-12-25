@@ -86,8 +86,9 @@ fn refused() -> std::io::Error {
     std::io::ErrorKind::Unsupported.into()
 }
 
+/// Not said by the kernel, which means the same kind of error by `ENOSYS`.
 pub fn is_refused(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::Unsupported
+    error.kind() == std::io::ErrorKind::Unsupported && error.raw_os_error().is_none()
 }
 
 impl Reached {
@@ -623,6 +624,15 @@ pub(super) mod tests {
             libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// On a kernel without `openat2` files are entered the other way.
+    #[test]
+    fn a_call_the_kernel_does_not_know_refuses_nothing() {
+        assert!(is_refused(&refused()));
+        for code in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM] {
+            assert!(!is_refused(&std::io::Error::from_raw_os_error(code)));
+        }
     }
 
     /// Nothing waits for the daemon, whatever was put there in the meantime.
