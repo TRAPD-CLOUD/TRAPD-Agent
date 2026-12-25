@@ -126,6 +126,11 @@ pub struct Coverage {
     /// omitted.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub process_access_counters: BTreeMap<String, u64>,
+    /// The process that caused most events when that sensor last had to
+    /// ignore a caller or stop, for example
+    /// `C:\Temp\x.exe (pid 1234, 90000 of 95000 events)`. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_access_loudest: Option<String>,
     /// AMSI/ETW entry-point check of the memory scanner: processes and
     /// functions compared, hooks excused, and every reason for not comparing,
     /// plus the triggered scans (`trigger_*`), by label (see
@@ -191,6 +196,27 @@ pub struct Coverage {
     /// means the file on disk changed while the agent was running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_integrity: Option<bool>,
+}
+
+impl Coverage {
+    /// State of the process access sensor. Without `counters` the last ones
+    /// stay: what was dropped before a failure still counts. Only `off` has
+    /// none.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_process_access(
+        &mut self,
+        state: &str,
+        counters: Option<BTreeMap<String, u64>>,
+        loudest: Option<&str>,
+    ) {
+        self.process_access_sensor = Some(state.to_string());
+        self.process_access_loudest = loudest.map(str::to_owned);
+        if let Some(counters) = counters {
+            self.process_access_counters = counters;
+        } else if state == "off" {
+            self.process_access_counters.clear();
+        }
+    }
 }
 
 impl Coverage {
@@ -499,6 +525,27 @@ mod tests {
                 "registry_writer_counters": {"events_lost": 5001}
             })
         );
+    }
+
+    #[test]
+    fn process_access_counters_survive_a_failed_sensor() {
+        let mut c = Coverage::default();
+        let counters = BTreeMap::from([("rate_limited".to_string(), 7)]);
+        c.set_process_access("shed", Some(counters.clone()), Some("x.exe (pid 1)"));
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({
+                "process_access_sensor": "shed",
+                "process_access_counters": {"rate_limited": 7},
+                "process_access_loudest": "x.exe (pid 1)"
+            })
+        );
+        c.set_process_access("unavailable", None, None);
+        assert_eq!(c.process_access_sensor.as_deref(), Some("unavailable"));
+        assert_eq!(c.process_access_counters, counters);
+        assert_eq!(c.process_access_loudest, None);
+        c.set_process_access("off", None, None);
+        assert!(c.process_access_counters.is_empty());
     }
 
     #[test]

@@ -49,6 +49,9 @@ Also record `process_access_counters` from the heartbeat at start and end:
 | `events_seen`, `events_lost` | records handled and lost by ETW |
 | `emitted`, `folded`, `not_relevant` | events sent, repeats folded, accesses without a meaningful right |
 | `rate_limited`, `queue_full`, `fold_overflow`, `identity_overflow` | must stay 0 under loads 1 to 3 |
+| `caller_limited` | part of `rate_limited`: one caller used up its share |
+| `masks_folded` | part of `folded`: a further mask of the same caller and target |
+| `caller_flood` | opens ignored from a flooding caller; must stay 0 under loads 1 to 4 |
 | `source_unknown`, `target_unknown` | events without the creation time of one side |
 
 ## 2. Reliability
@@ -75,6 +78,7 @@ They are the candidates for exclusions in the backend rules.
 |---|---|
 | `logman stop TRAPD-Agent-ProcAccess -ets` | `unavailable` within 10 s, capability `process_access` `unavailable`, back to `etw` after about 60 to 90 s |
 | `logman update trace TRAPD-Agent-ProcAccess --p Microsoft-Windows-Kernel-Audit-API-Calls -ets` | `unavailable` after about 30 s, then a new session |
+| a loop of `OpenProcess` calls from one ordinary user process | `caller_flood` rises, a read of LSASS by another process is still reported; if events are lost, `process_access_loudest` names the loop, and a pause (`shed`) starts at 30 s |
 | switch off, restart | `off`, capability `disabled_by_policy` |
 
 ## Known limits
@@ -83,6 +87,8 @@ They are the candidates for exclusions in the backend rules.
   heartbeat then says so, but accesses during the gap are not recovered.
 - Handles that were inherited, duplicated or returned by `CreateProcess` are not
   audited. Asking LSASS for `dup_handle` rights is.
+- Many processes that flood together can still use up a limit or cause a pause;
+  the limit of the protected processes is out of reach for targets of their own.
 - Process hollowing reuses the initial thread and shows no remote thread.
 - `granted_access` is the requested mask of a successful call.
 - The calls of the verified `services.exe` are filtered: code injected into it is

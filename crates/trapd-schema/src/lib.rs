@@ -1200,7 +1200,8 @@ pub struct ProcessAccessData {
     /// Opened thread, or the new thread of `remote_thread`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_tid: Option<u32>,
-    /// Identical accesses folded since the previous event; 0 if none.
+    /// Accesses folded since the previous event; 0 if none. They are identical,
+    /// or, when a caller keeps changing the mask, differ only in mask bits.
     pub repeats: u32,
 }
 

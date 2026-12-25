@@ -15,15 +15,16 @@
 //! the verified `services.exe`:
 //!
 //! - any memory, thread, handle-duplication or clone right on a sensitive
-//!   process ([`SENSITIVE`], the agent's own processes);
+//!   process ([`SENSITIVE`], the agent's own processes) and on one whose image
+//!   is unknown;
 //! - on any other process, a set of rights that is enough to inject code
 //!   ([`Classes::injects`]);
 //! - a thread started in another process, except its first one.
 //!
 //! The mask is the one the caller asked for; the provider does not report the
-//! granted one. Identical accesses are folded ([`Folds`]) and each kind of
-//! access has its own rate limit, so flooding one cannot hide another. What is
-//! not sent is counted.
+//! granted one. Identical accesses are folded ([`Folds`]), each [`Role`] of a
+//! target has its own rate limit, and one caller gets at most half of it, so
+//! flooding one cannot hide another. What is not sent is counted.
 //!
 //! # Identity
 //!
@@ -431,6 +432,14 @@ pub struct Counters {
     pub folded: AtomicU64,
     /// Relevant accesses lost to a rate limit.
     pub rate_limited: AtomicU64,
+    /// Those of `rate_limited` whose caller had used up its own share.
+    pub caller_limited: AtomicU64,
+    /// Those of `folded` that differ from the reported access in the mask
+    /// (see [`MASKS_PER_PAIR`]).
+    pub masks_folded: AtomicU64,
+    /// Opens ignored because their caller floods the sensor. Opens of the
+    /// protected processes are never among them.
+    pub caller_flood: AtomicU64,
     /// Relevant accesses lost because the worker fell behind.
     pub queue_full: AtomicU64,
     /// Accesses reported without folding because its table was full.
@@ -515,6 +524,9 @@ impl Counters {
             ("not_relevant", load(&self.not_relevant)),
             ("folded", load(&self.folded)),
             ("rate_limited", load(&self.rate_limited)),
+            ("caller_limited", load(&self.caller_limited)),
+            ("masks_folded", load(&self.masks_folded)),
+            ("caller_flood", load(&self.caller_flood)),
             ("queue_full", load(&self.queue_full)),
             ("fold_overflow", load(&self.fold_overflow)),
             ("identity_overflow", load(&self.identity_overflow)),
@@ -581,8 +593,8 @@ pub struct Matched {
 }
 
 /// Processes whose memory holds credentials or that keep the session and the
-/// protection of the host together. By file name: a look-alike elsewhere is
-/// worth reporting too.
+/// protection of the host together. A look-alike elsewhere is worth reporting
+/// too, but as [`Role::Named`].
 pub const SENSITIVE: &[&str] = &[
     "lsass.exe",
     "lsaiso.exe",
@@ -593,12 +605,30 @@ pub const SENSITIVE: &[&str] = &[
     "smss.exe",
 ];
 
+/// What the target of an access is. Decides which rights are reported and
+/// which rate limit applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// The agent, or the oldest process of its image `System32\<name>` with
+    /// a name in [`SENSITIVE`]. An ordinary user can start neither, so nobody
+    /// can use up this limit on targets of their own.
+    Protected,
+    /// Any other process with such a name (a copy elsewhere, or a further
+    /// start of the real file), or one started from the agent's directory.
+    Named,
+    /// The image is not known, so it could be any of the above.
+    Unknown,
+    Other,
+}
+
 /// Pids remembered. Exited processes go first.
 const PROCESSES_CAP: usize = 8192;
 /// How long an exited process stays known, for records that arrive late.
 const EXITED_TTL_TICKS: i64 = 60 * SECOND_TICKS;
 /// Far above the delay between per-CPU buffers (about a second).
-const CLOCK_STEP_TICKS: u64 = 60 * SECOND_TICKS as u64;
+const CLOCK_STEP_TICKS: i64 = 60 * SECOND_TICKS;
+/// Records of one CPU can be this much older than those of another.
+const OVERTAKE_TICKS: i64 = 2 * SECOND_TICKS;
 /// Generations of one pid kept, newest last.
 const GENERATIONS: usize = 2;
 const UNPLACED_CAP: usize = 256;
@@ -606,6 +636,9 @@ const UNPLACED_CAP: usize = 256;
 #[derive(Debug, Clone)]
 struct Generation {
     start: u64,
+    /// The earliest time it is known to have had the pid: its creation, or
+    /// less when the clock was set back while it was running.
+    since: i64,
     stopped: Option<i64>,
     exe: Option<Arc<str>>,
     /// Cleared when events were lost: the process may have exited and its pid
@@ -628,10 +661,38 @@ pub struct Party {
 #[derive(Default)]
 struct Processes {
     by_pid: HashMap<u32, VecDeque<Generation>>,
+    /// Time of the latest event.
+    clock: i64,
 }
 
 impl Processes {
-    fn started(&mut self, pid: u32, start: u64, exe: Option<String>, counters: &Counters) {
+    /// Follows the time of the events. When the clock was set back, the
+    /// processes running then must stay known although their creation time now
+    /// lies in the future.
+    fn observe(&mut self, at: i64) {
+        if at >= self.clock.saturating_sub(CLOCK_STEP_TICKS) {
+            self.clock = self.clock.max(at);
+            return;
+        }
+        self.clock = at;
+        let since = at.saturating_sub(OVERTAKE_TICKS);
+        self.by_pid.retain(|_, generations| {
+            generations.retain(|g| g.stopped.is_none() || g.since <= since);
+            for g in generations.iter_mut() {
+                g.since = g.since.min(since);
+            }
+            !generations.is_empty()
+        });
+    }
+
+    fn started(
+        &mut self,
+        pid: u32,
+        start: u64,
+        since: i64,
+        exe: Option<String>,
+        counters: &Counters,
+    ) {
         if !self.by_pid.contains_key(&pid) && self.by_pid.len() >= PROCESSES_CAP {
             let now = i64::try_from(start).unwrap_or(i64::MAX);
             self.expire(now, EXITED_TTL_TICKS);
@@ -647,16 +708,18 @@ impl Processes {
         let generations = self.by_pid.entry(pid).or_default();
         if let Some(known) = generations.iter_mut().find(|g| g.start == start) {
             known.trusted = true;
+            known.since = known.since.min(since);
             if known.exe.is_none() {
                 known.exe = exe;
             }
             return;
         }
-        let i = generations.partition_point(|g| g.start < start);
+        let i = generations.partition_point(|g| g.since < since);
         generations.insert(
             i,
             Generation {
                 start,
+                since,
                 stopped: None,
                 exe,
                 trusted: true,
@@ -681,10 +744,7 @@ impl Processes {
         let Some(generations) = self.by_pid.get_mut(&pid) else {
             return;
         };
-        let newest = generations
-            .iter_mut()
-            .rev()
-            .find(|g| started_by(g.start, at));
+        let newest = generations.iter_mut().rev().find(|g| g.since <= at);
         if let Some(generation) = newest {
             generation.stopped.get_or_insert(at);
         }
@@ -693,7 +753,7 @@ impl Processes {
     fn at(&self, pid: u32, at: i64) -> Party {
         self.by_pid
             .get(&pid)
-            .and_then(|g| g.iter().rev().find(|g| started_by(g.start, at)))
+            .and_then(|g| g.iter().rev().find(|g| g.since <= at))
             .filter(|g| g.stopped.is_none_or(|stopped| at <= stopped))
             .map(|g| Party {
                 start: Some(g.start),
@@ -722,27 +782,31 @@ impl Processes {
         // or is still on its way for one that started after `taken_at`.
         self.by_pid.retain(|pid, generations| {
             generations.retain(|g| {
-                g.stopped.is_some()
-                    || live.get(pid) == Some(&g.start)
-                    || !started_by(g.start, taken_at)
+                g.stopped.is_some() || live.get(pid) == Some(&g.start) || g.since > taken_at
             });
             !generations.is_empty()
         });
         for (pid, start, exe) in running {
-            self.started(pid, start, exe, counters);
+            // It runs, so a creation time far ahead means the clock was set
+            // back since.
+            let since = match ticks(start) {
+                ahead if ahead.saturating_sub(taken_at) > CLOCK_STEP_TICKS => taken_at,
+                since => since,
+            };
+            self.started(pid, start, since, exe, counters);
         }
     }
 }
 
-/// Whether a process created at `start` can be the one an event at `at` is
-/// about: it existed, or it seems to be from the future by more than records
-/// can overtake each other. Then the clock was set back, which must not hide
-/// the processes that were already running.
-fn started_by(start: u64, at: i64) -> bool {
-    let Ok(at) = u64::try_from(at) else {
-        return false;
-    };
-    start <= at || start - at > CLOCK_STEP_TICKS
+fn sensitive_name(file: &str) -> Option<&'static str> {
+    SENSITIVE
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(file))
+        .copied()
+}
+
+fn ticks(start: u64) -> i64 {
+    i64::try_from(start).unwrap_or(i64::MAX)
 }
 
 /// One relevant access on its way to the backend.
@@ -752,14 +816,17 @@ pub struct Report {
     pub classes: Classes,
     pub source: Party,
     pub target: Party,
-    pub sensitive: bool,
-    /// Identical accesses since the previous event for them.
+    pub role: Role,
+    /// Identical accesses since the previous event for them. For a pair with
+    /// many masks also those with a further mask (see [`MASKS_PER_PAIR`]).
     pub repeats: u32,
 }
 
 /// How a live process is read. Every answer may be about a successor of the
 /// process asked for, so [`complete`] brackets it with the creation time.
 pub trait Live {
+    /// The current time as FILETIME ticks.
+    fn now(&self) -> i64;
     fn start(&self, pid: u32) -> Option<u64>;
     fn image(&self, pid: u32) -> Option<String>;
     fn user(&self, pid: u32) -> Option<String>;
@@ -776,8 +843,11 @@ pub fn complete(party: &mut Party, pid: u32, at: i64, want_user: bool, live: &dy
     }
     if party.start.is_none() {
         // A process that is older than the access and still runs had the pid
-        // at that time.
-        party.start = now.filter(|start| started_by(*start, at));
+        // at that time. A report can be folded for minutes, so there is no
+        // tolerance: a later start is a successor. Creation times prove
+        // nothing when the clock was set back after the access.
+        let comparable = at <= live.now().saturating_add(OVERTAKE_TICKS);
+        party.start = now.filter(|start| comparable && ticks(*start) <= at);
     }
     let Some(start) = party.start else {
         return;
@@ -872,13 +942,74 @@ impl Fold {
     }
 }
 
+/// Masks of one caller on one target (same kind) that are folded each on its
+/// own. A further mask gets an event of its own only if it asks for a class
+/// that was not reported yet; the rest is folded together, so changing the
+/// mask does not multiply the events.
+const MASKS_PER_PAIR: u8 = 4;
+/// Mask in the [`FoldKey`] of those; a relevant open always has a mask.
+const FURTHER_MASKS: u32 = 0;
+
+/// A [`FoldKey`] without the mask.
+type PairKey = (Kind, u32, Option<u64>, u32, Option<u64>);
+
+/// What was reported for a pair lately.
+struct Pair {
+    masks: u8,
+    classes: u16,
+    last: i64,
+}
+
+/// Rate limits, one each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Gate {
+    Protected,
+    Named,
+    Unknown,
+    RemoteThread,
+    Other,
+}
+
+impl Gate {
+    fn of(report: &Report) -> Self {
+        match (report.role, report.access.kind) {
+            (Role::Protected, _) => Self::Protected,
+            (_, Kind::RemoteThread) => Self::RemoteThread,
+            (Role::Named, _) => Self::Named,
+            (Role::Unknown, _) => Self::Unknown,
+            (Role::Other, _) => Self::Other,
+        }
+    }
+
+    /// Events per second and burst.
+    fn limit(self) -> (u32, u32) {
+        match self {
+            Self::Protected | Self::RemoteThread => (10, 100),
+            Self::Named | Self::Unknown | Self::Other => (5, 50),
+        }
+    }
+}
+
+/// Callers with a budget of their own. When all are busy the table starts
+/// over; the shared limits still hold.
+const BUDGETS_CAP: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Allowed,
+    /// This caller used up its share.
+    CallerLimited,
+    Limited,
+}
+
 /// Folding and rate limits. Every relevant access ends up in an event, in the
 /// `repeats` of one, or in a drop counter.
 struct Folds {
     folds: HashMap<FoldKey, Fold>,
-    sensitive: RateGate,
-    remote_thread: RateGate,
-    other: RateGate,
+    pairs: HashMap<PairKey, Pair>,
+    gates: HashMap<Gate, RateGate>,
+    /// Half of each limit for one caller, with the time of its last use.
+    budgets: HashMap<(Gate, u32, Option<u64>), (RateGate, i64)>,
     newest: i64,
 }
 
@@ -886,14 +1017,14 @@ impl Folds {
     fn new() -> Self {
         Self {
             folds: HashMap::new(),
-            sensitive: RateGate::new(10, 100),
-            remote_thread: RateGate::new(10, 100),
-            other: RateGate::new(5, 50),
+            pairs: HashMap::new(),
+            gates: HashMap::new(),
+            budgets: HashMap::new(),
             newest: 0,
         }
     }
 
-    fn allow(&mut self, report: &Report, now: i64) -> bool {
+    fn allow(&mut self, report: &Report, now: i64) -> Verdict {
         if now < self.newest.saturating_sub(SECOND_TICKS) {
             // The clock was set back; the gates would wait for it to catch up.
             let folds = std::mem::take(&mut self.folds);
@@ -903,30 +1034,100 @@ impl Folds {
             };
         }
         self.newest = self.newest.max(now);
-        let gate = if report.sensitive {
-            &mut self.sensitive
-        } else if report.access.kind == Kind::RemoteThread {
-            &mut self.remote_thread
+        let ms = u64::try_from(now / (SECOND_TICKS / 1000)).unwrap_or(0);
+        let gate = Gate::of(report);
+        let (per_sec, burst) = gate.limit();
+        let caller = (gate, report.access.caller, report.source.start);
+        if !self.budgets.contains_key(&caller) && self.budgets.len() >= BUDGETS_CAP {
+            // Refilled after this long, so nothing is forgotten.
+            let refill = i64::from(burst.div_ceil(per_sec) + 1) * SECOND_TICKS;
+            self.budgets.retain(|_, (_, last)| now - *last < refill);
+            if self.budgets.len() >= BUDGETS_CAP {
+                self.budgets.clear();
+            }
+        }
+        let (budget, last) = self
+            .budgets
+            .entry(caller)
+            .or_insert_with(|| (RateGate::new(per_sec / 2, burst / 2), now));
+        *last = now;
+        if !budget.allow(ms) {
+            return Verdict::CallerLimited;
+        }
+        let shared = self
+            .gates
+            .entry(gate)
+            .or_insert_with(|| RateGate::new(per_sec, burst));
+        if shared.allow(ms) {
+            Verdict::Allowed
         } else {
-            &mut self.other
+            Verdict::Limited
+        }
+    }
+
+    /// The fold a report belongs to: that of its mask, or the one for further
+    /// masks of the pair.
+    fn key(&mut self, pair: PairKey, report: &Report) -> FoldKey {
+        let mask = report.access.mask.unwrap_or(0);
+        let (kind, caller, start, target, target_start) = pair;
+        let own = (kind, caller, start, target, target_start, mask);
+        let at = report.access.at;
+        let Some(known) = self.pairs.get_mut(&pair) else {
+            return own;
         };
-        gate.allow(u64::try_from(now / (SECOND_TICKS / 1000)).unwrap_or(0))
+        if at.saturating_sub(known.last).unsigned_abs() >= FOLD_TICKS.unsigned_abs() {
+            self.pairs.remove(&pair);
+            return own;
+        }
+        known.last = at;
+        let nothing_new = report.classes.0 & !known.classes == 0;
+        if known.masks >= MASKS_PER_PAIR && nothing_new && !self.folds.contains_key(&own) {
+            return (kind, caller, start, target, target_start, FURTHER_MASKS);
+        }
+        own
+    }
+
+    /// Notes that a mask of the pair got an event.
+    fn reported(&mut self, pair: PairKey, report: &Report) {
+        let at = report.access.at;
+        if report.access.mask.is_none() {
+            return;
+        }
+        if !self.pairs.contains_key(&pair) && self.pairs.len() >= FOLD_CAP {
+            self.pairs
+                .retain(|_, p| at.saturating_sub(p.last) < FOLD_TICKS);
+            if self.pairs.len() >= FOLD_CAP {
+                self.pairs.clear();
+            }
+        }
+        let known = self.pairs.entry(pair).or_insert(Pair {
+            masks: 0,
+            classes: 0,
+            last: at,
+        });
+        known.masks = known.masks.saturating_add(1);
+        known.classes |= report.classes.0;
     }
 
     fn admit(&mut self, mut report: Report, counters: &Counters) -> Option<Report> {
         let at = report.access.at;
         let a = &report.access;
-        let key = (
+        let pair = (
             a.kind,
             a.caller,
             report.source.start,
             a.target,
             report.target.start,
-            a.mask.unwrap_or(0),
         );
+        let key = self.key(pair, &report);
         let known = self.folds.get(&key).map(|f| f.open(at));
-        if known == Some(true) || (known == Some(false) && !self.allow(&report, at)) {
+        if known == Some(true)
+            || (known == Some(false) && self.allow(&report, at) != Verdict::Allowed)
+        {
             if let Some(fold) = self.folds.get_mut(&key) {
+                if fold.report.access.mask != report.access.mask {
+                    counters.masks_folded.fetch_add(1, Ordering::Relaxed);
+                }
                 fold.count = fold.count.saturating_add(1);
                 fold.report = report;
             }
@@ -939,10 +1140,15 @@ impl Folds {
             fold.report = report.clone();
             return Some(report);
         }
-        if !self.allow(&report, at) {
+        let verdict = self.allow(&report, at);
+        if verdict != Verdict::Allowed {
             counters.rate_limited.fetch_add(1, Ordering::Relaxed);
+            if verdict == Verdict::CallerLimited {
+                counters.caller_limited.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
+        self.reported(pair, &report);
         if self.folds.len() >= FOLD_CAP {
             self.folds.retain(|_, f| f.count > 0 || f.open(at));
         }
@@ -976,7 +1182,7 @@ impl Folds {
                 continue;
             };
             // Refused now: it stays counted and is due again next time.
-            if !all && !self.allow(&report, now) {
+            if !all && self.allow(&report, now) != Verdict::Allowed {
                 continue;
             }
             if let Some(fold) = self.folds.get_mut(&key) {
@@ -1047,12 +1253,160 @@ impl Delivery {
     }
 }
 
+/// Events a second from one caller above which its opens are ignored for the
+/// rest of that second. Chosen, not measured.
+const FLOOD_PER_SECOND: u32 = 2000;
+/// How long a caller stays muted that made the session lose events.
+const MUTE_TICKS: i64 = 60 * SECOND_TICKS;
+const MUTED_CAP: usize = 4;
+/// Callers counted between two looks at the loudest one.
+const LOAD_CAP: usize = 1024;
+
+#[derive(Debug, Default)]
+struct Load {
+    second: u32,
+    interval: u32,
+    last: i64,
+}
+
+/// How many events each caller causes.
+#[derive(Debug, Default)]
+struct Loads {
+    by_caller: HashMap<u32, Load>,
+    second: i64,
+    total: u32,
+    /// Callers and when they were muted.
+    muted: Vec<(u32, i64)>,
+}
+
+impl Loads {
+    /// Counts an event; `true` when the caller's opens are to be ignored.
+    fn count(&mut self, caller: u32, at: i64) -> bool {
+        let second = at / SECOND_TICKS;
+        // Records of another CPU may still be from the second before.
+        let late = second < self.second && (self.second - second) * SECOND_TICKS <= OVERTAKE_TICKS;
+        if second != self.second && !late {
+            self.second = second;
+            self.by_caller.values_mut().for_each(|l| l.second = 0);
+        }
+        self.total = self.total.saturating_add(1);
+        if !self.by_caller.contains_key(&caller) && self.by_caller.len() >= LOAD_CAP {
+            self.by_caller.retain(|_, l| l.interval > 1);
+        }
+        let mut flooding = false;
+        if self.by_caller.contains_key(&caller) || self.by_caller.len() < LOAD_CAP {
+            let load = self.by_caller.entry(caller).or_default();
+            load.second = load.second.saturating_add(1);
+            load.interval = load.interval.saturating_add(1);
+            load.last = at;
+            flooding = load.second > FLOOD_PER_SECOND;
+        }
+        if !self.muted.is_empty() {
+            self.muted
+                .retain(|(_, since)| at.saturating_sub(*since).unsigned_abs() < MUTE_TICKS as u64);
+        }
+        flooding || self.muted.iter().any(|(pid, _)| *pid == caller)
+    }
+}
+
+/// The caller of most events since the last look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loudest {
+    pub pid: u32,
+    pub exe: Option<Arc<str>>,
+    pub events: u32,
+    pub total: u32,
+    last: i64,
+}
+
+impl std::fmt::Display for Loudest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The path is chosen by whoever started it: bounded, one line.
+        let exe: String = self
+            .exe
+            .as_deref()
+            .unwrap_or("unknown")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(260)
+            .collect();
+        let (pid, events, total) = (self.pid, self.events, self.total);
+        write!(f, "{exe} (pid {pid}, {events} of {total} events)")
+    }
+}
+
+/// What to do about lost events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relief {
+    Nothing,
+    /// One caller causes most events: ignore its opens first.
+    Mute,
+    /// End the session for a while.
+    Shed,
+}
+
+/// Decides from the total of lost events. Only losses within
+/// [`LossPolicy::WINDOW`] count, so rare ones do not add up over weeks.
+#[derive(Debug, Default)]
+pub struct LossPolicy {
+    baseline: u64,
+    since: std::time::Duration,
+}
+
+impl LossPolicy {
+    pub const MAX_LOST: u64 = 5000;
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// `running`: time since the session started; `can_mute`: whether
+    /// [`Sensor::can_mute`] says so.
+    pub fn check(&mut self, lost: u64, running: std::time::Duration, can_mute: bool) -> Relief {
+        let excessive = lost.saturating_sub(self.baseline) > Self::MAX_LOST;
+        if excessive || running.saturating_sub(self.since) >= Self::WINDOW {
+            self.baseline = lost;
+            self.since = running;
+        }
+        match (excessive, can_mute) {
+            (false, _) => Relief::Nothing,
+            (true, true) => Relief::Mute,
+            (true, false) => Relief::Shed,
+        }
+    }
+}
+
+/// Pause after a session was shed: short at first, longer while it keeps
+/// happening, short again after a session that lasted.
+#[derive(Debug, Default)]
+pub struct ShedPause {
+    sheds: u32,
+}
+
+impl ShedPause {
+    pub const FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+    pub const LONGEST: std::time::Duration = std::time::Duration::from_secs(240);
+    const LASTED: std::time::Duration = std::time::Duration::from_secs(600);
+
+    /// `ran`: how long the session ran that was shed now.
+    pub fn next(&mut self, ran: std::time::Duration) -> std::time::Duration {
+        if ran >= Self::LASTED {
+            self.sheds = 0;
+        }
+        let pause = Self::FIRST * (1 << self.sheds.min(3));
+        self.sheds = self.sheds.saturating_add(1);
+        pause.min(Self::LONGEST)
+    }
+}
+
 /// The sensor's state behind the callback's lock.
 pub struct Sensor {
     callers: Callers,
     /// Directory of the agent's executables, lower case, no trailing
     /// backslash; empty when unknown.
     own_dir: String,
+    /// `<SystemRoot>\System32`, lower case; empty when unknown.
+    system32: String,
+    /// The [`Role::Protected`] processes by name: pid and creation time.
+    core: HashMap<&'static str, (u32, u64)>,
+    loads: Loads,
     processes: Processes,
     folds: Folds,
     /// Thread starts in a process whose start record had not arrived yet:
@@ -1073,6 +1427,9 @@ impl Sensor {
         Self {
             callers,
             own_dir: String::new(),
+            system32: String::new(),
+            core: HashMap::new(),
+            loads: Loads::default(),
             processes: Processes::default(),
             folds: Folds::new(),
             unplaced: VecDeque::new(),
@@ -1084,6 +1441,14 @@ impl Sensor {
         }
     }
 
+    /// `root` is the Windows directory. Without it no process counts as the
+    /// real one of its name.
+    pub fn system_root(mut self, root: &str) -> Self {
+        let root = root.trim_end_matches('\\').to_ascii_lowercase();
+        self.system32 = format!(r"{root}\system32");
+        self
+    }
+
     /// Also treats every process started from `dir` as sensitive.
     pub fn protecting(mut self, dir: &str) -> Self {
         self.own_dir = dir.trim_end_matches('\\').to_ascii_lowercase();
@@ -1092,12 +1457,15 @@ impl Sensor {
 
     /// A process start with its creation time and image.
     pub fn identify(&mut self, pid: u32, start: u64, exe: Option<String>, counters: &Counters) {
-        self.processes.started(pid, start, exe, counters);
+        self.processes
+            .started(pid, start, ticks(start), exe, counters);
     }
 
     /// A process exit at `at`.
     pub fn stopped(&mut self, pid: u32, at: i64) {
+        self.processes.observe(at);
         self.processes.stopped(pid, at);
+        self.loads.muted.retain(|(muted, _)| *muted != pid);
     }
 
     /// Events were lost, start and stop records possibly among them.
@@ -1113,7 +1481,78 @@ impl Sensor {
         taken_at: i64,
         counters: &Counters,
     ) {
+        self.find_core(&running);
         self.processes.baseline(running, taken_at, counters);
+    }
+
+    /// Finds the processes behind [`Role::Protected`]. Windows starts them
+    /// before anybody can log on, so the oldest one is the real one; anybody
+    /// can start another from the same file. Start records are not used: they
+    /// only name younger ones.
+    fn find_core(&mut self, running: &[(u32, u64, Option<String>)]) {
+        self.core
+            .retain(|_, (pid, start)| running.iter().any(|(p, s, _)| p == pid && s == start));
+        let mut found: HashMap<&'static str, (u32, u64)> = HashMap::new();
+        for (pid, start, exe) in running {
+            let Some((dir, file)) = exe.as_deref().and_then(|e| e.rsplit_once('\\')) else {
+                continue;
+            };
+            let Some(name) = sensitive_name(file) else {
+                continue;
+            };
+            if self.system32.is_empty() || !dir.eq_ignore_ascii_case(&self.system32) {
+                continue;
+            }
+            let oldest = found.entry(name).or_insert((*pid, *start));
+            if *start < oldest.1 {
+                *oldest = (*pid, *start);
+            }
+        }
+        for (name, process) in found {
+            self.core.entry(name).or_insert(process);
+        }
+    }
+
+    /// The caller of most events since the last call.
+    pub fn loudest(&mut self) -> Option<Loudest> {
+        let total = std::mem::take(&mut self.loads.total);
+        let loudest = self
+            .loads
+            .by_caller
+            .iter()
+            .max_by_key(|(_, l)| l.interval)
+            .filter(|(_, l)| l.interval > 0)
+            .map(|(pid, l)| (*pid, l.interval, l.last));
+        self.loads.by_caller.retain(|_, l| {
+            l.interval = 0;
+            l.second > 0
+        });
+        let (pid, events, last) = loudest?;
+        Some(Loudest {
+            pid,
+            exe: self.party(pid, last).exe,
+            events,
+            total,
+            last,
+        })
+    }
+
+    /// Whether ignoring this caller could help: it causes at least half of
+    /// the events, and they are not ignored already.
+    pub fn can_mute(&self, loudest: &Loudest) -> bool {
+        loudest.events >= loudest.total.div_ceil(2)
+            && self.callers.drop_reason(loudest.pid).is_none()
+            && self.loads.muted.len() < MUTED_CAP
+            && self.loads.muted.iter().all(|(pid, _)| *pid != loudest.pid)
+    }
+
+    /// Ignores its opens for [`MUTE_TICKS`], except of protected processes.
+    pub fn mute(&mut self, loudest: &Loudest) {
+        self.loads.muted.push((loudest.pid, loudest.last));
+    }
+
+    pub fn is_muting(&self) -> bool {
+        !self.loads.muted.is_empty()
     }
 
     /// What is known about the process that had `pid` at `at`.
@@ -1140,19 +1579,32 @@ impl Sensor {
         self.folds.flush(now, all)
     }
 
-    fn sensitive(&self, target: u32, exe: Option<&str>) -> bool {
-        if target == self.callers.own {
-            return true;
+    fn is_protected(&self, pid: u32, start: Option<u64>) -> bool {
+        pid == self.callers.own
+            || self
+                .core
+                .values()
+                .any(|(p, s)| (*p, Some(*s)) == (pid, start))
+    }
+
+    fn role(&self, pid: u32, party: &Party) -> Role {
+        if self.is_protected(pid, party.start) {
+            return Role::Protected;
         }
-        let Some(path) = exe.map(str::to_ascii_lowercase) else {
-            return false;
+        let Some(path) = party.exe.as_deref() else {
+            return Role::Unknown;
         };
         let name = path.rsplit('\\').next().unwrap_or("");
-        SENSITIVE.contains(&name)
-            || (!self.own_dir.is_empty()
-                && path
-                    .strip_prefix(self.own_dir.as_str())
-                    .is_some_and(|rest| rest.starts_with('\\')))
+        let own = !self.own_dir.is_empty()
+            && path
+                .to_ascii_lowercase()
+                .strip_prefix(self.own_dir.as_str())
+                .is_some_and(|rest| rest.starts_with('\\'));
+        if own || sensitive_name(name).is_some() {
+            Role::Named
+        } else {
+            Role::Other
+        }
     }
 
     fn report(&mut self, access: &Access, classes: Classes, counters: &Counters) -> Option<Report> {
@@ -1160,10 +1612,10 @@ impl Sensor {
             return None;
         }
         let target = self.processes.at(access.target, access.at);
-        let sensitive = self.sensitive(access.target, target.exe.as_deref());
+        let role = self.role(access.target, &target);
         let relevant = match access.kind {
             Kind::RemoteThread => true,
-            kind if sensitive => classes.matters_on_sensitive(kind),
+            kind if role != Role::Other => classes.matters_on_sensitive(kind),
             kind => classes.injects(kind),
         };
         if !relevant {
@@ -1186,7 +1638,7 @@ impl Sensor {
             classes,
             source: self.processes.at(access.caller, access.at),
             target,
-            sensitive,
+            role,
             repeats: 0,
         };
         self.folds.admit(report, counters)
@@ -1209,6 +1661,8 @@ impl Sensor {
             payload,
         } = event;
         counters.events_seen.fetch_add(1, Ordering::Relaxed);
+        self.processes.observe(at);
+        let flooding = self.loads.count(header_pid, at);
         let access = match (source, id) {
             (Source::KernelProcess, EVENT_PROCESS_START) => {
                 match u32_at(payload, 0) {
@@ -1260,6 +1714,15 @@ impl Sensor {
             counters.malformed.fetch_add(1, Ordering::Relaxed);
             return None;
         };
+        // A caller cannot hide its access to a protected process in its own
+        // noise, and a remote thread is always looked at.
+        if flooding && access.kind != Kind::RemoteThread {
+            let start = self.processes.at(access.target, at).start;
+            if !self.is_protected(access.target, start) {
+                counters.caller_flood.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
         let classes = match self.judge(&access) {
             Ok(classes) => classes,
             Err(reason) => {
@@ -1872,17 +2335,18 @@ mod tests {
     /// lsass, an ordinary application and a tool, all identified.
     fn host() -> (Sensor, Counters) {
         let (mut s, c) = (
-            sensor().protecting(r"C:\Program Files\TRAPD Agent"),
+            sensor()
+                .protecting(r"C:\Program Files\TRAPD Agent")
+                .system_root(r"C:\WINDOWS"),
             Counters::default(),
         );
-        s.identify(
-            LSASS,
-            born(900),
-            Some(r"C:\Windows\System32\lsass.exe".into()),
-            &c,
-        );
-        s.identify(APP, born(800), Some(r"C:\Apps\app.exe".into()), &c);
-        s.identify(TOOL, born(10), Some(r"C:\Temp\tool.exe".into()), &c);
+        let running = [
+            (LSASS, 900, r"C:\Windows\System32\lsass.exe"),
+            (APP, 800, r"C:\Apps\app.exe"),
+            (TOOL, 10, r"C:\Temp\tool.exe"),
+        ];
+        let running = running.map(|(pid, ago, exe)| (pid, born(ago), Some(exe.to_string())));
+        s.baseline(running.into(), T0 - SECOND, &c);
         (s, c)
     }
 
@@ -1910,7 +2374,7 @@ mod tests {
     fn reading_lsass_becomes_an_event_that_names_both_sides() {
         let (mut s, c) = host();
         let r = open(&mut s, &c, LSASS, 0x1010, T0).unwrap();
-        assert!(r.sensitive);
+        assert_eq!(r.role, Role::Protected);
         assert_eq!(
             data(&r),
             serde_json::json!({
@@ -2021,7 +2485,8 @@ mod tests {
     #[test]
     fn the_agent_itself_is_sensitive_by_pid_and_by_directory() {
         let (mut s, c) = host();
-        assert!(open(&mut s, &c, OWN, 0x10, T0).unwrap().sensitive);
+        let own = open(&mut s, &c, OWN, 0x10, T0).unwrap();
+        assert_eq!(own.role, Role::Protected);
         s.identify(
             50,
             born(5),
@@ -2128,9 +2593,14 @@ mod tests {
     #[test]
     fn a_flood_of_one_kind_is_counted_and_hides_no_other() {
         let (mut s, c) = host();
-        let sent = (0..500)
-            .filter(|i| open(&mut s, &c, 10_000 + i, 0x2a, T0).is_some())
-            .count();
+        let mut sent = 0;
+        // Three callers, because one gets only half of the limit.
+        for i in 0..500 {
+            s.identify(10_000 + i, born(5), Some(r"C:\Apps\b.exe".into()), &c);
+            let p = open_process(10_000 + i, 0x2a, 0);
+            let m = event(&mut s, &c, Source::AuditApiCalls, 5, 2000 + i % 3, T0, &p);
+            sent += usize::from(m.unwrap().report.is_some());
+        }
         assert_eq!(sent, 50);
         assert_eq!(get(&c, "rate_limited"), 450);
         assert!(open(&mut s, &c, LSASS, 0x10, T0).is_some());
@@ -2143,6 +2613,234 @@ mod tests {
         );
     }
 
+    fn open_by(s: &mut Sensor, c: &Counters, caller: u32, target: u32, mask: u32) -> bool {
+        let p = open_process(target, mask, 0);
+        event(s, c, Source::AuditApiCalls, 5, caller, T0, &p).is_some_and(|m| m.report.is_some())
+    }
+
+    #[test]
+    fn only_the_real_system_process_uses_the_protected_limit() {
+        let (mut s, c) = host();
+        for (pid, exe) in [
+            (50, Some(r"C:\Users\a\Temp\lsass.exe")),
+            // The real file, started again by anybody.
+            (51, Some(r"C:\Windows\System32\lsass.exe")),
+            (52, Some(r"C:\Windows\System32\evil\lsass.exe")),
+            (53, None),
+        ] {
+            s.identify(pid, born(5), exe.map(str::to_owned), &c);
+        }
+        let mut role = |pid| open(&mut s, &c, pid, 0x10, T0).unwrap().role;
+        assert_eq!(role(LSASS), Role::Protected);
+        assert_eq!(role(50), Role::Named);
+        assert_eq!(role(51), Role::Named);
+        assert_eq!(role(52), Role::Named);
+        // Not known: every right that matters on lsass is reported.
+        assert_eq!(role(53), Role::Unknown);
+        // Renewing the list does not promote the younger one, nor does the
+        // order of the list.
+        let exe = || Some(r"C:\Windows\System32\lsass.exe".to_string());
+        let list = vec![(51, born(5), exe()), (LSASS, born(900), exe())];
+        s.baseline(list, T0, &c);
+        assert_eq!(s.core["lsass.exe"], (LSASS, born(900)));
+    }
+
+    #[test]
+    fn without_the_windows_directory_lsass_is_still_reported() {
+        let (mut s, c) = (sensor(), Counters::default());
+        let lsass = Some(r"C:\Windows\System32\lsass.exe".to_string());
+        s.baseline(vec![(LSASS, born(900), lsass)], T0 - SECOND, &c);
+        let r = open(&mut s, &c, LSASS, 0x10, T0).unwrap();
+        assert_eq!(r.role, Role::Named);
+    }
+
+    #[test]
+    fn look_alikes_and_unknown_targets_cannot_hide_an_access_to_lsass() {
+        for exe in [
+            Some(r"C:\Users\a\Temp\lsass.exe"),
+            Some(r"C:\Windows\System32\lsass.exe"),
+            None,
+        ] {
+            let (mut s, c) = host();
+            // Many callers, targets and masks.
+            for i in 0..2000u32 {
+                let target = 10_000 + i % 100;
+                s.identify(target, born(5), exe.map(str::to_owned), &c);
+                open_by(&mut s, &c, 20_000 + i, target, 0x10 | i << 8);
+            }
+            assert!(get(&c, "rate_limited") > 0);
+            assert!(open(&mut s, &c, LSASS, 0x10, T0).is_some(), "{exe:?}");
+        }
+    }
+
+    #[test]
+    fn changing_the_mask_does_not_multiply_the_events() {
+        let (mut s, c) = host();
+        let mut told = 0;
+        let mut events = 0;
+        for i in 0..1000u32 {
+            // Always VM read, with other bits this sensor does not look at.
+            if let Some(r) = open(&mut s, &c, LSASS, 0x10 | i << 8 & 0x1_FF00, T0) {
+                events += 1;
+                told += 1 + r.repeats;
+            }
+        }
+        assert!(events <= u32::from(MASKS_PER_PAIR) + 1, "{events}");
+        // A right that was not reported yet is an event of its own.
+        let r = open(&mut s, &c, LSASS, 0x50, T0).unwrap();
+        assert_eq!(r.access.mask, Some(0x50));
+        assert_eq!(get(&c, "rate_limited"), 0);
+        assert!(get(&c, "masks_folded") > 0);
+        for r in s.flush(T0 + FOLD_TICKS, true) {
+            told += 1 + r.repeats;
+        }
+        assert_eq!(told, 1000);
+    }
+
+    #[test]
+    fn one_caller_cannot_use_up_a_limit() {
+        for (target, limit) in [(APP, 50), (LSASS, 100)] {
+            let (mut s, c) = host();
+            let mut sent = 0;
+            // Each access is a new fold, as with a target that restarts.
+            for _ in 0..500 {
+                let r = open(&mut s, &Counters::default(), target, 0x1F_FFFF, T0);
+                s.folds.folds.clear();
+                s.folds.pairs.clear();
+                sent += i32::from(r.is_some());
+            }
+            assert_eq!(sent, limit / 2);
+            assert!(!open_by(&mut s, &c, TOOL, target, 0x1F_FFFF));
+            assert_eq!((get(&c, "rate_limited"), get(&c, "caller_limited")), (1, 1));
+            assert!(open_by(&mut s, &c, 4321, target, 0x1F_FFFF));
+        }
+    }
+
+    #[test]
+    fn budgets_and_pairs_stay_bounded() {
+        let (mut s, c) = host();
+        for i in 0..(FOLD_CAP as u32 * 2) {
+            let at = T0 + i64::from(i) * SECOND;
+            let p = open_process(LSASS, 0x10, 0);
+            event(&mut s, &c, Source::AuditApiCalls, 5, 20_000 + i, at, &p);
+        }
+        assert!(s.folds.budgets.len() <= BUDGETS_CAP);
+        assert!(s.folds.pairs.len() <= FOLD_CAP);
+    }
+
+    #[test]
+    fn a_flooding_caller_is_ignored_except_on_protected_processes() {
+        let (mut s, c) = host();
+        let flood = |s: &mut Sensor, caller, at| {
+            let p = open_process(APP, 0x1000, 0);
+            event(s, &c, Source::AuditApiCalls, 5, caller, at, &p);
+        };
+        for _ in 0..FLOOD_PER_SECOND + 10 {
+            flood(&mut s, TOOL, T0);
+        }
+        assert_eq!(get(&c, "caller_flood"), 10);
+        assert!(open(&mut s, &c, APP, 0x2a, T0).is_none());
+        assert!(open(&mut s, &c, LSASS, 0x10, T0).is_some());
+        assert!(remote(&mut s, &c, APP, 1, T0).is_some());
+        // Others are not affected, and it is over with the second.
+        assert!(open_by(&mut s, &c, 4321, APP, 0x2a));
+        assert!(open(&mut s, &c, APP, 0x2a, T0 + SECOND).is_some());
+        // A late record does not start the count again.
+        for i in 0..2 * FLOOD_PER_SECOND {
+            flood(&mut s, 4322, T0 + 5 * SECOND - i64::from(i % 2) * SECOND);
+        }
+        assert!(get(&c, "caller_flood") >= u64::from(FLOOD_PER_SECOND));
+    }
+
+    #[test]
+    fn the_loudest_caller_is_named_and_muted_for_a_while() {
+        let (mut s, c) = host();
+        assert_eq!(s.loudest(), None);
+        for i in 0..100 {
+            open(&mut s, &c, APP, 0x1000, T0 + i);
+        }
+        for _ in 0..20 {
+            open_by(&mut s, &c, 4321, APP, 0x1000);
+        }
+        s.stopped(TOOL, T0 + 200);
+        let loudest = s.loudest().unwrap();
+        assert_eq!(
+            loudest.to_string(),
+            r"C:\Temp\tool.exe (pid 1234, 100 of 120 events)"
+        );
+        assert!(s.can_mute(&loudest));
+        s.mute(&loudest);
+        assert!(!s.can_mute(&loudest), "muted already");
+        assert!(open(&mut s, &c, APP, 0x2a, T0 + 300).is_none());
+        assert!(open(&mut s, &c, LSASS, 0x10, T0 + 300).is_some());
+        assert!(open(&mut s, &c, APP, 0x2a, T0 + 300 + MUTE_TICKS).is_some());
+        assert!(!s.is_muting());
+        // The next process with that pid is not muted.
+        s.mute(&loudest);
+        s.stopped(TOOL, T0 + SECOND);
+        assert!(!s.is_muting());
+    }
+
+    #[test]
+    fn a_caller_without_most_events_or_filtered_anyway_is_not_muted() {
+        let (mut s, c) = host();
+        for caller in [10, 11, 12] {
+            open_by(&mut s, &c, caller, APP, 0x1000);
+        }
+        let l = s.loudest().unwrap();
+        assert_eq!((l.events, l.total), (1, 3));
+        assert!(!s.can_mute(&l));
+        open_by(&mut s, &c, SERVICES, APP, 0x1000);
+        let l = s.loudest().unwrap();
+        assert_eq!((l.pid, l.total), (SERVICES, 1));
+        assert!(!s.can_mute(&l));
+    }
+
+    #[test]
+    fn callers_are_counted_in_bounded_space_and_named_on_one_line() {
+        let (mut s, c) = host();
+        for caller in 10_000..12_000 {
+            open_by(&mut s, &c, caller, APP, 0x1000);
+        }
+        assert!(s.loads.by_caller.len() <= LOAD_CAP);
+        let long = Loudest {
+            pid: 1,
+            exe: Some(format!("a\nb{}", "x".repeat(5000)).into()),
+            events: 1,
+            total: 1,
+            last: T0,
+        };
+        let text = long.to_string();
+        assert!(!text.contains('\n') && text.len() < 400);
+    }
+
+    #[test]
+    fn losing_events_mutes_first_then_sheds() {
+        let s = std::time::Duration::from_secs;
+        let mut p = LossPolicy::default();
+        assert_eq!(p.check(5000, s(5), true), Relief::Nothing);
+        assert_eq!(p.check(5001, s(10), true), Relief::Mute);
+        assert_eq!(p.check(10_001, s(15), false), Relief::Nothing);
+        assert_eq!(p.check(10_002, s(20), false), Relief::Shed);
+        // A few lost events a minute never add up.
+        let mut p = LossPolicy::default();
+        for minute in 1..10_000 {
+            assert_eq!(
+                p.check(minute * 100, s(minute * 60), false),
+                Relief::Nothing
+            );
+        }
+    }
+
+    #[test]
+    fn the_pause_is_short_grows_and_starts_over() {
+        let s = std::time::Duration::from_secs;
+        let mut p = ShedPause::default();
+        let pauses: Vec<u64> = (0..6).map(|_| p.next(s(10)).as_secs()).collect();
+        assert_eq!(pauses, [30, 60, 120, 240, 240, 240]);
+        assert_eq!(p.next(s(600)), s(30));
+    }
+
     #[test]
     fn a_repeat_refused_by_the_limit_stays_counted() {
         let (mut s, c) = host();
@@ -2150,6 +2848,7 @@ mod tests {
         open(&mut s, &c, APP, 0x2a, T0 + 1);
         let late = T0 + FOLD_TICKS;
         for i in 0..100 {
+            s.identify(10_000 + i, born(5), Some(r"C:\Apps\b.exe".into()), &c);
             open(&mut s, &c, 10_000 + i, 0x2a, late);
         }
         assert!(open(&mut s, &c, APP, 0x2a, late).is_none());
@@ -2171,7 +2870,9 @@ mod tests {
         // lsass is older than the new time and still recognised.
         let r = open(&mut s, &c, LSASS, 0x10, earlier).unwrap();
         assert_eq!(r.target.start, Some(born(900)));
-        assert!(!started_by(born(0) + 1, T0), "no step, only a later start");
+        // Without a step a later start stays a later process.
+        s.identify(APP + 1, (earlier + 120 * SECOND) as u64, None, &c);
+        assert_eq!(s.party(APP + 1, earlier), Party::default());
     }
 
     #[test]
@@ -2270,6 +2971,7 @@ mod tests {
     struct Fake {
         starts: std::cell::RefCell<VecDeque<Option<u64>>>,
         remembered: Option<u64>,
+        now: i64,
     }
 
     impl Fake {
@@ -2277,11 +2979,15 @@ mod tests {
             Self {
                 starts: std::cell::RefCell::new(starts.iter().copied().collect()),
                 remembered: None,
+                now: i64::MAX,
             }
         }
     }
 
     impl Live for Fake {
+        fn now(&self) -> i64 {
+            self.now
+        }
         fn start(&self, _: u32) -> Option<u64> {
             let mut starts = self.starts.borrow_mut();
             if starts.len() > 1 {
@@ -2369,6 +3075,54 @@ mod tests {
             completed(known(100, false), true, &Fake::new(&[Some(600)])),
             (Some(100), "table.exe".into(), "-".into())
         );
+    }
+
+    #[test]
+    fn a_report_completed_late_does_not_take_the_identity_of_a_successor() {
+        let (mut s, c) = host();
+        // Folded for minutes; the caller was never identified and is gone.
+        let p = open_process(LSASS, 0x10, 0);
+        for i in 0..2 {
+            event(&mut s, &c, Source::AuditApiCalls, 5, 30, T0 + i, &p);
+        }
+        let mut report = s.flush(T0 + FOLD_TICKS, false).remove(0);
+        assert_eq!(report.source, Party::default());
+        for later in [1, 59, 61, 600] {
+            let successor = Fake::new(&[Some((T0 + later * SECOND) as u64)]);
+            complete(&mut report.source, 30, report.access.at, true, &successor);
+            assert_eq!(report.source, Party::default(), "{later}");
+        }
+        // Nor from the table.
+        s.identify(30, (T0 + 600 * SECOND) as u64, Some("next".into()), &c);
+        assert_eq!(s.party(30, T0), Party::default());
+        // Nor when the clock was set back in between, so that the successor
+        // looks older than the access.
+        let mut successor = Fake::new(&[Some((T0 - 3000 * SECOND) as u64)]);
+        successor.now = T0 - 2990 * SECOND;
+        complete(&mut report.source, 30, report.access.at, true, &successor);
+        assert_eq!(report.source, Party::default());
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_running_processes_and_only_those() {
+        let (mut s, c) = host();
+        s.stopped(TOOL, T0);
+        let earlier = T0 - 3600 * SECOND;
+        s.identify(77, (earlier + 5 * SECOND) as u64, None, &c);
+        open_by(&mut s, &c, 4321, APP, 0x1000);
+        s.stopped(9, earlier);
+        assert_eq!(s.party(LSASS, earlier).start, Some(born(900)));
+        assert_eq!(s.party(TOOL, earlier), Party::default());
+        // The pid of a process from before the step is used again.
+        s.stopped(APP, earlier + SECOND);
+        let next = (earlier + 2 * SECOND) as u64;
+        s.identify(APP, next, Some("next".into()), &c);
+        assert_eq!(s.party(APP, earlier).start, Some(born(800)));
+        assert_eq!(s.party(APP, earlier + 3 * SECOND).start, Some(next));
+        // A sensor started after the step learns it from the list.
+        let mut new = sensor();
+        new.baseline(vec![(LSASS, born(900), None)], earlier, &c);
+        assert_eq!(new.party(LSASS, earlier).start, Some(born(900)));
     }
 
     #[test]

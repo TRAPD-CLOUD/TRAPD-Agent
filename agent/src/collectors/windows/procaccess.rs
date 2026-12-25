@@ -33,11 +33,11 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 use tokio::sync::mpsc::Sender;
 
 use super::etw::{decode_record, device_map, guid_to_u128, Session};
-use crate::collectors::etw_map::{self, LossGuard};
+use crate::collectors::etw_map;
 use crate::collectors::process_access::{
-    self, complete, Callers, Counters, CpuMeter, Delivery, Event, Health, Kind, Live, Matched,
-    Report, Sensor, Source, AUDIT_API_CALLS, EVENT_PROCESS_START, EVENT_PROCESS_STOP,
-    KERNEL_PROCESS_KEYWORDS, LOG,
+    self, complete, Callers, Counters, CpuMeter, Delivery, Event, Health, Kind, Live, LossPolicy,
+    Matched, Relief, Report, Sensor, ShedPause, Source, AUDIT_API_CALLS, EVENT_PROCESS_START,
+    EVENT_PROCESS_STOP, KERNEL_PROCESS_KEYWORDS, LOG,
 };
 use crate::collectors::registry_writer::filetime_now;
 use crate::config::AgentConfig;
@@ -52,8 +52,6 @@ const MAX_PAYLOAD: usize = 4096;
 const PUBLISH_EVERY: Duration = Duration::from_secs(5);
 /// How often the callback samples its own thread's CPU time.
 const CPU_SAMPLE_EVERY: Duration = Duration::from_secs(1);
-const SHED_AFTER_LOST: u64 = 5000;
-const SHED_PAUSE: Duration = Duration::from_secs(15 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Reports waiting for the worker; more are dropped and counted.
@@ -91,33 +89,31 @@ fn enabled(config: &RwLock<AgentConfig>) -> bool {
     switched_on() && config.read().map(|c| c.etw_enabled).unwrap_or(false)
 }
 
-/// `reported`: accesses lost here that the drop metrics already know.
-fn publish(state: &str, counters: Option<(&Counters, &mut u64)>) {
-    let snapshot = match counters {
-        Some((counters, reported)) => {
-            let lost = counters.rate_limited.load(Ordering::Relaxed)
-                + counters.queue_full.load(Ordering::Relaxed);
-            let new = lost.saturating_sub(*reported);
-            if new > 0 {
-                metrics().events_dropped(DropReason::RateLimitApplied, new);
-                *reported = lost;
-            }
-            counters.snapshot()
+/// `reported`: accesses lost here that the drop metrics already know. Without
+/// `counters` the last published ones stay, except when switched off.
+fn publish(state: &str, counters: Option<(&Counters, &mut u64)>, loudest: Option<&str>) {
+    let snapshot = counters.map(|(counters, reported)| {
+        let lost = counters.rate_limited.load(Ordering::Relaxed)
+            + counters.queue_full.load(Ordering::Relaxed);
+        let new = lost.saturating_sub(*reported);
+        if new > 0 {
+            metrics().events_dropped(DropReason::RateLimitApplied, new);
+            *reported = lost;
         }
-        None => Default::default(),
-    };
-    coverage::update(|c| {
-        c.process_access_sensor = Some(state.to_string());
-        c.process_access_counters = snapshot;
+        counters.snapshot()
     });
+    coverage::update(|c| c.set_process_access(state, snapshot, loudest));
+}
+
+fn system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
 }
 
 /// The pid of `services.exe`, only if its image is the one in System32: a
 /// process that merely carries the name must not be filtered.
 fn services_pid() -> Option<u32> {
     use sysinfo::{ProcessRefreshKind, System};
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let expected = format!(r"{root}\System32\services.exe");
+    let expected = format!(r"{}\System32\services.exe", system_root());
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessRefreshKind::new());
     sys.processes()
@@ -166,6 +162,9 @@ async fn take_baseline(context: &Arc<Context>) {
 struct NativeLive;
 
 impl Live for NativeLive {
+    fn now(&self) -> i64 {
+        filetime_now()
+    }
     fn start(&self, pid: u32) -> Option<u64> {
         identity::process_start_time(i32::try_from(pid).ok()?)
     }
@@ -286,24 +285,31 @@ pub async fn supervise(
     agent_id: String,
     hostname: String,
 ) {
+    let mut pause = ShedPause::default();
     loop {
         if enabled(&config) {
+            let started = Instant::now();
             match run(&config, &tx, &agent_id, &hostname).await {
                 Ok(Exit::Off) => info!("process access sensor switched off"),
                 Ok(Exit::Shed) => {
                     // `run` already published `shed`; wait before retrying.
-                    tokio::time::sleep(SHED_PAUSE).await;
+                    let pause = pause.next(started.elapsed());
+                    warn!(
+                        seconds = pause.as_secs(),
+                        "process access sensor paused after losing events"
+                    );
+                    tokio::time::sleep(pause).await;
                     continue;
                 }
                 Err(error) => {
                     warn!(%error, "process access sensor unavailable");
-                    publish("unavailable", None);
+                    publish("unavailable", None, None);
                     tokio::time::sleep(RETRY_AFTER).await;
                     continue;
                 }
             }
         }
-        publish("off", None);
+        publish("off", None, None);
         tokio::time::sleep(PUBLISH_EVERY).await;
     }
 }
@@ -312,7 +318,7 @@ pub async fn supervise(
 enum Exit {
     /// Switched off in config or agent.env.
     Off,
-    /// Lost too many events; paused for [`SHED_PAUSE`].
+    /// Lost too many events; paused as [`ShedPause`] says.
     Shed,
 }
 
@@ -336,7 +342,11 @@ fn start(callers: Callers, emit: impl Fn(&Report) -> bool + Send + 'static) -> R
         .and_then(|exe| Some(exe.parent()?.to_string_lossy().into_owned()))
         .unwrap_or_default();
     let (queue, reports) = std::sync::mpsc::sync_channel(QUEUE);
-    let sensor = Arc::new(Mutex::new(Sensor::new(callers).protecting(&own_dir)));
+    let sensor = Arc::new(Mutex::new(
+        Sensor::new(callers)
+            .protecting(&own_dir)
+            .system_root(&system_root()),
+    ));
     let counters = Arc::new(Counters::default());
     let context = Arc::new(Context {
         sensor: Arc::clone(&sensor),
@@ -410,7 +420,9 @@ async fn run(
         services = ?callers.services,
         "process access sensor: session started"
     );
-    let mut loss = LossGuard::new(0, SHED_AFTER_LOST);
+    let mut loss = LossPolicy::default();
+    // The caller that was muted, while it is.
+    let mut named: Option<String> = None;
     let mut meter = CpuMeter::default();
     let mut delivery = Delivery::default();
     let mut reported = 0u64;
@@ -424,20 +436,51 @@ async fn run(
             counters.cpu_core_ppm_peak.fetch_max(ppm, Ordering::Relaxed);
         }
         if running.trace.is_finished() {
+            publish(
+                "unavailable",
+                Some((counters.as_ref(), &mut reported)),
+                None,
+            );
             return Err(anyhow!("process access ETW session ended"));
         }
         if !enabled(config) {
             return Ok(Exit::Off);
         }
         let lost = context.lost.load(Ordering::Relaxed);
-        if loss.observe(lost) {
-            running.control.stop();
-            warn!(
+        let relief = {
+            let mut sensor = context
+                .sensor
+                .lock()
+                .map_err(|_| anyhow!("process access sensor state is poisoned"))?;
+            let loudest = sensor.loudest();
+            let can_mute = loudest.as_ref().is_some_and(|l| sensor.can_mute(l));
+            let relief = loss.check(lost, context.started.elapsed(), can_mute);
+            if let (Relief::Mute, Some(loudest)) = (relief, &loudest) {
+                sensor.mute(loudest);
+            }
+            if relief != Relief::Nothing {
+                named = loudest.map(|l| l.to_string());
+            } else if !sensor.is_muting() {
+                named = None;
+            }
+            relief
+        };
+        let loudest = named.as_deref();
+        match relief {
+            Relief::Nothing => {}
+            Relief::Mute => warn!(
                 lost,
-                "process access sensor is losing events; switched off for a while"
-            );
-            publish("shed", Some((counters.as_ref(), &mut reported)));
-            return Ok(Exit::Shed);
+                loudest, "process access sensor is losing events; ignoring the loudest caller"
+            ),
+            Relief::Shed => {
+                running.control.stop();
+                warn!(
+                    lost,
+                    loudest, "process access sensor is losing events; switched off for a while"
+                );
+                publish("shed", Some((counters.as_ref(), &mut reported)), loudest);
+                return Ok(Exit::Shed);
+            }
         }
         if lost > known_lost {
             known_lost = lost;
@@ -446,9 +489,14 @@ async fn run(
         match delivery.check(counters) {
             // Not reported as working before it has delivered.
             Health::Waiting => {}
-            Health::Delivering => publish("etw", Some((counters.as_ref(), &mut reported))),
+            Health::Delivering => publish("etw", Some((counters.as_ref(), &mut reported)), loudest),
             Health::Silent => {
-                return Err(anyhow!("a process access ETW provider stopped delivering"))
+                publish(
+                    "unavailable",
+                    Some((counters.as_ref(), &mut reported)),
+                    None,
+                );
+                return Err(anyhow!("a process access ETW provider stopped delivering"));
             }
         }
     }
