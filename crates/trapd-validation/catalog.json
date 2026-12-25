@@ -1,5 +1,5 @@
 {
-  "catalog_version": 5,
+  "catalog_version": 6,
   "scenarios": [
     {
       "id": "lnx.exec.revshell_dev_tcp",
@@ -543,6 +543,41 @@
               "exec_decoy": {
                 "name": "update",
                 "args": []
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.persistence.startup_file",
+      "version": 1,
+      "platform": "linux",
+      "title": "Shell start-up file written",
+      "description": "The scenario process creates an empty file with the name of a shell start-up file in the agent's own directory below /dev/shm. No shell looks for it there, nothing is written into it and the agent removes it right away. Risk class R1 because a file exists for a moment. Needs the eBPF file sensor.",
+      "technique": "T1546.004",
+      "tactic": "TA0003 Persistence",
+      "risk": 1,
+      "method": "behavior",
+      "min_agent_version": "0.8.7",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "variants": [
+        {
+          "steps": [
+            {
+              "startup_file": {
+                "name": ".profile"
+              }
+            }
+          ]
+        },
+        {
+          "steps": [
+            {
+              "startup_file": {
+                "name": ".bashrc"
               }
             }
           ]
