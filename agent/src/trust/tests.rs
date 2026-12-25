@@ -211,7 +211,8 @@ fn a_waiting_maintenance_command_asks_the_agent_for_a_heartbeat() {
     let host = TestHost::new();
     host.up();
     let now = Utc::now().timestamp();
-    let check = || check_token_until(now, now + 900, true, Duration::from_millis(1));
+    // Longer than one answer of the helper takes, or the wait ends unasked.
+    let check = || check_token_until(now, now + 900, true, Duration::from_millis(300));
     check().unwrap();
     assert!(!take_time_request(), "nothing to wait for");
     accept_statement();
