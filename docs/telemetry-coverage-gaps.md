@@ -71,6 +71,45 @@ measurements).
 | B13 | Windows | No kernel-side exec blocking (post-creation kill only) | Short-lived malware executes before it is killed |
 | B14 | both | Heartbeat `coverage` / `shadow_hits` fields are stripped by the backend web schema | Sensor health is partly invisible to operators. `shadow_hits` is now meaningless |
 
+### Limits of the AMSI/ETW entry-point check (Windows, issue #304)
+
+The memory scanner compares the first bytes of `AmsiScanBuffer`,
+`EtwEventWrite` and `NtTraceEvent` with the file on disk
+(`agent/src/collectors/win_api_check.rs`). It reads other processes and never
+writes to them. Checked with synthetic images on Linux; the native tests run in
+the Windows CI job. The cost per sweep has not been measured on a real host.
+
+It does **not** see:
+
+- **Hardware breakpoints.** A debug register with an exception handler skips the
+  function without changing a byte.
+- **Patches deeper in the function** (behind the first 16 bytes, 24 for
+  `NtTraceEvent`), patches of functions called from it, and of other AMSI/ETW
+  functions (`AmsiOpenSession`, `EtwEventWriteFull`, `clr.dll` internals).
+- **Data-only bypasses:** a broken `amsiContext`, `amsiInitFailed` set by
+  reflection, provider handles set to zero, unregistered AMSI providers.
+- **Patches undone between two scans.** The sweep runs every
+  `memory_scan_interval_secs` (at least 30 s). A trigger adds scans at 0, 3, 10
+  and 30 s, for one process.
+- **Triggers that do not exist yet.** Only `csc.exe` below PowerShell raises one.
+  PowerShell 7 compiles `Add-Type` in its own process and starts no `csc.exe`.
+  `win_scan_trigger::request_scan` is ready for remote threads; no sensor calls
+  it with `REMOTE_THREAD` so far.
+- **`amsi.dll` hidden from the loader list** of the process, and a planted
+  `amsi.dll` that equals its own file.
+- **A jump to a harmless function of a signed product module.** The target must
+  equal its file and must not return at once, but what it does is not judged.
+- **Processes that deny reading** (protected processes), and changes that only
+  the original bytes could prove when the file was updated since the load. In
+  that case an early return and a jump into unbacked memory are still reported.
+
+What was not compared is counted, not reported, in the coverage field
+`api_integrity_counters`: `access_denied`, `process_gone`, `modules_unreadable`,
+`module_not_mapped`, `read_failed`, `unstable` (bytes changed between two
+reads), `image_updated`, `file_unreadable`, `export_forwarded`,
+`export_missing`; for triggers `trigger_dropped_queue_full`,
+`trigger_follow_ups_dropped` and `trigger_invalid`.
+
 ## C. Decision taken without the user: script-block text
 
 PowerShell script text can contain credentials. Before this change it never
