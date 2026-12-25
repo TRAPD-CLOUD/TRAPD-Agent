@@ -1987,7 +1987,7 @@ mod tests {
             for i in 1..FILES {
                 let new = f.path(&format!("{i}f3a9.model"));
                 f.open(new.clone(), CREATE);
-                std::fs::write(&new, &noise_of(bytes)).unwrap();
+                std::fs::write(&new, noise_of(bytes)).unwrap();
                 f.unlink(f.path(&format!("{i}.txt")));
             }
             assert_eq!(f.found(), findings, "{bytes}");
