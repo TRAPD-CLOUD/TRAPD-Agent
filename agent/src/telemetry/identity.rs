@@ -302,6 +302,26 @@ pub fn windows_process_command_line(pid: i32) -> Option<String> {
 /// Qualified account identity prevents local/domain accounts sharing a baseline.
 #[cfg(windows)]
 pub fn windows_process_account(pid: i32) -> Option<String> {
+    // SAFETY: the SID is valid for the call.
+    with_process_sid(pid, |sid| unsafe { qualified_sid_account(sid) }).flatten()
+}
+
+/// Whether the process runs as SYSTEM; `None` when its token is unreadable.
+#[cfg(windows)]
+pub fn windows_process_is_system(pid: i32) -> Option<bool> {
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinLocalSystemSid};
+    // SAFETY: the SID is valid for the call.
+    with_process_sid(pid, |sid| unsafe {
+        IsWellKnownSid(sid, WinLocalSystemSid) != 0
+    })
+}
+
+/// Calls `f` with the user SID of the process token.
+#[cfg(windows)]
+fn with_process_sid<T>(
+    pid: i32,
+    f: impl FnOnce(windows_sys::Win32::Security::PSID) -> T,
+) -> Option<T> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{
@@ -339,8 +359,7 @@ pub fn windows_process_account(pid: i32) -> Option<String> {
         if ok == 0 {
             return None;
         }
-        let sid = (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid;
-        qualified_sid_account(sid)
+        Some(f((*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid))
     }
 }
 

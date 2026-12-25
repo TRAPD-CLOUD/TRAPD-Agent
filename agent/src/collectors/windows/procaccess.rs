@@ -35,9 +35,9 @@ use tokio::sync::mpsc::Sender;
 use super::etw::{decode_record, device_map, guid_to_u128, Session};
 use crate::collectors::etw_map;
 use crate::collectors::process_access::{
-    self, complete, Callers, Counters, CpuMeter, Delivery, Event, Health, Kind, Live, LossPolicy,
-    Matched, Relief, Report, Sensor, ShedPause, Source, AUDIT_API_CALLS, EVENT_PROCESS_START,
-    EVENT_PROCESS_STOP, KERNEL_PROCESS_KEYWORDS, LOG,
+    self, complete, Callers, Counters, CpuMeter, Delivery, Event, Health, Kind, Listed, Live,
+    LossPolicy, Matched, Origin, Relief, Report, Sensor, ShedPause, Source, AUDIT_API_CALLS,
+    EVENT_PROCESS_START, EVENT_PROCESS_STOP, KERNEL_PROCESS_KEYWORDS, LOG,
 };
 use crate::collectors::registry_writer::filetime_now;
 use crate::config::AgentConfig;
@@ -128,9 +128,20 @@ fn services_pid() -> Option<u32> {
         })
 }
 
-/// Creation time and image of every running process. Read twice around the
-/// image, so a reused pid does not lend its image to its predecessor.
-fn running_processes() -> Vec<(u32, u64, Option<String>)> {
+fn origin(pid: u32) -> Origin {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let system = i32::try_from(pid)
+        .ok()
+        .and_then(identity::windows_process_is_system);
+    let mut session = 0;
+    // SAFETY: valid out-pointer.
+    let known = unsafe { ProcessIdToSessionId(pid, &mut session) } != 0;
+    Origin::of(system, known.then_some(session))
+}
+
+/// Every running process. The creation time is read twice around the rest, so
+/// a reused pid does not lend its image or account to its predecessor.
+fn running_processes() -> Vec<Listed> {
     use sysinfo::{ProcessRefreshKind, System};
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessRefreshKind::new());
@@ -140,7 +151,17 @@ fn running_processes() -> Vec<(u32, u64, Option<String>)> {
             let pid = pid.as_u32();
             let start = NativeLive.start(pid)?;
             let image = NativeLive.image(pid);
-            (NativeLive.start(pid) == Some(start)).then_some((pid, start, image))
+            // Only asked where it is used: it costs two more system calls.
+            let origin = match image.as_deref() {
+                Some(image) if process_access::has_sensitive_name(image) => origin(pid),
+                _ => Origin::Unproven,
+            };
+            (NativeLive.start(pid) == Some(start)).then_some(Listed {
+                pid,
+                start,
+                exe: image,
+                origin,
+            })
         })
         .collect()
 }
@@ -327,6 +348,9 @@ enum Exit {
 struct Running {
     context: Arc<Context>,
     trace: std::thread::JoinHandle<()>,
+    /// Sends the reports on. It ends with the session; earlier means it
+    /// panicked.
+    worker: std::thread::JoinHandle<()>,
     control: Arc<super::etw::NativeControl>,
 }
 
@@ -357,7 +381,7 @@ fn start(callers: Callers, emit: impl Fn(&Report) -> bool + Send + 'static) -> R
         started: Instant::now(),
         cpu_sampled_ms: AtomicU64::new(0),
     });
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("trapd-procaccess".into())
         .spawn(move || work(reports, sensor, counters, emit))
         .context("spawn process access worker")?;
@@ -387,6 +411,7 @@ fn start(callers: Callers, emit: impl Fn(&Report) -> bool + Send + 'static) -> R
     Ok(Running {
         context,
         trace,
+        worker,
         control,
     })
 }
@@ -486,17 +511,22 @@ async fn run(
             known_lost = lost;
             take_baseline(context).await;
         }
-        match delivery.check(counters) {
+        let health = delivery.check(counters, !running.worker.is_finished());
+        match health {
             // Not reported as working before it has delivered.
             Health::Waiting => {}
             Health::Delivering => publish("etw", Some((counters.as_ref(), &mut reported)), loudest),
-            Health::Silent => {
+            Health::Silent | Health::WorkerGone => {
                 publish(
                     "unavailable",
                     Some((counters.as_ref(), &mut reported)),
                     None,
                 );
-                return Err(anyhow!("a process access ETW provider stopped delivering"));
+                return Err(if health == Health::Silent {
+                    anyhow!("a process access ETW provider stopped delivering")
+                } else {
+                    anyhow!("the process access worker thread ended")
+                });
             }
         }
     }
@@ -796,8 +826,24 @@ mod native_tests {
     fn running_processes_name_this_one() {
         let own = std::process::id();
         let all = running_processes();
-        let (_, start, image) = all.iter().find(|(pid, _, _)| *pid == own).unwrap();
-        assert_eq!(Some(*start), NativeLive.start(own));
-        assert!(image.is_some());
+        let this = all.iter().find(|p| p.pid == own).unwrap();
+        assert_eq!(Some(this.start), NativeLive.start(own));
+        assert!(this.exe.is_some());
+    }
+
+    #[test]
+    #[ignore = "reads lsass.exe; run elevated on Windows"]
+    fn native_process_access_proves_the_real_lsass() {
+        let expected = format!(r"{}\System32\lsass.exe", system_root());
+        let all = running_processes();
+        let lsass = all
+            .iter()
+            .find(|p| {
+                p.exe
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&expected))
+            })
+            .expect("lsass.exe is listed");
+        assert_ne!(lsass.origin, Origin::Unproven);
     }
 }

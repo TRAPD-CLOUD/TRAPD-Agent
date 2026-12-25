@@ -437,8 +437,9 @@ pub struct Counters {
     /// Those of `folded` that differ from the reported access in the mask
     /// (see [`MASKS_PER_PAIR`]).
     pub masks_folded: AtomicU64,
-    /// Opens ignored because their caller floods the sensor. Opens of the
-    /// protected processes are never among them.
+    /// Opens ignored because their caller floods the sensor. None of them
+    /// asks for enough rights to inject code, or for any right that matters on
+    /// a target that is or could be a protected process.
     pub caller_flood: AtomicU64,
     /// Relevant accesses lost because the worker fell behind.
     pub queue_full: AtomicU64,
@@ -610,7 +611,7 @@ pub const SENSITIVE: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     /// The agent, or the oldest process of its image `System32\<name>` with
-    /// a name in [`SENSITIVE`]. An ordinary user can start neither, so nobody
+    /// a name in [`SENSITIVE`] that the system itself started ([`Origin`]). An ordinary user can start neither, so nobody
     /// can use up this limit on targets of their own.
     Protected,
     /// Any other process with such a name (a copy elsewhere, or a further
@@ -619,6 +620,39 @@ pub enum Role {
     /// The image is not known, so it could be any of the above.
     Unknown,
     Other,
+}
+
+/// A process in the list for [`Sensor::baseline`].
+#[derive(Debug, Clone)]
+pub struct Listed {
+    pub pid: u32,
+    pub start: u64,
+    pub exe: Option<String>,
+    pub origin: Origin,
+}
+
+/// Who started a process, as far as the kernel says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Runs as SYSTEM.
+    System,
+    /// Its account could not be read, but it is in session 0, where no user
+    /// logs on.
+    SessionZero,
+    /// Another account, or nothing could be read. Such a process is never
+    /// [`Role::Protected`], but accesses to it are reported all the same.
+    Unproven,
+}
+
+impl Origin {
+    /// `system`: whether its token is that of SYSTEM; `None` when unreadable.
+    pub fn of(system: Option<bool>, session: Option<u32>) -> Self {
+        match (system, session) {
+            (Some(true), _) => Self::System,
+            (None, Some(0)) => Self::SessionZero,
+            _ => Self::Unproven,
+        }
+    }
 }
 
 /// Pids remembered. Exited processes go first.
@@ -796,6 +830,11 @@ impl Processes {
             self.started(pid, start, since, exe, counters);
         }
     }
+}
+
+/// Whether the origin of a process with this image matters.
+pub fn has_sensitive_name(path: &str) -> bool {
+    sensitive_name(path.rsplit('\\').next().unwrap_or("")).is_some()
 }
 
 fn sensitive_name(file: &str) -> Option<&'static str> {
@@ -1226,13 +1265,18 @@ pub enum Health {
     Delivering,
     /// [`SILENT_CHECKS`] checks in a row without an event of one provider.
     Silent,
+    /// Events arrive, but the thread that sends them on is gone.
+    WorkerGone,
 }
 
 /// Checks without delivery before the session counts as broken.
 pub const SILENT_CHECKS: u32 = 6;
 
 impl Delivery {
-    pub fn check(&mut self, counters: &Counters) -> Health {
+    pub fn check(&mut self, counters: &Counters, worker_alive: bool) -> Health {
+        if !worker_alive {
+            return Health::WorkerGone;
+        }
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let audit = load(&counters.open_process)
             + load(&counters.open_thread)
@@ -1473,44 +1517,49 @@ impl Sensor {
         self.processes.distrust();
     }
 
-    /// Takes over the running processes: (pid, creation time, image).
-    /// `taken_at` is the time before the list was read.
-    pub fn baseline(
-        &mut self,
-        running: Vec<(u32, u64, Option<String>)>,
-        taken_at: i64,
-        counters: &Counters,
-    ) {
+    /// Takes over the running processes. `taken_at` is the time before the
+    /// list was read.
+    pub fn baseline(&mut self, running: Vec<Listed>, taken_at: i64, counters: &Counters) {
         self.find_core(&running);
+        let running = running
+            .into_iter()
+            .map(|p| (p.pid, p.start, p.exe))
+            .collect();
         self.processes.baseline(running, taken_at, counters);
     }
 
-    /// Finds the processes behind [`Role::Protected`]. Windows starts them
-    /// before anybody can log on, so the oldest one is the real one; anybody
-    /// can start another from the same file. Start records are not used: they
+    /// Finds the processes behind [`Role::Protected`]: those of the system
+    /// itself. A user can start the same files, also one that does not run
+    /// otherwise (`lsaiso.exe` without Credential Guard). Of several the best
+    /// proven one counts, then the oldest. Start records are not used: they
     /// only name younger ones.
-    fn find_core(&mut self, running: &[(u32, u64, Option<String>)]) {
+    fn find_core(&mut self, running: &[Listed]) {
         self.core
-            .retain(|_, (pid, start)| running.iter().any(|(p, s, _)| p == pid && s == start));
-        let mut found: HashMap<&'static str, (u32, u64)> = HashMap::new();
-        for (pid, start, exe) in running {
-            let Some((dir, file)) = exe.as_deref().and_then(|e| e.rsplit_once('\\')) else {
+            .retain(|_, (pid, start)| running.iter().any(|p| (p.pid, p.start) == (*pid, *start)));
+        let mut found: HashMap<&'static str, (bool, u64, u32)> = HashMap::new();
+        for process in running {
+            let name = process.exe.as_deref().and_then(|e| self.system_name(e));
+            let (Some(name), true) = (name, process.origin != Origin::Unproven) else {
                 continue;
             };
-            let Some(name) = sensitive_name(file) else {
-                continue;
-            };
-            if self.system32.is_empty() || !dir.eq_ignore_ascii_case(&self.system32) {
-                continue;
-            }
-            let oldest = found.entry(name).or_insert((*pid, *start));
-            if *start < oldest.1 {
-                *oldest = (*pid, *start);
-            }
+            let rank = (
+                process.origin == Origin::SessionZero,
+                process.start,
+                process.pid,
+            );
+            let best = found.entry(name).or_insert(rank);
+            *best = rank.min(*best);
         }
-        for (name, process) in found {
-            self.core.entry(name).or_insert(process);
+        for (name, (_, start, pid)) in found {
+            self.core.entry(name).or_insert((pid, start));
         }
+    }
+
+    /// The name in [`SENSITIVE`] when `path` is that file in System32.
+    fn system_name(&self, path: &str) -> Option<&'static str> {
+        let (dir, file) = path.rsplit_once('\\')?;
+        let real = !self.system32.is_empty() && dir.eq_ignore_ascii_case(&self.system32);
+        sensitive_name(file).filter(|_| real)
     }
 
     /// The caller of most events since the last call.
@@ -1714,14 +1763,9 @@ impl Sensor {
             counters.malformed.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        // A caller cannot hide its access to a protected process in its own
-        // noise, and a remote thread is always looked at.
-        if flooding && access.kind != Kind::RemoteThread {
-            let start = self.processes.at(access.target, at).start;
-            if !self.is_protected(access.target, start) {
-                counters.caller_flood.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+        if flooding && self.is_noise(&access) {
+            counters.caller_flood.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
         let classes = match self.judge(&access) {
             Ok(classes) => classes,
@@ -1742,6 +1786,32 @@ impl Sensor {
             log,
             report,
         })
+    }
+
+    /// Whether an access of a flooding caller may be ignored. It must not hide
+    /// an injection or an access to a protected process in its own noise;
+    /// those are bounded by its budget.
+    fn is_noise(&self, access: &Access) -> bool {
+        let classes = match access.kind {
+            Kind::RemoteThread => return false,
+            Kind::TerminateProcess => return true,
+            Kind::OpenProcess | Kind::OpenThread => {
+                Classes::of_kind(access.mask.unwrap_or(0), access.kind)
+            }
+        };
+        if classes.injects(access.kind) {
+            return false;
+        }
+        if !classes.matters_on_sensitive(access.kind) {
+            return true;
+        }
+        // What cannot be told from a protected process is treated as one.
+        let target = self.processes.at(access.target, access.at);
+        let maybe_real = match target.exe.as_deref() {
+            Some(path) => self.system_name(path).is_some(),
+            None => true,
+        };
+        !maybe_real && !self.is_protected(access.target, target.start)
     }
 
     /// Caller filter, then the payload. `None` when dropped; `Some(None)`
@@ -2332,6 +2402,15 @@ mod tests {
         (T0 - ago_secs * SECOND) as u64
     }
 
+    fn listed(pid: u32, start: u64, exe: Option<&str>) -> Listed {
+        Listed {
+            pid,
+            start,
+            exe: exe.map(str::to_owned),
+            origin: Origin::System,
+        }
+    }
+
     /// lsass, an ordinary application and a tool, all identified.
     fn host() -> (Sensor, Counters) {
         let (mut s, c) = (
@@ -2345,7 +2424,7 @@ mod tests {
             (APP, 800, r"C:\Apps\app.exe"),
             (TOOL, 10, r"C:\Temp\tool.exe"),
         ];
-        let running = running.map(|(pid, ago, exe)| (pid, born(ago), Some(exe.to_string())));
+        let running = running.map(|(pid, ago, exe)| listed(pid, born(ago), Some(exe)));
         s.baseline(running.into(), T0 - SECOND, &c);
         (s, c)
     }
@@ -2639,8 +2718,8 @@ mod tests {
         assert_eq!(role(53), Role::Unknown);
         // Renewing the list does not promote the younger one, nor does the
         // order of the list.
-        let exe = || Some(r"C:\Windows\System32\lsass.exe".to_string());
-        let list = vec![(51, born(5), exe()), (LSASS, born(900), exe())];
+        let exe = Some(r"C:\Windows\System32\lsass.exe");
+        let list = vec![listed(51, born(5), exe), listed(LSASS, born(900), exe)];
         s.baseline(list, T0, &c);
         assert_eq!(s.core["lsass.exe"], (LSASS, born(900)));
     }
@@ -2648,8 +2727,8 @@ mod tests {
     #[test]
     fn without_the_windows_directory_lsass_is_still_reported() {
         let (mut s, c) = (sensor(), Counters::default());
-        let lsass = Some(r"C:\Windows\System32\lsass.exe".to_string());
-        s.baseline(vec![(LSASS, born(900), lsass)], T0 - SECOND, &c);
+        let lsass = Some(r"C:\Windows\System32\lsass.exe");
+        s.baseline(vec![listed(LSASS, born(900), lsass)], T0 - SECOND, &c);
         let r = open(&mut s, &c, LSASS, 0x10, T0).unwrap();
         assert_eq!(r.role, Role::Named);
     }
@@ -2729,7 +2808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flooding_caller_is_ignored_except_on_protected_processes() {
+    fn only_the_noise_of_a_flooding_caller_is_ignored() {
         let (mut s, c) = host();
         let flood = |s: &mut Sensor, caller, at| {
             let p = open_process(APP, 0x1000, 0);
@@ -2739,17 +2818,99 @@ mod tests {
             flood(&mut s, TOOL, T0);
         }
         assert_eq!(get(&c, "caller_flood"), 10);
-        assert!(open(&mut s, &c, APP, 0x2a, T0).is_none());
+        assert!(open(&mut s, &c, APP, 0x10, T0).is_none());
+        assert_eq!(get(&c, "caller_flood"), 11);
         assert!(open(&mut s, &c, LSASS, 0x10, T0).is_some());
         assert!(remote(&mut s, &c, APP, 1, T0).is_some());
         // Others are not affected, and it is over with the second.
-        assert!(open_by(&mut s, &c, 4321, APP, 0x2a));
-        assert!(open(&mut s, &c, APP, 0x2a, T0 + SECOND).is_some());
+        flood(&mut s, 4321, T0);
+        flood(&mut s, TOOL, T0 + SECOND);
+        assert_eq!(get(&c, "caller_flood"), 11);
         // A late record does not start the count again.
         for i in 0..2 * FLOOD_PER_SECOND {
             flood(&mut s, 4322, T0 + 5 * SECOND - i64::from(i % 2) * SECOND);
         }
         assert!(get(&c, "caller_flood") >= u64::from(FLOOD_PER_SECOND));
+    }
+
+    #[test]
+    fn a_flood_of_harmless_opens_hides_no_injection() {
+        let flooded = || {
+            let (mut s, c) = host();
+            for _ in 0..FLOOD_PER_SECOND + 10 {
+                open(&mut s, &c, APP, 0x1000, T0);
+            }
+            assert_eq!(get(&c, "caller_flood"), 10);
+            (s, c)
+        };
+        for mask in [0x28, 0x2a, 0x0a, 0x1F_FFFF, MASK_GENERIC_WRITE] {
+            let (mut s, c) = flooded();
+            assert!(open(&mut s, &c, APP, mask, T0).is_some(), "{mask:#x}");
+        }
+        let (mut s, c) = flooded();
+        let p = open_thread(APP, 5, 0x10);
+        let m = event(&mut s, &c, Source::AuditApiCalls, 6, TOOL, T0, &p);
+        assert!(m.unwrap().report.is_some(), "set the context of a thread");
+        // Reading what is or could be the real lsass is not noise either.
+        let real = r"C:\Windows\System32\lsass.exe";
+        s.identify(50, born(5), Some(real.into()), &c);
+        s.identify(51, born(5), None, &c);
+        s.identify(52, born(5), Some(r"C:\Temp\lsass.exe".into()), &c);
+        for (target, reported) in [(LSASS, true), (50, true), (51, true), (52, false)] {
+            let r = open(&mut s, &c, target, 0x10, T0);
+            assert_eq!(r.is_some(), reported, "{target}");
+        }
+        // The budget still bounds a flood of such opens.
+        let sent = (0..5000)
+            .filter(|i| open(&mut s, &c, 10_000 + i, 0x2a, T0).is_some())
+            .count();
+        assert!(sent <= 25, "{sent}");
+        assert!(get(&c, "caller_limited") > 0);
+    }
+
+    #[test]
+    fn a_system_file_started_by_a_user_is_not_protected() {
+        let lsaiso = r"C:\Windows\System32\lsaiso.exe";
+        for (system, session, role) in [
+            (Some(true), Some(0), Role::Protected),
+            // winlogon.exe and csrss.exe of a user's session.
+            (Some(true), Some(1), Role::Protected),
+            (Some(true), None, Role::Protected),
+            (None, Some(0), Role::Protected),
+            (Some(false), Some(1), Role::Named),
+            // A service account or a remote command.
+            (Some(false), Some(0), Role::Named),
+            (None, Some(1), Role::Named),
+            (None, None, Role::Named),
+        ] {
+            let (mut s, c) = host();
+            let process = Listed {
+                origin: Origin::of(system, session),
+                ..listed(60, born(5), Some(lsaiso))
+            };
+            s.baseline(vec![process], T0 - SECOND, &c);
+            // Reported in any case.
+            let r = open(&mut s, &c, 60, 0x10, T0).unwrap();
+            assert_eq!(r.role, role, "{system:?} {session:?}");
+        }
+    }
+
+    #[test]
+    fn the_best_proven_process_is_the_real_one() {
+        let (mut s, c) = (sensor().system_root(r"C:\Windows"), Counters::default());
+        let exe = Some(r"C:\Windows\System32\winlogon.exe");
+        let with = |pid, ago, origin| Listed {
+            origin,
+            ..listed(pid, born(ago), exe)
+        };
+        let list = vec![
+            with(1, 900, Origin::Unproven),
+            with(2, 800, Origin::SessionZero),
+            with(3, 700, Origin::System),
+            with(5, 600, Origin::System),
+        ];
+        s.baseline(list, T0, &c);
+        assert_eq!(s.core["winlogon.exe"], (3, born(700)));
     }
 
     #[test]
@@ -2771,9 +2932,12 @@ mod tests {
         assert!(s.can_mute(&loudest));
         s.mute(&loudest);
         assert!(!s.can_mute(&loudest), "muted already");
-        assert!(open(&mut s, &c, APP, 0x2a, T0 + 300).is_none());
+        open(&mut s, &c, APP, 0x1000, T0 + 300);
+        assert_eq!(get(&c, "caller_flood"), 1);
+        assert!(open(&mut s, &c, APP, 0x2a, T0 + 300).is_some());
         assert!(open(&mut s, &c, LSASS, 0x10, T0 + 300).is_some());
-        assert!(open(&mut s, &c, APP, 0x2a, T0 + 300 + MUTE_TICKS).is_some());
+        open(&mut s, &c, APP, 0x1000, T0 + 300 + MUTE_TICKS);
+        assert_eq!(get(&c, "caller_flood"), 1);
         assert!(!s.is_muting());
         // The next process with that pid is not muted.
         s.mute(&loudest);
@@ -2939,7 +3103,11 @@ mod tests {
         assert!(s.party(30, 150).verify);
         assert!(!s.party(31, 150).verify, "its end is known");
         s.identify(34, 500, Some("new".into()), &c);
-        s.baseline(vec![(30, 100, Some("a".into())), (33, 350, None)], 400, &c);
+        s.baseline(
+            vec![listed(30, 100, Some("a")), listed(33, 350, None)],
+            400,
+            &c,
+        );
         assert!(!s.party(30, 450).verify);
         assert_eq!(s.party(31, 150).start, Some(100));
         assert_eq!(s.party(32, 450), Party::default());
@@ -3121,7 +3289,7 @@ mod tests {
         assert_eq!(s.party(APP, earlier + 3 * SECOND).start, Some(next));
         // A sensor started after the step learns it from the list.
         let mut new = sensor();
-        new.baseline(vec![(LSASS, born(900), None)], earlier, &c);
+        new.baseline(vec![listed(LSASS, born(900), None)], earlier, &c);
         assert_eq!(new.party(LSASS, earlier).start, Some(born(900)));
     }
 
@@ -3233,21 +3401,29 @@ mod tests {
     #[test]
     fn the_sensor_counts_as_working_only_while_both_providers_deliver() {
         let (mut d, c) = (Delivery::default(), Counters::default());
-        assert_eq!(d.check(&c), Health::Waiting);
+        assert_eq!(d.check(&c, true), Health::Waiting);
         c.seen(Kind::OpenProcess);
-        assert_eq!(d.check(&c), Health::Waiting, "no thread start yet");
+        assert_eq!(d.check(&c, true), Health::Waiting, "no thread start yet");
         c.seen(Kind::RemoteThread);
-        assert_eq!(d.check(&c), Health::Delivering);
+        assert_eq!(d.check(&c, true), Health::Delivering);
         // One provider falls silent.
         for _ in 1..SILENT_CHECKS {
             c.seen(Kind::RemoteThread);
-            assert_eq!(d.check(&c), Health::Delivering);
+            assert_eq!(d.check(&c, true), Health::Delivering);
         }
-        assert_eq!(d.check(&c), Health::Silent);
+        assert_eq!(d.check(&c, true), Health::Silent);
         let mut never = Delivery::default();
         let last = (0..SILENT_CHECKS)
-            .map(|_| never.check(&Counters::default()))
+            .map(|_| never.check(&Counters::default(), true))
             .last();
         assert_eq!(last, Some(Health::Silent));
+        // Both providers deliver, but nothing is sent on.
+        let mut d = Delivery::default();
+        c.seen(Kind::OpenProcess);
+        c.seen(Kind::RemoteThread);
+        assert_eq!(d.check(&c, true), Health::Delivering);
+        c.seen(Kind::OpenProcess);
+        c.seen(Kind::RemoteThread);
+        assert_eq!(d.check(&c, false), Health::WorkerGone);
     }
 }
