@@ -706,9 +706,25 @@ mod tests {
     /// must be visible to the sweep and classified as injected code running.
     #[test]
     fn a_thread_started_in_rwx_memory_is_detected_as_running_injected_code() {
-        use windows_sys::Win32::System::Threading::{CreateThread, TerminateThread};
-        // SAFETY: a private RWX allocation owned by this test containing `jmp $`
-        // (EB FE), an endless loop; the thread is terminated before returning.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{CreateThread, WaitForSingleObject};
+        // [started, stop], shared with the thread below.
+        static FLAGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        #[rustfmt::skip]
+        const WAIT_FOR_STOP: [u8; 17] = [
+            0xC7, 0x01, 0x01, 0x00, 0x00, 0x00, // mov dword ptr [rcx], 1
+            0xF3, 0x90,                         // again: pause
+            0x83, 0x79, 0x04, 0x00,             // cmp dword ptr [rcx + 4], 0
+            0x74, 0xF8,                         // je again
+            0x31, 0xC0,                         // xor eax, eax
+            0xC3,                               // ret
+        ];
+        // The thread ends by itself. `TerminateThread` could hit it while it still
+        // starts and holds the loader or heap lock: then the whole test process
+        // froze until the time limit of the job.
+        // SAFETY: a private RWX allocation owned by this test, larger than the
+        // code; the code only touches `FLAGS`, which lives as long as the process.
         unsafe {
             let base = VirtualAlloc(
                 std::ptr::null(),
@@ -717,27 +733,32 @@ mod tests {
                 PAGE_EXECUTE_READWRITE,
             ) as *mut u8;
             assert!(!base.is_null());
-            *base = 0xEB;
-            *base.add(1) = 0xFE;
+            std::ptr::copy_nonoverlapping(WAIT_FOR_STOP.as_ptr(), base, WAIT_FOR_STOP.len());
             let entry: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
                 std::mem::transmute(base);
             let thread = CreateThread(
                 std::ptr::null(),
                 0,
                 Some(entry),
-                std::ptr::null(),
+                FLAGS.as_ptr().cast(),
                 0,
                 std::ptr::null_mut(),
             );
             assert!(!thread.is_null(), "CreateThread failed");
 
+            let begun = std::time::Instant::now();
+            while FLAGS[0].load(Ordering::Acquire) == 0 && begun.elapsed().as_secs() < 30 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let starts = winproc::thread_start_addresses();
             let seen = starts
                 .get(&(std::process::id() as i32))
                 .is_some_and(|mine| mine.contains(&(base as u64)));
-            // Clean up the busy-loop fixture before any assertion can panic.
-            TerminateThread(thread, 0);
+            // End the thread before any assertion can panic.
+            FLAGS[1].store(1, Ordering::Release);
+            let ended = WaitForSingleObject(thread, 30_000);
             windows_sys::Win32::Foundation::CloseHandle(thread);
+            assert_eq!(ended, WAIT_OBJECT_0, "the thread must end by itself");
             assert!(
                 seen,
                 "the shellcode thread's start address must be reported"
