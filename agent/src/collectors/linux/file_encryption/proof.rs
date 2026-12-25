@@ -930,7 +930,10 @@ pub mod tests {
     #[test]
     fn a_write_of_another_user_is_never_forgotten() {
         // User, depth of the container, and whether that is harmless.
-        for (uid, level, alone) in [(1000, 0, false), (0, 0, true), (0, 1, false)] {
+        for (case, (uid, level, alone)) in [(1000, 0, false), (0, 0, true), (0, 1, false)]
+            .into_iter()
+            .enumerate()
+        {
             let mut p = proofs();
             let mut early = raw(WRITE, key(2), FILE);
             early.at_ns = 0;
@@ -939,7 +942,7 @@ pub mod tests {
             p.take(&early);
             let since = now_ns();
             p.take(&raw(WRITE, key(1), FILE));
-            assert_eq!(proves(&mut p, since).is_ok(), alone, "{uid} {level}");
+            assert_eq!(proves(&mut p, since).is_ok(), alone, "case {case}");
         }
     }
 
@@ -1060,7 +1063,7 @@ pub mod tests {
         };
         // Ids no system has, so no group is private.
         let (user, other) = (3_999_001, 3_999_002);
-        for (uid, owner, mode, folder, expected) in [
+        for (case, (uid, owner, mode, folder, expected)) in [
             (0, 0, 0o644, folder(0, 0o755), Owner::Own),
             (0, 0, 0o644, folder(0, 0o1777), Owner::Own),
             (0, 0, 0o644, folder(0, 0o777), Owner::Anyone),
@@ -1072,9 +1075,12 @@ pub mod tests {
             (0, user, 0o644, folder(other, 0o755), Owner::Anyone),
             (user, user, 0o644, folder(user, 0o700), Owner::Own),
             (user, other, 0o644, folder(user, 0o755), Owner::Of(other)),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let found = proofs().owner(uid, (owner, owner, mode), folder);
-            assert_eq!(found, expected, "{uid} {owner} {mode:o} {folder:?}");
+            assert_eq!(found, expected, "case {case}");
         }
     }
 
@@ -1083,15 +1089,18 @@ pub mod tests {
         let passwd = "root:x:0:0::/root:/bin/sh\na:x:1000:1000::/h:/bin/sh\n\
                       b:x:1001:1001::/h:/bin/sh\nc:x:1002:100::/h:/bin/sh\n";
         let group = "root:x:0:\na:x:1000:\nb:x:1001:a\nusers:x:100:\n";
-        for (gid, uid, private) in [
+        for (case, (gid, uid, private)) in [
             (0, 0, true),
             (1000, 1000, true),
             (1001, 1001, false), // a is a member
             (100, 1002, true),
             (100, 1000, false),
             (55, 1000, false), // not known here
-        ] {
-            assert_eq!(only_member(passwd, group, gid, uid), private, "{gid} {uid}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(only_member(passwd, group, gid, uid), private, "case {case}");
         }
     }
 
