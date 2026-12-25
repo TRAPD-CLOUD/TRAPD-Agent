@@ -347,6 +347,7 @@ fn collect_processes(
             process_start_time: start_time,
             parent_start_time: None,
             parent_exe: None,
+            signature: None,
             logical_parent: None,
             enrichment: notes.finish(if kthread { 0 } else { 2 }),
         };

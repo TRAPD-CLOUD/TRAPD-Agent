@@ -23,6 +23,7 @@ pub mod etw;
 pub mod eventlog;
 pub mod filesystem;
 pub mod honeytokens;
+mod image_signature;
 pub mod memscan;
 pub mod network;
 pub mod procaccess;

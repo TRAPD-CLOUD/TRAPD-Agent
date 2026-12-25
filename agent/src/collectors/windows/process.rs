@@ -25,13 +25,14 @@ use tokio::sync::mpsc::Sender;
 use tokio::time::{interval, Duration};
 use tracing::info;
 
+use super::image_signature::hash_and_signature;
 use crate::collectors::process_baseline::{
     build_baseline, emit_baseline, EMIT_BATCH, EMIT_PAUSE, MAX_BASELINE_PROCESSES,
 };
 use crate::collectors::windows_process_diff::{precise_start, replaced, terminated, Snapshot};
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventAction, EventClass, EventData, ProcessCreateData, Severity};
-use crate::telemetry::image_hash::{self, HashOutcome};
+use crate::telemetry::image_hash::HashOutcome;
 use crate::telemetry::limits::{truncate_str, MAX_CMDLINE_BYTES};
 use crate::telemetry::{Enrichment, EnrichmentError};
 
@@ -66,10 +67,10 @@ fn refresh_kind() -> ProcessRefreshKind {
 }
 
 /// Hash on the blocking pool: a large image must not stall a Tokio worker.
-async fn hash_image_off_worker(exe: PathBuf) -> HashOutcome {
-    tokio::task::spawn_blocking(move || image_hash::hash_image(&exe))
+async fn hash_image_off_worker(exe: PathBuf) -> (HashOutcome, Option<&'static str>) {
+    tokio::task::spawn_blocking(move || hash_and_signature(&exe))
         .await
-        .unwrap_or(HashOutcome::Unreadable(EnrichmentError::IoError))
+        .unwrap_or((HashOutcome::Unreadable(EnrichmentError::IoError), None))
 }
 
 pub struct ProcessCollector {
@@ -127,6 +128,7 @@ impl ProcessCollector {
             // Filled by `build_baseline` from the full table.
             parent_start_time: None,
             parent_exe: None,
+            signature: None,
             logical_parent: None,
             enrichment: notes.finish(0),
         })
@@ -270,7 +272,7 @@ impl Collector for ProcessCollector {
                 // Everything above borrows `self.sys` through `proc_`; the two
                 // calls below need `&mut self`, so the borrow has to end first.
                 let username = self.username_of(spid);
-                let hash = hash_image_off_worker(exe.clone()).await;
+                let (hash, signature) = hash_image_off_worker(exe.clone()).await;
                 let exe_sha256 = hash.digest().map(str::to_owned);
                 // sysinfo does not expose the native error for these missing
                 // fields. Record unresolved data without inventing a cause
@@ -313,6 +315,7 @@ impl Collector for ProcessCollector {
                         current.get(&ppid).and_then(|(_, start)| *start),
                     ),
                     parent_exe: None,
+                    signature: signature.map(str::to_owned),
                     logical_parent: None,
                     enrichment: notes.finish(0),
                 };

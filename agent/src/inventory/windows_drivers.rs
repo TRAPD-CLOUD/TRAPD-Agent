@@ -112,7 +112,18 @@ pub fn loaded() -> Vec<super::KernelModule> {
 /// Verify the embedded Authenticode signature without UI or network access.
 #[cfg(windows)]
 pub(crate) fn embedded_signature_valid(path: &std::path::Path) -> bool {
+    embedded_signature_valid_of(path, None)
+}
+
+/// As [`embedded_signature_valid`]; with `file`, the open file is verified and
+/// `path` is its name only.
+#[cfg(windows)]
+pub(crate) fn embedded_signature_valid_of(
+    path: &std::path::Path,
+    file: Option<&std::fs::File>,
+) -> bool {
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::WinTrust::{
         WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
         WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
@@ -120,12 +131,14 @@ pub(crate) fn embedded_signature_valid(path: &std::path::Path) -> bool {
     };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: the structures and the NUL-terminated path outlive the synchronous
-    // trust call, and the verification state is closed on every path.
+    let handle = file.map_or(std::ptr::null_mut(), |f| f.as_raw_handle() as _);
+    // SAFETY: the structures, the NUL-terminated path and the borrowed file
+    // handle outlive the synchronous trust call, and the verification state is closed on every path.
     unsafe {
         let mut file = WINTRUST_FILE_INFO {
             cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
             pcwszFilePath: wide.as_ptr(),
+            hFile: handle,
             ..Default::default()
         };
         let mut data = WINTRUST_DATA {

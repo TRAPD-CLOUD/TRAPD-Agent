@@ -36,6 +36,7 @@ use windows_sys::core::{GUID, PWSTR};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, MAX_PATH};
 use windows_sys::Win32::System::Diagnostics::Etw::*;
 
+use super::image_signature::{self, hash_and_signature};
 use crate::collectors::etw_map::{self, DeviceMap, EtwRecord, EtwValue, ProcessEnrichment};
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventAction, EventClass, EventData, Severity};
@@ -1633,25 +1634,26 @@ impl DecodeState {
         let username = crate::telemetry::identity::windows_process_account(pid);
         // Runs inside `spawn_blocking` (see the decode loop), so the streaming
         // hash never occupies an async worker.
-        let hash = exe
+        let (hash, signature) = exe
             .as_deref()
-            .map(|e| image_hash::hash_image(std::path::Path::new(e)))
-            .unwrap_or(HashOutcome::NoPath);
+            .map(|e| hash_and_signature(std::path::Path::new(e)))
+            .unwrap_or((HashOutcome::NoPath, None));
         ProcessEnrichment {
             exe,
             cmdline,
             username,
             exe_sha256: hash.digest().map(str::to_owned),
             exe_sha256_error: hash.failure(),
+            signature: signature.map(str::to_owned),
         }
     }
 }
 
 fn signature_verdict(path: &std::path::Path) -> &'static str {
     if crate::inventory::windows_drivers::embedded_signature_valid(path) {
-        "valid_embedded"
+        image_signature::VALID
     } else {
-        "unverified"
+        image_signature::UNVERIFIED
     }
 }
 
