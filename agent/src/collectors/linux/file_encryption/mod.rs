@@ -241,6 +241,10 @@ impl Records {
     fn are_many(&self) -> bool {
         self.waiting.load(Ordering::Relaxed) > BUSY
     }
+
+    fn are_none(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) == 0
+    }
 }
 
 /// On unless the administrator switched it off on this host.
@@ -350,7 +354,7 @@ fn run(
         tracker.busy = records.are_many();
         tracker.proofs.drain();
         tracker.look(Instant::now());
-        if !tracker.busy {
+        if records.are_none() {
             tracker.mounts.let_go();
         }
         let after = std::mem::take(&mut tracker.suspected.after);
@@ -2264,25 +2268,40 @@ mod tests {
     /// Ciphertext next to the original, under a name that is one of a document.
     #[test]
     fn the_size_tells_the_original_if_the_name_does_not() {
-        for (new, added, findings) in [
-            ("enc_{}.txt", 32, 1),
-            ("{}_enc.txt", 32, 1),
-            ("other_{}.txt", 5000, 0),
+        for (new, added, seen_before, findings) in [
+            ("enc_{}.txt", 32, false, 1),
+            ("{}_enc.txt", 32, false, 1),
+            ("enc_{}.txt", 32, true, 1),
+            ("other_{}.txt", 5000, false, 0),
+            ("other_{}.txt", 5000, true, 0),
         ] {
             let mut f = Fixture::new();
             // Of the first one the size is not known: the folder is listed late.
             std::fs::write(f.path("first.txt"), "text").unwrap();
             let was = std::fs::metadata(f.path("0.txt")).unwrap().len() as usize;
             let names = ["first".into()].into_iter();
-            for i in names.chain((0..FILES).map(|i| i.to_string())) {
-                let path = f.path(&new.replace("{}", &i));
+            let names: Vec<String> = names.chain((0..FILES).map(|i| i.to_string())).collect();
+            for i in &names {
+                let path = f.path(&new.replace("{}", i));
                 f.open(path.clone(), CREATE);
                 let noise = noise().into_iter().cycle().take(was + added);
                 std::fs::write(path, noise.collect::<Vec<u8>>()).unwrap();
-                f.unlink(f.path(&format!("{i}.txt")));
-                f.tracker.look(Instant::now());
+                if !seen_before {
+                    f.unlink(f.path(&format!("{i}.txt")));
+                    f.tracker.look(Instant::now());
+                }
             }
-            assert_eq!(f.tracker.findings.len(), findings, "{new}");
+            if seen_before {
+                // Every look is over when the originals go.
+                for _ in LOOKS_MS {
+                    f.tracker.look(Instant::now() + LOOK_LATE * 2);
+                }
+                for i in &names {
+                    f.unlink(f.path(&format!("{i}.txt")));
+                    f.tracker.look(Instant::now());
+                }
+            }
+            assert_eq!(f.tracker.findings.len(), findings, "{new} {seen_before}");
         }
     }
 

@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use super::{host_namespace, mount_namespace, Key};
 
-/// How long the list of a container is kept open, which keeps its mounts alive
-/// after it ended.
+/// How long the list of a container is used. It is open meanwhile, which keeps the
+/// mounts of the container alive after it ended.
 const VALID: Duration = Duration::from_secs(1);
 /// Any user can make trees with many mounts. A longer list is not used and what
 /// is in such a tree not looked at; of all lists together, the latest are kept.
@@ -161,11 +161,11 @@ impl Mounts {
     }
 
     /// Call it before waiting: a folder that is kept open keeps its file system
-    /// from being unmounted.
+    /// from being unmounted, and the list of a container all of its mounts.
     pub fn let_go(&self) {
         self.last.replace(None);
         let mut others = self.others.borrow_mut();
-        others.retain(|_, o| o.read.elapsed() <= VALID);
+        others.retain(|_, o| o.tree.is_none() && o.read.elapsed() <= VALID);
     }
 
     /// The root of a process that changed it in the tree of the host. In any other
@@ -860,7 +860,16 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(200));
             let before = look().unwrap_err().kind();
             std::thread::sleep(Duration::from_millis(400));
-            let _ = ended.send((before, look().is_err_and(|e| is_refused(&e))));
+            let refused = look().is_err_and(|e| is_refused(&e));
+            let is_open = || {
+                let list = PathBuf::from(format!("/proc/{pid}/mountinfo"));
+                let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                open.filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                    .any(|at| at == list)
+            };
+            let kept = is_open();
+            mounts.let_go();
+            let _ = ended.send((before, refused, kept, is_open()));
         });
         let looks = end.recv_timeout(Duration::from_secs(5));
         // SAFETY: the child from above, not yet waited for.
@@ -871,7 +880,11 @@ pub(super) mod tests {
         drop(daemon);
         std::fs::remove_dir_all(dir).unwrap();
         let missing = std::io::ErrorKind::NotFound;
-        assert_eq!(looks, Ok((missing, true)), "the worker hangs or did look");
+        assert_eq!(
+            looks,
+            Ok((missing, true, true, false)),
+            "the worker hangs, did look or keeps the mounts of the container"
+        );
     }
 
     /// The name of a program leads to what is mounted there now, not to it.
