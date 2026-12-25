@@ -257,6 +257,21 @@ pub fn is_agent_self_read(
         && a.access_mask & (FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA) != 0
 }
 
+/// Whether the run of the agent before this one read the decoy. Its audit
+/// records can arrive after a restart. `run` is that process, `ended_by` the
+/// start of the current one: a later record belongs to whoever got the PID next.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_previous_agent_read(
+    a: &Accessor,
+    run: (i32, &str, u64),
+    ended_by: Option<u64>,
+    observed: Option<u64>,
+) -> bool {
+    let (pid, exe, started) = run;
+    matches!((ended_by, observed), (Some(end), Some(at)) if at < end)
+        && is_agent_self_read(a, pid, exe, Some(started), observed)
+}
+
 /// Build the honeytoken detection payload for an access the grader did not
 /// drop. The engine's gate and severity policy then decide alert vs. signal
 /// (`OwnerInteractive` is High/Alert, metadata or scheduled sweeps are Signals).
@@ -449,6 +464,30 @@ mod tests {
             Some(100),
             Some(101)
         ));
+    }
+
+    #[test]
+    fn a_read_of_the_previous_run_needs_its_exact_process_and_lifetime() {
+        let exe = "C:\\Program Files\\TRAPD\\trapd-agent.exe";
+        let mut a = accessor(exe, "S-1-5-18", FILE_READ_DATA);
+        a.pid = 77;
+        let read = |a: &Accessor, run, end, at| is_previous_agent_read(a, run, end, at);
+        assert!(read(&a, (77, exe, 100), Some(200), Some(150)));
+        // Another process, another program, before it or after its end.
+        assert!(!read(&a, (78, exe, 100), Some(200), Some(150)));
+        assert!(!read(
+            &a,
+            (77, "C:\\x\\trapd-agent.exe", 100),
+            Some(200),
+            Some(150)
+        ));
+        assert!(!read(&a, (77, exe, 100), Some(200), Some(99)));
+        assert!(!read(&a, (77, exe, 100), Some(200), Some(200)));
+        // Unknown times prove nothing, and a write is never excused.
+        assert!(!read(&a, (77, exe, 100), None, Some(150)));
+        assert!(!read(&a, (77, exe, 100), Some(200), None));
+        a.access_mask |= FILE_WRITE_DATA;
+        assert!(!read(&a, (77, exe, 100), Some(200), Some(150)));
     }
 
     #[test]

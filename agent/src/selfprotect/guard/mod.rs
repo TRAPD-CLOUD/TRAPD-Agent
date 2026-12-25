@@ -360,11 +360,15 @@ impl PeerMonitor {
             return;
         }
         // Never past now: the peer may have answered since the last round.
-        let later = |t: Instant| (t + frozen).min(now);
-        self.born = later(self.born);
-        self.last_seen = self.last_seen.map(later);
-        self.stopped_since = self.stopped_since.map(later);
-        self.lost_since = self.lost_since.map(later);
+        let running = [
+            Some(&mut self.born),
+            self.last_seen.as_mut(),
+            self.stopped_since.as_mut(),
+            self.lost_since.as_mut(),
+        ];
+        for since in running.into_iter().flatten() {
+            *since = (*since + frozen).min(now);
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {

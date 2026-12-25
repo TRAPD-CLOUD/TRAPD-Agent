@@ -19,10 +19,12 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 const MARKER_FILE: &str = "run_state";
+/// Beside the marker: which process the agent was, for the next run.
+const IDENTITY_FILE: &str = "run_identity.json";
 const RUNNING: &str = "running";
 const CLEAN: &str = "clean";
 
@@ -65,6 +67,44 @@ pub fn unclean_shutdown_finding(previous: PreviousShutdown) -> Option<trapd_sche
     })
 }
 
+/// Which process one run of the agent was. The next run needs it to know the
+/// reads of its predecessor in audit records that arrive late.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunIdentity {
+    pub pid: i32,
+    /// As `telemetry::identity::process_start_time` reports it.
+    pub started: u64,
+    pub exe: String,
+}
+
+impl RunIdentity {
+    fn of_this_process() -> Option<Self> {
+        let pid = i32::try_from(std::process::id()).ok()?;
+        Some(Self {
+            pid,
+            started: crate::telemetry::identity::process_start_time(pid)?,
+            exe: std::env::current_exe().ok()?.to_str()?.to_owned(),
+        })
+    }
+
+    /// Read the identity the last run left, then leave the own one.
+    fn exchange(path: &Path, own: Option<&Self>) -> Option<Self> {
+        let previous = crate::paths::bounded_regular_bytes(path, 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let written = match own.map(serde_json::to_vec) {
+            Some(Ok(bytes)) => crate::paths::write_atomic(path, &bytes, 0o600).is_ok(),
+            _ => false,
+        };
+        if !written {
+            // An older identity must not pass for the run before the next.
+            let _ = std::fs::remove_file(path);
+        }
+        previous
+    }
+}
+
 /// Immutable facts about this process run.
 #[derive(Debug, Clone)]
 pub struct Lifecycle {
@@ -75,6 +115,7 @@ pub struct Lifecycle {
     /// start (unclean end) or its orderly shutdown (clean end). A hint with
     /// the same trust as the marker itself.
     previous_marker_at: Option<DateTime<Utc>>,
+    previous_run: Option<RunIdentity>,
     marker: PathBuf,
 }
 
@@ -92,11 +133,16 @@ impl Lifecycle {
             .ok()
             .map(DateTime::<Utc>::from);
         write_marker(&marker, RUNNING);
+        let previous_run = RunIdentity::exchange(
+            &marker.with_file_name(IDENTITY_FILE),
+            RunIdentity::of_this_process().as_ref(),
+        );
         Self {
             started_at: Utc::now(),
             started: Instant::now(),
             previous,
             previous_marker_at,
+            previous_run,
             marker,
         }
     }
@@ -118,6 +164,12 @@ impl Lifecycle {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn previous_marker_at(&self) -> Option<DateTime<Utc>> {
         self.previous_marker_at
+    }
+
+    /// The process the agent was before this start, if it left its identity.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn previous_run(&self) -> Option<&RunIdentity> {
+        self.previous_run.as_ref()
     }
 
     fn mark_clean(&self) {
@@ -235,5 +287,25 @@ mod tests {
         let l = Lifecycle::begin(marker.clone());
         assert!(l.uptime_seconds() < 5);
         let _ = std::fs::remove_dir_all(marker.parent().unwrap());
+    }
+
+    #[test]
+    fn a_run_leaves_its_identity_for_the_next_one_only() {
+        let dir = std::env::temp_dir().join(format!("trapd-runid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(IDENTITY_FILE);
+        let run = |pid| RunIdentity {
+            pid,
+            started: 100,
+            exe: "/usr/bin/trapd-agent".into(),
+        };
+        assert_eq!(RunIdentity::exchange(&path, Some(&run(1))), None);
+        assert_eq!(RunIdentity::exchange(&path, Some(&run(2))), Some(run(1)));
+        // A run that cannot tell its identity leaves none, not the older one.
+        assert_eq!(RunIdentity::exchange(&path, None), Some(run(2)));
+        assert_eq!(RunIdentity::exchange(&path, Some(&run(4))), None);
+        std::fs::write(&path, b"{\"pid\":1}").unwrap();
+        assert_eq!(RunIdentity::exchange(&path, Some(&run(5))), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
