@@ -59,11 +59,14 @@ impl Collector for SensorSupervisor {
         let _registry_writer = AbortOnDrop(tokio::spawn(super::regwriter::supervise(Arc::clone(
             &self.config,
         ))));
-        // Process access spike (#302): own session, off unless switched on
-        // in agent.env; emits nothing but debug lines and counters.
-        let _process_access = AbortOnDrop(tokio::spawn(super::procaccess::supervise(Arc::clone(
-            &self.config,
-        ))));
+        // Process access and remote threads (#302): own session, off unless
+        // switched on in agent.env.
+        let _process_access = AbortOnDrop(tokio::spawn(super::procaccess::supervise(
+            Arc::clone(&self.config),
+            tx.clone(),
+            agent_id.clone(),
+            hostname.clone(),
+        )));
         loop {
             const ETW: &str = "WindowsEtwCollector";
             let enabled = self.config.read().map(|c| c.etw_enabled).unwrap_or(false);

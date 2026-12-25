@@ -59,7 +59,7 @@ measurements).
 | B1 | Windows: **closed for side-loading**; Linux open | Windows now ships DLL-load *candidates* only (protected process loads a `.dll` from a user-writable folder) as `kernel/module_load` with `path` and `process_exe`; the backend rule re-checks them. Not every load: that would be far too frequent. Signed state and injected modules are not covered. Linux `dlopen` is still planned | A full image-load stream stays out of scope for the 1 % budget |
 | B2 | Windows | File events carry no acting process (`actor: None`) | Backend cannot say who wrote a file; ransomware and tamper attribution rely on a host-side guess (`accessor_correlation`) |
 | B3 | Windows | DNS events lack client/server address and transaction id (the ETW source does not provide them) | Weaker DNS tunnelling / C2 correlation |
-| B4 | Windows | No LSASS handle-access telemetry of its own; the only source is Sysmon event 10 | Without Sysmon there is no credential-dumping signal |
+| B4 | Windows: **closed when switched on**, open by default | `process/process_access` reports LSASS access, injection-capable handles and remote threads from user-mode ETW (`TRAPD_ETW_PROCESS_ACCESS=1`). Off by default until its cost is measured ([procedure](process-access-validation-windows.md)). Not seen: inherited or duplicated handles, process hollowing on the initial thread, anything while an administrator has stopped the session | With the switch off and without Sysmon there is still no credential-dumping signal |
 | B5 | Windows | No named-pipe events (nothing in `agent/src`) | Lateral movement / C2 pipes (PsExec, Cobalt Strike defaults) |
 | B6 | Windows | No AMSI telemetry (only a quarantine reference) | Script content before execution; obfuscated PowerShell |
 | B7 | Windows | Driver loads only as periodic inventory, no load event stream | Vulnerable/malicious driver loading (BYOVD) is seen late |
@@ -91,10 +91,9 @@ It does **not** see:
 - **Patches undone between two scans.** The sweep runs every
   `memory_scan_interval_secs` (at least 30 s). A trigger adds scans at 0, 3, 10
   and 30 s, for one process.
-- **Triggers that do not exist yet.** Only `csc.exe` below PowerShell raises one.
-  PowerShell 7 compiles `Add-Type` in its own process and starts no `csc.exe`.
-  `win_scan_trigger::request_scan` is ready for remote threads; no sensor calls
-  it with `REMOTE_THREAD` so far.
+- **Few triggers.** `csc.exe` below PowerShell raises one, and a remote thread
+  does while the process access sensor is on (off by default). PowerShell 7
+  compiles `Add-Type` in its own process and starts no `csc.exe`.
 - **`amsi.dll` hidden from the loader list** of the process, and a planted
   `amsi.dll` that equals its own file.
 - **A jump to a harmless function of a signed product module.** The target must

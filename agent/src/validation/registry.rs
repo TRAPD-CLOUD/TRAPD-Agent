@@ -272,6 +272,12 @@ fn keys(data: &EventData) -> Option<Keys> {
         EventData::MemoryAnomaly(e) => k(Some(e.pid), None, None, None),
         EventData::Dns(e) => k(Some(e.pid), e.process_start_time, None, None),
         EventData::PrivilegeChange(e) => k(Some(e.pid), e.process_start_time, e.ppid, None),
+        EventData::ProcessAccess(e) => k(
+            i32::try_from(e.source_pid).ok(),
+            e.source_start_time,
+            None,
+            None,
+        ),
         // Findings of the agent's own memory scan (`memory.memfd_exec` of the
         // memfd scenario) name the scanned process in `evidence`, read from
         // `/proc` by the agent, never from anything the process says about

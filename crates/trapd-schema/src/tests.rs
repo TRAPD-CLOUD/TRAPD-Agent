@@ -4,8 +4,9 @@ use super::{
     AgentEvent, DnsData, EbpfDropsData, EventAction, EventClass, EventData, FileOpenData,
     FilesystemEventData, FilesystemOperation, FilesystemSource, ForkData, HoneytokenAccessData,
     IntegrityStatus, LogEventData, MmapData, ModuleLoadData, NamespaceIds, NetworkSocketData,
-    NsChangeData, ProcessCreateData, ProcessLineage, PtraceData, RegistryEventData,
-    RegistryRenameSource, SessionContext, Severity, ShmData, SystemSnapshotData, MAX_KERNEL_AGE_NS,
+    NsChangeData, ProcessAccessData, ProcessCreateData, ProcessLineage, PtraceData,
+    RegistryEventData, RegistryRenameSource, SessionContext, Severity, ShmData, SystemSnapshotData,
+    MAX_KERNEL_AGE_NS,
 };
 
 fn process_create_event() -> AgentEvent {
@@ -129,6 +130,7 @@ fn test_new_ebpf_action_serialization() {
         ("\"chown\"", EventAction::Chown),
         ("\"mmap\"", EventAction::Mmap),
         ("\"ptrace\"", EventAction::Ptrace),
+        ("\"process_access\"", EventAction::ProcessAccess),
         ("\"module_load\"", EventAction::ModuleLoad),
         ("\"shmget\"", EventAction::Shmget),
         ("\"shmat\"", EventAction::Shmat),
@@ -306,6 +308,68 @@ fn test_ptrace_event_roundtrip() {
     assert_eq!(val["severity"], "high");
     assert_eq!(val["data"]["request"], 16);
     assert_eq!(val["data"]["target_pid"], 1000);
+}
+
+fn process_access(data: ProcessAccessData) -> AgentEvent {
+    AgentEvent::new(
+        Uuid::new_v4().to_string(),
+        "host".to_string(),
+        EventClass::Process,
+        EventAction::ProcessAccess,
+        Severity::Info,
+        EventData::ProcessAccess(Box::new(data)),
+    )
+}
+
+#[test]
+fn process_access_round_trips_as_its_own_variant() {
+    let full = ProcessAccessData {
+        kind: "open_thread".into(),
+        source_pid: 4_000_000_000,
+        source_exe: Some("C:\\Temp\\a.exe".into()),
+        source_start_time: Some(134_000_000_000_000_000),
+        source_user: Some("LAB\\alice".into()),
+        target_pid: 700,
+        target_exe: Some("C:\\Windows\\System32\\lsass.exe".into()),
+        target_start_time: Some(133_000_000_000_000_000),
+        granted_access: Some("0x1010".into()),
+        access_classes: vec!["set_context".into()],
+        target_tid: Some(9),
+        repeats: 3,
+    };
+    let json = serde_json::to_string(&process_access(full.clone())).unwrap();
+    let back: AgentEvent = serde_json::from_str(&json).unwrap();
+    match back.data {
+        EventData::ProcessAccess(d) => assert_eq!(*d, full),
+        other => panic!("decoded as {other:?}"),
+    }
+}
+
+#[test]
+fn process_access_omits_what_is_unknown() {
+    let event = process_access(ProcessAccessData {
+        kind: "remote_thread".into(),
+        source_pid: 10,
+        source_exe: None,
+        source_start_time: None,
+        source_user: None,
+        target_pid: 11,
+        target_exe: None,
+        target_start_time: None,
+        granted_access: None,
+        access_classes: vec![],
+        target_tid: Some(12),
+        repeats: 0,
+    });
+    assert_eq!(
+        serde_json::to_value(&event).unwrap()["data"],
+        serde_json::json!({"kind":"remote_thread","source_pid":10,"target_pid":11,
+            "access_classes":[],"target_tid":12,"repeats":0})
+    );
+    // A payload that is not one must not be read as one.
+    let ptrace = serde_json::json!({"pid":1,"uid":0,"gid":0,"username":"r","comm":"gdb",
+        "request":16,"target_pid":2});
+    assert!(serde_json::from_value::<ProcessAccessData>(ptrace).is_err());
 }
 
 #[test]

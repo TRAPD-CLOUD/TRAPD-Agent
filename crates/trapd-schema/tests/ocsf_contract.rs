@@ -61,6 +61,7 @@ fn all_eventaction() -> Vec<EventAction> {
         EventAction::Chown,
         EventAction::Mmap,
         EventAction::Ptrace,
+        EventAction::ProcessAccess,
         EventAction::ModuleLoad,
         EventAction::Shmget,
         EventAction::Shmat,
@@ -127,6 +128,7 @@ fn cover_eventaction(value: &EventAction) {
         EventAction::Chown => {}
         EventAction::Mmap => {}
         EventAction::Ptrace => {}
+        EventAction::ProcessAccess => {}
         EventAction::ModuleLoad => {}
         EventAction::Shmget => {}
         EventAction::Shmat => {}
@@ -218,7 +220,7 @@ fn fixture(name: String, source: Value) -> Value {
 #[test]
 fn emit_contract() {
     let mut fixtures = Vec::new();
-    let data = json!({"pid":123,"ppid":1,"target_pid":124,"child_pid":125,"name":"test-process",
+    let data = json!({"pid":123,"ppid":1,"target_pid":124,"child_pid":125,"source_pid":126,"name":"test-process",
         "exe":"/usr/bin/test","cmdline":"test --fixture","username":"fixture-user","path":"/tmp/fixture.txt",
         "old_path":"/tmp/fixture-old.txt","src_addr":"192.0.2.1","src_port":12345,"dst_addr":"198.51.100.1",
         "dst_port":443,"addr":"127.0.0.1","port":8080,"protocol":"tcp","state":"established",
@@ -495,6 +497,28 @@ fn emit_contract() {
         ),
     ));
     fixtures.push(fixture(
+        "typed/process-access".into(),
+        source(
+            json!("process"),
+            json!("process_access"),
+            serde_json::to_value(trapd_schema::ProcessAccessData {
+                kind: "open_process".into(),
+                source_pid: 77,
+                source_exe: Some("C:\\Temp\\dump.exe".into()),
+                source_start_time: Some(134_000_000_000_000_000),
+                source_user: Some("LAB\\fixture".into()),
+                target_pid: 88,
+                target_exe: Some("C:\\Windows\\System32\\lsass.exe".into()),
+                target_start_time: Some(133_000_000_000_000_000),
+                granted_access: Some("0x1010".into()),
+                access_classes: vec!["vm_read".into()],
+                target_tid: None,
+                repeats: 0,
+            })
+            .unwrap(),
+        ),
+    ));
+    fixtures.push(fixture(
         "typed/user-logon-failure".into(),
         source(
             json!("user"),
@@ -596,6 +620,11 @@ fn process_identifier_overflow_is_rejected() {
         ("process", "create", json!({"pid":u64::MAX})),
         ("process", "create", json!({"pid":1,"ppid":u64::MAX})),
         ("process", "ptrace", json!({"pid":u64::MAX,"target_pid":88})),
+        (
+            "process",
+            "process_access",
+            json!({"source_pid":u64::MAX,"target_pid":88}),
+        ),
         (
             "filesystem",
             "open",

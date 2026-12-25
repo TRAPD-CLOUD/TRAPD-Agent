@@ -25,8 +25,7 @@ use crate::collectors::win_api_integrity::file_name;
 /// `csc.exe` started by PowerShell; the PowerShell parent is scanned.
 pub const COMPILER_UNDER_POWERSHELL: &str = "csc_under_powershell";
 /// Another process started a thread in this one; the target is scanned.
-/// Raised by the process access sensor once it emits events.
-#[allow(dead_code)]
+/// Raised by the process access sensor while it is on.
 pub const REMOTE_THREAD: &str = "remote_thread";
 
 /// Milliseconds after the trigger at which the process is scanned.

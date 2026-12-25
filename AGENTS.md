@@ -38,6 +38,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/collectors/registry_watch.rs` + `registry_notify.rs` + `registry_writer.rs` (pure) and `windows/{regwatch,regnotify,regwriter}.rs`: Windows registry persistence sensor. `registry_watch` holds the watch table (`SPECS`: Run keys, services, IFEO, Winlogon, AppInit, Defender, per-user COM servers, UAC shell handlers, scheduled tasks), snapshot, diff, persisted baseline and the per-category storm budget (40 events / 60 s, the rest as one `storm` summary); `registry_notify` wakes the 10 s poll early through `RegNotifyChangeKeyValue`. `registry_writer` + `windows/regwriter.rs` add the writing process and short-lived values from an own ETW session `TRAPD-Agent-Registry` on Microsoft-Windows-Kernel-Registry (keywords SetValueKey, DeleteValueKey, CreateKey, OpenKey) plus Kernel-Process starts/stops for writers that exit early. The callback parses the raw payload, follows key objects to names (at most 8192, cleared when full or when the session loses events) and keeps only writes to watched values; those wait in a queue of at most 2048, limited to 20/s (burst 200), and each poll reconciles them with the diff (`plan_with_writers`). The session stops itself after 5000 lost events and is retried after 15 minutes. Switch: `registry_writer_etw_enabled` in the signed config (and `etw_enabled`). State and counters: coverage `registry_writer_sensor` (`etw|off|unavailable|shed`) and `registry_writer_counters`. Event ids, field names and keyword masks are checked against the published manifest only; behaviour and CPU cost are **not verified on a Windows host**, see the module notes in `registry_writer.rs`.
 - `agent/src/collectors/win_api_integrity.rs` (rules, jump decoding, hook trust, findings), `win_api_check.rs` (comparison over the traits `Target` and `Files`, cache, counters) and `win_scan_trigger.rs` (queue and schedule of single-process scans), all pure; `windows/memscan.rs` does the I/O: AMSI/ETW entry points of other processes against the files on disk (issue #304). Findings `evasion.amsi_patched` / `evasion.etw_patched`, each function once per process generation (a context signal and a later alert count separately). Module paths come from the kernel (`ProcessReader::image_at`), never from the loader list of the process. A collector asks for scans of one process with `win_scan_trigger::request_scan(pid, start_time, reason)`: bounded (64 processes), folded per generation, 4 scans per second, repeated after 3, 10 and 30 s because a trigger usually precedes the patch. Counters: coverage `api_integrity_counters`. Limits: `docs/telemetry-coverage-gaps.md`. Native behaviour and cost are **not verified on a Windows host** outside CI tests.
 - `agent/src/collectors/file_artifact.rs` (pure) + `windows/etw.rs` (`EtwFileActorCollector`): dump and hive files by content (G17, issue #305). The file-actor Kernel-File session (own session `TRAPD-Agent-File`, enabled only with `TRAPD_ETW_FILE_ACTOR=1`) queues every file it sees created/overwritten or written by a process other than System (pid > 4) on a drive-letter path (no UNC, named pipes or unmapped devices); after 2 s without a further write (at most 10 s after the first, or at once on handle cleanup) the first 8 bytes are read (share read/write/delete, reparse points not followed, offline/cloud placeholders skipped), at most 50 files per second, at most 512 pending (overflow counted as `state_capacity_dropped`). `MDMP` with version `0xA793` and `regf` become a `filesystem`/`create` event with `content_kind` `minidump`/`registry_hive`, whatever the name or path, with the writer as `actor` (`pid`, `process_start_time`, `exe`; evidence `kernel`), once per path and kind per 10 min. Rules on these events live in the backend. Timing against `MiniDumpWriteDump`/`RegSaveKey`, delivery of Cleanup records under the session's keywords and the CPU cost are **not verified on a Windows host**; a file deleted within the settle window is missed.
+- `agent/src/collectors/process_access.rs` (pure) + `windows/procaccess.rs`: process access and remote threads (issue #302). Own ETW session `TRAPD-Agent-ProcAccess` on Kernel-Audit-API-Calls and Kernel-Process, only with `TRAPD_ETW_PROCESS_ACCESS=1` in `agent.env` and `etw_enabled`. The callback parses, filters, folds and queues (at most 1024); a worker thread reads live processes, waits up to 1.2 s for start records that arrive late, and sends `ProcessAccessData` events. Identities (pid + creation time + image) come from start/stop records plus a list of the running processes, renewed after event loss. Limits: sensitive targets and remote threads 10/s each (burst 100), other targets 5/s (burst 50). Coverage: `process_access_sensor` (`etw|off|unavailable|shed`; `etw` only while both providers deliver) and `process_access_counters`. Every remote thread also asks `win_scan_trigger` to scan its target. **Not measured on a real host**: `docs/process-access-validation-windows.md`.
 - `crates/trapd-sig/src/policy_trust.rs`: types, content hash and pure decisions of policy statements, command bindings, signed time and recovery. `tests/policy-trust-vectors.json` is shared with the backend.
 - `crates/trapd-command/src/trust/`: the policy trust record (`record`, atomic `store`), the signed lower time bound (`time`) and the service that decides on both (`service`, `protocol`). Platform neutral.
 - `agent/src/trust/`: where that service runs: `helper.rs` (Linux root helper and its client), `owner.rs` + `windows.rs` (in-process owner and status pipe on Windows, gated off), `host.rs` (keys, clocks, config format), `installation_root.rs` (pin of the recovery root, Linux), `recovery.rs` (runs and reports offline recoveries, Linux), `mod.rs` (what the rest of the agent calls).
@@ -436,7 +437,7 @@ events from older agents (and journals written by them) still parse.
 ```text
 create, terminate, exec, connection, snapshot, logon, logon_failed,
 session_open, session_close, delete, modify, open, bind, accept, fork,
-unlink, rename, chmod, chown, mmap, ptrace, module_load, shmget, shmat,
+unlink, rename, chmod, chown, mmap, ptrace, process_access, module_load, shmget, shmat,
 ns_change, dns_query, integrity_violation, ransomware_indicator,
 agent_tamper, write_rate_anomaly, kill_attempt, process_blocked,
 network_isolated, network_deisolated, ip_blocked, ip_unblocked,
@@ -1067,6 +1068,38 @@ table holds 16384 processes and forgets the older half, marks of ambiguous ones 
   "process_start_time": "u64, optional"
 }
 ```
+
+### `ProcessAccessData`
+
+Windows, `process/process_access`. Only calls that succeeded. Unknown fields are
+omitted.
+
+```json
+{
+  "kind": "open_process|open_thread|remote_thread",
+  "source_pid": "u32",
+  "source_exe": "string, optional",
+  "source_start_time": "u64, optional (creation FILETIME)",
+  "source_user": "string, optional",
+  "target_pid": "u32",
+  "target_exe": "string, optional",
+  "target_start_time": "u64, optional (creation FILETIME)",
+  "granted_access": "string, optional, e.g. 0x1010; absent for remote_thread",
+  "access_classes": ["vm_read|vm_write|vm_operation|create_thread|dup_handle|create_process|all_access|maximum_allowed|generic_all|set_context|get_context|suspend_resume"],
+  "target_tid": "u32, optional",
+  "repeats": "u32"
+}
+```
+
+- `granted_access` is the mask the caller *asked for*; ETW does not report the
+  granted one.
+- `set_context`, `get_context` and `suspend_resume` occur on `open_thread` only.
+- `repeats` counts identical accesses (kind, both processes, mask) folded since
+  the previous event for them. An event sent when a folding window ends stands
+  for the latest access (its time and thread) and counts the earlier ones.
+- **Rollout order:** OCSF maps this action to 1007/3. A backend whose pinned
+  `trapd-schema` does not know it rejects the event ("OCSF fields contradict
+  source evidence"), so update the backend before switching the sensor on.
 
 ### `ModuleLoadData`
 
