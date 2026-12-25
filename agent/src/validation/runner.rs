@@ -124,7 +124,7 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
         };
         p.program = imp::expand_program(&p.program);
         match &p.kind {
-            Kind::Exec => {}
+            Kind::Exec | Kind::StartupFile { .. } => {}
             Kind::Decoy { .. } => {
                 if let Err(reason) = imp::decoy_ready() {
                     return refuse(result, ExecStatus::PrerequisiteMissing, reason);
@@ -180,19 +180,21 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
             break;
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        // A decoy exists only around its own step: written right before it
-        // runs, removed right after it was reaped.
-        let decoy = match &step.kind {
-            Kind::Decoy { name } => match imp::stage_decoy(name) {
-                Ok(d) => Some(d),
-                Err(reason) => {
-                    registry::disarm(registry::RETAIN);
-                    result.exec_status = ExecStatus::SpawnFailed;
-                    result.reason = Some(reason);
-                    break;
-                }
-            },
-            _ => None,
+        // A decoy or start-up file exists only around its own step: removed
+        // right after the child was reaped.
+        let staged = match &step.kind {
+            Kind::Decoy { name } => imp::stage_decoy(name).map(Some),
+            Kind::StartupFile { name } => imp::stage_dir(name).map(Some),
+            _ => Ok(None),
+        };
+        let decoy = match staged {
+            Ok(d) => d,
+            Err(reason) => {
+                registry::disarm(registry::RETAIN);
+                result.exec_status = ExecStatus::SpawnFailed;
+                result.reason = Some(reason);
+                break;
+            }
         };
         let outcome = imp::run_step(step, remaining);
         if let Some(d) = decoy {
@@ -278,6 +280,9 @@ pub enum Kind {
     /// The runner copies `program` into a sealed memfd; the child runs it with
     /// `fexecve` and `argv[0]` set to the program's file name.
     Memfd { hold_secs: u32 },
+    /// The child creates the empty file `DECOY_DIR/<name>`; the runner makes
+    /// the directory before the step and removes both after it.
+    StartupFile { name: String },
 }
 
 /// A step reduced to one `execve`.
@@ -333,6 +338,17 @@ fn resolve(step: &Step, chosen: Option<&str>) -> Option<Planned> {
             kind: Kind::Memfd {
                 hold_secs: *hold_secs,
             },
+        }),
+        // The path is a positional argument, never part of the script.
+        Step::StartupFile { name } => Some(Planned {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                ": > \"$1\"".into(),
+                "sh".into(),
+                format!("{}/{name}", trapd_validation::catalog::DECOY_DIR),
+            ],
+            kind: Kind::StartupFile { name: name.clone() },
         }),
     }
 }
@@ -487,8 +503,9 @@ mod imp {
         Ok(dir)
     }
 
-    pub fn stage_decoy(name: &str) -> Result<Decoy, String> {
-        let elf = decoy_elf().ok_or_else(|| "decoy_unsupported_arch".to_string())?;
+    /// Make sure `DECOY_DIR` is ours and holds no `name`. The result removes
+    /// `name` and the directory again.
+    pub fn stage_dir(name: &str) -> Result<Decoy, String> {
         {
             use std::os::unix::fs::DirBuilderExt;
             match std::fs::DirBuilder::new().mode(0o700).create(DECOY_DIR) {
@@ -502,11 +519,17 @@ mod imp {
         // A leftover of an earlier step; ENOENT is the normal case.
         // SAFETY: valid dir fd and NUL-terminated name.
         unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) };
+        Ok(Decoy { dir, name: cname })
+    }
+
+    pub fn stage_decoy(name: &str) -> Result<Decoy, String> {
+        let elf = decoy_elf().ok_or_else(|| "decoy_unsupported_arch".to_string())?;
+        let decoy = stage_dir(name)?;
         // SAFETY: valid dir fd and NUL-terminated name.
         let fd = unsafe {
             libc::openat(
-                dir.as_raw_fd(),
-                cname.as_ptr(),
+                decoy.dir.as_raw_fd(),
+                decoy.name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o500 as libc::c_uint,
             )
@@ -514,7 +537,6 @@ mod imp {
         if fd < 0 {
             return Err(format!("decoy: {}", std::io::Error::last_os_error()));
         }
-        let decoy = Decoy { dir, name: cname };
         // SAFETY: fresh descriptor we own; closed when `file` drops, before
         // the exec (an open writer would make it fail with ETXTBSY).
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
@@ -1044,6 +1066,10 @@ mod imp {
         Err("runner_unavailable".into())
     }
 
+    pub fn stage_dir(_name: &str) -> Result<Decoy, String> {
+        Err("runner_unavailable".into())
+    }
+
     pub fn stage_decoy(_name: &str) -> Result<Decoy, String> {
         Err("runner_unavailable".into())
     }
@@ -1452,6 +1478,42 @@ mod tests {
             "decoy directory removed"
         );
         // Without R1 nothing is written.
+        let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
+        assert_eq!(r.exec_status, ExecStatus::RiskNotAllowed);
+    }
+
+    #[test]
+    fn startup_file_step_creates_an_empty_file_and_removes_it() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        let dir = trapd_validation::catalog::DECOY_DIR;
+        let file = format!("{dir}/.profile");
+        let s = r1(scenario(
+            "lnx.test.startup",
+            vec![Step::StartupFile {
+                name: ".profile".into(),
+            }],
+            10,
+        ));
+        let r = run_scenario(Uuid::new_v4(), &s, &env_r1(&no_drops, &path_exists));
+        assert_eq!(r.exec_status, ExecStatus::Executed, "{r:?}");
+        // The shell reports a file it could not create with another status.
+        assert_eq!(r.exit_code, Some(0), "{r:?}");
+        assert_eq!(r.steps[0].exe, "/bin/sh");
+        assert_eq!(r.cleanup, "ok");
+        assert!(!std::path::Path::new(dir).exists());
+
+        // What the child leaves behind before the runner removes it.
+        let staged = imp::stage_dir(".profile").unwrap();
+        let step = resolve(&s.variants[0].steps[0], None).unwrap();
+        assert!(registry::arm(Uuid::new_v4(), &s.id, 0));
+        let outcome = imp::run_step(&step, Duration::from_secs(5));
+        registry::disarm(registry::RETAIN);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+        assert!(staged.remove());
+        assert!(!std::path::Path::new(dir).exists());
+
         let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
         assert_eq!(r.exec_status, ExecStatus::RiskNotAllowed);
     }
