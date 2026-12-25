@@ -411,13 +411,21 @@ fn decoy_access(
         .and_then(|t| t.timestamp_millis().checked_add(11_644_473_600_000))
         .and_then(|t| u64::try_from(t).ok())
         .and_then(|t| t.checked_mul(10_000));
-    if windows_decoy::is_agent_self_read(
-        &accessor,
-        pid,
-        &exe,
-        crate::telemetry::identity::process_start_time(pid),
-        observed_filetime,
-    ) {
+    let started = crate::telemetry::identity::process_start_time(pid);
+    if windows_decoy::is_agent_self_read(&accessor, pid, &exe, started, observed_filetime) {
+        return None;
+    }
+    if crate::heartbeat::lifecycle::begin_process()
+        .previous_run()
+        .is_some_and(|run| {
+            windows_decoy::is_previous_agent_read(
+                &accessor,
+                (run.pid, &run.exe, run.started),
+                started,
+                observed_filetime,
+            )
+        })
+    {
         return None;
     }
     accessor.signed_trusted = super::sweeper_identity::verified(&accessor, observed_filetime);
