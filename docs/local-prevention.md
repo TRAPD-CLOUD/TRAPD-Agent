@@ -6,8 +6,9 @@ backend. The rules come from TRAPD ADR B-0028. The list `RELEASED` in
 Every class only reports.
 
 The pilot for `ransomware` (kill process, Linux) is built and was measured in the lab, but
-is held back for two reasons: that services are spared was never run on a host with systemd, and
-another user can still have a synchronisation script of root stopped ("Who did it"). What
+is held back for three reasons: that services are spared was never run on a host with systemd;
+another user can still have a synchronisation script of root stopped ("Who did it"); and it
+stops only the process that is named, not workers it has forked. What
 ships is detection: `ransomware.file_encryption` raises a finding and nothing else.
 
 ## When an action would run
@@ -248,9 +249,11 @@ so signature and transport of the config were not part of the runs.
 | 5 kinds of encryption a user may want | `age` loop killed; `git-crypt lock` reported; gocryptfs (two ways) and `zip -P` neither |
 
 These runs were made before findings of one run were merged. Since then only the named
-process is stopped, no longer its workers one by one. A short series with that code stopped
-54 of 54 attacks (median 9 files lost, worst 159), and the process of root survived all 10
-ways once. Repeat the full series before a release. A series before these missed 2 of 108: one attack
+process is stopped, no longer its workers one by one. **Forked workers then finish the job:**
+with a debug build all 200 files were lost in 19 of 20 runs of that variant, with a release
+build 155 and 159 in two runs. The other 26 variants were stopped in a short series each, and
+the process of root survived all 10 ways. Before a release the action has to cover the
+workers, and the full series has to be repeated. A series before these missed 2 of 108: one attack
 because of a fault that is fixed since, and one because **a compiled program was through
 with all 200 files in about 26 ms.** That can happen again: a fast program is through with
 a small folder before any reaction after the fact. Expect the loss of five files at least,
@@ -278,8 +281,8 @@ sqlite with `VACUUM`, logs, logrotate, image conversion in place, a web build wi
 precompressed assets twice, a folder shared by two users, installers (dpkg, pip, npm,
 self-extracting, each also over an existing installation), cargo, restic, borg, duplicity.
 
-**Not tested:** any other kernel, distribution or file system (the eBPF programs have
-passed the verifier of this kernel only), a host with systemd, where `service_process` is
+**Not tested:** any other kernel, distribution or file system (CI only loads the
+eBPF programs on six other kernels from 4.18 to 6.8, it does not run them there), a host with systemd, where `service_process` is
 decided by the control group (unit tests only), containers, `io_uring` and AIO writers,
 network file systems, remote rsync, real ransomware, real workstations, and hosts under
 sustained load.
