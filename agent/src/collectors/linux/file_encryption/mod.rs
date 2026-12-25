@@ -1553,7 +1553,10 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("trapd-enc-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir(&dir).unwrap();
+            // Writable for its owner only, whatever the umask: that decides who controls a file.
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o755)
+                .create(&dir)
+                .unwrap();
             for i in 0..FILES {
                 std::fs::write(dir.join(format!("{i}.txt")), "a line of text\n".repeat(300))
                     .unwrap();
@@ -1584,7 +1587,10 @@ mod tests {
 
         /// What the kernel records when `who` does something to `path`.
         fn proof(&mut self, who: Key, kind: u32, path: &str) {
-            let raw = raw(kind, who, inode(path));
+            let mut raw = raw(kind, who, inode(path));
+            // The files belong to whoever runs the tests, root or not.
+            // SAFETY: always succeeds and touches no memory.
+            raw.uids = [unsafe { libc::geteuid() }; 3];
             self.tracker.proofs.take(&raw);
         }
 
