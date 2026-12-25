@@ -375,6 +375,15 @@ fn attacks(lab: &Path) -> Vec<Attack> {
             "bash_openssl_replace",
             r#"while read -r f; do openssl enc -aes-256-ctr -pbkdf2 -iter 1 -pass pass:lab -in "$f" -out "$f.t" && mv "$f.t" "$f"; done < .manifest"#,
         ),
+        // Under a name that is the one of a document itself.
+        (
+            "bash_openssl_prefix",
+            r#"while read -r f; do n="$(dirname "$f")/enc_$(basename "$f")"; openssl enc -aes-256-ctr -pbkdf2 -iter 1 -pass pass:lab -in "$f" -out "$n" && rm "$f"; done < .manifest"#,
+        ),
+        (
+            "bash_openssl_suffix",
+            r#"while read -r f; do openssl enc -aes-256-ctr -pbkdf2 -iter 1 -pass pass:lab -in "$f" -out "${f%.*}_enc.${f##*.}" && rm "$f"; done < .manifest"#,
+        ),
         (
             "bash_gpg",
             r#"while read -r f; do gpg --batch --yes --pinentry-mode loopback --passphrase lab -o "$f.gpg" -c "$f" && rm "$f"; done < .manifest"#,
@@ -700,6 +709,8 @@ const BENIGN: &[(&str, &str)] = &[
     ("copy_then_shred_each", "mkdir ../backup; for f in $(cat .manifest); do cp $f ../backup/; shred -u $f; done"),
     ("checksum_then_shred_each", "for f in $(cat .manifest); do sha256sum $f; shred -u $f; done > ../sums"),
     ("shred_small_notes", "mkdir n; for i in $(seq 12); do seq $((200+i)) > n/$i.txt; done; sleep 1.3; for i in 1 2 3 4 5 6; do shred -u n/$i.txt; done; shred n/*.txt"),
+    ("rename_and_convert", "i=0; while read -r f; do i=$((i+1)); iconv -f latin1 -t utf-16 $f > $(dirname $f)/new_$i.${f##*.} && rm $f; done < .manifest"),
+    ("rename_and_rewrite", "while read -r f; do cp $f $(dirname $f)/final_$(basename $f) && rm $f; done < .manifest"),
     ("rm_all", "rm -r Documents Pictures projects"),
     ("editor_saves", "python3 -c \"\nimport os,json\nfor f in open('.manifest').read().split():\n    if f.endswith('json'):\n        d=open(f).read(); open(f+'~','w').write(d); os.replace(f+'~',f)\n\""),
     ("downloads_random_data", "for i in $(seq 40); do head -c 50000 /dev/urandom > new$i.bin; done"),

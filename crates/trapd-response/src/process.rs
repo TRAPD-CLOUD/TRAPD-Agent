@@ -138,6 +138,17 @@ pub fn is_critical(pid: i32) -> bool {
     host_program(pid).is_some_and(|(path, owner, mode)| is_critical_program(&path, owner, mode))
 }
 
+/// The path of a program, from what `/proc/<pid>/exe` links to, if it is one that
+/// [`is_critical`] or [`is_mirror`] looks for. Those two access the file, which can
+/// take for ever on a network or FUSE file system; this decides by name.
+#[cfg(target_os = "linux")]
+pub fn notable_program(link: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = link.to_string_lossy();
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+    let named = is_critical_name(path) || MIRRORS.contains(&file_name(path));
+    (named && is_system_path(path)).then(|| path.into())
+}
+
 /// Path, owner and mode of the program `pid` runs, if it is one of the host's.
 #[cfg(target_os = "linux")]
 fn host_program(pid: i32) -> Option<(String, u32, u32)> {
@@ -160,18 +171,27 @@ fn host_program(pid: i32) -> Option<(String, u32, u32)> {
 
 #[cfg(target_os = "linux")]
 fn is_critical_program(path: &str, owner: u32, mode: u32) -> bool {
+    is_critical_name(path) && is_installed(path, owner, mode)
+}
+
+#[cfg(target_os = "linux")]
+fn is_critical_name(path: &str) -> bool {
     let name = file_name(path);
-    let named = CRITICAL.contains(&name)
+    CRITICAL.contains(&name)
         || path.starts_with("/usr/lib/systemd/")
         || path.starts_with("/lib/systemd/")
-        || name.starts_with("containerd-shim");
-    named && is_installed(path, owner, mode)
+        || name.starts_with("containerd-shim")
 }
 
 /// A file of root in a system directory, writable by nobody else.
 #[cfg(target_os = "linux")]
 fn is_installed(path: &str, owner: u32, mode: u32) -> bool {
-    let system = [
+    is_system_path(path) && owner == 0 && mode & 0o022 == 0
+}
+
+#[cfg(target_os = "linux")]
+fn is_system_path(path: &str) -> bool {
+    [
         "/usr/",
         "/bin/",
         "/sbin/",
@@ -183,8 +203,7 @@ fn is_installed(path: &str, owner: u32, mode: u32) -> bool {
         "/gnu/store/",
     ]
     .iter()
-    .any(|dir| path.starts_with(dir));
-    system && owner == 0 && mode & 0o022 == 0
+    .any(|dir| path.starts_with(dir))
 }
 
 /// Whether `pid` is over and only waits to be collected, or is gone.
@@ -445,6 +464,23 @@ mod tests {
         // Above the largest process id Linux gives out.
         assert!(is_critical(i32::MAX));
         assert!(is_service(i32::MAX));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_programs_with_such_a_name_are_worth_a_look() {
+        for (link, notable) in [
+            ("/usr/sbin/sshd", true),
+            ("/usr/sbin/sshd (deleted)", true),
+            ("/usr/bin/rsync", true),
+            ("/usr/lib/systemd/systemd-logind", true),
+            ("/usr/bin/python3", false),
+            ("/home/a/sshd", false),
+        ] {
+            let found = notable_program(std::path::Path::new(link));
+            assert_eq!(found.is_some(), notable, "{link}");
+            assert!(found.is_none_or(|path| link.starts_with(path.to_str().unwrap())));
+        }
     }
 
     #[test]

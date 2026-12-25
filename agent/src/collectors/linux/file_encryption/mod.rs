@@ -87,10 +87,10 @@ const RETRIES: u8 = 3;
 /// How long the removal of an original and a new file next to it belong
 /// together.
 const PAIR: Duration = Duration::from_secs(60);
-/// Key, nonce, checksum and the like that encryption adds to a file, and to each
-/// chunk of it.
-fn most_added(bytes: u64) -> u64 {
-    1024 + bytes / 1024
+/// Whether a file can have this size once encrypted: that adds a key, nonce,
+/// checksum and the like to it, and some of it to each chunk.
+fn may_become(was: u64, is: u64) -> bool {
+    (was..=was.saturating_add(1024 + was / 1024)).contains(&is)
 }
 /// A second open within this time belongs to the first one.
 const REOPENED: Duration = Duration::from_millis(500);
@@ -1135,6 +1135,7 @@ impl Tracker {
         let listed = folder
             .zip(file.1.file_name())
             .and_then(|(folder, name)| folder.documents.remove(name));
+        let was = listed.map(|l| l.bytes);
         let now = Instant::now();
         while let Some(first) = self.removed.front() {
             let over = now.duration_since(first.seen) > PAIR;
@@ -1151,7 +1152,7 @@ impl Tracker {
             who,
             file: file.clone(),
             dir: dir.clone(),
-            bytes: listed.map(|l| l.bytes),
+            bytes: was,
             seen: now,
         });
         // What was written next to it may be what is left of it.
@@ -1168,7 +1169,14 @@ impl Tracker {
         for near in near {
             let fits = |w: &&mut Watched| {
                 let of = w.document.as_ref().map(|(_, original)| original);
-                !w.done && of.is_none_or(|of| *of == file.1)
+                // With the name of another document, its size must say so.
+                let has_size = || {
+                    let is = w.place.find(&self.mounts).and_then(|f| f.metadata());
+                    was.zip(is.ok())
+                        .is_some_and(|(was, is)| may_become(was, is.len()))
+                };
+                let named = of.is_none_or(|of| *of == file.1);
+                !w.done && (named || of == Some(&near.1) && has_size())
             };
             if let Some(w) = self.files.get_mut(&near).filter(fits) {
                 if now.duration_since(w.opened) <= PAIR {
@@ -1474,21 +1482,23 @@ impl Tracker {
             }
         }
         let dir = directory(file);
-        let candidates: Vec<(usize, Key)> = self
-            .removed
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, r)| r.seen.elapsed() <= PAIR)
-            .filter(|(_, r)| match &document {
-                Some((_, original)) => r.file.0 == file.0 && r.file.1 == *original,
-                None => {
-                    let fits = |was: u64| (was..=was + most_added(was)).contains(&bytes);
-                    is_same(&r.dir, &dir) && r.bytes.is_some_and(fits)
-                }
-            })
-            .map(|(i, r)| (i, r.who))
-            .collect();
+        let of_name = |r: &Removed| {
+            let original = document.as_ref().map(|(_, original)| original);
+            r.file.0 == file.0 && original == Some(&r.file.1)
+        };
+        // `enc_a.txt` has the name of a document of its own.
+        let of_size = |r: &Removed| {
+            let fits = |was: u64| may_become(was, bytes);
+            is_same(&r.dir, &dir) && r.bytes.is_some_and(fits)
+        };
+        let mut candidates: Vec<(usize, Key)> = Vec::new();
+        for (i, r) in self.removed.iter().enumerate().rev() {
+            if r.seen.elapsed() <= PAIR && (of_name(r) || of_size(r)) {
+                candidates.push((i, r.who));
+            }
+        }
+        // The name says more than the size.
+        candidates.sort_by_key(|(i, _)| !of_name(&self.removed[*i]));
         for (index, remover) in candidates {
             if !self.together(who, remover) {
                 continue;
@@ -1510,14 +1520,45 @@ impl Tracker {
 
     /// Whether `key` must not pay for what runs below it. What a service starts
     /// is not the doing of the service manager.
-    fn is_spared(key: Key) -> bool {
+    fn is_spared(&mut self, key: Key) -> bool {
+        use crate::prevention::process::is_critical;
         key.pid == std::process::id() as i32
-            || runs(key) && crate::prevention::process::is_critical(key.pid)
+            || runs(key) && self.runs_notable(key, true, is_critical)
+    }
+
+    /// Ask `is` about the program of `key` only if its name says it is worth it,
+    /// and the file is on no file system that may never answer.
+    fn runs_notable(&mut self, key: Key, unknown: bool, is: fn(i32) -> bool) -> bool {
+        // The name of some kernel thread or a program that cannot be read.
+        let Ok(link) = std::fs::read_link(format!("/proc/{}/exe", key.pid)) else {
+            return unknown;
+        };
+        let Some(path) = crate::prevention::process::notable_program(&link) else {
+            return false;
+        };
+        let Some(root) = self.root_of(key) else {
+            return unknown;
+        };
+        // `is` looks in the tree of the host too.
+        for root in [root, Root::Host] {
+            let of_host = root == Root::Host;
+            let place = Place {
+                root,
+                path: path.clone(),
+            };
+            let found = place.find(&self.mounts);
+            if found.is_err_and(|e| mounts::is_refused(&e)) {
+                detectors::count(COMPONENT, SKIPPED, 1);
+                // Not a program of this host, or one that cannot be told.
+                return of_host && unknown;
+            }
+        }
+        is(key.pid)
     }
 
     /// The writer always stays: it is reported even if nothing may stop it.
-    fn end_chain(chain: &mut Vec<Key>) {
-        if let Some(end) = chain.iter().skip(1).position(|k| Self::is_spared(*k)) {
+    fn end_chain(&mut self, chain: &mut Vec<Key>) {
+        if let Some(end) = chain.iter().skip(1).position(|k| self.is_spared(*k)) {
             chain.truncate(end + 1);
         }
     }
@@ -1556,11 +1597,14 @@ impl Tracker {
     ) -> Option<Doubt> {
         let mut chain = proven.chain;
         // The writer only: anybody can have such a program start another one.
-        let writer = chain.first().map_or(0, |k| k.pid);
-        if crate::prevention::process::is_mirror(writer) {
+        let is_mirror = crate::prevention::process::is_mirror;
+        if chain
+            .first()
+            .is_some_and(|writer| self.runs_notable(*writer, false, is_mirror))
+        {
             return Some("mirror_program");
         }
-        Self::end_chain(&mut chain);
+        self.end_chain(&mut chain);
         let harm = Harm {
             chain: &chain,
             // The kernel saw it read the original.
@@ -1590,7 +1634,7 @@ impl Tracker {
             let others = self.chain(other);
             chain.retain(|k| others.contains(k));
         }
-        Self::end_chain(&mut chain);
+        self.end_chain(&mut chain);
         // Reported with proof already.
         if chain.iter().any(|k| self.proven.is_named(k)) {
             self.suspected.after += 1;
@@ -2055,7 +2099,7 @@ mod tests {
         let before = f.path("net/before.txt");
         f.open(before.clone(), CREATE);
         let Some(_silent) = mounts::tests::Silent::mount(&net) else {
-            return; // needs root and /dev/fuse
+            return;
         };
         let (ended, end) = std::sync::mpsc::channel();
         let who = f.who;
@@ -2089,6 +2133,104 @@ mod tests {
         });
         let left = end.recv_timeout(Duration::from_secs(5));
         assert_eq!(left, Ok((1, 0)), "the worker hangs or did look");
+    }
+
+    /// Run `work` with a tracker; `None` if it never ends.
+    fn ends<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended.send(work()));
+        end.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    /// A share mounted at a name in the folder, here one like a document.
+    #[test]
+    fn a_silent_mount_in_a_folder_does_not_stop_its_list() {
+        let f = Fixture::new();
+        let site = f.dir.join("firma.pl");
+        std::fs::create_dir(&site).unwrap();
+        let Some(_silent) = mounts::tests::Silent::mount(&site) else {
+            return;
+        };
+        let (path, dir) = (PathBuf::from(f.path("0.txt")), f.dir.clone());
+        let listed = ends(move || {
+            let mut tracker = Tracker::default();
+            let root = Root::Host;
+            tracker.list_folder(&Place { root, path });
+            tracker.folders.get(&(0, dir)).map(|f| f.documents.len())
+        });
+        assert_eq!(
+            listed,
+            Some(Some(FILES)),
+            "the worker hangs or lists wrongly"
+        );
+    }
+
+    /// The program of a process above has a name to look at, and its folder is on
+    /// a share that is gone.
+    #[test]
+    fn a_program_on_a_silent_mount_is_not_looked_at() {
+        let dir = PathBuf::from(format!("/opt/trapd-test-{}", uuid::Uuid::new_v4()));
+        if std::fs::create_dir(&dir).is_err() {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let program = dir.join("sshd");
+        std::fs::copy("/bin/sh", &program).unwrap();
+        let mut waits = std::process::Command::new(&program);
+        waits.args(["-c", "read line"]);
+        let child = waits.stdin(std::process::Stdio::piped()).spawn();
+        let child = Child(child.unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        let key = key_of(&child);
+        let spared = |key| ends(move || Tracker::default().is_spared(key));
+        let before = spared(key);
+        let silent = mounts::tests::Silent::mount(&dir);
+        let after = silent.is_some().then(|| spared(key));
+        drop(silent);
+        drop(child);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, Some(true));
+        assert_ne!(after, Some(None), "the worker hangs");
+        assert_ne!(
+            after,
+            Some(Some(false)),
+            "cannot be told, so it stays spared"
+        );
+    }
+
+    #[test]
+    fn encryption_adds_to_each_chunk() {
+        const GIB: u64 = 1 << 30;
+        assert!(may_become(4096, 4096) && may_become(4096, 5000));
+        assert!(may_become(GIB, GIB + 16 * GIB / (64 << 10) + 200), "age");
+        assert!(!may_become(4096, 4095) && !may_become(4096, 9000));
+        assert!(!may_become(GIB, GIB + GIB / 100));
+        assert!(may_become(u64::MAX, u64::MAX));
+    }
+
+    /// Ciphertext next to the original, under a name that is one of a document.
+    #[test]
+    fn the_size_tells_the_original_if_the_name_does_not() {
+        for (new, added, findings) in [
+            ("enc_{}.txt", 32, 1),
+            ("{}_enc.txt", 32, 1),
+            ("other_{}.txt", 5000, 0),
+        ] {
+            let mut f = Fixture::new();
+            // Of the first one the size is not known: the folder is listed late.
+            std::fs::write(f.path("first.txt"), "text").unwrap();
+            let was = std::fs::metadata(f.path("0.txt")).unwrap().len() as usize;
+            let names = ["first".into()].into_iter();
+            for i in names.chain((0..FILES).map(|i| i.to_string())) {
+                let path = f.path(&new.replace("{}", &i));
+                f.open(path.clone(), CREATE);
+                let noise = noise().into_iter().cycle().take(was + added);
+                std::fs::write(path, noise.collect::<Vec<u8>>()).unwrap();
+                f.unlink(f.path(&format!("{i}.txt")));
+                f.tracker.look(Instant::now());
+            }
+            assert_eq!(f.tracker.findings.len(), findings, "{new}");
+        }
     }
 
     #[test]
