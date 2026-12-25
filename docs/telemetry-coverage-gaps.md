@@ -100,8 +100,12 @@ It does **not** see:
   difference either.
 - **Every copy at once.** Per process and scan at most 16 watched modules from
   `System32`/`SysWOW64` and 8 from elsewhere are compared, system directories
-  first; the window moves with every scan. Copies from elsewhere are left out
-  after 2 s per process or 10 s per sweep. A jump target that could not be
+  first. With more copies each scan goes on where the last one of that process
+  stopped, so all are reached within `ceil(copies / limit)` scans. A process with
+  thousands of copies still delays a finding that long: 3000 views of the system
+  file take 188 scans, over 90 minutes at a sweep every 30 s;
+  `modules_over_limit` shows it. Copies from elsewhere are left out after 2 s per
+  process or 10 s per sweep and keep their turn. A jump target that could not be
   verified within the 2 s is a context signal (`jump_target_unchecked`).
 - **A jump to a harmless function of a signed product module.** The target must
   equal its file and must not return at once, but what it does is not judged.
@@ -119,6 +123,29 @@ match. For this reason the backend keeps `evasion.amsi_patched` and
 `evasion.etw_patched` in **shadow** until they were measured on hosts with real
 products. The agent itself classifies them as alerts.
 
+**Another build than the file is a context signal.** When the build stamps in the
+header (time stamp, image size, checksum) differ from the file, the original
+bytes are not known and only obvious patches are findings. A process can forge
+that state. If nothing else was found, `patch: build_mismatch` (confidence 40, a
+low signal, once per process) is left behind, with both stamps in `expected` and
+`actual`. Windows updates must not cause it, so it needs a file that was in place
+before the image can have been loaded: the latest of its creation, write and
+change time lies more than 10 minutes before the start of the process, for
+`ntdll.dll` before the last boot, because all processes share the image mapped
+then. Everything else only counts as `image_updated`: a process that is older
+than the last change of the file can still forge its stamp unseen. That the
+change time shows an update relies on NTFS and was not checked with a real
+update.
+
+**32-bit code holds absolute addresses.** The kernel relocates an image for one
+base; a second view mapped without the loader is expected to keep the addresses
+of the first, and `NtTraceEvent` would look modified. Such a view is not compared
+(`relocated_elsewhere`) if every difference is explained by one other base and
+the kernel confirms the same file mapped there. If it is not, the finding stays
+(`modified`): skipping it would hide a redirected call in the module really used.
+Only checked with synthetic images; one more reason to keep the backend rules in
+**shadow** until measured.
+
 **A damaged header is a finding.** The loader leaves valid headers behind. When
 the header of a mapped `amsi.dll` or `ntdll.dll` cannot be parsed
 (`patch: header_damaged`) or its export table lost a function the file exports
@@ -130,7 +157,7 @@ What was not compared is counted, not reported, in the coverage field
 `api_integrity_counters`: `access_denied`, `process_gone`, `modules_unreadable`,
 `module_not_mapped`, `read_failed`, `unstable` (bytes changed between two
 reads), `image_updated`, `file_unreadable`, `export_forwarded`,
-`export_missing`, `modules_over_limit`, `process_time_used_up`,
+`export_missing`, `file_time_unknown`, `relocated_elsewhere`, `modules_over_limit`, `process_time_used_up`,
 `sweep_time_used_up`, `module_list_incomplete` (more than 4096 entries, or
 unreadable ones), `memory_walk_incomplete`; `unlisted_modules` counts processes
 with a watched module missing from the loader list. For triggers `trigger_dropped_queue_full`,
