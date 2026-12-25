@@ -176,7 +176,7 @@ measured (adversary emulation and a week of idle use per host profile).
 
 | Technique | Rules (mode) |
 |---|---|
-| T1486 | `ransomware.mass_modification` (alert), `ransomware.suspicious_extension` (alert), `ransomware.high_entropy` (signal) |
+| T1486 | `ransomware.file_encryption` (alert, Linux, not on network shares or FUSE), `ransomware.mass_modification` (alert), `ransomware.suspicious_extension` (alert), `ransomware.high_entropy` (signal) |
 | T1490 | `impact.shadow_copy_delete` (alert), `ransomware.backup_tamper` (alert), `impact.recovery_disabled` (alert) |
 | T1496 | `impact.cryptominer` (alert) |
 | T1561.001 | `impact.disk_wipe` (alert) |

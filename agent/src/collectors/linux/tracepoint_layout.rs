@@ -306,13 +306,31 @@ fn fork_usable(sources: &BTreeMap<&'static str, Source>) -> bool {
 /// Load the agent's eBPF object with the running kernel's tracepoint offsets.
 /// Same as `Ebpf::load` otherwise (kernel BTF from sysfs when present). An
 /// object built before the offsets became globals loads unchanged.
+///
+/// The maps that prove who wrote a file take tens of megabytes. Here they are
+/// as small as the kernel allows; only [`load_with_proof`] makes them usable.
 pub fn load(bytes: &[u8]) -> Result<Ebpf, EbpfError> {
+    load_sized(bytes, false)
+}
+
+/// As [`load`], with room for `file_encryption::Source`.
+pub fn load_with_proof(bytes: &[u8]) -> Result<Ebpf, EbpfError> {
+    load_sized(bytes, true)
+}
+
+fn load_sized(bytes: &[u8], proof: bool) -> Result<Ebpf, EbpfError> {
     let layout = running();
     let btf = Btf::from_sys_fs().ok();
     let mut loader = EbpfLoader::new();
     loader.btf(btf.as_ref());
     for (name, value) in layout.globals() {
         loader.set_global(name, value, false);
+    }
+    if !proof {
+        for map in super::file_encryption::PROOF_MAPS {
+            // A ring buffer gets one page out of this.
+            loader.set_max_entries(map, 1);
+        }
     }
     loader.load(bytes)
 }

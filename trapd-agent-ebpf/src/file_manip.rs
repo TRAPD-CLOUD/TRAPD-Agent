@@ -1,7 +1,7 @@
 use aya_ebpf::{
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
-        bpf_probe_read_user_str_bytes,
+        bpf_ktime_get_ns, bpf_probe_read_user_str_bytes,
     },
     macros::{map, tracepoint},
     maps::RingBuf,
@@ -31,6 +31,11 @@ pub struct FileUnlinkEvent {
     /// process sets itself) is no longer the only name of the writer.
     pub exe_dev: [u8; 8],
     pub exe_ino: [u8; 8],
+    /// `dirfd` argument a relative `path` starts from (`AT_FDCWD` for calls
+    /// without one), native-endian. Appended after `exe_ino`.
+    pub dirfd: [u8; 4],
+    /// `bpf_ktime_get_ns()` at the call, native-endian. Appended.
+    pub at_ns: [u8; 8],
 }
 
 #[repr(C)]
@@ -54,6 +59,12 @@ pub struct FileRenameEvent {
     /// process sets itself) is no longer the only name of the writer.
     pub exe_dev: [u8; 8],
     pub exe_ino: [u8; 8],
+    /// The `dirfd` arguments relative paths start from (`AT_FDCWD` for calls
+    /// without them), native-endian. Appended after `exe_ino`.
+    pub old_dirfd: [u8; 4],
+    pub new_dirfd: [u8; 4],
+    /// `bpf_ktime_get_ns()` at the call, native-endian. Appended.
+    pub at_ns: [u8; 8],
 }
 
 #[repr(C)]
@@ -177,12 +188,17 @@ pub fn sys_enter_fchownat(ctx: TracePointContext) -> u32 {
 #[inline(always)]
 fn try_unlink(ctx: &TracePointContext) -> Result<(), i64> {
     let path_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
-    unlink_enter(path_uptr, &crate::scratch::SCRATCH_UNLINKAT)
+    let dirfd: u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    unlink_enter(dirfd, path_uptr, &crate::scratch::SCRATCH_UNLINKAT)
 }
 
 /// Shared with the raw `sys_enter` dispatcher (unlink/unlinkat).
 #[inline(always)]
-pub(crate) fn unlink_enter(path_uptr: u64, scratch: &crate::scratch::Scratch) -> Result<(), i64> {
+pub(crate) fn unlink_enter(
+    dirfd: u64,
+    path_uptr: u64,
+    scratch: &crate::scratch::Scratch,
+) -> Result<(), i64> {
     if path_uptr == 0 {
         return Ok(());
     }
@@ -216,6 +232,8 @@ pub(crate) fn unlink_enter(path_uptr: u64, scratch: &crate::scratch::Scratch) ->
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     // SAFETY: exe_dev and exe_ino are 16 adjacent bytes of the record.
     unsafe { crate::task::current_image_into(ev.exe_dev.as_mut_ptr()) };
+    ev.dirfd = (dirfd as u32).to_ne_bytes();
+    ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     entry.submit(0);
     Ok(())
 }
@@ -224,13 +242,17 @@ pub(crate) fn unlink_enter(path_uptr: u64, scratch: &crate::scratch::Scratch) ->
 fn try_rename(ctx: &TracePointContext) -> Result<(), i64> {
     let old_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     let new_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(40)).map_err(|_| -1i64)? };
-    rename_enter(old_uptr, new_uptr, &crate::scratch::SCRATCH_RENAMEAT2)
+    let old_dirfd: u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    let new_dirfd: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
+    rename_enter(old_dirfd, old_uptr, new_dirfd, new_uptr, &crate::scratch::SCRATCH_RENAMEAT2)
 }
 
 /// Shared with the raw `sys_enter` dispatcher (rename/renameat/renameat2).
 #[inline(always)]
 pub(crate) fn rename_enter(
+    old_dirfd: u64,
     old_uptr: u64,
+    new_dirfd: u64,
     new_uptr: u64,
     scratch: &crate::scratch::Scratch,
 ) -> Result<(), i64> {
@@ -274,6 +296,9 @@ pub(crate) fn rename_enter(
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     // SAFETY: exe_dev and exe_ino are 16 adjacent bytes of the record.
     unsafe { crate::task::current_image_into(ev.exe_dev.as_mut_ptr()) };
+    ev.old_dirfd = (old_dirfd as u32).to_ne_bytes();
+    ev.new_dirfd = (new_dirfd as u32).to_ne_bytes();
+    ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     entry.submit(0);
     Ok(())
 }

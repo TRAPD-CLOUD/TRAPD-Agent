@@ -8,8 +8,8 @@
 //! 3. [`RELEASED`] lists exactly this class revision, action and system,
 //! 4. the acting process is attributed by pid **and** start time.
 //!
-//! Everything here is pure. [`RELEASED`] is empty: an entry is the outcome of
-//! the release gate K6 (B-0028 §7), never of a build or a config.
+//! Everything here is pure. An entry of [`RELEASED`] is a decision of its own
+//! (B-0028 §7), never the outcome of a build or a config.
 
 /// Operating mode of a detector class. The order is the order of B-0028 §5:
 /// the smaller one is more restrictive.
@@ -85,14 +85,12 @@ pub const CLASSES: &[DetectorClass] = &[
     // indicator is the file of the victim, so nothing is quarantined.
     DetectorClass {
         id: "ransomware",
-        revision: 1,
-        rules: &[
-            "ransomware.high_entropy",
-            "ransomware.high_write_rate",
-            "ransomware.mass_modification",
-            "ransomware.rename_burst",
-            "ransomware.suspicious_extension",
-        ],
+        // 2: only `file_encryption`, which names the process and requires that it
+        // replaced existing documents. The host-wide indicators (write rate,
+        // entropy, renames, extensions) also fire for an ordinary installer and
+        // therefore only report. Critical programs are spared.
+        revision: 3,
+        rules: &["ransomware.file_encryption"],
         actions: &[
             (LocalAction::KillProcess, &[Os::Linux, Os::Windows]),
             (LocalAction::IsolateHost, &[Os::Linux, Os::Windows]),
@@ -117,7 +115,7 @@ pub fn class_of(rule_id: &str) -> Option<&'static DetectorClass> {
     CLASSES.iter().find(|c| c.rules.contains(&rule_id))
 }
 
-/// One combination that passed the release gate.
+/// One combination that may act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Release {
     pub class: &'static str,
@@ -128,7 +126,7 @@ pub struct Release {
     pub pilot_only: bool,
 }
 
-/// What passed the gate K6: nothing so far.
+/// What may run at all: nothing so far. See `docs/local-prevention.md`.
 pub const RELEASED: &[Release] = &[];
 
 /// How far an action of a class is released on `os`: `none`, `pilot` or `general`.
@@ -227,6 +225,10 @@ pub enum Withheld {
     NotPermitted,
     NotReleased,
     NoAttributedProcess,
+    /// The host cannot be used or reached without the process.
+    CriticalProcess,
+    /// Part of a service, or the first process of a container.
+    ServiceProcess,
     /// An exception names the program.
     Exception,
     /// An entry says "do not act", but not readably for what.
@@ -242,6 +244,8 @@ impl Withheld {
             Withheld::NotPermitted => "not_permitted",
             Withheld::NotReleased => "not_released",
             Withheld::NoAttributedProcess => "no_attributed_process",
+            Withheld::CriticalProcess => "critical_process",
+            Withheld::ServiceProcess => "service_process",
             Withheld::Exception => "exception",
             Withheld::ExceptionUnreadable => "exception_unreadable",
             Withheld::ImageUnknown => "image_unknown",
@@ -445,18 +449,47 @@ mod tests {
             .collect()
     }
 
-    /// Changing this test means that a combination passed the gate K6.
+    /// Changing this means that more may act. A general release needs the gate K6
+    /// (B-0028 §7).
     #[test]
     fn nothing_is_released() {
         assert!(RELEASED.is_empty());
+    }
+
+    /// What a pilot of the ransomware class on Linux permits, and nothing beside.
+    #[test]
+    fn a_ransomware_pilot_on_linux_permits_only_that() {
+        let released = [Release {
+            class: "ransomware",
+            revision: class_of("ransomware.file_encryption").unwrap().revision,
+            action: LocalAction::KillProcess,
+            os: Os::Linux,
+            pilot_only: true,
+        }];
+        let mut acted = false;
         for class in CLASSES {
             for s in settings() {
-                let policy = ClassPolicy::resolve([s], Some(100));
-                for os in [Os::Linux, Os::Windows] {
-                    assert!(acting(class, &policy, RELEASED, os).is_empty());
+                for now in [None, Some(100), Some(300)] {
+                    let policy = ClassPolicy::resolve([s.clone()], now);
+                    // 200 is the end of the longer pilot in `settings`.
+                    let approved = now == Some(100)
+                        && s.mode == Mode::Prevent
+                        && s.pilot.as_ref().is_some_and(|p| p.expires_at == 200)
+                        && s.actions.contains(&LocalAction::KillProcess)
+                        && class.id == "ransomware";
+                    let linux = acting(class, &policy, &released, Os::Linux);
+                    let expected: &[_] = if approved {
+                        &[LocalAction::KillProcess]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(linux, expected);
+                    acted |= approved;
+                    assert!(acting(class, &policy, &released, Os::Windows).is_empty());
                 }
             }
         }
+        assert!(acted);
     }
 
     /// B-0028, validation criteria: no combination widens prevention.
@@ -488,7 +521,7 @@ mod tests {
 
     #[test]
     fn a_pilot_ends_at_its_time_and_without_proven_time() {
-        let class = class_of("ransomware.high_entropy").unwrap();
+        let class = class_of("ransomware.file_encryption").unwrap();
         let released = all_released(true);
         let acts = |pilot, now| {
             let setting = ClassPolicy {
@@ -508,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_release_covers_one_revision_action_and_system() {
-        let class = class_of("ransomware.high_entropy").unwrap();
+        let class = class_of("ransomware.file_encryption").unwrap();
         let policy = ClassPolicy {
             mode: Mode::Prevent,
             actions: ACTIONS.to_vec(),
@@ -545,9 +578,24 @@ mod tests {
         assert!(acting(dump, &policy, &[release], Os::Linux).is_empty());
     }
 
+    /// An installer raises `high_write_rate` and `high_entropy` together. No
+    /// class holds them, so no setting, pilot or release makes them act.
+    #[test]
+    fn host_wide_indicators_are_in_no_class() {
+        for rule in [
+            "ransomware.high_entropy",
+            "ransomware.high_write_rate",
+            "ransomware.mass_modification",
+            "ransomware.rename_burst",
+            "ransomware.suspicious_extension",
+        ] {
+            assert!(class_of(rule).is_none(), "{rule}");
+        }
+    }
+
     #[test]
     fn no_action_without_an_attributed_process() {
-        let class = class_of("ransomware.high_write_rate").unwrap();
+        let class = class_of("ransomware.file_encryption").unwrap();
         let policy = ClassPolicy {
             mode: Mode::Prevent,
             actions: ACTIONS.to_vec(),
