@@ -20,6 +20,11 @@
 //! * a second report of an already-forwarded or held process is dropped (the
 //!   raw event-log record stays available as its own `Log` event).
 //!
+//! While one is held, later starts overtake it, and the backend evaluates in
+//! order of arrival: `curl` held for its command line arrived after the program
+//! it had downloaded. So the consumer asks the event-log collector to read at
+//! once ([`ProcessCreateMerger::take_audit_wanted`], [`audit_wanted`]).
+//!
 //! A `process.terminate` for a held process is queued behind it, so a consumer
 //! never sees a stop before its start. A stop that names its start time is
 //! queued only behind that generation; one that does not goes to the newest
@@ -29,16 +34,19 @@
 //! same process only with evidence of the same generation. Sensor reports carry
 //! the creation FILETIME and must agree on it. An audit record has none, but
 //! Windows writes 4688 / Sysmon 1 at process creation, so its record time must
-//! lie within [`CREATION_TOLERANCE`] of the sensor's creation time, and pid,
-//! parent and image must agree. Without that evidence, or when more than one
+//! lie close to the sensor's creation time ([`tolerance_ms`]), and pid, parent
+//! and image must agree. Without that evidence, or when more than one
 //! candidate fits, the reports stay separate events.
+//!
+//! The audit record can also arrive first. It is held until the sensor's report
+//! is there, or the start would go out twice, each half complete.
 //!
 //! Without ETW the 3 s poller is the sensor: it has the creation FILETIME and
 //! image digest but misses processes shorter than its interval, while 4688
 //! sees every process but has neither. Either may arrive first (the poller
-//! up to 3 s after creation, the event-log poll up to 5 s). With
-//! [`ProcessCreateMerger::set_audit_hold`] enabled, an audit create with no
-//! sensor counterpart yet is held for [`AUDIT_GRACE`]: a sensor report that
+//! up to 3 s after creation, the event-log poll up to 5 s). An audit create
+//! with no sensor counterpart yet is held ([`ProcessCreateMerger::hold_audit_for`]):
+//! a sensor report that
 //! arrives meanwhile becomes the event (start time, digest) and takes the
 //! audit record's missing fields; otherwise the audit create goes out as it
 //! is, without start time. A held audit create never suppresses a live report
@@ -58,9 +66,17 @@ pub const MERGE_GRACE: Duration = Duration::from_secs(8);
 /// How long an audit create waits for the poller to report the same process.
 /// Must exceed the poll interval (3 s) plus sampling and hashing latency.
 pub const AUDIT_GRACE: Duration = Duration::from_secs(5);
+/// How long an audit create waits for ETW to report the same process. ETW
+/// buffers are flushed every second.
+pub const ETW_GRACE: Duration = Duration::from_secs(3);
 /// How far an audit record's time may lie from the sensor's creation time and
-/// still describe the same process generation.
+/// still describe the same process generation. Sysmon stamps the record when
+/// its service writes it.
 const CREATION_TOLERANCE_MS: i64 = 2_000;
+/// The kernel stamps 4688 while it creates the process: within 1 ms of the
+/// sensor's time in 941 of 941 pairs under load, while Windows gave out a PID
+/// again after 350 ms. With the wider bound a reused PID fits two generations.
+const SECURITY_TOLERANCE_MS: i64 = 100;
 /// How long a forwarded create still suppresses a second report of itself.
 const SEEN_TTL: Duration = Duration::from_secs(60);
 /// Bound on remembered forwarded creates; the oldest are forgotten first.
@@ -68,6 +84,13 @@ const SEEN_CAP: usize = 4096;
 /// Bound on creates held at once. Beyond it the oldest is released early
 /// rather than growing without limit under a process storm.
 const HELD_CAP: usize = 1024;
+
+/// Wakes the event-log collector before its next regular poll.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn audit_wanted() -> &'static tokio::sync::Notify {
+    static WANTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &WANTED
+}
 
 struct Held {
     event: AgentEvent,
@@ -86,6 +109,8 @@ struct Ident {
     start: Option<u64>,
     /// Creation time in Unix ms: from `start`, or the audit record's time.
     created_ms: Option<i64>,
+    /// How far `created_ms` can be off, see [`tolerance_ms`].
+    tolerance_ms: i64,
 }
 
 struct Seen {
@@ -97,8 +122,10 @@ struct Seen {
 pub struct ProcessCreateMerger {
     held: Vec<Held>,
     seen: VecDeque<Seen>,
-    /// Hold audit creates for the poller (no ETW process provider).
-    audit_hold: bool,
+    /// How long an audit create waits for the sensor's report.
+    audit_grace: Option<Duration>,
+    /// A create was held for its audit record since the last question.
+    audit_wanted: bool,
 }
 
 fn create_of(event: &AgentEvent) -> Option<&ProcessCreateData> {
@@ -123,6 +150,15 @@ fn filetime_ms(ticks: u64) -> Option<i64> {
         .map(|unix| unix.div_euclid(10_000))
 }
 
+fn tolerance_ms(event: &AgentEvent) -> i64 {
+    let source = event.origin.as_ref().and_then(|o| o.source.as_deref());
+    if source.is_some_and(|s| s.starts_with("windows_eventlog:Security:")) {
+        SECURITY_TOLERANCE_MS
+    } else {
+        CREATION_TOLERANCE_MS
+    }
+}
+
 fn ident_of(event: &AgentEvent) -> Option<Ident> {
     let d = create_of(event)?;
     let created_ms = match d.process_start_time {
@@ -136,6 +172,7 @@ fn ident_of(event: &AgentEvent) -> Option<Ident> {
         exe: d.exe.clone(),
         start: d.process_start_time,
         created_ms,
+        tolerance_ms: tolerance_ms(event),
     })
 }
 
@@ -150,7 +187,7 @@ fn same_process(a: &Ident, b: &Ident) -> bool {
     }
     let close = matches!(
         (a.created_ms, b.created_ms),
-        (Some(x), Some(y)) if (x - y).abs() <= CREATION_TOLERANCE_MS
+        (Some(x), Some(y)) if (x - y).abs() <= a.tolerance_ms.min(b.tolerance_ms)
     );
     if !close {
         return false;
@@ -168,7 +205,7 @@ fn stop_fits(create: &Ident, stopped: u64) -> bool {
         Some(start) => start == stopped,
         None => matches!(
             (create.created_ms, filetime_ms(stopped)),
-            (Some(x), Some(y)) if (x - y).abs() <= CREATION_TOLERANCE_MS
+            (Some(x), Some(y)) if (x - y).abs() <= create.tolerance_ms
         ),
     }
 }
@@ -232,10 +269,16 @@ impl ProcessCreateMerger {
         Self::default()
     }
 
-    /// Hold audit creates until the poller can report the same process. Turn
-    /// this on while the poller is the live process sensor.
-    pub fn set_audit_hold(&mut self, on: bool) {
-        self.audit_hold = on;
+    /// Hold audit creates until the live sensor can report the same process:
+    /// [`ETW_GRACE`] with ETW, [`AUDIT_GRACE`] with the poller.
+    pub fn hold_audit_for(&mut self, grace: Duration) {
+        self.audit_grace = Some(grace);
+    }
+
+    /// Whether a create started to wait for its audit record since the last
+    /// call. Once per create, so a record that never comes asks only once.
+    pub fn take_audit_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.audit_wanted)
     }
 
     /// When the next held create must be released, if any.
@@ -410,16 +453,20 @@ impl ProcessCreateMerger {
             }
         }
 
-        let wait_for_cmdline = precise && extra.cmdline.is_empty();
-        let wait_for_poller = !precise && self.audit_hold;
-        if (wait_for_cmdline || wait_for_poller) && candidates.is_empty() {
+        let grace = if precise {
+            extra.cmdline.is_empty().then_some(MERGE_GRACE)
+        } else {
+            self.audit_grace
+        };
+        if let (Some(grace), true) = (grace, candidates.is_empty()) {
             if self.held.len() >= HELD_CAP {
                 let oldest = self.held.remove(0);
                 self.release(oldest, now, out);
             }
+            self.audit_wanted |= precise;
             self.held.push(Held {
                 event,
-                deadline: now + if precise { MERGE_GRACE } else { AUDIT_GRACE },
+                deadline: now + grace,
                 trailing: Vec::new(),
             });
             return;
@@ -874,7 +921,7 @@ mod tests {
 
     fn polling_merger() -> ProcessCreateMerger {
         let mut m = ProcessCreateMerger::new();
-        m.set_audit_hold(true);
+        m.hold_audit_for(AUDIT_GRACE);
         m
     }
 
@@ -970,10 +1017,97 @@ mod tests {
     }
 
     #[test]
-    fn audit_creates_are_not_held_while_etw_is_the_sensor() {
+    fn audit_creates_are_not_held_unless_asked_for() {
         let t0 = Instant::now();
         let mut m = ProcessCreateMerger::new();
         assert_eq!(creates(&m.process(vec![audit(7, "x")], t0)).len(), 1);
+    }
+
+    fn etw_merger() -> ProcessCreateMerger {
+        let mut m = ProcessCreateMerger::new();
+        m.hold_audit_for(ETW_GRACE);
+        m
+    }
+
+    #[test]
+    fn an_audit_create_etw_never_reports_goes_out_after_the_grace() {
+        let t0 = Instant::now();
+        let mut m = etw_merger();
+        assert!(m.process(vec![audit(7, "x")], t0).is_empty());
+        assert_eq!(creates(&m.flush_due(t0 + ETW_GRACE)).len(), 1);
+    }
+
+    #[test]
+    fn audit_first_then_etw_yields_one_complete_event() {
+        let t0 = Instant::now();
+        let mut m = etw_merger();
+        assert!(m.process(vec![audit(7, "certutil x")], t0).is_empty());
+        let out = m.process(vec![precise(7, "")], t0);
+        let c = creates(&out);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].cmdline, "certutil x");
+        assert_eq!(c[0].process_start_time, Some(START + 7));
+        assert!(m.next_deadline().is_none());
+    }
+
+    /// Under load Windows gave out a PID again after 350 ms, for the same
+    /// program under the same parent.
+    #[test]
+    fn a_quickly_reused_pid_keeps_each_command_line_with_its_own_start() {
+        const GAP: u64 = 350 * 10_000;
+        let sensor = |generation: u64| {
+            let mut e = precise(7, "");
+            create_mut(&mut e).unwrap().process_start_time = Some(START + 7 + generation * GAP);
+            e
+        };
+        let security = |generation: u64| {
+            let mut e = audit(7, &format!("tool {generation}"));
+            e.timestamp += chrono::Duration::milliseconds(350 * generation as i64 + 1);
+            e.origin.as_mut().unwrap().source = Some("windows_eventlog:Security:4688".into());
+            e
+        };
+        let orders = [
+            vec![
+                sensor(0),
+                sensor(1),
+                sensor(2),
+                security(0),
+                security(1),
+                security(2),
+            ],
+            vec![
+                security(0),
+                security(1),
+                security(2),
+                sensor(0),
+                sensor(1),
+                sensor(2),
+            ],
+            // The record of a start nobody reported yet, next to a waiting one.
+            vec![
+                sensor(0),
+                security(1),
+                security(0),
+                sensor(1),
+                sensor(2),
+                security(2),
+            ],
+        ];
+        for order in orders {
+            let t0 = Instant::now();
+            let mut m = etw_merger();
+            let out = m.process(order, t0);
+            let mut got: Vec<_> = creates(&out)
+                .iter()
+                .map(|c| (c.process_start_time, c.cmdline.clone()))
+                .collect();
+            got.sort();
+            let want: Vec<_> = (0..3)
+                .map(|g| (Some(START + 7 + g * GAP), format!("tool {g}")))
+                .collect();
+            assert_eq!(got, want);
+            assert!(m.next_deadline().is_none());
+        }
     }
 
     #[test]
@@ -1033,5 +1167,20 @@ mod tests {
         assert_eq!(creates(&m.flush_due(t0 + AUDIT_GRACE)).len(), 1);
         let out = m.process(vec![polled(7, "x")], t0 + AUDIT_GRACE);
         assert_eq!(creates(&out).len(), 1);
+    }
+
+    #[test]
+    fn only_a_sensor_create_without_command_line_asks_for_the_audit_record_once() {
+        let t0 = Instant::now();
+        let mut m = ProcessCreateMerger::new();
+        m.hold_audit_for(AUDIT_GRACE);
+        m.process(vec![precise(7, "certutil x")], t0);
+        assert!(!m.take_audit_wanted(), "complete");
+        m.process(vec![audit(8, "certutil y")], t0);
+        assert!(!m.take_audit_wanted(), "waits for the poller, not the log");
+        m.process(vec![precise(9, "")], t0);
+        assert!(m.take_audit_wanted());
+        m.process(vec![precise(10, "certutil z")], t0);
+        assert!(!m.take_audit_wanted(), "still held, but already asked");
     }
 }
