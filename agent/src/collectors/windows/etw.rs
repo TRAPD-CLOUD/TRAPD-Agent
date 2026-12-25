@@ -1243,20 +1243,19 @@ impl DecodeState {
                         }
                         crate::deception::activity::record_exec(&data.username, &data.exe);
                         crate::detection::accessor_correlation::record_process(&data);
-                        // `Add-Type` compiling under PowerShell: check the
-                        // PowerShell parent's AMSI/ETW prologues now rather
-                        // than at the next sweep.
+                        // `Add-Type` compiling under PowerShell: scan the
+                        // PowerShell parent now and in the next seconds
+                        // rather than at the next sweep.
                         if let Some(parent_start) = data.parent_start_time {
-                            if crate::collectors::win_api_integrity::is_compiler_under_powershell(
+                            use crate::collectors::win_scan_trigger as trigger;
+                            if trigger::is_compiler_under_powershell(
                                 &data.exe,
                                 data.parent_exe.as_deref(),
                             ) {
-                                crate::collectors::win_api_integrity::request_scan(
-                                    crate::collectors::win_api_integrity::ScanRequest {
-                                        pid: data.ppid,
-                                        process_start_time: parent_start,
-                                        reason: crate::collectors::win_api_integrity::TRIGGER_COMPILER_UNDER_POWERSHELL,
-                                    },
+                                trigger::request_scan(
+                                    data.ppid,
+                                    parent_start,
+                                    trigger::COMPILER_UNDER_POWERSHELL,
                                 );
                             }
                         }

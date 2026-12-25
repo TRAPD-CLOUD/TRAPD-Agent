@@ -45,6 +45,24 @@
     "technique": "T1620"
   },
   {
+    "id": "evasion.amsi_patched",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "evasion.etw_patched",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.006"
+  },
+  {
     "id": "injection.ld_preload_runtime",
     "base": "high",
     "max": "critical",

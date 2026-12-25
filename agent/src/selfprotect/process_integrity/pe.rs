@@ -45,8 +45,20 @@ pub struct Section {
     pub characteristics: u32,
 }
 
+/// Identifies one build of an image. The loader leaves these header fields as
+/// they are, so the file and the mapped image of the same build agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageStamp {
+    /// PE32+ (64-bit) image; `false` for PE32 (32-bit).
+    pub pe32_plus: bool,
+    pub time_date_stamp: u32,
+    pub size_of_image: u32,
+    pub checksum: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeInfo {
+    pub stamp: ImageStamp,
     pub image_base: u64,
     pub size_of_image: u32,
     pub sections: Vec<Section>,
@@ -71,8 +83,17 @@ fn u64_at(b: &[u8], o: usize) -> Result<u64, PeError> {
         .ok_or(PeError::Truncated)
 }
 
-/// Parse the headers of a 64-bit PE (PE32+) image.
-pub fn parse(b: &[u8]) -> Result<PeInfo, PeError> {
+/// Offsets into the headers shared by the file and the mapped image.
+struct Headers {
+    sections: usize,
+    section_table: usize,
+    image_base: u64,
+    stamp: ImageStamp,
+    export_dir: (u32, u32),
+    reloc_dir: (u32, u32),
+}
+
+fn headers(b: &[u8]) -> Result<Headers, PeError> {
     if b.get(0..2) != Some(b"MZ") {
         return Err(PeError::BadMagic);
     }
@@ -81,24 +102,52 @@ pub fn parse(b: &[u8]) -> Result<PeInfo, PeError> {
         return Err(PeError::BadMagic);
     }
     let coff = pe + 4;
-    let n_sections = u16_at(b, coff + 2)? as usize;
-    let opt_size = u16_at(b, coff + 16)? as usize;
     let opt = coff + 20;
-    if u16_at(b, opt)? != 0x20b {
+    let (pe32_plus, image_base, dirs) = match u16_at(b, opt)? {
+        0x20b => (true, u64_at(b, opt + 24)?, opt + 112),
+        0x10b => (false, u64::from(u32_at(b, opt + 28)?), opt + 96),
+        _ => return Err(PeError::Unsupported("unknown optional header")),
+    };
+    let dir = |i: usize| Ok((u32_at(b, dirs + i * 8)?, u32_at(b, dirs + i * 8 + 4)?));
+    Ok(Headers {
+        sections: u16_at(b, coff + 2)? as usize,
+        section_table: opt + u16_at(b, coff + 16)? as usize,
+        image_base,
+        stamp: ImageStamp {
+            pe32_plus,
+            time_date_stamp: u32_at(b, coff + 4)?,
+            size_of_image: u32_at(b, opt + 56)?,
+            checksum: u32_at(b, opt + 64)?,
+        },
+        export_dir: dir(0)?,
+        reloc_dir: dir(5)?,
+    })
+}
+
+/// Build stamp and export directory `(rva, size)` from the first bytes of an
+/// image. Needs no section table, so one page of a mapped image is enough.
+pub fn stamp_and_exports(b: &[u8]) -> Result<(ImageStamp, (u32, u32)), PeError> {
+    headers(b).map(|h| (h.stamp, h.export_dir))
+}
+
+/// Parse the headers of a 64-bit PE (PE32+) image.
+pub fn parse(b: &[u8]) -> Result<PeInfo, PeError> {
+    let info = parse_any(b)?;
+    if !info.stamp.pe32_plus {
         return Err(PeError::Unsupported("not PE32+"));
     }
-    if n_sections > 96 {
+    Ok(info)
+}
+
+/// Parse the headers of a 64-bit (PE32+) or 32-bit (PE32) image.
+pub fn parse_any(b: &[u8]) -> Result<PeInfo, PeError> {
+    let h = headers(b)?;
+    if h.sections > 96 {
         return Err(PeError::Unsupported("too many sections"));
     }
-    let image_base = u64_at(b, opt + 24)?;
-    let size_of_image = u32_at(b, opt + 56)?;
-    let dirs = opt + 112;
-    let export_dir = (u32_at(b, dirs)?, u32_at(b, dirs + 4)?);
-    let reloc_dir = (u32_at(b, dirs + 5 * 8)?, u32_at(b, dirs + 5 * 8 + 4)?);
-    let mut sections = Vec::with_capacity(n_sections);
-    let table = opt + opt_size;
-    for i in 0..n_sections {
-        let s = table + i * 40;
+    let mut sections = Vec::with_capacity(h.sections);
+    for i in 0..h.sections {
+        let s = h.section_table + i * 40;
         let raw = b.get(s..s + 8).ok_or(PeError::Truncated)?;
         let end = raw.iter().position(|&c| c == 0).unwrap_or(8);
         sections.push(Section {
@@ -111,11 +160,12 @@ pub fn parse(b: &[u8]) -> Result<PeInfo, PeError> {
         });
     }
     Ok(PeInfo {
-        image_base,
-        size_of_image,
+        stamp: h.stamp,
+        image_base: h.image_base,
+        size_of_image: h.stamp.size_of_image,
         sections,
-        export_dir,
-        reloc_dir,
+        export_dir: h.export_dir,
+        reloc_dir: h.reloc_dir,
     })
 }
 
@@ -137,13 +187,56 @@ impl PeInfo {
         self.sections.iter().find_map(|s| {
             let size = s.virtual_size.max(s.raw_size);
             (rva >= s.virtual_address && rva - s.virtual_address < size.min(s.raw_size))
-                .then(|| (s.raw_ptr + (rva - s.virtual_address)) as usize)
+                .then(|| s.raw_ptr as usize + (rva - s.virtual_address) as usize)
         })
     }
 }
 
+/// Where a named export leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Export {
+    Rva(u32),
+    /// The export names a function of another module.
+    Forwarded,
+    /// No such name, or the export tables are damaged.
+    Missing,
+}
+
 /// RVA of a named, non-forwarded export.
 pub fn export_rva(b: &[u8], info: &PeInfo, name: &str) -> Option<u32> {
+    match find_export(b, info, name) {
+        Export::Rva(rva) => Some(rva),
+        Export::Forwarded | Export::Missing => None,
+    }
+}
+
+pub fn find_export(b: &[u8], info: &PeInfo, name: &str) -> Export {
+    lookup_export(b, info, name).unwrap_or(Export::Missing)
+}
+
+/// As [`find_export`] on the export directory read from a mapped image:
+/// `dir` holds its first bytes, `(rva, size)` is the directory's place there.
+pub fn find_mapped_export(dir: &[u8], at: (u32, u32), stamp: ImageStamp, name: &str) -> Export {
+    let len = u32::try_from(dir.len()).unwrap_or(u32::MAX);
+    let info = PeInfo {
+        stamp,
+        image_base: 0,
+        size_of_image: stamp.size_of_image,
+        sections: vec![Section {
+            name: String::new(),
+            virtual_address: at.0,
+            virtual_size: len,
+            raw_ptr: 0,
+            raw_size: len,
+            characteristics: 0,
+        }],
+        export_dir: at,
+        reloc_dir: (0, 0),
+    };
+    find_export(dir, &info, name)
+}
+
+fn lookup_export(b: &[u8], info: &PeInfo, name: &str) -> Option<Export> {
     let (dir_rva, dir_size) = info.export_dir;
     if dir_rva == 0 {
         return None;
@@ -161,9 +254,9 @@ pub fn export_rva(b: &[u8], info: &PeInfo, name: &str) -> Option<u32> {
             let rva = u32_at(b, funcs + ord * 4).ok()?;
             // A function RVA inside the export directory is a forwarder string.
             if rva >= dir_rva && rva < dir_rva.saturating_add(dir_size) {
-                return None;
+                return Some(Export::Forwarded);
             }
-            return Some(rva);
+            return Some(Export::Rva(rva));
         }
     }
     None
@@ -177,12 +270,17 @@ pub struct Reloc {
     pub kind: u8,
 }
 
-/// Base relocations whose target starts inside `[text_rva, text_rva + len)`.
-pub fn relocations_in(b: &[u8], info: &PeInfo, text_rva: u32, len: usize) -> Vec<Reloc> {
-    let mut out = Vec::new();
+/// Calls `f(rva, kind)` for every base relocation in a page that `wanted`
+/// accepts (by the page's RVA). Stops at the first malformed block.
+fn each_relocation(
+    b: &[u8],
+    info: &PeInfo,
+    wanted: impl Fn(u64) -> bool,
+    mut f: impl FnMut(u64, u8),
+) {
     let (rva, size) = info.reloc_dir;
     let Some(start) = (rva != 0).then(|| info.rva_to_offset(rva)).flatten() else {
-        return out;
+        return;
     };
     let end = (start + size as usize).min(b.len());
     let mut p = start;
@@ -190,27 +288,134 @@ pub fn relocations_in(b: &[u8], info: &PeInfo, text_rva: u32, len: usize) -> Vec
         let (Ok(page), Ok(block)) = (u32_at(b, p), u32_at(b, p + 4)) else {
             break;
         };
-        let block = block as usize;
+        let (page, block) = (u64::from(page), block as usize);
         if block < 8 || p + block > end {
             break;
         }
-        for e in (p + 8..p + block).step_by(2) {
-            let Ok(entry) = u16_at(b, e) else { break };
-            let kind = (entry >> 12) as u8;
-            if kind == 0 {
-                continue;
-            }
-            let target = page as usize + (entry & 0x0fff) as usize;
-            if target >= text_rva as usize && target < text_rva as usize + len {
-                out.push(Reloc {
-                    offset: target - text_rva as usize,
-                    kind,
-                });
+        if wanted(page) {
+            for e in (p + 8..p + block).step_by(2) {
+                let Ok(entry) = u16_at(b, e) else { break };
+                let kind = (entry >> 12) as u8;
+                if kind != 0 {
+                    f(page + u64::from(entry & 0x0fff), kind);
+                }
             }
         }
         p += block;
     }
+}
+
+/// Base relocations whose target starts inside `[text_rva, text_rva + len)`.
+pub fn relocations_in(b: &[u8], info: &PeInfo, text_rva: u32, len: usize) -> Vec<Reloc> {
+    let mut out = Vec::new();
+    let (from, to) = (u64::from(text_rva), u64::from(text_rva) + len as u64);
+    each_relocation(
+        b,
+        info,
+        |_| true,
+        |target, kind| {
+            if target >= from && target < to {
+                out.push(Reloc {
+                    offset: (target - from) as usize,
+                    kind,
+                });
+            }
+        },
+    );
     out
+}
+
+/// Longest range [`expected_range`] serves: function starts, not code.
+pub const MAX_RANGE: usize = 64;
+
+/// A few bytes of an image as the loader should have left them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedBytes {
+    pub bytes: Vec<u8>,
+    /// Per byte: `false` when its value cannot be predicted (a relocation type
+    /// this reader does not know). Such a byte is no difference.
+    pub known: Vec<bool>,
+}
+
+impl ExpectedBytes {
+    /// Offset of the first byte of `actual` that differs. A shorter `actual`
+    /// differs where it ends.
+    pub fn first_difference(&self, actual: &[u8]) -> Option<usize> {
+        (0..self.bytes.len())
+            .find(|&i| self.known.get(i) == Some(&true) && actual.get(i) != self.bytes.get(i))
+    }
+}
+
+/// `len` bytes at `rva` with the relocations for a load at `base` applied,
+/// also those of a field that only partly lies in the range. `None` unless the
+/// whole range is raw data of one executable section.
+pub fn expected_range(
+    file: &[u8],
+    info: &PeInfo,
+    rva: u32,
+    len: usize,
+    base: u64,
+) -> Option<ExpectedBytes> {
+    if len == 0 || len > MAX_RANGE || info.reloc_dir.1 > MAX_RELOCATION_BYTES {
+        return None;
+    }
+    let raw = |rva: u64, len: usize| -> Option<&[u8]> {
+        let first = info.rva_to_offset(u32::try_from(rva).ok()?)?;
+        let last = info.rva_to_offset(u32::try_from(rva + len as u64 - 1).ok()?)?;
+        (last.checked_sub(first)? == len - 1).then(|| file.get(first..=last))?
+    };
+    let section = info
+        .sections
+        .iter()
+        .find(|s| rva >= s.virtual_address && rva - s.virtual_address < s.raw_size)?;
+    let from = u64::from(rva);
+    let to = from + len as u64;
+    if section.characteristics & SCN_MEM_EXECUTE == 0
+        || to > u64::from(section.virtual_address) + u64::from(section.raw_size)
+    {
+        return None;
+    }
+    let mut out = ExpectedBytes {
+        bytes: raw(from, len)?.to_vec(),
+        known: vec![true; len],
+    };
+    let delta = base.wrapping_sub(info.image_base);
+    each_relocation(
+        file,
+        info,
+        // The last field of a page reaches at most 7 bytes into the next one.
+        |page| page < to && page + 0x1000 + 8 > from,
+        |target, kind| {
+            let field = match kind {
+                10 => raw(target, 8).and_then(|b| b.try_into().ok()).map(|b| {
+                    u64::from_le_bytes(b)
+                        .wrapping_add(delta)
+                        .to_le_bytes()
+                        .to_vec()
+                }),
+                3 => raw(target, 4).and_then(|b| b.try_into().ok()).map(|b| {
+                    u32::from_le_bytes(b)
+                        .wrapping_add(delta as u32)
+                        .to_le_bytes()
+                        .to_vec()
+                }),
+                _ => None,
+            };
+            let width = if kind == 3 { 4 } else { 8 };
+            for i in 0..width {
+                let at = target + i as u64;
+                if at < from || at >= to {
+                    continue;
+                }
+                let o = (at - from) as usize;
+                match &field {
+                    Some(f) => out.bytes[o] = f[i],
+                    None => out.known[o] = false,
+                }
+            }
+        },
+    );
+    Some(out)
 }
 
 /// The code section as the loader should have left it in memory.
@@ -339,7 +544,7 @@ pub(crate) mod fixtures {
         put(&mut f, opt + 56, &0x6000u32.to_le_bytes());
         let dirs = opt + 112;
         put(&mut f, dirs, &0x3000u32.to_le_bytes());
-        put(&mut f, dirs + 4, &0x200u32.to_le_bytes());
+        put(&mut f, dirs + 4, &0x400u32.to_le_bytes());
         put(&mut f, dirs + 40, &0x4000u32.to_le_bytes());
         put(&mut f, dirs + 44, &0x400u32.to_le_bytes());
         let table = opt + 240;
@@ -454,6 +659,142 @@ mod tests {
         let file = sample();
         assert!(parse(&file[..0x90]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    /// The PE32 form of `build`: same layout, 32-bit optional header.
+    fn sample32() -> Vec<u8> {
+        let mut f = sample();
+        let opt = 0x84 + 20;
+        f[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        f[opt + 28..opt + 32].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        let dirs: Vec<u8> = f[opt + 112..opt + 112 + 48].to_vec();
+        f[opt + 96..opt + 96 + 48].copy_from_slice(&dirs);
+        f
+    }
+
+    #[test]
+    fn thirty_two_bit_images_are_read_only_on_request() {
+        let file = sample32();
+        assert_eq!(parse(&file), Err(PeError::Unsupported("not PE32+")));
+        let info = parse_any(&file).unwrap();
+        assert!(!info.stamp.pe32_plus);
+        assert_eq!(info.image_base, 0x1000_0000);
+        assert_eq!(export_rva(&file, &info, "EtwEventWrite"), Some(0x1100));
+        // The HIGHLOW field moves with the image.
+        let want = expected_range(&file, &info, 0x1020, 4, 0x7700_0000).unwrap();
+        assert_eq!(want.bytes, 0x7700_0000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_range_carries_relocations_that_only_partly_overlap_it() {
+        let file = sample();
+        let info = parse(&file).unwrap();
+        let base = IMAGE_BASE + 0x1234_5600_0000;
+        let field = (base + 0x1234).to_le_bytes();
+        // DIR64 at 0x1010..0x1018: cut at its start, at its end, and inside.
+        for (rva, len) in [(0x1008u32, 12usize), (0x1014, 8), (0x1011, 3)] {
+            let got = expected_range(&file, &info, rva, len, base).unwrap();
+            assert_eq!(got.bytes.len(), len);
+            for (i, byte) in got.bytes.iter().enumerate() {
+                let at = rva as usize + i;
+                let want = if (0x1010..0x1018).contains(&at) {
+                    field[at - 0x1010]
+                } else {
+                    0x90
+                };
+                assert_eq!(*byte, want, "{rva:#x}+{i}");
+            }
+            assert!(got.known.iter().all(|k| *k));
+        }
+        // The same answer as the whole-section reconstruction.
+        let sec = info.text().unwrap().clone();
+        let text = expected_text(&file, &info, &sec, base).unwrap();
+        assert_eq!(
+            expected_range(&file, &info, 0x1000, 64, base)
+                .unwrap()
+                .bytes,
+            text.bytes[..64]
+        );
+    }
+
+    #[test]
+    fn a_range_ignores_bytes_of_unknown_relocations_only() {
+        let file = build(&[0x90; 64], &[(0x04, 5)], &[]);
+        let info = parse(&file).unwrap();
+        let want = expected_range(&file, &info, 0x1000, 16, IMAGE_BASE).unwrap();
+        let mut memory = want.bytes.clone();
+        memory[4..12].fill(0xee);
+        assert_eq!(want.first_difference(&memory), None);
+        memory[12] = 0xee;
+        assert_eq!(want.first_difference(&memory), Some(12));
+        assert_eq!(want.first_difference(&want.bytes[..14]), Some(14));
+    }
+
+    #[test]
+    fn a_range_outside_code_or_raw_data_is_refused() {
+        let file = sample();
+        let info = parse(&file).unwrap();
+        let get = |rva, len| expected_range(&file, &info, rva, len, IMAGE_BASE);
+        assert!(get(0x1000, 0).is_none());
+        assert!(get(0x1000, MAX_RANGE + 1).is_none());
+        assert!(get(0x2ff8, 16).is_none(), "runs past the section");
+        assert!(get(0x3000, 16).is_none(), "not executable");
+        assert!(get(0x9000, 16).is_none(), "outside every section");
+        assert!(get(u32::MAX, 16).is_none());
+    }
+
+    #[test]
+    fn a_mapped_export_directory_answers_like_the_file() {
+        let file = sample();
+        let (stamp, at) = stamp_and_exports(&file[..0x400]).unwrap();
+        assert_eq!(at, (0x3000, 0x400));
+        let dir = &file[0x2400..0x2800];
+        assert_eq!(
+            find_mapped_export(dir, at, stamp, "EtwEventWrite"),
+            Export::Rva(0x1100)
+        );
+        assert_eq!(find_mapped_export(dir, at, stamp, "Fwd"), Export::Forwarded);
+        assert_eq!(
+            find_mapped_export(&dir[..0x120], at, stamp, "EtwEventWrite"),
+            Export::Missing,
+            "truncated"
+        );
+    }
+
+    /// Hostile input: every header byte and table entry set to extreme values,
+    /// and every truncation. Nothing may panic, whatever comes out.
+    #[test]
+    fn damaged_images_never_panic() {
+        let walk = |f: &[u8]| {
+            let _ = stamp_and_exports(f);
+            if let Ok(info) = parse_any(f) {
+                for name in ["EtwEventWrite", "Fwd", ""] {
+                    if let Export::Rva(rva) = find_export(f, &info, name) {
+                        let _ = expected_range(f, &info, rva, 24, u64::MAX);
+                    }
+                }
+                for rva in [0u32, 0x1000, 0x1ff8, u32::MAX - 3] {
+                    let _ = expected_range(f, &info, rva, 24, 0);
+                }
+                let _ = relocations_in(f, &info, 0x1000, 0x2000);
+            }
+        };
+        for file in [sample(), sample32()] {
+            let interesting = (0..0x250).chain(0x2400..0x2428).chain(0x2800..0x2810);
+            for at in interesting {
+                for value in [0u8, 1, 0x7f, 0x80, 0xff] {
+                    let mut f = file.clone();
+                    f[at] = value;
+                    walk(&f);
+                    let end = (at + 4).min(f.len());
+                    f[at..end].fill(value);
+                    walk(&f);
+                }
+            }
+            for len in (0..file.len()).step_by(7) {
+                walk(&file[..len]);
+            }
+        }
     }
 
     #[test]

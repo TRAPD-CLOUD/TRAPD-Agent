@@ -1,12 +1,13 @@
 # ATT&CK coverage of the detection rule catalog
 
-Generated from `crates/trapd-detection/src/catalog.rs` by
-`TRAPD_UPDATE_CATALOG=1 cargo test -p trapd-detection catalog`. A technique is
+Generated once from the catalog of the retired agent rule engine; the generator
+is gone, so changes to `crates/trapd-detection/sensor-rules.json` and
+`rule-catalog.json` are carried over by hand. A technique is
 listed when a rule exists for it. That says nothing about detection quality:
 the per-technique true-positive and false-positive rates still have to be
 measured (adversary emulation and a week of idle use per host profile).
 
-142 rules, 91 techniques.
+144 rules, 91 techniques.
 
 | Tactic | Techniques | Rules | alert | signal | shadow |
 |---|---|---|---|---|---|
@@ -14,7 +15,7 @@ measured (adversary emulation and a week of idle use per host profile).
 | TA0002 Execution | 9 | 14 | 7 | 3 | 4 |
 | TA0003 Persistence | 20 | 30 | 16 | 6 | 8 |
 | TA0004 Privilege Escalation | 7 | 12 | 11 | 0 | 1 |
-| TA0005 Defense Evasion | 26 | 38 | 22 | 4 | 12 |
+| TA0005 Defense Evasion | 26 | 40 | 24 | 4 | 12 |
 | TA0006 Credential Access | 15 | 18 | 14 | 3 | 1 |
 | TA0007 Discovery | 3 | 3 | 1 | 2 | 0 |
 | TA0008 Lateral Movement | 1 | 1 | 1 | 0 | 0 |
@@ -101,10 +102,10 @@ measured (adversary emulation and a week of idle use per host profile).
 | T1218.011 | `lolbin.rundll32_script` (shadow), `lolbin.rundll32_no_args` (shadow), `lolbin.rundll32_remote` (shadow) |
 | T1222.002 | `evasion.chattr_tamper` (shadow) |
 | T1562 | `selfprotect.unclean_shutdown` (signal) |
-| T1562.001 | `evasion.security_service_stopped` (alert), `defense_evasion.amsi_bypass` (shadow), `defense_evasion.defender_tamper` (alert), `defense_evasion.defender_exclusion` (alert), `defense_evasion.defender_disabled` (alert) |
+| T1562.001 | `evasion.amsi_patched` (alert), `evasion.security_service_stopped` (alert), `defense_evasion.amsi_bypass` (shadow), `defense_evasion.defender_tamper` (alert), `defense_evasion.defender_exclusion` (alert), `defense_evasion.defender_disabled` (alert) |
 | T1562.002 | `defense_evasion.eventlog_disabled` (shadow), `defense_evasion.audit_policy_disabled` (shadow), `selfprotect.audit_policy_changed` (alert) |
 | T1562.004 | `evasion.firewall_disabled` (shadow) |
-| T1562.006 | `selfprotect.etw_session_stopped` (alert) |
+| T1562.006 | `evasion.etw_patched` (alert), `selfprotect.etw_session_stopped` (alert) |
 | T1562.009 | `defense_evasion.boot_config_tamper` (shadow) |
 | T1562.012 | `evasion.audit_rules_cleared` (alert) |
 | T1564.001 | `evasion.hidden_exec_in_temp` (alert) |

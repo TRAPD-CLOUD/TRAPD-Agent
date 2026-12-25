@@ -64,7 +64,7 @@ fn classification(class: &str, action: &str, data: &impl Lookup) -> (u64, u64) {
     match (class, action) {
         ("process", "create" | "exec" | "fork") => (1007, 1),
         ("process", "terminate") => (1007, 2),
-        ("process", "ptrace") => (1007, 3),
+        ("process", "ptrace" | "process_access") => (1007, 3),
         ("process", "setuid" | "privilege_change") => (1007, 5),
         ("filesystem", "create") => (1001, 1),
         ("filesystem", "modify" | "integrity_violation") => (1001, 3),
@@ -297,6 +297,7 @@ fn prepare_parts<'a>(
         "child_pid",
         "target_pid",
         "sender_pid",
+        "source_pid",
         "uid",
         "gid",
     ] {
@@ -419,6 +420,29 @@ fn convert(v: &Value, data: &Value) -> Result<Value, ContractError> {
                     data,
                     &["target_comm", "target_name"],
                 );
+            }
+            if action == "process_access" {
+                let party = |pid: &str, exe: &str| {
+                    let mut p = json!({});
+                    copy(&mut p, "pid", data, &[pid]);
+                    if let Some(path) = data
+                        .get(exe)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        p["file"] = file(path);
+                    }
+                    p
+                };
+                out["actor"] = json!({"process": party("source_pid", "source_exe")});
+                if let Some(name) = data
+                    .get("source_user")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out["actor"]["user"] = json!({"name":name});
+                }
+                out["process"] = party("target_pid", "target_exe");
             }
             copy(&mut out, "exit_code", data, &["exit_code"]);
         }
@@ -620,11 +644,15 @@ const READ_KEYS: &[&str] = &[
     "rule_id",
     "sender_pid",
     "server_addr",
+    "source_exe",
+    "source_pid",
+    "source_user",
     "src_addr",
     "src_port",
     "state",
     "success",
     "target_comm",
+    "target_exe",
     "target_name",
     "target_pid",
     "title",
@@ -1166,6 +1194,23 @@ mod typed {
                     user: None,
                 });
                 doc.process = Some(tracee);
+                doc.exit_code = pick(data, &["exit_code"]);
+            }
+            1007 if action == "process_access" => {
+                let party = |pid: &str, exe: &str| Process {
+                    pid: pick(data, &[pid]),
+                    file: nonempty_str(data.field(exe)).map(file),
+                    ..Process::default()
+                };
+                let source = party("source_pid", "source_exe");
+                let target = party("target_pid", "target_exe");
+                let user = nonempty_str(data.field("source_user")).map(|name| User { name });
+                demote = (source.pid.is_none() && user.is_none()) || target.pid.is_none();
+                doc.actor = Some(Actor {
+                    process: Some(source),
+                    user,
+                });
+                doc.process = Some(target);
                 doc.exit_code = pick(data, &["exit_code"]);
             }
             1007 => {
@@ -2086,6 +2131,19 @@ mod tests {
                 "process",
                 "ptrace",
                 with(json!({"request":16,"target_pid":11})),
+            ),
+            (
+                "process",
+                "process_access",
+                json!({"kind":"open_process","source_pid":10,"source_exe":"C:\\Temp\\a.exe",
+                "source_user":"LAB\\alice","target_pid":11,"target_exe":"C:\\Windows\\System32\\lsass.exe",
+                "granted_access":"0x1010","access_classes":["vm_read"],"repeats":0}),
+            ),
+            (
+                "process",
+                "process_access",
+                json!({"kind":"remote_thread","source_pid":10,"target_pid":11,
+                "access_classes":[],"target_tid":12,"repeats":3}),
             ),
             (
                 "user",

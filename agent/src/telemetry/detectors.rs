@@ -675,6 +675,27 @@ mod tests {
     }
 
     #[test]
+    fn process_access_runs_only_when_its_sensor_says_it_delivers() {
+        for (label, state) in [
+            (None, None),
+            (Some("off"), Some(CapabilityState::DisabledByPolicy)),
+            (Some("etw"), Some(CapabilityState::Running)),
+            (Some("shed"), Some(CapabilityState::Unavailable)),
+            (Some("unavailable"), Some(CapabilityState::Unavailable)),
+        ] {
+            let coverage = Coverage {
+                process_access_sensor: label.map(str::to_string),
+                ..Coverage::default()
+            };
+            assert_eq!(
+                cap(&snapshot(&coverage), "process_access"),
+                state,
+                "{label:?}"
+            );
+        }
+    }
+
+    #[test]
     fn stalled_component_overrides_running_state() {
         started("DetectorsTestStalled");
         let coverage = Coverage {

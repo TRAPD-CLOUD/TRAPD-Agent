@@ -57,14 +57,15 @@ def map_strings(value, fn):
 
 
 def account_names(value, key=""):
-    """Account names anywhere in an event: *username fields and user objects."""
+    """Account names anywhere in an event: *username and source_user
+    fields and user objects."""
     if isinstance(value, list):
         return {n for v in value for n in account_names(v, key)}
     if not isinstance(value, dict):
         return set()
     names = set()
     for k, v in value.items():
-        if isinstance(v, str) and v and (k.endswith("username") or (k == "name" and key.endswith("user"))):
+        if isinstance(v, str) and v and (k.endswith("username") or k == "source_user" or (k == "name" and key.endswith("user"))):
             names.add(v)
         names |= account_names(v, k)
     return names
@@ -124,7 +125,9 @@ def belongs(event, steps):
         return False
     own = (data.get("pid"), data.get("process_start_time"))
     parent = (data.get("ppid"), data.get("parent_start_time"))
-    return any(None not in who and who in steps for who in (own, parent))
+    # Process access names the acting process as its source.
+    source = (data.get("source_pid"), data.get("source_start_time"))
+    return any(None not in who and who in steps for who in (own, parent, source))
 
 
 def read_events(path):

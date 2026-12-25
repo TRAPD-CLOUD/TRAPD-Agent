@@ -59,7 +59,7 @@ measurements).
 | B1 | Windows: **closed for side-loading**; Linux open | Windows now ships DLL-load *candidates* only (protected process loads a `.dll` from a user-writable folder) as `kernel/module_load` with `path` and `process_exe`; the backend rule re-checks them. Not every load: that would be far too frequent. Signed state and injected modules are not covered. Linux `dlopen` is still planned | A full image-load stream stays out of scope for the 1 % budget |
 | B2 | Windows | File events carry no acting process (`actor: None`) | Backend cannot say who wrote a file; ransomware and tamper attribution rely on a host-side guess (`accessor_correlation`) |
 | B3 | Windows | DNS events lack client/server address and transaction id (the ETW source does not provide them) | Weaker DNS tunnelling / C2 correlation |
-| B4 | Windows | No LSASS handle-access telemetry of its own; the only source is Sysmon event 10 | Without Sysmon there is no credential-dumping signal |
+| B4 | Windows: **closed when switched on**, open by default | `process/process_access` reports LSASS access, injection-capable handles and remote threads from user-mode ETW (`TRAPD_ETW_PROCESS_ACCESS=1`). Off by default until its cost is measured ([procedure](process-access-validation-windows.md)). Not seen: inherited or duplicated handles, process hollowing on the initial thread, anything while an administrator has stopped the session | With the switch off and without Sysmon there is still no credential-dumping signal |
 | B5 | Windows | No named-pipe events (nothing in `agent/src`) | Lateral movement / C2 pipes (PsExec, Cobalt Strike defaults) |
 | B6 | Windows | No AMSI telemetry (only a quarantine reference) | Script content before execution; obfuscated PowerShell |
 | B7 | Windows | Driver loads only as periodic inventory, no load event stream | Vulnerable/malicious driver loading (BYOVD) is seen late |
@@ -70,6 +70,107 @@ measurements).
 | B12 | Windows | Rootkit cross-view detection not available (depends on `/proc`, `getdents`, `sock_diag`) | No hidden process/socket/file detection on Windows |
 | B13 | Windows | No kernel-side exec blocking (post-creation kill only) | Short-lived malware executes before it is killed |
 | B14 | both | Heartbeat `coverage` / `shadow_hits` fields are stripped by the backend web schema | Sensor health is partly invisible to operators. `shadow_hits` is now meaningless |
+
+### Limits of the AMSI/ETW entry-point check (Windows, issue #304)
+
+The memory scanner compares the first bytes of `AmsiScanBuffer`,
+`EtwEventWrite` and `NtTraceEvent` with the file on disk
+(`agent/src/collectors/win_api_check.rs`). It reads other processes and never
+writes to them. Checked with synthetic images on Linux; the native tests run in
+the Windows CI job. The cost per sweep has not been measured on a real host.
+
+It does **not** see:
+
+- **Hardware breakpoints.** A debug register with an exception handler skips the
+  function without changing a byte.
+- **Patches deeper in the function** (behind the first 16 bytes, 24 for
+  `NtTraceEvent`), patches of functions called from it, and of other AMSI/ETW
+  functions (`AmsiOpenSession`, `EtwEventWriteFull`, `clr.dll` internals).
+- **Data-only bypasses:** a broken `amsiContext`, `amsiInitFailed` set by
+  reflection, provider handles set to zero, unregistered AMSI providers.
+- **Patches undone between two scans.** The sweep runs every
+  `memory_scan_interval_secs` (at least 30 s). A trigger adds scans at 0, 3, 10
+  and 30 s, for one process.
+- **Few triggers.** `csc.exe` below PowerShell raises one, and a remote thread
+  does while the process access sensor is on (off by default). PowerShell 7
+  compiles `Add-Type` in its own process and starts no `csc.exe`.
+- **A renamed loader entry.** Modules missing from the loader list are found
+  through the memory map, but an entry that carries another name is not
+  recognised as `amsi.dll`. A planted `amsi.dll` that equals its own file is no
+  difference either.
+- **Every copy at once.** Per process and scan at most 16 watched modules from
+  `System32`/`SysWOW64` and 8 from elsewhere are compared, system directories
+  first. With more copies each scan goes on where the last one of that process
+  stopped, so all are reached within `ceil(copies / limit)` scans. A process with
+  thousands of copies still delays a finding that long: 3000 views of the system
+  file take 188 scans, over 90 minutes at a sweep every 30 s, and one that maps
+  16 new views in front of the patched one before each scan delays it without
+  end. Therefore more than 16 system copies leave a low context signal, once per
+  process: `patch: many_copies` (confidence 40, `copies` holds the number). An
+  ordinary process has at most four: `amsi.dll` and `ntdll.dll`, 64 and 32 bit.
+  Too many copies from elsewhere only count as `modules_over_limit`. Copies from elsewhere are left out after 2 s per
+  process or 10 s per sweep and keep their turn. A jump target that could not be
+  verified within the 2 s is a context signal (`jump_target_unchecked`).
+- **A jump to a harmless function of a signed product module.** The target must
+  equal its file and must not return at once, but what it does is not judged.
+- **Processes that deny reading** (protected processes), and changes that only
+  the original bytes could prove when the file was updated since the load. In
+  that case an early return and a jump into unbacked memory are still reported.
+
+**Hooks of security products are reported in one common case.** A hook that ends
+in a signed product module is excused. A hook that first runs through private
+memory which does more than jump (saves registers, calls a filter) ends, as far
+as this check can tell, in memory no image backs: `jump_to_unbacked_memory`,
+confidence 90. That is also exactly what an attacker's hook looks like, so it is
+not excused, and `TRAPD_API_HOOK_ALLOW` does not apply: there is no module to
+match. For this reason the backend keeps `evasion.amsi_patched` and
+`evasion.etw_patched` in **shadow** until they were measured on hosts with real
+products. The agent itself classifies them as alerts.
+
+**Another build than the file is a context signal.** When the build stamps in the
+header (time stamp, image size, checksum) differ from the file, the original
+bytes are not known and only obvious patches are findings. A process can forge
+that state. If nothing else was found, `patch: build_mismatch` (confidence 40, a
+low signal, once per process) is left behind, with both stamps in `expected` and
+`actual`. Windows updates must not cause it, so it needs a file that was in place
+before the image can have been loaded: the latest of its creation, write and
+change time lies more than 10 minutes before the start of the process, for
+`ntdll.dll` before the last boot, because all processes share the image mapped
+then. Everything else only counts as `image_updated`: a process that is older
+than the last change of the file can still forge its stamp unseen. That the
+change time shows an update relies on NTFS and was not checked with a real
+update.
+
+**32-bit code holds absolute addresses.** The kernel relocates an image for one
+base; a second view mapped without the loader is expected to keep the addresses
+of the first, and `NtTraceEvent` would look modified. Such a view is not compared
+(`relocated_elsewhere`) if every difference is explained by one other base and
+the kernel confirms the same file mapped there. If it is not, the finding stays
+(`modified`): skipping it would hide a redirected call in the module really used.
+For the same reason a module from the loader list is never excused, nor a view at
+a base where the loader list of any process seen so far has the same file. All
+processes have the real `ntdll.dll` at one base, so taking it off the own list
+does not help once another 32-bit process was scanned; until then only
+`relocated_elsewhere` and `unlisted_modules` show it.
+Only checked with synthetic images; one more reason to keep the backend rules in
+**shadow** until measured.
+
+**A damaged header is a finding.** The loader leaves valid headers behind. When
+the header of a mapped `amsi.dll` or `ntdll.dll` cannot be parsed
+(`patch: header_damaged`) or its export table lost a function the file exports
+(`export_table_damaged`), that is reported under the rule of the module, with
+`function` set to `amsi.dll image header` or `ntdll.dll image header`. The
+functions are then located through the file and compared all the same.
+
+What was not compared is counted, not reported, in the coverage field
+`api_integrity_counters`: `access_denied`, `process_gone`, `modules_unreadable`,
+`module_not_mapped`, `read_failed`, `unstable` (bytes changed between two
+reads), `image_updated`, `file_unreadable`, `export_forwarded`,
+`export_missing`, `file_time_unknown`, `relocated_elsewhere`, `modules_over_limit`, `process_time_used_up`,
+`sweep_time_used_up`, `module_list_incomplete` (more than 4096 entries, or
+unreadable ones), `memory_walk_incomplete`; `unlisted_modules` counts processes
+with a watched module missing from the loader list. For triggers `trigger_dropped_queue_full`,
+`trigger_follow_ups_dropped` and `trigger_invalid`.
 
 ## C. Decision taken without the user: script-block text
 

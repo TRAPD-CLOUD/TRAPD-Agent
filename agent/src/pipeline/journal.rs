@@ -171,6 +171,7 @@ event_data_kinds!(
     FileChown,
     Mmap,
     Ptrace,
+    ProcessAccess,
     ModuleLoad,
     Shm,
     NsChange,

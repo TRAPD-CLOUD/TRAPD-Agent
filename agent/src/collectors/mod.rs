@@ -163,8 +163,12 @@ pub mod process_access;
 // Windows memory classification rules (pure; the scanner does the I/O).
 pub mod win_mem_rules;
 
-// AMSI/ETW entry-point integrity rules and the triggered-scan queue (pure).
+// AMSI/ETW entry points of other processes: rules, and the comparison (pure).
+pub mod win_api_check;
 pub mod win_api_integrity;
+
+// Scans of one process on a trigger: queue, schedule, rate limit (pure).
+pub mod win_scan_trigger;
 
 // Restart-with-backoff wrapper for collectors; used by the Windows runtime.
 #[cfg(any(target_os = "windows", test))]
