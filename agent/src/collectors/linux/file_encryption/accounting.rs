@@ -52,6 +52,9 @@ pub struct Harm<'a> {
     pub bytes: u64,
     /// The file was opened such that its writer could not read it.
     pub write_only: bool,
+    /// Bytes the processes above the first one had read when the file was
+    /// opened.
+    pub read_before: &'a [(Key, u64)],
     pub owner: Owner,
     /// Why it is not certain who did it.
     pub doubt: Option<Doubt>,
@@ -74,6 +77,8 @@ struct File {
     name: u64,
     bytes: u64,
     write_only: bool,
+    /// Bytes the charged process had read when the file was opened, if known.
+    read_before: Option<u64>,
     owner: Owner,
     writer: Key,
     doubt: Option<Doubt>,
@@ -128,6 +133,8 @@ impl Entry {
 pub struct Accounting {
     entries: HashMap<Key, Entry>,
     named: VecDeque<(Instant, Key)>,
+    /// Destroyed files of runs that were reported before.
+    pub after: u64,
 }
 
 fn hash(name: &str) -> u64 {
@@ -164,10 +171,12 @@ impl Accounting {
             .retain(|(at, _)| now.saturating_duration_since(*at) <= WINDOW);
         let &writer = harm.chain.first()?;
         if self.is_named(&writer) {
+            self.after += 1;
             return None;
         }
         // A worker of a run that was reported already.
         if harm.chain.iter().any(|k| self.is_named(k)) {
+            self.after += 1;
             self.name(writer, now);
             return None;
         }
@@ -186,6 +195,11 @@ impl Accounting {
                 name,
                 bytes: harm.bytes,
                 write_only: harm.write_only,
+                read_before: harm
+                    .read_before
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, bytes)| *bytes),
                 owner: harm.owner,
                 writer,
                 doubt: harm.doubt,
@@ -253,23 +267,27 @@ impl Accounting {
 
 /// Encrypting takes reading. A file opened for reading and writing proves
 /// nothing against it; otherwise the read counters must cover half the bytes.
+///
+/// A process above has often read a lot that has nothing to do with these files,
+/// so of its counter only what was added since the first of them counts. It gets
+/// the reads of each child that has ended.
 fn has_read(key: Key, entry: &Entry, bytes_read: impl Fn(Key) -> Option<u64>) -> bool {
-    let blind: u64 = entry
-        .files
-        .iter()
-        .filter(|f| f.write_only)
-        .map(|f| f.bytes)
-        .sum();
-    if blind == 0 {
+    let blind = || entry.files.iter().filter(|f| f.write_only);
+    let bytes: u64 = blind().map(|f| f.bytes).sum();
+    if bytes == 0 {
         return true;
     }
-    let others = entry.taking_part();
-    let others = others.iter().filter(|k| **k != key);
-    let read: u64 = std::iter::once(&key)
-        .chain(others)
+    let writers = entry.taking_part();
+    let mut read: u64 = writers
+        .iter()
         .filter_map(|k| bytes_read(*k))
         .fold(0, u64::saturating_add);
-    read >= blind / 2
+    if !writers.contains(&key) {
+        let before = blind().filter_map(|f| f.read_before).min();
+        let since = bytes_read(key).zip(before);
+        read = read.saturating_add(since.map_or(0, |(now, before)| now.saturating_sub(before)));
+    }
+    read >= bytes / 2
 }
 
 #[cfg(test)]
@@ -288,6 +306,7 @@ mod tests {
             original: &original,
             bytes: 100,
             write_only: false,
+            read_before: &[],
             owner: Owner::Own,
             doubt: Some(if file.is_multiple_of(2) {
                 "even"
@@ -350,6 +369,7 @@ mod tests {
             assert!(charge(&mut a, &[23, 5], file, now).is_empty(), "one run");
         }
         assert!(charge(&mut a, &[20, 5], 6, now).is_empty(), "named already");
+        assert_eq!(a.after, 46, "but counted");
     }
 
     #[test]
@@ -375,6 +395,7 @@ mod tests {
                 original: &original,
                 bytes: 1,
                 write_only: false,
+                read_before: &[],
                 owner: Owner::Own,
                 doubt: None,
             };
@@ -393,6 +414,7 @@ mod tests {
                         original: &file.to_string(),
                         bytes: 1000,
                         write_only: true,
+                        read_before: &[],
                         owner: Owner::Own,
                         doubt: None,
                     };
@@ -402,6 +424,30 @@ mod tests {
                 .count()
         };
         assert_eq!([run(None), run(Some(100)), run(Some(5000))], [0, 0, 1]);
+    }
+
+    /// A shell that has read a lot before it starts a shredder, or a cipher.
+    #[test]
+    fn what_a_parent_read_before_does_not_count() {
+        for (read_in_the_run, found) in [(100, 0), (5000, 1)] {
+            let mut a = Accounting::default();
+            let (shell, before) = (key(5), 8_000_000);
+            let named = (0..THRESHOLD).filter_map(|file| {
+                let harm = Harm {
+                    chain: &[key(10 + file as i32), shell],
+                    original: &file.to_string(),
+                    bytes: 1000,
+                    write_only: true,
+                    read_before: &[(shell, before + file as u64)],
+                    owner: Owner::Own,
+                    doubt: None,
+                };
+                // The children are gone.
+                let read = |k| (k == shell).then_some(before + read_in_the_run);
+                a.charge(&harm, Instant::now(), read)
+            });
+            assert_eq!(named.count(), found);
+        }
     }
 
     #[test]
@@ -417,6 +463,7 @@ mod tests {
                         original: &file.to_string(),
                         bytes: 1,
                         write_only: false,
+                        read_before: &[],
                         owner: *owner,
                         doubt: None,
                     };

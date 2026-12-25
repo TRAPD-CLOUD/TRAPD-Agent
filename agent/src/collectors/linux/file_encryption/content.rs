@@ -219,6 +219,12 @@ fn is_packed_inner(head: &[u8]) -> bool {
     if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         return zstd_holds_content(head);
     }
+    // A frame of zstd or lz4 that decoders skip; `pzstd` starts with one. What
+    // follows it decides.
+    if head.first().is_some_and(|b| b & 0xf0 == 0x50) && head.get(1..4) == Some(b"\x2a\x4d\x18") {
+        let next = word(4).and_then(|len| head.get(8 + len as usize..));
+        return next.is_some_and(is_packed_inner);
+    }
     head.get(4..10) == Some(b"1AY&SY") && head.starts_with(b"BZh")
         || head.starts_with(&[0x04, 0x22, 0x4d, 0x18])
         || head.starts_with(b"7z\xbc\xaf\x27\x1c")
@@ -276,7 +282,25 @@ pub fn contradicts(kind: Kind, sample: &Sample) -> bool {
 /// Bytes without structure and without a known format: possible ciphertext
 /// under a name that promises nothing.
 pub fn is_unknown_noise(sample: &Sample) -> bool {
-    is_noise(&sample.head) && !has_document_header(&sample.head) && !is_packed(&sample.head)
+    let head = sample.head.as_slice();
+    is_noise(head) && !has_document_header(head) && !is_packed(head) && !is_other_format(head)
+}
+
+/// Compressed formats that no document name in the lists above stands for.
+fn is_other_format(head: &[u8]) -> bool {
+    const AT_START: &[&[u8]] = &[
+        b"wOFF",
+        b"wOF2",
+        // JPEG XL and JPEG 2000, each in a container and bare.
+        b"\0\0\0\x0cJXL \r\n\x87\n",
+        b"\xff\x0a",
+        b"\0\0\0\x0cjP  \r\n\x87\n",
+        b"\xff\x4f\xff\x51",
+        b"wvpk",
+        b"MAC ",
+        b"PAR1",
+    ];
+    AT_START.iter().any(|m| head.starts_with(m))
 }
 
 /// Up to [`WINDOW`] bytes from three places of a file.
@@ -447,6 +471,40 @@ mod tests {
             data[..magic.len()].copy_from_slice(magic);
             assert!(!is_packed(&data), "{magic:x?}");
         }
+    }
+
+    #[test]
+    fn formats_without_a_document_name_are_known() {
+        for magic in [
+            &b"wOFF"[..],
+            b"wOF2",
+            b"\xff\x0a",
+            b"\0\0\0\x0cJXL \r\n\x87\n",
+            b"\0\0\0\x0cjP  \r\n\x87\n",
+            b"\xff\x4f\xff\x51",
+            b"wvpk",
+            b"MAC ",
+            b"PAR1",
+        ] {
+            let mut data = random(4096);
+            data[..magic.len()].copy_from_slice(magic);
+            assert!(!is_unknown_noise(&head(&data)), "{magic:x?}");
+            // Under the name of a document they are no excuse.
+            assert!(contradicts(Kind::Text, &head(&data)), "{magic:x?}");
+        }
+    }
+
+    #[test]
+    fn a_skippable_frame_is_judged_by_what_follows() {
+        let skip = b"\x50\x2a\x4d\x18\x04\0\0\0\x99\x99\0\0";
+        let compressed = b"\x28\xb5\x2f\xfd\x24\0\x05\0"; // block type 2
+        let mut data = random(4096);
+        data[..12].copy_from_slice(skip);
+        assert!(!is_packed(&data), "noise follows");
+        data[12..20].copy_from_slice(compressed);
+        assert!(is_packed(&data));
+        data[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!is_packed(&data), "leads out of what was read");
     }
 
     #[test]

@@ -259,7 +259,9 @@ pub fn monotonic(at: SystemTime) -> u64 {
     let now = now_ns();
     match SystemTime::now().duration_since(at) {
         Ok(ago) => now.saturating_sub(ago.as_nanos() as u64),
-        Err(ahead) => now + ahead.duration().as_nanos() as u64,
+        Err(ahead) => {
+            now.saturating_add(ahead.duration().as_nanos().try_into().unwrap_or(u64::MAX))
+        }
     }
 }
 

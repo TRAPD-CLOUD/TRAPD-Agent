@@ -122,6 +122,8 @@ struct Entry {
     state: Option<(DetectorState, Option<&'static str>)>,
     starts: u64,
     faults: u64,
+    /// What the detector counts about itself, e.g. what it did not look at.
+    counters: BTreeMap<&'static str, u64>,
 }
 
 fn registry() -> &'static Mutex<BTreeMap<String, Entry>> {
@@ -178,6 +180,15 @@ pub fn set_policy_enabled(name: &str, enabled: bool) {
             Some((DetectorState::DisabledFault, _)) if enabled => {}
             _ => e.state = Some(next),
         }
+    });
+}
+
+/// Add to a counter of a detector that is reported with its state.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn count(name: &str, counter: &'static str, n: u64) {
+    with_entry(name, |e| {
+        let sum = e.counters.entry(counter).or_default();
+        *sum = sum.saturating_add(n);
     });
 }
 
@@ -326,7 +337,7 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             let Some((state, cause)) = e.state else {
                 continue;
             };
-            let mut counters = BTreeMap::new();
+            let mut counters = e.counters.clone();
             if e.starts > 0 {
                 counters.insert("starts", e.starts);
             }

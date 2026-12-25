@@ -22,24 +22,30 @@
 //! reason. Where no action is released the proof does not run at all
 //! ([`is_released`]): every finding is unproven and names who opened the files.
 //! All state is bounded; what is evicted while it may matter is counted
-//! ([`gap`]), never guessed.
+//! ([`gap`]), never guessed. Files on network and FUSE file systems are not looked
+//! at ([`mounts`]).
 
 mod accounting;
 mod content;
+mod mounts;
 mod proof;
 
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use trapd_platform::procstart::{own_monotonic_ns, process_start_time};
 
 use crate::schema::{AgentEvent, DetectionData, EventAction, EventClass, EventData, Severity};
+use crate::telemetry::detectors;
 pub use accounting::Key;
 use accounting::{Accounting, Harm, Named, Owner};
 use content::{Kind, Sample};
+use mounts::Mounts;
 use proof::{Doubt, Inode, Loss, Proofs};
 pub use proof::{Source, PROOF_MAPS};
 
@@ -47,6 +53,8 @@ pub const RULE_ID: &str = "ransomware.file_encryption";
 
 const AT_FDCWD: i32 = libc::AT_FDCWD;
 const O_CREAT: u64 = libc::O_CREAT as u64;
+/// Such an open makes a new file or fails.
+const O_NEW: u64 = (libc::O_CREAT | libc::O_EXCL) as u64;
 const O_ACCMODE: u64 = libc::O_ACCMODE as u64;
 
 /// Records waiting for the worker.
@@ -73,6 +81,10 @@ const RETRIES: u8 = 3;
 /// How long the removal of an original and a new file next to it belong
 /// together.
 const PAIR: Duration = Duration::from_secs(60);
+/// Key, nonce, checksum and the like that encryption adds to a file.
+const MAX_ADDED: u64 = 1024;
+/// How old a read counter may be that is taken for the present one.
+const READ_VALID: Duration = Duration::from_millis(20);
 /// A second open within this time belongs to the first one.
 const REOPENED: Duration = Duration::from_millis(500);
 /// A file younger than this at its open was created by that open.
@@ -84,7 +96,24 @@ const IDLE: Duration = Duration::from_millis(250);
 /// A worker silent for longer hangs, e.g. in a file system that does not
 /// answer. Reported as a stalled component.
 const MAX_SILENCE: Duration = Duration::from_secs(30);
+/// Name of the worker in the health report, with its counters.
 const COMPONENT: &str = "file-encryption";
+/// Switch in `agent.env`: `off` keeps the worker from being started.
+const SWITCH: &str = "TRAPD_FILE_ENCRYPTION";
+/// More records waiting than this, and new files are looked at less often.
+const BUSY: usize = QUEUE / 16;
+/// The worker gives way to everything of normal priority.
+const NICE: i32 = 10;
+/// Waits before a worker that panicked is started again. After the last one it
+/// stays off, unless it had run for [`STEADY`] in between.
+const RESTARTS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
+const STEADY: Duration = Duration::from_secs(24 * 3600);
 /// Whoever holds a lease (`F_SETLEASE`) can keep others from opening a file until
 /// the kernel ends it. A proper holder gives way at once; one that does not for
 /// this long hides something.
@@ -113,7 +142,7 @@ pub fn is_released() -> bool {
 /// Something was given up that may have been needed.
 fn gap(what: &'static str) {
     tracing::debug!(what, "file encryption: given up");
-    crate::telemetry::metrics::metrics().state_capacity_dropped(1);
+    detectors::count(COMPONENT, "given_up", 1);
 }
 
 /// What the kernel saw a process do.
@@ -160,34 +189,134 @@ pub fn wall_time(kernel_ns: u64) -> Option<SystemTime> {
 }
 
 /// Hands records to the worker without ever making the eBPF reader wait.
-pub struct Feed(SyncSender<Record>);
+pub struct Feed {
+    records: SyncSender<Record>,
+    waiting: Arc<AtomicUsize>,
+    /// The worker has ended for good. Its state says so, once.
+    ended: AtomicBool,
+}
 
 impl Feed {
     pub fn send(&self, record: Record) {
-        if self.0.try_send(record).is_err() {
-            gap("a record");
+        if self.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        // Before the worker can take it off again.
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let Err(error) = self.records.try_send(record) else {
+            return;
+        };
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        match error {
+            TrySendError::Full(_) => detectors::count(COMPONENT, "queue_full", 1),
+            TrySendError::Disconnected(_) => self.ended.store(true, Ordering::Relaxed),
         }
     }
 }
 
-/// Start the worker. It ends when the [`Feed`] is dropped or `tx` is closed.
-/// Without `source` every finding is unproven.
+/// The end of the queue where the worker is.
+struct Records {
+    records: Receiver<Record>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Records {
+    fn take(&self, wait: Duration) -> Result<Record, RecvTimeoutError> {
+        let record = self.records.recv_timeout(wait)?;
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        Ok(record)
+    }
+
+    fn are_many(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > BUSY
+    }
+}
+
+/// On unless the administrator switched it off on this host.
+fn is_enabled(switch: Option<&str>) -> bool {
+    let switch = switch.unwrap_or_default().trim().to_ascii_lowercase();
+    !matches!(switch.as_str(), "0" | "false" | "no" | "off")
+}
+
+/// Start the worker, unless it is switched off. It ends when the [`Feed`] is
+/// dropped or `tx` is closed. Without `source` every finding is unproven.
 pub fn spawn(
-    source: Option<Source>,
+    mut source: Option<Source>,
     tx: tokio::sync::mpsc::Sender<AgentEvent>,
     agent_id: String,
     hostname: String,
-) -> std::io::Result<Feed> {
-    let (feed, records) = std::sync::mpsc::sync_channel(QUEUE);
-    std::thread::Builder::new()
-        .name("file-encryption".into())
-        .spawn(move || run(source, &records, &tx, &agent_id, &hostname))?;
-    Ok(Feed(feed))
+) -> Option<Feed> {
+    if !is_enabled(std::env::var(SWITCH).ok().as_deref()) {
+        tracing::warn!("{SWITCH} is off: encryption by a process is not detected");
+        detectors::set_policy_enabled(COMPONENT, false);
+        return None;
+    }
+    let (sender, records) = std::sync::mpsc::sync_channel(QUEUE);
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let records = Records {
+        records,
+        waiting: Arc::clone(&waiting),
+    };
+    let started = std::thread::Builder::new()
+        .name(COMPONENT.into())
+        .spawn(move || {
+            // SAFETY: no pointers. On Linux 0 is the calling thread alone.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) };
+            supervise(COMPONENT, &RESTARTS, &records, || {
+                // After a panic the proof is gone and findings are unproven.
+                run(source.take(), &records, &tx, &agent_id, &hostname);
+            });
+        });
+    if let Err(e) = started {
+        tracing::warn!(error = %e, "encryption by a process is not detected");
+        detectors::unavailable(COMPONENT, "start_failed");
+        return None;
+    }
+    Some(Feed {
+        records: sender,
+        waiting,
+        ended: AtomicBool::new(false),
+    })
+}
+
+/// Run `work` until it returns, and again after a panic. The state in the health
+/// report follows.
+fn supervise(name: &str, waits: &[Duration], records: &Records, mut work: impl FnMut()) {
+    let mut left = waits.iter();
+    loop {
+        detectors::started(name);
+        let since = Instant::now();
+        // What the panic left behind is dropped with it; nothing is shared.
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut work));
+        if ended.is_ok() {
+            detectors::finished(name);
+            return;
+        }
+        if since.elapsed() >= STEADY {
+            left = waits.iter();
+        }
+        let Some(wait) = left.next() else {
+            tracing::error!(name, "worker panicked again and stays off");
+            detectors::faulted(name, "gave_up");
+            return;
+        };
+        tracing::error!(name, wait_secs = wait.as_secs(), "worker panicked");
+        detectors::faulted(name, "panicked");
+        // Old records are of no use to a new worker.
+        let until = Instant::now() + *wait;
+        loop {
+            match records.take(until.saturating_duration_since(Instant::now())) {
+                Ok(_) => detectors::count(name, "queue_full", 1),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
 }
 
 fn run(
     source: Option<Source>,
-    records: &Receiver<Record>,
+    records: &Records,
     tx: &tokio::sync::mpsc::Sender<AgentEvent>,
     agent_id: &str,
     hostname: &str,
@@ -202,13 +331,18 @@ fn run(
         let wait = tracker.next_due().map_or(IDLE, |due| {
             due.saturating_duration_since(Instant::now()).min(IDLE)
         });
-        match records.recv_timeout(wait) {
+        match records.take(wait) {
             Ok(record) => tracker.record(record),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        tracker.busy = records.are_many();
         tracker.proofs.drain();
         tracker.look(Instant::now());
+        let after = std::mem::take(&mut tracker.suspected.after);
+        if after > 0 {
+            detectors::count(COMPONENT, "files_after_finding", after);
+        }
         for finding in tracker.findings.drain(..) {
             let event = finding.into_event(agent_id, hostname);
             crate::pipeline::try_emit(tx, event, "file_encryption");
@@ -351,24 +485,19 @@ impl Place {
         (tree, self.path.clone())
     }
 
-    fn real_path(&self) -> PathBuf {
-        match self.root {
-            // The service has a mount namespace of its own, in which files of
-            // users may be hidden.
-            Root::Host if host_namespace().is_some_and(|host| !host.1) => {
-                Path::new("/proc/1/root").join(self.path.strip_prefix("/").unwrap_or(&self.path))
-            }
-            Root::Host => self.path.clone(),
-            Root::Of(Key { pid, .. }, _) => {
-                let below = self.path.strip_prefix("/").unwrap_or(&self.path);
-                Path::new(&format!("/proc/{pid}/root")).join(below)
-            }
-        }
+    /// Where the agent finds it. `None` on a file system that may never answer.
+    /// Every access goes through here, because mounts come and go.
+    fn real_path(&self, mounts: &Mounts) -> Option<PathBuf> {
+        let process = match self.root {
+            Root::Host => None,
+            Root::Of(key, tree) => Some((key, tree)),
+        };
+        mounts.resolve(process, &self.path)
     }
 
     /// Open a regular file and nothing else: opening a device or a pipe can
     /// have effects. `O_PATH` has none, and what it found is what is opened.
-    fn open(&self) -> std::io::Result<std::fs::File> {
+    fn open(&self, mounts: &Mounts) -> std::io::Result<std::fs::File> {
         use std::os::fd::AsRawFd;
         let with = |path: &Path, flags: i32| {
             std::fs::OpenOptions::new()
@@ -376,7 +505,11 @@ impl Place {
                 .custom_flags(flags)
                 .open(path)
         };
-        let found = with(&self.real_path(), libc::O_PATH | libc::O_NOFOLLOW)?;
+        let Some(path) = self.real_path(mounts) else {
+            detectors::count(COMPONENT, SKIPPED, 1);
+            return Err(std::io::ErrorKind::Unsupported.into());
+        };
+        let found = with(&path, libc::O_PATH | libc::O_NOFOLLOW)?;
         if !found.metadata()?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -384,13 +517,41 @@ impl Place {
         with(&path, libc::O_NONBLOCK | libc::O_NOATIME).or_else(|_| with(&path, libc::O_NONBLOCK))
     }
 
-    fn is_absent(&self) -> bool {
-        std::fs::symlink_metadata(self.real_path())
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    /// It is there, and was not before `at`.
+    fn is_new(&self, at: SystemTime, mounts: &Mounts) -> bool {
+        let meta = self.real_path(mounts).map(std::fs::symlink_metadata);
+        let born = meta.and_then(|meta| meta.ok()?.created().ok());
+        born.is_some_and(|born| !is_before(born, EXISTED, at))
+    }
+
+    fn is_absent(&self, mounts: &Mounts) -> bool {
+        self.real_path(mounts).is_some_and(|path| {
+            std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
     }
 }
 
+/// Counts records of files on a file system that is not looked at.
+const SKIPPED: &str = "skipped_remote_or_fuse";
+
+/// Why a record leads nowhere.
+#[derive(Debug, PartialEq, Eq)]
+enum Missing {
+    /// The process is gone and nothing says where it was.
+    Unknown,
+    /// The same, and no record on its way will.
+    Gone,
+    /// On a file system that may never answer.
+    Remote,
+}
+
 type FileId = (u64, PathBuf);
+
+/// Paths here are tidy, so the bytes decide. Comparing them part by part takes
+/// most of the time when files are written fast.
+fn is_same(a: &FileId, b: &FileId) -> bool {
+    a.0 == b.0 && a.1.as_os_str() == b.1.as_os_str()
+}
 
 /// A file that was opened for writing.
 #[derive(Debug)]
@@ -408,6 +569,8 @@ struct Watched {
     at: SystemTime,
     opened: Instant,
     write_only: bool,
+    /// What the processes above had read by then, if `write_only`.
+    read_before: Vec<(Key, u64)>,
     creating: bool,
     looks: usize,
     /// When the next look is due. A look scheduled for another time is void.
@@ -424,14 +587,22 @@ struct Watched {
 struct Removed {
     who: Key,
     file: FileId,
+    dir: FileId,
+    /// Its size, if its folder was listed before.
+    bytes: Option<u64>,
     seen: Instant,
 }
 
-/// The documents of a folder and their inodes. A rename does not say whether
-/// it replaced something; this list does.
+/// The documents of a folder. A rename does not say whether it replaced
+/// something, nor an unlink what it removed; this list does.
 struct Folder {
     seen: Instant,
-    documents: HashMap<std::ffi::OsString, u64>,
+    documents: HashMap<std::ffi::OsString, Listed>,
+}
+
+struct Listed {
+    inode: u64,
+    bytes: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -467,10 +638,15 @@ struct Tracker {
     parents: HashMap<Key, Key>,
     parents_order: VecDeque<(Instant, Key)>,
     views: HashMap<Key, View>,
+    /// Bytes read by processes that start others.
+    read: HashMap<Key, (Instant, u64)>,
     /// The file each process opened last.
     last: HashMap<Key, FileId>,
     retries: VecDeque<(Instant, u8, Record)>,
     proofs: Proofs,
+    mounts: Mounts,
+    /// Records come faster than they are taken.
+    busy: bool,
     /// Runs in which every file is proven.
     proven: Accounting,
     /// All runs.
@@ -551,7 +727,7 @@ impl Tracker {
     }
 
     fn take(&mut self, record: Record, tries: u8) {
-        let done = match &record {
+        let found = match &record {
             Record::Open {
                 who,
                 path,
@@ -569,15 +745,17 @@ impl Tracker {
             } => self.renamed(*who, (old, *old_dirfd), (new, *new_dirfd)),
             Record::Fork { child, parent } => {
                 self.remember_parent(*child, *parent);
-                Some(())
+                Ok(())
             }
         };
         // Gone before it was looked at, and its fork record is still on its
         // way through another buffer.
-        if done.is_some() {
-            return;
+        match found {
+            Ok(()) => return,
+            Err(Missing::Remote) => return detectors::count(COMPONENT, SKIPPED, 1),
+            Err(Missing::Unknown | Missing::Gone) => {}
         }
-        if tries < RETRIES && self.retries.len() < QUEUE {
+        if found == Err(Missing::Unknown) && tries < RETRIES && self.retries.len() < QUEUE {
             self.retries
                 .push_back((Instant::now() + RETRY, tries + 1, record));
             return;
@@ -644,6 +822,25 @@ impl Tracker {
         chain
     }
 
+    /// What the processes above `who` have read until now.
+    fn read_above(&mut self, who: Key, now: Instant) -> Vec<(Key, u64)> {
+        let above = self.chain(who).into_iter().skip(1);
+        let read = above.filter_map(|key| {
+            let known = self.read.get(&key);
+            let known = known.filter(|(at, _)| now.saturating_duration_since(*at) < READ_VALID);
+            let bytes = known.map(|(_, bytes)| *bytes).or_else(|| {
+                let bytes = bytes_read(key)?;
+                if self.read.len() >= MAX_VIEWS {
+                    self.read.clear();
+                }
+                self.read.insert(key, (now, bytes));
+                Some(bytes)
+            })?;
+            Some((key, bytes))
+        });
+        read.collect()
+    }
+
     /// Whether two processes work together: the same one, parent and child, or
     /// two children of one parent.
     fn together(&mut self, a: Key, b: Key) -> bool {
@@ -666,19 +863,22 @@ impl Tracker {
         if host_namespace().is_some_and(|host| host.0 == tree) && root == Path::new("/") {
             return Some(Root::Host);
         }
-        // A chroot shares the namespace: tell it apart by its root.
-        let id = |pid: i32, tree: u64| {
-            let root = std::fs::metadata(format!("/proc/{pid}/root/")).ok()?;
-            let id = tree ^ root.dev().rotate_left(32) ^ root.ino().rotate_left(8);
-            Some(id.max(1))
+        // A chroot shares the namespace: tell it apart by its root. By name, because
+        // the root may be on a file system that does not answer.
+        let id = |root: &Path, tree: u64| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            (root, tree).hash(&mut hasher);
+            hasher.finish().max(1)
         };
-        let own = id(who.pid, tree)?;
+        let own = id(&root, tree);
         // Tools of a script are gone before their file is looked at. Go in
         // through the oldest process above that sees the same.
         let mut through = who;
         for above in self.chain(who).into_iter().skip(1) {
-            let same = mount_namespace(&above.pid.to_string()).and_then(|t| id(above.pid, t));
-            if same != Some(own) || !runs(above) {
+            let root = std::fs::read_link(format!("/proc/{}/root", above.pid)).ok();
+            let same = root.zip(mount_namespace(&above.pid.to_string()));
+            if same.is_none_or(|(root, tree)| id(&root, tree) != own) || !runs(above) {
                 break;
             }
             through = above;
@@ -723,8 +923,7 @@ impl Tracker {
         Some(view)
     }
 
-    /// Where `path` of a syscall lies. `None` when the process is gone and
-    /// nothing says where it was.
+    /// Where `path` of a syscall lies.
     ///
     /// By now the process may have moved to its next folder. `fits` says whether
     /// a place is one where the call can have happened; the folders it was in
@@ -735,22 +934,29 @@ impl Tracker {
         path: &str,
         dirfd: i32,
         fits: impl Fn(&Self, &Place) -> bool,
-    ) -> Option<Place> {
-        let view = self.view(who)?;
+    ) -> Result<Place, Missing> {
+        let view = self.view(who).ok_or(Missing::Unknown)?;
         let path = Path::new(path);
         let at = |full: &Path| Place {
             root: view.root.clone(),
             path: tidy(full),
         };
-        if path.is_absolute() {
+        let place = if path.is_absolute() {
             Some(at(path))
         } else if dirfd == AT_FDCWD {
             let places: Vec<_> = view.cwds.iter().map(|cwd| at(&cwd.join(path))).collect();
-            let fitting = places.iter().find(|p| fits(self, p));
+            let several = places.len() > 1;
+            let fitting = places.iter().find(|p| several && fits(self, p));
             fitting.or(places.first()).cloned()
         } else {
-            let dir = std::fs::read_link(format!("/proc/{}/fd/{dirfd}", who.pid)).ok()?;
-            runs(who).then(|| at(&dir.join(path)))
+            let dir = std::fs::read_link(format!("/proc/{}/fd/{dirfd}", who.pid)).ok();
+            let dir = dir.filter(|_| runs(who)).ok_or(Missing::Gone)?;
+            Some(at(&dir.join(path)))
+        };
+        let place = place.ok_or(Missing::Unknown)?;
+        match place.real_path(&self.mounts) {
+            Some(_) => Ok(place),
+            None => Err(Missing::Remote),
         }
     }
 
@@ -768,7 +974,7 @@ impl Tracker {
         };
         let known = self.folders.get(&dir).is_some_and(listed)
             || self.by_dir.get(&dir).is_some_and(|f| f.iter().any(left));
-        known && place.is_absent()
+        known && place.is_absent(&self.mounts)
     }
 
     // ── Records ──────────────────────────────────────────────────────────────
@@ -780,18 +986,18 @@ impl Tracker {
         dirfd: i32,
         flags: u64,
         at: SystemTime,
-    ) -> Option<()> {
+    ) -> Result<(), Missing> {
         // Documents can lie in /dev/shm as in any other folder.
         let system = ["/proc/", "/sys/", "/dev/"];
         if system.iter().any(|p| path.starts_with(p)) && !path.starts_with("/dev/shm/") {
-            return Some(());
+            return Ok(());
         }
-        let place = self.place(who, path, dirfd, |_, p| !p.is_absent())?;
+        let place = self.place(who, path, dirfd, |t, p| !p.is_absent(&t.mounts))?;
         let file = place.key();
         if flags & O_CREAT != 0 && document_at(&place.path).is_some_and(|(_, o)| o != place.path) {
             self.list_folder(&place);
         }
-        let moved = self.moved.iter().rev().find(|(f, ..)| *f == file);
+        let moved = self.moved.iter().rev().find(|(f, ..)| is_same(f, &file));
         let moved = moved.map(|(_, was, _)| was.clone());
         let document = document_at(&place.path);
         let was_document =
@@ -804,14 +1010,20 @@ impl Tracker {
                 known.looks >= LOOKS_MS.len() || now.duration_since(known.opened) > REOPENED;
             if known.who == who && !known.done && !looked_at {
                 known.write_only &= flags & O_ACCMODE == libc::O_WRONLY as u64;
-                return Some(());
+                return Ok(());
             }
         }
         let fresh = self
             .files
             .get(&file)
             .is_some_and(|known| known.fresh && known.who == who);
-        let watched = Watched {
+        let write_only = flags & O_ACCMODE == libc::O_WRONLY as u64;
+        let read_before = if write_only {
+            self.read_above(who, now)
+        } else {
+            Vec::new()
+        };
+        let mut watched = Watched {
             who,
             renamed_by: None,
             place,
@@ -820,7 +1032,8 @@ impl Tracker {
             generation: 0,
             at,
             opened: now,
-            write_only: flags & O_ACCMODE == libc::O_WRONLY as u64,
+            write_only,
+            read_before,
             creating: flags & O_CREAT != 0,
             looks: 0,
             due: None,
@@ -829,7 +1042,15 @@ impl Tracker {
             // Opening it again does not start the time anew.
             refused: self.files.get(&file).and_then(|known| known.refused),
         };
-        let worth_a_look = watched.document.is_some() || self.has_removed_near(who, &file);
+        let worth_a_look = match &watched.document {
+            Some((_, original)) => {
+                // Whether it failed is seen from the file, not from the record.
+                let new = flags & O_NEW == O_NEW && watched.place.is_new(at, &self.mounts);
+                watched.fresh |= new;
+                !(new && self.is_harmless(&file, original))
+            }
+            None => self.has_removed_near(who, &file),
+        };
         self.watch(file.clone(), watched);
         if worth_a_look {
             self.schedule(file.clone(), now);
@@ -841,23 +1062,23 @@ impl Tracker {
         if self.last.len() > MAX_VIEWS {
             self.last.clear();
         }
-        Some(())
+        Ok(())
     }
 
-    fn unlinked(&mut self, who: Key, path: &str, dirfd: i32) -> Option<()> {
+    fn unlinked(&mut self, who: Key, path: &str, dirfd: i32) -> Result<(), Missing> {
         // Most removed files are no documents: decide before any lookup.
         document_at(&Path::new("/").join(path))
             .filter(|(_, original)| original.file_name() == Path::new(path).file_name())
-            .map_or(Some(()), |_| {
+            .map_or(Ok(()), |_| {
                 let place = self.place(who, path, dirfd, Self::was_removed)?;
-                self.document_removed(who, place.key());
-                Some(())
+                self.document_removed(who, &place);
+                Ok(())
             })
     }
 
     /// List the folder of `place`, unless it was listed lately. Called when a
-    /// file is about to be written next to a document: before the replacement
-    /// for all but the fastest first file.
+    /// file is about to be written next to a document, or a document was removed:
+    /// before the loss for all but the fastest first file.
     fn list_folder(&mut self, place: &Place) {
         let dir = directory(&place.key());
         let valid = |f: &Folder| f.seen.elapsed() <= FOLDER_VALID;
@@ -865,8 +1086,9 @@ impl Tracker {
             return;
         }
         let Some(entries) = place
-            .real_path()
-            .parent()
+            .real_path(&self.mounts)
+            .as_deref()
+            .and_then(Path::parent)
             .and_then(|p| std::fs::read_dir(p).ok())
         else {
             return;
@@ -879,8 +1101,14 @@ impl Tracker {
             .take(MAX_DOCUMENTS)
             .filter_map(|e| {
                 let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
-                let old = meta.created().map_or(true, |born| born + EXISTED < now);
-                old.then(|| (e.file_name(), meta.ino()))
+                let old = meta
+                    .created()
+                    .map_or(true, |born| is_before(born, EXISTED, now));
+                let listed = Listed {
+                    inode: meta.ino(),
+                    bytes: meta.len(),
+                };
+                old.then(|| (e.file_name(), listed))
             })
             .collect();
         if self.folders.len() >= MAX_FOLDERS {
@@ -897,7 +1125,8 @@ impl Tracker {
         self.folders.insert(dir, Folder { seen, documents });
     }
 
-    fn document_removed(&mut self, who: Key, file: FileId) {
+    fn document_removed(&mut self, who: Key, place: &Place) {
+        let file = place.key();
         // The program's own temporary file is no loss.
         let own = self.files.get(&file).map(|w| {
             let not_seen_yet = w.creating && w.looks == 0;
@@ -908,11 +1137,12 @@ impl Tracker {
                 return;
             }
         }
-        if let (Some(folder), Some(name)) =
-            (self.folders.get_mut(&directory(&file)), file.1.file_name())
-        {
-            folder.documents.remove(name);
-        }
+        // Too late for this one, but not for those that follow.
+        self.list_folder(place);
+        let folder = self.folders.get_mut(&directory(&file));
+        let listed = folder
+            .zip(file.1.file_name())
+            .and_then(|(folder, name)| folder.documents.remove(name));
         let now = Instant::now();
         while let Some(first) = self.removed.front() {
             let over = now.duration_since(first.seen) > PAIR;
@@ -927,7 +1157,9 @@ impl Tracker {
         let dir = directory(&file);
         self.removed.push_back(Removed {
             who,
-            file,
+            file: file.clone(),
+            dir: dir.clone(),
+            bytes: listed.map(|l| l.bytes),
             seen: now,
         });
         // What was written next to it may be what is left of it.
@@ -939,12 +1171,17 @@ impl Tracker {
             .rev()
             .take(8)
             .cloned()
+            .chain([file.clone()])
             .collect();
-        for file in near {
-            if let Some(w) = self.files.get_mut(&file).filter(|w| !w.done) {
+        for near in near {
+            let fits = |w: &&mut Watched| {
+                let of = w.document.as_ref().map(|(_, original)| original);
+                !w.done && of.is_none_or(|of| *of == file.1)
+            };
+            if let Some(w) = self.files.get_mut(&near).filter(fits) {
                 if now.duration_since(w.opened) <= PAIR {
                     w.looks = 0;
-                    self.schedule(file, now);
+                    self.schedule(near, now);
                 }
             }
         }
@@ -955,8 +1192,8 @@ impl Tracker {
         who: Key,
         (old, old_dirfd): (&str, i32),
         (new, new_dirfd): (&str, i32),
-    ) -> Option<()> {
-        let new = self.place(who, new, new_dirfd, |_, p| !p.is_absent())?;
+    ) -> Result<(), Missing> {
+        let new = self.place(who, new, new_dirfd, |t, p| !p.is_absent(&t.mounts))?;
         let old = self.place(who, old, old_dirfd, |t, p| {
             t.files.contains_key(&p.key()) || t.was_removed(p)
         })?;
@@ -980,10 +1217,10 @@ impl Tracker {
             self.list_folder(&new);
         }
         let Some(mut watched) = self.forget(&from) else {
-            return Some(());
+            return Ok(());
         };
         if watched.done && !watched.fresh {
-            return Some(());
+            return Ok(());
         }
         watched.renamed_by = (watched.who != who).then_some(who);
         watched.was_document |= is.as_ref().is_some_and(|(_, o)| *o == new.path);
@@ -997,7 +1234,7 @@ impl Tracker {
         if worth_a_look {
             self.schedule(to, Instant::now());
         }
-        Some(())
+        Ok(())
     }
 
     fn forget(&mut self, file: &FileId) -> Option<Watched> {
@@ -1067,12 +1304,23 @@ impl Tracker {
         }
     }
 
+    /// Whether a new `file` cannot have cost its `original` so far: it has a
+    /// document name of its own, and nothing had that name before. The removal
+    /// or renaming that would change this has the file looked at again.
+    fn is_harmless(&self, file: &FileId, original: &Path) -> bool {
+        let listed = self.folders.get(&directory(file)).is_some_and(|f| {
+            let name = file.1.file_name();
+            name.is_some_and(|name| f.documents.contains_key(name))
+        });
+        *original == file.1 && !listed && !self.removed.iter().any(|r| is_same(&r.file, file))
+    }
+
     fn has_removed_near(&mut self, who: Key, file: &FileId) -> bool {
-        let dir = file.1.parent();
+        let dir = directory(file);
         let near: Vec<Key> = self
             .removed
             .iter()
-            .filter(|r| r.file.0 == file.0 && r.file.1.parent() == dir && r.seen.elapsed() <= PAIR)
+            .filter(|r| is_same(&r.dir, &dir) && r.seen.elapsed() <= PAIR)
             .map(|r| r.who)
             .collect();
         near.into_iter().any(|other| self.together(who, other))
@@ -1100,7 +1348,7 @@ impl Tracker {
             if watched.due != Some(due) || watched.done {
                 continue;
             }
-            let state = judge(watched);
+            let state = judge(watched, &self.mounts);
             self.apply(file, state, now);
         }
     }
@@ -1128,10 +1376,15 @@ impl Tracker {
         let mut again = looks < LOOKS_MS.len();
         match state {
             State::Unchanged | State::Locked => {}
+            // The kernel has long made it. Moved with its folder, for example.
+            State::Absent => again &= looks <= 4,
             State::Intact { fresh } => {
                 watched.fresh |= fresh;
                 // Encryption may still follow, or skip the first blocks.
-                again &= looks <= 5;
+                let of = watched.document.as_ref().map(|(_, original)| original);
+                let of = of.filter(|_| watched.fresh).cloned();
+                let most = if self.busy { 2 } else { 5 };
+                again &= looks <= most && !of.is_some_and(|of| self.is_harmless(&file, &of));
             }
             State::Unreadable {
                 fresh,
@@ -1145,10 +1398,11 @@ impl Tracker {
                 let who = watched.who;
                 let writers = (who, watched.renamed_by);
                 let write_only = watched.write_only;
+                let read_before = watched.read_before.clone();
                 let document = watched.document.clone();
                 let was_document = watched.was_document;
                 let lost = if fresh {
-                    self.original_lost(&file, document, writers, inode.1)
+                    self.original_lost(&file, document, writers, (inode.1, bytes))
                 } else {
                     // Under a name for encrypted files nothing readable was
                     // there: a new nightly dump over the last one is no loss.
@@ -1180,6 +1434,7 @@ impl Tracker {
                         original: &original.to_string_lossy(),
                         bytes,
                         write_only,
+                        read_before: &read_before,
                         owner: Owner::Own,
                         doubt: None,
                     };
@@ -1200,14 +1455,16 @@ impl Tracker {
         }
     }
 
-    /// A new unreadable file: did it cost an original? Returns the original
-    /// and the second process that took part.
+    /// A new unreadable file: did it cost an original? If its name does not say
+    /// which one, its size must: whoever empties a folder and fills it again
+    /// with files of an unknown type destroys nothing. Returns the original and
+    /// the second process that took part.
     fn original_lost(
         &mut self,
         file: &FileId,
         document: Option<(Kind, PathBuf)>,
         (who, renamed_by): (Key, Option<Key>),
-        ino: u64,
+        (ino, bytes): (u64, u64),
     ) -> Option<(PathBuf, Option<Key>)> {
         if document.as_ref().is_some_and(|(_, o)| *o == file.1) {
             // Renamed over the original.
@@ -1215,7 +1472,7 @@ impl Tracker {
                 .folders
                 .get(&directory(file))
                 .and_then(|f| f.documents.get(file.1.file_name()?));
-            if had.is_some_and(|had| *had != ino) {
+            if had.is_some_and(|had| had.inode != ino) {
                 return Some((file.1.clone(), renamed_by));
             }
         }
@@ -1228,7 +1485,10 @@ impl Tracker {
             .filter(|(_, r)| r.seen.elapsed() <= PAIR)
             .filter(|(_, r)| match &document {
                 Some((_, original)) => r.file.0 == file.0 && r.file.1 == *original,
-                None => directory(&r.file) == dir,
+                None => {
+                    let fits = |was: u64| (was..=was + MAX_ADDED).contains(&bytes);
+                    is_same(&r.dir, &dir) && r.bytes.is_some_and(fits)
+                }
             })
             .map(|(i, r)| (i, r.who))
             .collect();
@@ -1242,7 +1502,7 @@ impl Tracker {
                 path: gone.file.1.clone(),
             };
             // The call may have failed, or the name is in use again.
-            if gone.file != *file && !place.is_absent() {
+            if gone.file != *file && !place.is_absent(&self.mounts) {
                 continue;
             }
             let removed = self.removed.remove(index)?;
@@ -1271,7 +1531,7 @@ impl Tracker {
         let Some(watched) = self.files.get(file) else {
             return;
         };
-        let who = lease_holder(&watched.place).unwrap_or(watched.who);
+        let who = lease_holder(&watched.place, &self.mounts).unwrap_or(watched.who);
         if self.suspected.is_named(&who) || self.proven.is_named(&who) {
             return;
         }
@@ -1281,6 +1541,7 @@ impl Tracker {
             original: &original,
             bytes: 0,
             write_only: false,
+            read_before: &[],
             owner: Owner::Own,
             doubt: Some("content_locked"),
         };
@@ -1335,6 +1596,7 @@ impl Tracker {
         Self::end_chain(&mut chain);
         // Reported with proof already.
         if chain.iter().any(|k| self.proven.is_named(k)) {
+            self.suspected.after += 1;
             return;
         }
         let harm = Harm {
@@ -1375,9 +1637,9 @@ fn lease_break_time() -> Duration {
     Duration::from_secs(limit.filter(|s| *s > 0).unwrap_or(45).min(3600))
 }
 
-fn lease_holder(place: &Place) -> Option<Key> {
+fn lease_holder(place: &Place, mounts: &Mounts) -> Option<Key> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(place.real_path()).ok()?;
+    let meta = std::fs::symlink_metadata(place.real_path(mounts)?).ok()?;
     let mut locks = String::new();
     let all = std::fs::File::open("/proc/locks").ok()?;
     all.take(4 << 20).read_to_string(&mut locks).ok()?;
@@ -1409,11 +1671,19 @@ fn users(key: Key) -> Option<(Vec<u32>, usize, u64)> {
     (runs(key) && ids.len() == 3).then_some((ids, depth, namespace.ino()))
 }
 
+/// Whether `time` of a file lies more than `margin` before `at`. A file system can
+/// hold any time, also one that cannot be added to.
+fn is_before(time: SystemTime, margin: Duration, at: SystemTime) -> bool {
+    time.checked_add(margin).is_some_and(|time| time < at)
+}
+
 /// What a look at a file found.
 #[derive(Debug, PartialEq, Eq)]
 enum State {
-    /// Not there, empty or not written since the open.
+    /// Empty or not written since the open.
     Unchanged,
+    /// Not there: not yet, or not any more.
+    Absent,
     /// Not looked at: a lease is in the way.
     Locked,
     /// Written, and still what its name says.
@@ -1429,10 +1699,11 @@ enum State {
     },
 }
 
-fn judge(watched: &Watched) -> State {
-    let file = match watched.place.open() {
+fn judge(watched: &Watched, mounts: &Mounts) -> State {
+    let file = match watched.place.open(mounts) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return State::Locked,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::Absent,
         Err(_) => return State::Unchanged,
     };
     let Ok(meta) = file.metadata() else {
@@ -1444,12 +1715,14 @@ fn judge(watched: &Watched) -> State {
             u64::try_from(meta.ctime()).unwrap_or(0),
             u32::try_from(meta.ctime_nsec()).unwrap_or(0),
         );
-    if !meta.is_file() || meta.len() == 0 || changed + TIME_SLACK < watched.at {
+    if !meta.is_file() || meta.len() == 0 || is_before(changed, TIME_SLACK, watched.at) {
         return State::Unchanged;
     }
     // Without a birth time only an open that cannot create proves it.
     let born = meta.created().ok();
-    let fresh = born.map_or(watched.creating, |born| born + EXISTED > watched.at);
+    let fresh = born.map_or(watched.creating, |born| {
+        !is_before(born, EXISTED, watched.at)
+    });
     let Ok(sample) = Sample::read(&file, meta.len()) else {
         return State::Unchanged;
     };
@@ -1463,8 +1736,9 @@ fn judge(watched: &Watched) -> State {
         None => fresh && content::is_unknown_noise(&sample),
     };
     if unreadable {
-        let real = watched.place.real_path();
-        let Some(folder) = real.parent().and_then(|p| std::fs::metadata(p).ok()) else {
+        let real = watched.place.real_path(mounts);
+        let folder = real.as_deref().and_then(Path::parent);
+        let Some(folder) = folder.and_then(|p| std::fs::metadata(p).ok()) else {
             return State::Unchanged;
         };
         // A file made here was written from its birth on.
@@ -1490,7 +1764,7 @@ fn judge(watched: &Watched) -> State {
 mod tests {
     use super::proof::tests::{raw, read_file, MAP, NAMES, WRITE};
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     /// A folder with old documents and a tracker fed by hand on behalf of
     /// a child process.
@@ -1545,7 +1819,11 @@ mod tests {
     const CREATE: u64 = (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
 
     fn noise() -> Vec<u8> {
-        let mut data = vec![0; 5000];
+        noise_of(5000)
+    }
+
+    fn noise_of(bytes: usize) -> Vec<u8> {
+        let mut data = vec![0; bytes];
         getrandom::fill(&mut data).unwrap();
         data
     }
@@ -1687,6 +1965,187 @@ mod tests {
                 }
             }
             assert_eq!(f.named().0.len(), findings);
+        }
+    }
+
+    /// A new name that says nothing about the original: only the size links them.
+    /// A bundler that empties a folder and writes files of a type the agent does
+    /// not know destroys nothing.
+    #[test]
+    fn under_another_name_the_size_must_fit() {
+        let size = "a line of text\n".len() * 300;
+        for (bytes, findings) in [
+            (size, 1),
+            (size + 512, 1),
+            (size + 3000, 0),
+            (size - 900, 0),
+        ] {
+            let mut f = Fixture::new();
+            f.tracker.proofs = Proofs::new(None);
+            // The first file removed from a folder is gone before it is listed.
+            f.unlink(f.path("0.txt"));
+            for i in 1..FILES {
+                let new = f.path(&format!("{i}f3a9.model"));
+                f.open(new.clone(), CREATE);
+                std::fs::write(&new, &noise_of(bytes)).unwrap();
+                f.unlink(f.path(&format!("{i}.txt")));
+            }
+            assert_eq!(f.found(), findings, "{bytes}");
+        }
+    }
+
+    /// `git clone` writes many files that cost nothing. They are not even opened.
+    #[test]
+    fn new_files_under_new_names_are_not_looked_at() {
+        let mut f = Fixture::new();
+        const NEW: u64 = (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) as u64;
+        std::fs::write(f.path("new.txt"), "x").unwrap();
+        f.open(f.path("new.txt"), NEW);
+        assert!(f.tracker.looks.is_empty());
+        // Something had the name before.
+        f.unlink(f.path("1.txt"));
+        std::fs::write(f.path("1.txt"), "x").unwrap();
+        f.open(f.path("1.txt"), NEW);
+        assert_eq!(f.tracker.looks.len(), 1);
+        // The call failed: the file is not the program's own.
+        f.open(f.path("2.txt"), NEW);
+        assert_eq!(f.tracker.looks.len(), 2);
+        f.found();
+        assert!(!f.tracker.files[&(0, f.dir.join("2.txt"))].fresh);
+    }
+
+    /// The daemon of a FUSE mount hangs. Whoever waits for it waits for ever.
+    #[test]
+    fn a_file_system_that_does_not_answer_is_left_alone() {
+        let mut f = Fixture::new();
+        let net = f.dir.join("net");
+        std::fs::create_dir(&net).unwrap();
+        std::os::unix::fs::symlink(&net, f.dir.join("link")).unwrap();
+        let before = f.path("net/before.txt");
+        f.open(before.clone(), CREATE);
+        let Some(_silent) = mounts::tests::Silent::mount(&net) else {
+            return; // needs root and /dev/fuse
+        };
+        let (ended, end) = std::sync::mpsc::channel();
+        let who = f.who;
+        let (open, link) = (f.path("net/a.txt.enc"), f.path("link/a.txt"));
+        let tracker = std::mem::take(&mut f.tracker);
+        // Moved into the thread as a whole: it is used there alone.
+        struct Moved(Tracker);
+        // SAFETY: nothing of it stays behind.
+        unsafe impl Send for Moved {}
+        let moved = Moved(tracker);
+        std::thread::spawn(move || {
+            let mut tracker = { moved }.0;
+            // Watched since before the mount.
+            tracker.look(Instant::now() + Duration::from_secs(30));
+            for path in [open, link] {
+                tracker.record(Record::Open {
+                    who,
+                    path: path.clone(),
+                    dirfd: AT_FDCWD,
+                    flags: CREATE,
+                    at: SystemTime::now(),
+                });
+                tracker.record(Record::Unlink {
+                    who,
+                    path,
+                    dirfd: AT_FDCWD,
+                });
+            }
+            tracker.look(Instant::now() + Duration::from_secs(30));
+            let _ = ended.send((tracker.files.len(), tracker.retries.len()));
+        });
+        let left = end.recv_timeout(Duration::from_secs(5));
+        assert_eq!(left, Ok((1, 0)), "the worker hangs or did look");
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_added_to_is_only_late() {
+        let end = SystemTime::UNIX_EPOCH + Duration::from_secs(i64::MAX as u64);
+        let now = SystemTime::now();
+        assert!(!is_before(end, TIME_SLACK, now));
+        assert!(!is_before(now, TIME_SLACK, now));
+        assert!(is_before(now - EXISTED, TIME_SLACK, now));
+        assert_eq!(proof::monotonic(end), u64::MAX);
+    }
+
+    fn queue(size: usize) -> (Feed, Records) {
+        let (sender, records) = std::sync::mpsc::sync_channel(size);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let feed = Feed {
+            records: sender,
+            waiting: Arc::clone(&waiting),
+            ended: AtomicBool::new(false),
+        };
+        (feed, Records { records, waiting })
+    }
+
+    fn a_record() -> Record {
+        let key = Key { pid: 1, start: 1 };
+        Record::Fork {
+            child: key,
+            parent: key,
+        }
+    }
+
+    fn state_of(name: &str) -> (Option<String>, u64, u64) {
+        let all = detectors::snapshot(&Default::default()).detectors;
+        let d = all.into_iter().find(|d| d.id == name).expect("reported");
+        let count = |c: &str| d.counters.get(c).copied().unwrap_or(0);
+        (d.cause.clone(), count("starts"), count("faults"))
+    }
+
+    #[test]
+    fn a_worker_that_panics_is_started_again_but_not_for_ever() {
+        let waits = [Duration::from_millis(1); 2];
+        let (_feed, records) = queue(4);
+        let mut runs = 0;
+        supervise("enc-test-recovers", &waits, &records, || {
+            runs += 1;
+            assert!(runs > 2, "a panic of the test");
+        });
+        assert_eq!(
+            state_of("enc-test-recovers"),
+            (Some("stopped".into()), 3, 2)
+        );
+        supervise("enc-test-gives-up", &waits, &records, || {
+            panic!("a panic of the test")
+        });
+        assert_eq!(
+            state_of("enc-test-gives-up"),
+            (Some("gave_up".into()), 3, 3)
+        );
+        // The sensor stops while the worker waits.
+        drop(_feed);
+        let start = Instant::now();
+        supervise("enc-test-stops", &[MAX_SILENCE], &records, || {
+            panic!("a panic of the test")
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_full_queue_is_not_a_worker_that_is_gone() {
+        let (feed, records) = queue(1);
+        feed.send(a_record());
+        feed.send(a_record());
+        assert!(!feed.ended.load(Ordering::Relaxed), "full");
+        assert_eq!(feed.waiting.load(Ordering::Relaxed), 1);
+        records.take(IDLE).unwrap();
+        assert_eq!(feed.waiting.load(Ordering::Relaxed), 0);
+        drop(records);
+        feed.send(a_record());
+        assert!(feed.ended.load(Ordering::Relaxed), "gone");
+    }
+
+    #[test]
+    fn it_runs_unless_it_is_switched_off() {
+        for on in [None, Some(""), Some("on"), Some("1")] {
+            assert!(is_enabled(on), "{on:?}");
+        }
+        for off in ["off", " OFF ", "0", "false", "no"] {
+            assert!(!is_enabled(Some(off)), "{off}");
         }
     }
 
@@ -1907,7 +2366,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let open = |path: &str| {
             let (root, path) = (Root::Host, PathBuf::from(path));
-            Place { root, path }.open()
+            Place { root, path }.open(&Mounts::default())
         };
         assert!(open(&pipe).is_err() && open(&link).is_err() && open("/dev/null").is_err());
         assert!(open(&f.path("0.txt")).is_ok());

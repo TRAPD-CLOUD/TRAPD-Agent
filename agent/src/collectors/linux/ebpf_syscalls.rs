@@ -1923,13 +1923,8 @@ impl Collector for EbpfSyscallCollector {
             });
         }
         let encryption =
-            match file_encryption::spawn(proof, tx.clone(), agent_id.clone(), hostname.clone()) {
-                Ok(feed) => Some(Arc::new(feed)),
-                Err(e) => {
-                    warn!(error = %e, "encryption by a process is not detected");
-                    None
-                }
-            };
+            file_encryption::spawn(proof, tx.clone(), agent_id.clone(), hostname.clone())
+                .map(Arc::new);
         macro_rules! watch_encryption {
             ($record:expr) => {
                 if let Some(feed) = &encryption {
