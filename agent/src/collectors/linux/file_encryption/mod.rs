@@ -30,7 +30,8 @@ mod content;
 mod mounts;
 mod proof;
 
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -77,8 +78,9 @@ const MAX_CWDS: usize = 8;
 /// How long after the open a file is looked at. The first looks catch a writer
 /// that is done at once, the last ones a slow or a large file.
 const LOOKS_MS: [u64; 8] = [0, 2, 10, 40, 150, 500, 2000, 6000];
-/// Then an existing file is looked at as often as time has passed again, at least
-/// this often: a program can open files long before it encrypts them.
+/// Then an existing file is looked at while it stays open, each time after as long
+/// as it has been open, at most this: a program can open files long before it
+/// encrypts them.
 const LATE: Duration = Duration::from_secs(60);
 const LOOK_LATE: Duration = Duration::from_secs(6);
 /// Records of a process or parent not known yet are tried again.
@@ -655,6 +657,8 @@ struct Tracker {
     retries: VecDeque<(Instant, u8, Record)>,
     proofs: Proofs,
     mounts: Mounts,
+    /// The names of the files a process has open, for files looked at together.
+    open: Option<(Key, Instant, HashSet<OsString>)>,
     /// Records come faster than they are taken.
     busy: bool,
     /// Runs in which every file is proven.
@@ -1454,10 +1458,30 @@ impl Tracker {
         if again {
             let due = now + Duration::from_millis(LOOKS_MS[looks]);
             self.schedule(file, due);
-        } else if late.is_some_and(runs) {
+        } else if late.is_some_and(|who| self.has_open(who, &file, now)) {
             let waited = now.saturating_duration_since(opened);
             self.schedule(file, now + waited.clamp(LOOK_LATE, LATE));
         }
+    }
+
+    /// Whether `who` still has a file of this name open.
+    fn has_open(&mut self, who: Key, file: &FileId, now: Instant) -> bool {
+        let known = |(key, at, _): &(Key, Instant, HashSet<OsString>)| {
+            *key == who && now.saturating_duration_since(*at) < Duration::from_secs(1)
+        };
+        if !self.open.as_ref().is_some_and(known) {
+            let all = std::fs::read_dir(format!("/proc/{}/fd", who.pid));
+            let links = all.into_iter().flatten().flatten();
+            let links = links.filter_map(|fd| std::fs::read_link(fd.path()).ok());
+            let names = links.filter_map(|to| Some(to.file_name()?.to_owned()));
+            let names = names.collect();
+            self.open = runs(who).then_some((who, now, names));
+        }
+        let names = self.open.as_ref().map(|(.., names)| names);
+        let name = file.1.file_name();
+        names
+            .zip(name)
+            .is_some_and(|(names, name)| names.contains(name))
     }
 
     /// A new unreadable file: did it cost an original? If its name does not say
@@ -2040,8 +2064,15 @@ mod tests {
 
     /// Opened, and written to long after the usual looks are over.
     #[test]
-    fn an_open_file_is_looked_at_while_its_process_runs() {
+    fn a_file_is_looked_at_while_it_stays_open() {
         let mut f = Fixture::new();
+        let opened = (0..FILES).map(|i| format!("{}<>{i}.txt ", i + 3));
+        let script = format!("exec {}; exec sleep 60", opened.collect::<String>());
+        let mut command = std::process::Command::new("sh");
+        let holds = command.args(["-c", &script]).current_dir(&f.dir).spawn();
+        f._child = Child(holds.unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        f.who = key_of(&f._child);
         for i in 0..FILES {
             f.open(f.path(&format!("{i}.txt")), RDWR);
         }
@@ -2060,11 +2091,9 @@ mod tests {
         }
         until(&mut f, 600 + LATE.as_secs() + 1);
         assert_eq!(f.tracker.findings.len(), 1);
-        // Nobody can write to the others any more.
-        f.open(f.path("0.txt"), RDWR);
-        std::fs::write(f.path("0.txt"), "text").unwrap();
-        let _ = f._child.0.kill();
-        let _ = f._child.0.wait();
+        // This one it closed again.
+        std::fs::write(f.path("other.txt"), "text").unwrap();
+        f.open(f.path("other.txt"), RDWR);
         until(&mut f, 900);
         assert!(f.tracker.looks.is_empty());
     }
