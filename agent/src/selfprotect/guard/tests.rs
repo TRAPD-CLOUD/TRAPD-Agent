@@ -96,6 +96,74 @@ fn a_resumed_peer_is_not_lost_just_because_time_passed_while_suspended() {
     assert_eq!(m.poll(start + secs(9) + HUNG_AFTER), None);
 }
 
+/// Rounds of the watch loop every two seconds over `awake`; returns the end and
+/// whether a loss came up.
+fn rounds(m: &mut PeerMonitor, from: Instant, awake: u64) -> (Instant, Option<Loss>) {
+    let mut loss = None;
+    for i in (0..=awake).step_by(2) {
+        m.begin_round(from + secs(i));
+        loss = loss.or(m.poll(from + secs(i)));
+    }
+    (from + secs(awake), loss)
+}
+
+#[test]
+fn standby_of_the_host_is_not_silence_of_the_peer() {
+    let start = t0();
+    let mut m = PeerMonitor::new(start);
+    m.observe(start, Some(10), None);
+    let (asleep, loss) = rounds(&mut m, start, 4);
+    assert_eq!(loss, None);
+    // Two hours of standby, woken for four seconds every ten minutes, and never
+    // long enough for the peer to answer.
+    let mut now = asleep;
+    for _ in 0..2 {
+        let (end, loss) = rounds(&mut m, now + secs(600), 2);
+        assert_eq!(loss, None);
+        now = end;
+    }
+    m.observe(now + secs(1), Some(10), None);
+    assert_eq!(rounds(&mut m, now + secs(2), 20).1, None);
+}
+
+#[test]
+fn a_peer_that_stays_silent_after_standby_is_still_lost() {
+    let start = t0();
+    let mut m = PeerMonitor::new(start);
+    m.observe(start, Some(10), None);
+    rounds(&mut m, start, 4);
+    let (_, loss) = rounds(&mut m, start + secs(7200), 32);
+    assert_eq!(loss.expect("hung").reason, LossReason::Hung);
+}
+
+#[test]
+fn pauses_of_the_watcher_cannot_hide_a_silent_peer() {
+    // Every pause still adds MAX_ROUND, the time in between counts in full.
+    let start = t0();
+    let mut m = PeerMonitor::new(start);
+    m.observe(start, Some(10), None);
+    let mut now = start;
+    let mut loss = None;
+    for _ in 0..4 {
+        now += secs(40);
+        m.begin_round(now);
+        loss = loss.or(m.poll(now));
+    }
+    assert_eq!(loss.expect("hung").reason, LossReason::Hung);
+}
+
+#[test]
+fn an_answer_right_after_waking_does_not_blind_the_watcher() {
+    // The answer is handled before the first round after two hours of standby.
+    let start = t0();
+    let mut m = PeerMonitor::new(start);
+    m.observe(start, Some(10), None);
+    let awake = start + secs(7200);
+    m.observe(awake, Some(10), None);
+    let (_, loss) = rounds(&mut m, awake + secs(1), 32);
+    assert_eq!(loss.expect("hung").reason, LossReason::Hung);
+}
+
 #[test]
 fn a_peer_just_restarted_gets_the_startup_grace_instead_of_counting_as_hung() {
     // The PC44 loop: the restarted service needs longer than the hung window

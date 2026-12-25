@@ -226,6 +226,7 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
                 }
             }
             _ = tick.tick() => {
+                monitor.begin_round(Instant::now());
                 if let Some(p) = peer_proc.filter(|p| Some(p.pid) == monitor.pid()) {
                     monitor.observe_stopped(Instant::now(), p.is_stopped());
                 }
