@@ -492,6 +492,12 @@ pub struct ProcessCreateData {
     /// technical parent, never in place of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_parent: Option<LogicalParent>,
+    /// Windows, images outside the system and program folders only:
+    /// `valid_embedded` (the image `exe_sha256` names carries a valid
+    /// Authenticode signature of a trusted publisher) or `unverified`. As for
+    /// driver loads, `unverified` is not "unsigned". Absent when not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     /// Which `/proc` reads failed or were truncated while building this event.
     #[serde(default, flatten)]
     pub enrichment: crate::Enrichment,

@@ -470,11 +470,19 @@ log
     "registered_at": "RFC 3339",
     "source": "string (e.g. Security:4698)"
   },
+  "signature": "valid_embedded|unverified, optional",
   "enrichment_status": "complete|partial|failed, optional",
   "enrichment_errors": "object, optional",
   "truncated_fields": "object, optional"
 }
 ```
+
+`signature` (Windows, optional) is the Authenticode verdict on the image that
+`exe_sha256` names, verified without network access. It is present only for
+local images outside the system and program folders. `unverified` is not
+"unsigned" (a catalog signature lands here too), and `valid_embedded` says that
+a trusted publisher signed the file, not that the file is harmless: a rule may
+lower a severity with it, not skip a detection.
 
 `logical_parent` (Windows, optional) names the registration that caused a
 process whose technical parent is a broker: `services.exe` (Security 4697 /

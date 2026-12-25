@@ -154,6 +154,39 @@ pub struct ProcessEnrichment {
     /// Why `exe_sha256` is absent although an image path was known
     /// (oversize / unreadable); recorded in the event's enrichment errors.
     pub exe_sha256_error: Option<crate::telemetry::EnrichmentError>,
+    /// See `ProcessCreateData::signature`.
+    pub signature: Option<String>,
+}
+
+/// Whether the signature of a started image is verified: only outside the
+/// folders that need administrator rights to write to. There the publisher
+/// tells an installer from a dropped program. `Windows\Temp` and the like are
+/// writable for every account and count as outside.
+pub fn signature_is_checked(image: &str) -> bool {
+    const PROTECTED: &[&str] = &[
+        r":\windows\",
+        r":\program files\",
+        r":\program files (x86)\",
+    ];
+    const WRITABLE: &[&str] = &[
+        r":\windows\temp\",
+        r":\windows\tasks\",
+        r":\windows\tracing\",
+        r":\windows\system32\spool\",
+        r":\windows\system32\tasks\",
+    ];
+    let image = image.to_ascii_lowercase();
+    let image = image.strip_prefix(r"\\?\").unwrap_or(&image);
+    // A drive letter, so remote images are left alone: verifying one would
+    // read it over the network a second time.
+    let Some(rest) = image
+        .strip_prefix(|c: char| c.is_ascii_lowercase())
+        .filter(|rest| rest.starts_with(r":\"))
+    else {
+        return false;
+    };
+    let below = |dirs: &[&str]| dirs.iter().any(|dir| rest.starts_with(dir));
+    !below(PROTECTED) || below(WRITABLE)
 }
 
 impl ProcessEnrichment {
@@ -164,6 +197,12 @@ impl ProcessEnrichment {
         fn pick(a: Option<String>, b: Option<String>) -> Option<String> {
             a.filter(|v| !v.is_empty()).or(b.filter(|v| !v.is_empty()))
         }
+        // The verdict belongs to the hash it was made for.
+        let signature = if self.exe_sha256.as_deref().is_some_and(|h| !h.is_empty()) {
+            self.signature
+        } else {
+            fallback.signature
+        };
         let exe_sha256 = pick(self.exe_sha256, fallback.exe_sha256);
         // A failure only matters while no hash was obtained from either side.
         let exe_sha256_error = if exe_sha256.is_some() {
@@ -172,6 +211,7 @@ impl ProcessEnrichment {
             self.exe_sha256_error.or(fallback.exe_sha256_error)
         };
         ProcessEnrichment {
+            signature,
             exe: pick(self.exe, fallback.exe),
             cmdline: pick(self.cmdline, fallback.cmdline),
             username: pick(self.username, fallback.username),
@@ -268,6 +308,7 @@ pub fn process_start(
         process_start_time: create_time(rec),
         parent_start_time: None,
         parent_exe: None,
+        signature: enrich.signature,
         logical_parent: None,
         enrichment: notes.finish(0),
     })
@@ -2065,6 +2106,7 @@ mod tests {
             cmdline: Some("stale".into()),
             username: Some("CORP\\anna".into()),
             exe_sha256: Some("sha256:ab".into()),
+            signature: Some("valid_embedded".into()),
             ..Default::default()
         };
         let m = early.prefer_over(late);
@@ -2072,8 +2114,48 @@ mod tests {
         assert_eq!(m.username.as_deref(), Some("CORP\\anna"));
         assert_eq!(m.exe.as_deref(), Some("C:\\Windows\\System32\\reg.exe"));
         assert_eq!(m.exe_sha256.as_deref(), Some("sha256:ab"));
+        assert_eq!(m.signature.as_deref(), Some("valid_embedded"));
         let none = ProcessEnrichment::default().prefer_over(ProcessEnrichment::default());
         assert!(none.cmdline.is_none() && none.username.is_none());
+    }
+
+    #[test]
+    fn a_signature_never_moves_to_another_hash() {
+        let hashed = ProcessEnrichment {
+            exe_sha256: Some("sha256:ab".into()),
+            ..Default::default()
+        };
+        let signed = ProcessEnrichment {
+            exe_sha256: Some("sha256:cd".into()),
+            signature: Some("valid_embedded".into()),
+            ..Default::default()
+        };
+        let merged = hashed.prefer_over(signed);
+        assert_eq!(merged.exe_sha256.as_deref(), Some("sha256:ab"));
+        assert_eq!(merged.signature, None);
+    }
+
+    #[test]
+    fn signatures_are_checked_where_every_account_can_write() {
+        for checked in [
+            r"C:\Users\a\AppData\Local\Temp\setup.exe",
+            r"c:\ProgramData\x\y.exe",
+            r"\\?\D:\tools\z.exe",
+            r"C:\Windows\Temp\u.exe",
+            r"C:\WindowsX\u.exe",
+        ] {
+            assert!(signature_is_checked(checked), "{checked}");
+        }
+        for skipped in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Program Files (x86)\App\app.exe",
+            r"\\server\share\setup.exe",
+            r"\\?\UNC\server\share\setup.exe",
+            "Registry",
+            "",
+        ] {
+            assert!(!signature_is_checked(skipped), "{skipped}");
+        }
     }
 
     fn file_rec(id: u16, pid: u32, ts: i64, props: &[(&str, EtwValue)]) -> EtwRecord {
