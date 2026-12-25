@@ -120,11 +120,16 @@ if mode == "docker":
     catalog = {c["id"]: c for c in json.loads((d / "catalog.json").read_text())["scenarios"]}
     def kind(r, step):
         return next(iter(catalog[r["scenario"]]["variants"][r["variant"]]["steps"][step["step"]]))
-    checked = [(r, s) for r in executed for s in r["steps"] if kind(r, s) != "connect_loopback"]
+    # The same holds for `cat` and `chmod` with --version: they exit long
+    # before the next poll.
+    instant = {"lnx.creds.file_in_command", "lnx.privesc.setuid_in_command"}
+    def ebpf_only(r, step):
+        return kind(r, step) == "connect_loopback" or r["scenario"] in instant
+    checked = [(r, s) for r in executed for s in r["steps"] if not ebpf_only(r, s)]
     missed = [f"{r['scenario']} (pid {s['pid']})" for r, s in checked
               if (s["pid"], s["process_start_time"]) not in seen]
     assert not missed, f"polling collector did not see the scenario process: {missed}"
-    skipped = sorted({r["scenario"] for r in executed for s in r["steps"] if kind(r, s) == "connect_loopback"})
+    skipped = sorted({r["scenario"] for r in executed for s in r["steps"] if ebpf_only(r, s)})
     print(f"polling collector saw all {len(checked)} step processes of the executed scenarios "
           f"(eBPF-only, not checked: {', '.join(skipped) or 'none'}); no marked events")
 PY
