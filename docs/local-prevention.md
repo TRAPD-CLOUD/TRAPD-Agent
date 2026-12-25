@@ -53,10 +53,19 @@ A file counts as destroyed when
   before, and
 - it now holds unstructured bytes instead: overwritten in place, replaced by a rename,
   or removed with only such bytes left next to it by the same process or its close
-  relatives.
+  relatives. If the new name does not contain the old one, the new file must also be as
+  large as the original or up to 1 KiB larger. Otherwise a bundler that empties a folder
+  and fills it with files of an unknown type would count.
+
+Who opens the files only for writing must also have read half as many bytes, or it is a
+shredder. For the processes that destroyed the files their whole read counter counts, for a
+process above them only what it and its ended children read since the first of these files.
 
 New files never count, however many and however random, nor do files whose name already
-said encrypted (`db.sql.gpg` over yesterday's). Compressors do not count where the format
+said encrypted (`db.sql.gpg` over yesterday's). **Only the name says so.** The content from
+before is gone when the agent looks, so ciphertext that replaces ciphertext under a plain
+name is reported: `git pull` in a repository locked with git-crypt that changes five
+`.yaml` files is a known false finding. Compressors do not count where the format
 can be checked: gzip by unpacking, xz, zstd, bzip2, lz4, zip, 7z, rar, lzip and lzop by
 their header. Brotli, `.lzma`, `.Z`, `.lrz` and `.sz` cannot be checked. Files with such a
 name are left out, **so ransomware that calls its output `.br` is not noticed.** Five
@@ -64,9 +73,35 @@ different files within ten minutes make a finding, for the process, its parent o
 grandparent; the lowest one that reaches five is named. A run makes one finding. The other
 processes that destroyed a file up to then are in its evidence (`other_pids`, at most 16,
 and `other_processes`, their number); later ones are not reported. All state is bounded.
-What is given up within a minute of its last use is counted in
-`state_capacity_drops_total`, as are documents whose folder could not be found out because
-the process was gone. That happens with short-lived tools on a busy host. If the worker hangs, `stalled_components` in the heartbeat names `file-encryption`.
+
+**State and counters.** The heartbeat lists the worker as `file-encryption` under
+`detectors`. After a panic it is started again after 1 s, 10 s, 1 min, 10 min and 1 h
+(`panicked`), then it stays off until the agent restarts (`gave_up`). If it hangs, its cause
+is `stalled`. Its counters since the start of the agent:
+
+| Counter | Meaning |
+|---|---|
+| `queue_full` | records dropped because more came than the worker could take |
+| `given_up` | something dropped within a minute of its last use, or a document whose folder could not be found out because the process was gone, as with short-lived tools on a busy host |
+| `skipped_remote_or_fuse` | records and looks left out because of the file system, see below |
+| `files_after_finding` | destroyed files of a run that was reported already |
+
+**Load.** The worker runs at nice 10, looks at new files under new names once and looks at
+the others less often while more than 512 records wait. `TRAPD_FILE_ENCRYPTION=off` in
+`agent.env` keeps it from starting (state `disabled_by_policy`); this is per host and needs
+a restart of the agent.
+
+**Network shares and FUSE are not watched.** Any access there can block for ever, and while
+a FUSE daemon that hangs holds a request, the kernel cannot end the agent, not even with
+SIGKILL. So the worker reads the mount table before each access and leaves out NFS, CIFS/SMB,
+AFS, Ceph, Lustre, GPFS, BeeGFS, OrangeFS, 9p, virtiofs, vboxsf, everything on FUSE
+(sshfs, rclone, also ntfs-3g) and autofs, also where a symbolic link leads there. **Encryption
+of files on a share is not seen by this detector on the client, and a user can hide a folder by
+mounting a FUSE file system over it.** On the file server it is
+seen only if a process there opens the files, as Samba does; the finding then names the
+server process. The servers in the kernel (nfsd, ksmbd) make no system calls. Neither was
+tested. A mount made in the instant between the check and the access can still
+block the worker.
 
 **Leases.** With `fcntl(F_SETLEASE)` a user can keep others from opening its files. Such a
 file is tried again after 0.1, 1 and 5 seconds and then after each time the kernel has ended
@@ -78,11 +113,28 @@ is unreadable, the usual finding follows.
 
 Files in `/dev/shm` are watched like others; the rest of `/dev`, `/proc` and `/sys` is not.
 
-Not seen: content that keeps a valid document header or is written as text (Base64),
-files under 512 bytes, file types that are not listed (databases, disk images, logs),
-encryption slower than five files in ten minutes, `io_uring` opens, 32-bit system
-calls, and folders a process opened and closed before the agent could look. The
-detector needs the eBPF sensor.
+Not seen:
+
+- content that keeps a valid document header or is written as text (Base64);
+- a prefix with little entropy of about 600 bytes in a PDF, Office or image file: only
+  the first 4 KB of those are looked at;
+- ciphertext that starts with the few magic bytes of LZ4, 7z, RAR or bzip2, or, under a name
+  that says nothing, of WOFF, JPEG XL, JPEG 2000, WavPack, Monkey's Audio or Parquet;
+- new names that do not contain the old one, if the size changes by more than 1 KiB or
+  becomes smaller (compressed first, larger padding); the first document removed from each
+  folder, and those beyond 512 per folder, because their size is not known;
+- originals deleted more than 60 seconds after the ciphertext was written;
+- ciphertext written to another folder or into one archive;
+- a chain in which every process handles one file and starts the next: nobody in reach
+  has five;
+- originals read through `mmap` by a process that opens its output only for writing: its read
+  counter stays low, as that of a shredder. `git-crypt lock` is such a case;
+- files under 512 bytes, file types that are not listed (databases, disk images, logs),
+  encryption slower than five files in ten minutes;
+- `io_uring` opens, 32-bit system calls, folders a process opened and closed before the agent
+  could look, and network shares and FUSE (above).
+
+The detector needs the eBPF sensor.
 
 ### Who did it
 
@@ -215,8 +267,20 @@ list, a `--release` build, real eBPF records and real processes:
 |---|---|
 | 54 attacks: 27 variants, twice each, 200 documents per attack | 54 found with exactly one finding each, nothing acted on |
 | Encryption by a user who holds leases on 30 files | reported as locked within 12 seconds, as encryption after the kernel had ended the leases |
-| 57 everyday programs, 60 documents each | 0 findings |
-| 5 kinds of encryption a user may want | `age` loop and `git-crypt lock` reported; gocryptfs (two ways) and `zip -P` not |
+| 61 everyday programs, 60 documents each | 0 findings |
+| 6 kinds of encryption a user may want | `age` loop and `git pull` in a locked git-crypt repository reported; `git-crypt lock`, gocryptfs (two ways) and `zip -P` not |
+
+Load before and after the worker was made lighter (2 and 6 runs per row, `--release`, 4
+cores). "Lost" are the records it had to drop, at about 50 000 files per second:
+
+| | Worker CPU before | after | Lost before | after |
+|---|---|---|---|---|
+| `git checkout` of 20 000 files in about 0.5 s | 1.3 s | 0.8 to 1.1 s | 36 000 | 1 700 to 6 200 |
+| 21 000 files as `npm install` writes them, in about 0.4 s | 0.6 s | 0.9 to 1.1 s | 39 000 to 40 000 | 8 300 to 10 700 |
+
+An attack on 200 files that began together with the load was found in all of these runs. That
+is no guarantee: as long as records are lost, an attack can be missed. The second row costs
+more than before because less is dropped.
 
 Cost of the sensor as shipped, compared with the agent that attached the proof (best of 15
 runs, one thread, other work on the machine):
@@ -284,7 +348,7 @@ self-extracting, each also over an existing installation), cargo, restic, borg, 
 **Not tested:** any other kernel, distribution or file system (CI only loads the
 eBPF programs on six other kernels from 4.18 to 6.8, it does not run them there), a host with systemd, where `service_process` is
 decided by the control group (unit tests only), containers, `io_uring` and AIO writers,
-network file systems, remote rsync, real ransomware, real workstations, and hosts under
+remote rsync, real ransomware, real workstations, and hosts under
 sustained load.
 
 **This is not the gate K6.** K6 asks for 30 benign endpoint-days in the lab and 300

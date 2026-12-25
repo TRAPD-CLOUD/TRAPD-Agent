@@ -115,7 +115,7 @@ back through the pipeline (persist + backend + prevention).
 | IOC matching (hash / IP / domain) | ✅ | hot-reloaded `<config>/iocs.json` |
 | Beaconing / DNS-tunnel / port-scan / lateral / IMDS | ✅ | cadence + windowed analytics |
 | Ransomware behaviour | ✅ | Shannon entropy + write-rate anomaly (`filesystem.rs`, eBPF `write`) |
-| Ransomware: process that encrypts documents | 🟡 | `file_encryption/`: existing documents replaced by unreadable content, reported only, with the probable process (`attribution: unproven`). The proof of the writer by eBPF is built but does not run. Lab-tested on one kernel; limits in `docs/local-prevention.md` |
+| Ransomware: process that encrypts documents | 🟡 | `file_encryption/`: existing documents replaced by unreadable content, reported only, with the probable process (`attribution: unproven`). The proof of the writer by eBPF is built but does not run. Network shares and FUSE mounts are not watched. Off with `TRAPD_FILE_ENCRYPTION=off`. Lab-tested on one kernel; limits in `docs/local-prevention.md` |
 | Privilege escalation (`setuid(0)`) | ✅ | direct + IOA chain |
 | **Sigma rule engine** | ✅ **NEW** | `detection/sigma/` — Sigma YAML → in-process rules; logsource gating, field modifiers (`contains`/`startswith`/`endswith`/`re`/`cased`/`all`), value lists, keyword search, full condition grammar (`and`/`or`/`not`, `N of`, `all of them`, wildcards). Loaded from `<config>/sigma/*.yml` **and** inline over the signed config channel. |
 | **Statistical anomaly baseline** | ✅ **NEW** | `detection/baseline.rs` — per-user binary novelty + EWMA exec-rate z-score (Poisson std floor), online-learning, bounded, runtime-gated. |
