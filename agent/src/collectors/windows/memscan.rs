@@ -885,9 +885,20 @@ mod tests {
     /// must be visible to the sweep and classified as injected code running.
     #[test]
     fn a_thread_started_in_rwx_memory_is_detected_as_running_injected_code() {
-        use windows_sys::Win32::System::Threading::{CreateThread, TerminateThread};
-        // SAFETY: a private RWX allocation owned by this test containing `jmp $`
-        // (EB FE), an endless loop; the thread is terminated before returning.
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::{CreateThread, WaitForSingleObject};
+        // Sets the byte at 0x100, then loops until the byte at 0x101 is set and
+        // returns. The thread is never terminated from outside: a thread that
+        // is killed while Windows still starts it takes the loader lock with
+        // it, and this whole process hangs.
+        const CODE: [u8; 19] = [
+            0xC6, 0x05, 0xF9, 0x00, 0x00, 0x00, 0x01, // mov byte ptr [base+0x100], 1
+            0x80, 0x3D, 0xF3, 0x00, 0x00, 0x00, 0x00, // cmp byte ptr [base+0x101], 0
+            0x74, 0xF7, // je to the cmp
+            0x31, 0xC0, 0xC3, // xor eax, eax; ret
+        ];
+        // SAFETY: a private RWX allocation owned by this test and leaked for the
+        // process lifetime; both flag bytes lie inside it.
         unsafe {
             let base = VirtualAlloc(
                 std::ptr::null(),
@@ -896,8 +907,7 @@ mod tests {
                 PAGE_EXECUTE_READWRITE,
             ) as *mut u8;
             assert!(!base.is_null());
-            *base = 0xEB;
-            *base.add(1) = 0xFE;
+            std::ptr::copy_nonoverlapping(CODE.as_ptr(), base, CODE.len());
             let entry: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
                 std::mem::transmute(base);
             let thread = CreateThread(
@@ -909,14 +919,22 @@ mod tests {
                 std::ptr::null_mut(),
             );
             assert!(!thread.is_null(), "CreateThread failed");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while base.add(0x100).read_volatile() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ran = base.add(0x100).read_volatile() == 1;
 
             let starts = winproc::thread_start_addresses();
             let seen = starts
                 .get(&(std::process::id() as i32))
                 .is_some_and(|mine| mine.contains(&(base as u64)));
-            // Clean up the busy-loop fixture before any assertion can panic.
-            TerminateThread(thread, 0);
+            // End the loop before any assertion can panic.
+            base.add(0x101).write_volatile(1);
+            let ended = WaitForSingleObject(thread, 30_000);
             windows_sys::Win32::Foundation::CloseHandle(thread);
+            assert!(ran, "the thread must run");
+            assert_eq!(ended, 0, "the thread must end by itself");
             assert!(
                 seen,
                 "the shellcode thread's start address must be reported"
