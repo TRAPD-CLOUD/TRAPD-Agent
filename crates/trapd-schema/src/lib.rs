@@ -242,6 +242,9 @@ pub enum EventAction {
     Chown,
     Mmap,
     Ptrace,
+    /// Windows: a process obtained a handle that can read or change another
+    /// process, or started a thread in it.
+    ProcessAccess,
     ModuleLoad,
     Shmget,
     Shmat,
@@ -342,6 +345,9 @@ pub enum EventData {
     // Must precede the legacy path-only FileEvent: journal/replay recovery must
     // preserve the attribution and assessment of honeytoken evidence.
     HoneytokenAccess(Box<HoneytokenAccessData>),
+    // Early for the same reason; its required `source_pid` + `target_pid` +
+    // `access_classes` keep it from swallowing any other payload.
+    ProcessAccess(Box<ProcessAccessData>),
     ProcessCreate(ProcessCreateData),
     ProcessTerminate(ProcessTerminateData),
     // Boxed: with the P1 telemetry-depth fields (image hash, library inventory,
@@ -1161,6 +1167,40 @@ pub struct PtraceData {
     /// when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start_time: Option<u64>,
+}
+
+/// One process gaining access to another on Windows (`process/process_access`).
+/// Unknown fields are omitted, never guessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessAccessData {
+    /// `open_process`, `open_thread` or `remote_thread`.
+    pub kind: String,
+    pub source_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_exe: Option<String>,
+    /// Creation FILETIME, see [`ProcessCreateData::process_start_time`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_user: Option<String>,
+    pub target_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_start_time: Option<u64>,
+    /// Access mask the caller asked for in a call that succeeded, as
+    /// lower-case hex (`0x1010`). The kernel does not report the granted mask.
+    /// Absent for `remote_thread`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_access: Option<String>,
+    /// Rights in that mask by name (`vm_read`, `create_thread`, ...). Empty
+    /// for `remote_thread`.
+    pub access_classes: Vec<String>,
+    /// Opened thread, or the new thread of `remote_thread`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tid: Option<u32>,
+    /// Identical accesses folded since the previous event; 0 if none.
+    pub repeats: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

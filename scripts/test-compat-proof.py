@@ -87,6 +87,18 @@ class Artifact(unittest.TestCase):
             self.assertNotIn(name, text)
         self.assertIn("malice", text, "only whole names are replaced")
 
+    def test_process_access_belongs_to_its_source_and_leaks_no_account(self):
+        def access(start):
+            e = event(pid=None, start=None, ppid=None, parent_start=None, source_pid=10,
+                      source_start_time=start, source_user="LAB\\alice", target_pid=700,
+                      target_start_time=1)
+            e["unmapped"]["trapd"]["action"] = "process_access"
+            return e
+        events = self.build([access(100), access(99), access(None)])["scenarios"][0]["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["unmapped"]["trapd"]["data"]["source_user"], ca.USER)
+        self.assertNotIn("alice", json.dumps(events))
+
     def test_container_id_that_starts_with_the_hostname(self):
         e = event()
         e["device"]["hostname"] = CID[:12]
