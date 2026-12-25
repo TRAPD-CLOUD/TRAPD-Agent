@@ -5,16 +5,18 @@
 //! agent could not stop. So a path is entered here one folder at a time, each from
 //! the descriptor of the one before, and given up where it enters such a mount.
 //! The kernel follows no link on the way, and with `openat2` (Linux 5.6) enters no
-//! mount that is not in the list, so nothing can be swapped in between. Older
-//! kernels leave the instant between reading the list and the call.
+//! mount that is not in the list. A mount that is in the list is entered with a
+//! handle that touches nothing below, and only used if the list still holds after
+//! that. So nothing can be swapped in between. Older kernels leave the instant
+//! between the check and the call for new mounts.
 //!
 //! What the agent does not look at it does not see; the caller counts it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -23,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use super::{host_namespace, mount_namespace, Key};
 
-/// How long the mounts of a container are used. Its list is not kept open: that
-/// would keep its mounts alive after it ended.
+/// How long the list of a container is kept open, which keeps its mounts alive
+/// after it ended.
 const VALID: Duration = Duration::from_secs(1);
 /// Any user can make trees with many mounts. A longer list is not used and what
 /// is in such a tree not looked at; of all lists together, the latest are kept.
@@ -32,6 +34,10 @@ const MAX_LIST: usize = 1 << 20;
 const MAX_LISTS: usize = 4 << 20;
 /// Only root mounts in the tree of the host.
 const MAX_HOST_LIST: usize = 16 << 20;
+/// What each list counts for at least: it takes a descriptor.
+const MIN_LIST: usize = MAX_LISTS / 64;
+/// How often to start again if something is mounted meanwhile.
+const TRIES: usize = 3;
 const MAX_LINKS: usize = 40;
 
 /// How long a folder is taken to be where it was. Programs that write many files
@@ -41,36 +47,40 @@ const SAME: Duration = Duration::from_millis(20);
 /// Mount points and whether what is there may block.
 type Table = HashMap<PathBuf, bool>;
 
+/// What is mounted in one tree.
+struct Tree {
+    points: Table,
+    /// The same by the number of the mount.
+    numbers: HashMap<u64, bool>,
+    /// Length of the list.
+    bytes: usize,
+    /// Tells when anything is mounted or unmounted.
+    list: Option<File>,
+    is_old: Cell<bool>,
+}
+
 /// A process in a tree of its own, and the number of that tree.
 type Inside = Option<(Key, u64)>;
 
 #[derive(Default)]
 pub struct Mounts {
-    host: RefCell<Option<Host>>,
+    host: RefCell<Option<Rc<Tree>>>,
     others: RefCell<HashMap<u64, Other>>,
     last: RefCell<Option<Last>>,
 }
 
-/// What was mounted in a tree that is not the one of the host.
+/// A tree that is not the one of the host.
 struct Other {
     read: Instant,
-    /// Length of the list.
-    bytes: usize,
-    /// `None` if it was too long.
-    table: Option<Rc<Table>>,
+    /// `None` if its list is too long.
+    tree: Option<Rc<Tree>>,
 }
 
 /// The folder of the last file.
 struct Last {
     entered: Instant,
-    tree: u64,
     name: PathBuf,
     reached: Rc<Reached>,
-}
-
-struct Host {
-    list: File,
-    table: Rc<Table>,
 }
 
 /// A folder that was entered.
@@ -78,7 +88,7 @@ pub struct Reached {
     /// It is really there in its tree.
     at: PathBuf,
     pub folder: File,
-    table: Rc<Table>,
+    tree: Rc<Tree>,
 }
 
 /// The error for a file that is not touched.
@@ -95,63 +105,85 @@ impl Reached {
     /// What has this name in the folder, as a handle that cannot read (`O_PATH`).
     /// A link is not followed.
     pub fn find(&self, name: &OsStr) -> std::io::Result<File> {
-        enter(&self.table, &self.folder, &self.at.join(name), 0)
+        enter(&self.tree, &self.folder, &self.at.join(name), 0)
     }
 }
 
 impl Mounts {
     /// Enter the folder of `path` in the tree of the host or of a process.
     pub fn folder_of(&self, inside: Inside, path: &Path) -> std::io::Result<Rc<Reached>> {
-        let (table, root) = self.tree(inside)?;
+        for _ in 1..TRIES {
+            let (tree, root) = self.tree(inside)?;
+            let reached = self.folder_in(inside, &tree, &root, path);
+            if reached.is_ok() || tree.is_current() {
+                return reached;
+            }
+        }
+        let (tree, root) = self.tree(inside)?;
+        self.folder_in(inside, &tree, &root, path)
+    }
+
+    fn folder_in(
+        &self,
+        inside: Inside,
+        tree: &Rc<Tree>,
+        root: &Path,
+        path: &Path,
+    ) -> std::io::Result<Rc<Reached>> {
         let folder = path.parent().unwrap_or(path);
-        let tree = inside.map_or(0, |(_, tree)| tree);
         if let Some(last) = &*self.last.borrow() {
-            let same = last.tree == tree && last.name.as_os_str() == folder.as_os_str();
-            let valid = last.entered.elapsed() < SAME && Rc::ptr_eq(&last.reached.table, &table);
-            if same && valid {
+            let same = last.name.as_os_str() == folder.as_os_str();
+            if same && last.entered.elapsed() < SAME && Rc::ptr_eq(&last.reached.tree, tree) {
                 return Ok(Rc::clone(&last.reached));
             }
         }
-        let top = PathBuf::from("/");
-        let root = match (table.get(&top), inside) {
+        let root = match (tree.points.get(Path::new("/")), inside) {
             (Some(true), _) => return Err(refused()),
             // A process in a chroot does not see what its root is on.
             (None, Some((key, _))) => self.chroot(key)?,
-            _ => open_root(&root)?,
+            (_, Some(_)) => tree.listed(open_root(root)?)?,
+            _ => tree.still(open_root(root)?)?,
         };
-        let reached = Rc::new(walk(&table, root, folder)?);
+        let reached = Rc::new(walk(tree, root, folder)?);
         self.last.replace(Some(Last {
             entered: Instant::now(),
-            tree,
             name: folder.to_owned(),
             reached: Rc::clone(&reached),
         }));
         Ok(reached)
     }
 
-    /// A folder that is kept open keeps its file system from being unmounted.
+    /// The program a process runs, as a handle that cannot read. Its name does not
+    /// say where it is: something else can be mounted there by now.
+    pub fn program_of(&self, inside: Inside, pid: i32) -> std::io::Result<File> {
+        let (tree, _) = self.tree(inside)?;
+        tree.listed(open_path(Path::new(&format!("/proc/{pid}/exe")), 0)?)
+    }
+
+    /// Call it before waiting: a folder that is kept open keeps its file system
+    /// from being unmounted.
     pub fn let_go(&self) {
-        let mut last = self.last.borrow_mut();
-        if last.as_ref().is_some_and(|l| l.entered.elapsed() >= SAME) {
-            *last = None;
-        }
+        self.last.replace(None);
+        let mut others = self.others.borrow_mut();
+        others.retain(|_, o| o.read.elapsed() <= VALID);
     }
 
     /// The root of a process that changed it in the tree of the host. In any other
     /// tree the way there is not known.
     fn chroot(&self, key: Key) -> std::io::Result<File> {
-        let tree = mount_namespace(&key.pid.to_string());
+        let namespace = mount_namespace(&key.pid.to_string());
         let root = std::fs::read_link(format!("/proc/{}/root", key.pid))?;
-        if tree.is_none() || tree != host_namespace().map(|host| host.0) {
+        if namespace.is_none() || namespace != host_namespace().map(|host| host.0) {
             return Err(refused());
         }
-        let (table, host) = self.tree(None)?;
-        walk(&table, open_root(&host)?, &root).map(|reached| reached.folder)
+        let (tree, host) = self.tree(None)?;
+        let host = tree.still(open_root(&host)?)?;
+        walk(&tree, host, &root).map(|reached| reached.folder)
     }
 
-    /// The mounts of a tree and the way to its root.
-    fn tree(&self, inside: Inside) -> std::io::Result<(Rc<Table>, PathBuf)> {
-        let Some((key, tree)) = inside else {
+    /// What is mounted in a tree now, and the way to its root.
+    fn tree(&self, inside: Inside) -> std::io::Result<(Rc<Tree>, PathBuf)> {
+        let Some((key, number)) = inside else {
             // The service has a mount namespace of its own, in which files of
             // users may be hidden.
             let outside = host_namespace().is_some_and(|host| !host.1);
@@ -161,71 +193,107 @@ impl Mounts {
                 ("/proc/self/mountinfo", "/")
             };
             let mut host = self.host.borrow_mut();
-            let known = match host.take() {
-                Some(known) => known.refresh()?,
-                None => Host::open(list)?,
+            let known = host.take().filter(|tree| tree.is_current());
+            let tree = match known {
+                Some(tree) => tree,
+                None => Rc::new(Tree::open(list, MAX_HOST_LIST)?.ok_or_else(refused)?),
             };
-            let table = Rc::clone(&known.table);
-            *host = Some(known);
-            return Ok((table, root.into()));
+            *host = Some(Rc::clone(&tree));
+            return Ok((tree, root.into()));
         };
         let mut others = self.others.borrow_mut();
-        if others.get(&tree).is_none_or(|o| o.read.elapsed() > VALID) {
-            let list = File::open(format!("/proc/{}/mountinfo", key.pid))?;
-            keep(&mut others, tree, read(list, MAX_LIST)?.as_deref());
+        let holds = |o: &Other| {
+            let current = o.tree.as_ref().is_none_or(|tree| tree.is_current());
+            current && o.read.elapsed() <= VALID
+        };
+        if !others.get(&number).is_some_and(holds) {
+            let list = format!("/proc/{}/mountinfo", key.pid);
+            let tree = Tree::open(&list, MAX_LIST)?;
+            keep(&mut others, number, tree);
         }
-        let table = others.get(&tree).and_then(|o| o.table.clone());
+        let tree = others.get(&number).and_then(|o| o.tree.clone());
         let root = format!("/proc/{}/root/", key.pid);
-        Ok((table.ok_or_else(refused)?, root.into()))
+        Ok((tree.ok_or_else(refused)?, root.into()))
     }
 }
 
-/// Keep the list of a tree, and of the others what is valid and has room.
-fn keep(others: &mut HashMap<u64, Other>, tree: u64, list: Option<&[u8]>) {
+/// Keep what is mounted in a tree, and of the others what is valid and has room.
+fn keep(others: &mut HashMap<u64, Other>, number: u64, tree: Option<Tree>) {
+    others.remove(&number);
     others.retain(|_, o| o.read.elapsed() <= VALID);
-    // An entry costs something even if the list is short or was not used.
-    let bytes = list.map_or(0, <[u8]>::len).max(MAX_LISTS / 1024);
-    while others.values().map(|o| o.bytes).sum::<usize>() + bytes > MAX_LISTS {
+    let size = |tree: Option<&Tree>| tree.map_or(0, |tree| tree.bytes).max(MIN_LIST);
+    let new = size(tree.as_ref());
+    let all = |others: &HashMap<u64, Other>| -> usize {
+        others.values().map(|o| size(o.tree.as_deref())).sum()
+    };
+    while all(others) + new > MAX_LISTS {
         let oldest = others.iter().min_by_key(|(_, o)| o.read);
-        let Some(oldest) = oldest.map(|(tree, _)| *tree) else {
+        let Some(oldest) = oldest.map(|(number, _)| *number) else {
             break;
         };
         others.remove(&oldest);
     }
-    let other = Other {
-        read: Instant::now(),
-        bytes,
-        table: list.map(|list| Rc::new(parse(list))),
-    };
-    others.insert(tree, other);
+    let read = Instant::now();
+    let tree = tree.map(Rc::new);
+    others.insert(number, Other { read, tree });
 }
 
-impl Host {
-    fn open(list: &str) -> std::io::Result<Self> {
+impl Tree {
+    /// `None` if the list is longer than `most`.
+    fn open(list: &str, most: usize) -> std::io::Result<Option<Self>> {
         let list = File::open(list)?;
-        let table = Self::parse(&list)?;
-        Ok(Self { list, table })
+        let content = read(&list, most)?;
+        Ok(content.map(|content| Self {
+            points: parse(&content)
+                .map(|(_, at, blocks)| (at, blocks))
+                .collect(),
+            numbers: parse(&content)
+                .map(|(number, _, blocks)| (number, blocks))
+                .collect(),
+            bytes: content.len(),
+            list: Some(list),
+            is_old: Cell::new(false),
+        }))
     }
 
-    /// The kernel says through `poll` whether anything was mounted since.
-    fn refresh(mut self) -> std::io::Result<Self> {
+    /// Whether nothing was mounted or unmounted since the list was read.
+    fn is_current(&self) -> bool {
+        let Some(list) = self.list.as_ref().filter(|_| !self.is_old.get()) else {
+            return !self.is_old.get();
+        };
         let mut poll = libc::pollfd {
-            fd: self.list.as_raw_fd(),
+            fd: list.as_raw_fd(),
             events: libc::POLLPRI,
             revents: 0,
         };
         // SAFETY: one valid pollfd; with a timeout of 0 it does not wait.
-        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
-        if ready != 0 {
-            self.list.seek(SeekFrom::Start(0))?;
-            self.table = Self::parse(&self.list)?;
-        }
-        Ok(self)
+        let changed = unsafe { libc::poll(&mut poll, 1, 0) } != 0;
+        // The kernel says it once.
+        self.is_old.set(changed);
+        !changed
     }
 
-    fn parse(list: &File) -> std::io::Result<Rc<Table>> {
-        let list = read(list, MAX_HOST_LIST)?.ok_or_else(refused)?;
-        Ok(Rc::new(parse(&list)))
+    /// `entered` was not reached through the list, but is on a harmless mount in it.
+    fn listed(&self, entered: File) -> std::io::Result<File> {
+        let about = format!("/proc/self/fdinfo/{}", entered.as_raw_fd());
+        let about = std::fs::read_to_string(about)?;
+        let number = about.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+        let number = number.and_then(|n| n.trim().parse().ok());
+        // The number is not given to another mount while the handle exists.
+        match number.and_then(|n: u64| self.numbers.get(&n)) {
+            Some(false) => self.still(entered),
+            _ => Err(refused()),
+        }
+    }
+
+    /// `entered` is what the list says is there. It was opened before this check
+    /// and cannot become anything else.
+    fn still(&self, entered: File) -> std::io::Result<File> {
+        if self.is_current() {
+            Ok(entered)
+        } else {
+            Err(refused())
+        }
     }
 }
 
@@ -238,16 +306,15 @@ fn read(list: impl Read, most: usize) -> std::io::Result<Option<Vec<u8>>> {
 
 /// `36 35 98:0 / /mnt rw,noatime master:1 - ext3 /dev/root rw`. Of several mounts
 /// at one place the last one counts.
-fn parse(list: &[u8]) -> Table {
-    list.split(|b| *b == b'\n')
-        .filter_map(|line| {
-            let mut fields = line.split(|b| *b == b' ');
-            let point = fields.nth(4)?;
-            fields.find(|f| *f == b"-")?;
-            let kind = std::str::from_utf8(fields.next()?).unwrap_or_default();
-            Some((PathBuf::from(unescape(point)), may_block(kind)))
-        })
-        .collect()
+fn parse(list: &[u8]) -> impl Iterator<Item = (u64, PathBuf, bool)> + '_ {
+    list.split(|b| *b == b'\n').filter_map(|line| {
+        let mut fields = line.split(|b| *b == b' ');
+        let number = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        let point = fields.nth(3)?;
+        fields.find(|f| *f == b"-")?;
+        let kind = std::str::from_utf8(fields.next()?).unwrap_or_default();
+        Some((number, PathBuf::from(unescape(point)), may_block(kind)))
+    })
 }
 
 fn may_block(kind: &str) -> bool {
@@ -270,20 +337,24 @@ fn unescape(field: &[u8]) -> OsString {
 }
 
 fn open_root(path: &Path) -> std::io::Result<File> {
+    open_path(path, libc::O_DIRECTORY)
+}
+
+fn open_path(path: &Path, flags: i32) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    options.custom_flags(libc::O_PATH | libc::O_DIRECTORY);
+    options.custom_flags(libc::O_PATH | flags);
     options.open(path)
 }
 
 /// Enter `folder` as a process does whose root is `root`.
-fn walk(table: &Rc<Table>, root: File, folder: &Path) -> std::io::Result<Reached> {
-    if let Some(entered) = leap(table, &root, folder) {
+fn walk(tree: &Rc<Tree>, root: File, folder: &Path) -> std::io::Result<Reached> {
+    if let Some(entered) = leap(tree, &root, folder) {
         return entered.map(|entered| Reached {
             at: folder.to_owned(),
             folder: entered,
-            table: Rc::clone(table),
+            tree: Rc::clone(tree),
         });
     }
     let top = PathBuf::from("/");
@@ -300,7 +371,7 @@ fn walk(table: &Rc<Table>, root: File, folder: &Path) -> std::io::Result<Reached
         }
         let next = at.join(&part);
         let here = &way[way.len() - 1];
-        match enter(table, here, &next, libc::O_DIRECTORY) {
+        match enter(tree, here, &next, libc::O_DIRECTORY) {
             Ok(entered) => {
                 way.push(entered);
                 at = next;
@@ -327,14 +398,14 @@ fn walk(table: &Rc<Table>, root: File, folder: &Path) -> std::io::Result<Reached
     Ok(Reached {
         at,
         folder: way.pop().ok_or_else(refused)?,
-        table: Rc::clone(table),
+        tree: Rc::clone(tree),
     })
 }
 
 /// Open the last part of `path`, which lies in `folder`, without following it if
 /// it is a link and without access to what is in it.
-fn enter(table: &Table, folder: &File, path: &Path, flags: i32) -> std::io::Result<File> {
-    let known = table.get(path);
+fn enter(tree: &Tree, folder: &File, path: &Path, flags: i32) -> std::io::Result<File> {
+    let known = tree.points.get(path);
     if known == Some(&true) {
         return Err(refused());
     }
@@ -344,7 +415,7 @@ fn enter(table: &Table, folder: &File, path: &Path, flags: i32) -> std::io::Resu
     } else {
         0
     };
-    match openat2(folder, name, flags | libc::O_NOFOLLOW, resolve) {
+    let found = match openat2(folder, name, flags | libc::O_NOFOLLOW, resolve) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Err(refused()),
         // Not known to the kernel, or to the filter of the service.
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
@@ -354,12 +425,17 @@ fn enter(table: &Table, folder: &File, path: &Path, flags: i32) -> std::io::Resu
             opened(unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags) })
         }
         other => other,
+    }?;
+    if known.is_some() {
+        tree.still(found)
+    } else {
+        Ok(found)
     }
 }
 
 /// Enter a folder with one call for each mount on the way, which is what most
 /// paths take. `None` if there is a link on the way or the kernel cannot do it.
-fn leap(table: &Table, root: &File, folder: &Path) -> Option<std::io::Result<File>> {
+fn leap(tree: &Tree, root: &File, folder: &Path) -> Option<std::io::Result<File>> {
     let straight = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
     let mut at = PathBuf::from("/");
     let mut below = PathBuf::new();
@@ -369,7 +445,7 @@ fn leap(table: &Table, root: &File, folder: &Path) -> Option<std::io::Result<Fil
             return None;
         };
         at.push(name);
-        if table.contains_key(&at) {
+        if tree.points.contains_key(&at) {
             steps.push((std::mem::take(&mut below), Some(at.clone())));
         } else {
             below.push(name);
@@ -385,7 +461,7 @@ fn leap(table: &Table, root: &File, folder: &Path) -> Option<std::io::Result<Fil
             }
             if let Some(mount) = mount {
                 let from = here.as_ref().unwrap_or(root);
-                here = Some(enter(table, from, mount, libc::O_DIRECTORY)?);
+                here = Some(enter(tree, from, mount, libc::O_DIRECTORY)?);
             }
             Ok(())
         };
@@ -499,7 +575,7 @@ pub(super) mod tests {
 
     #[test]
     fn network_and_fuse_mounts_are_told_from_disks() {
-        let table = parse(
+        let table = points(
             b"22 1 254:0 / / rw - ext4 /dev/vda rw\n\
               23 22 0:5 / /mnt/my\\040share rw master:1 shared:2 - nfs4 srv:/x rw\n\
               24 22 0:6 / /auto rw - autofs systemd-1 rw\n\
@@ -530,10 +606,10 @@ pub(super) mod tests {
         link(dir.join("relative").to_str().unwrap(), "absolute");
         link("disk/below/../../disk", "harmless");
         link("loop", "loop");
-        let mut table = parse(&std::fs::read("/proc/self/mountinfo").unwrap());
-        table.insert(dir.join("net"), true);
-        let table = Rc::new(table);
-        let walk = |name: &str| super::walk(&table, root(), &dir.join(name));
+        let mut points = super::tests::points(&std::fs::read("/proc/self/mountinfo").unwrap());
+        points.insert(dir.join("net"), true);
+        let tree = Rc::new(tree(points, 0));
+        let walk = |name: &str| super::walk(&tree, root(), &dir.join(name));
         for name in ["net", "net/deep", "relative", "absolute", "disk/../net"] {
             assert!(is_refused(&walk(name).err().unwrap()), "{name}");
         }
@@ -556,24 +632,35 @@ pub(super) mod tests {
     /// A user can make as many trees with as many mounts as they like.
     #[test]
     fn the_lists_of_other_trees_take_little_room() {
-        let line = |i: usize| format!("{i} 1 0:1 / /mnt/{i} rw - tmpfs t rw\n");
-        let list: String = (0..10_000).map(line).collect();
         let mut others = HashMap::new();
-        for tree in 0..5000 {
-            keep(
-                &mut others,
-                tree,
-                (tree % 50 == 0).then_some(list.as_bytes()),
-            );
-            let bytes: usize = others.values().map(|o| o.bytes).sum();
-            assert!(bytes <= MAX_LISTS && others.len() <= 1024);
-            assert!(others.contains_key(&tree));
+        for number in 0..5000 {
+            let long = number % 50 == 0;
+            let new =
+                (number % 3 != 0).then(|| tree(Table::new(), if long { MAX_LIST } else { 9 }));
+            keep(&mut others, number, new);
+            let trees = others.values().filter_map(|o| o.tree.as_ref());
+            assert!(trees.map(|t| t.bytes).sum::<usize>() <= MAX_LISTS);
+            assert!(others.len() <= 64 && others.contains_key(&number));
         }
         std::thread::sleep(VALID);
-        keep(&mut others, 5000, Some(b""));
+        keep(&mut others, 5000, None);
         assert_eq!(others.len(), 1, "what is no longer valid goes");
         assert_eq!(read(&b"four"[..], 4).unwrap().unwrap(), b"four");
         assert!(read(&b"four"[..], 3).unwrap().is_none());
+    }
+
+    fn tree(points: Table, bytes: usize) -> Tree {
+        Tree {
+            points,
+            numbers: HashMap::new(),
+            bytes,
+            list: None,
+            is_old: Cell::new(false),
+        }
+    }
+
+    fn points(list: &[u8]) -> Table {
+        parse(list).map(|(_, at, blocks)| (at, blocks)).collect()
     }
 
     fn root() -> File {
@@ -587,12 +674,12 @@ pub(super) mod tests {
         let docs = dir.join("tree/docs");
         std::fs::create_dir_all(&docs).unwrap();
         std::fs::write(docs.join("a.txt"), "x").unwrap();
-        let tree = std::ffi::CString::new(dir.join("tree").as_os_str().as_bytes()).unwrap();
+        let root = std::ffi::CString::new(dir.join("tree").as_os_str().as_bytes()).unwrap();
         // SAFETY: the child only makes system calls.
         let pid = unsafe {
             let pid = libc::fork();
             if pid == 0 {
-                if libc::chroot(tree.as_ptr()) == 0 {
+                if libc::chroot(root.as_ptr()) == 0 {
                     libc::pause();
                 }
                 libc::_exit(1);
@@ -612,8 +699,8 @@ pub(super) mod tests {
             // The disk below turns out to be a share.
             let mut table = Table::from([(dir.join("tree"), true)]);
             table.insert("/".into(), false);
-            mounts.host.borrow_mut().as_mut().unwrap().table = Rc::new(table);
-            std::thread::sleep(SAME);
+            mounts.host.replace(Some(Rc::new(tree(table, 0))));
+            mounts.let_go();
             assert!(is_refused(&find().unwrap_err()));
         } else {
             eprintln!("skipped: needs root");
@@ -664,17 +751,162 @@ pub(super) mod tests {
         assert!(refused(&file), "the link leads to the mount");
         // Not in the list yet: only `openat2` notices.
         if kernel_has_openat2() {
-            let old = Rc::new(Table::new());
+            let old = Rc::new(tree(Table::new(), 0));
             let into = walk(&old, root(), &dir.join("net"));
             // Every other mount on the way is unknown too.
             assert!(is_refused(&into.err().unwrap()));
         }
         drop(reached);
         mounts.let_go();
-        assert!(mounts.last.borrow().is_none());
         drop(silent);
         assert!(!refused(&dir.join("net/a.txt")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Mounted over a mount that is known and harmless, after the list was read.
+    #[test]
+    fn a_mount_over_a_known_one_is_not_entered() {
+        let dir = folder();
+        let mounts = Mounts::default();
+        let (known, _) = mounts.tree(None).unwrap();
+        let mut points = super::tests::points(&std::fs::read("/proc/self/mountinfo").unwrap());
+        points.insert(dir.clone(), false);
+        let known = Tree {
+            points,
+            numbers: HashMap::new(),
+            bytes: 0,
+            // Counts from here on.
+            list: Tree::open("/proc/self/mountinfo", MAX_HOST_LIST)
+                .unwrap()
+                .unwrap()
+                .list,
+            is_old: known.is_old.clone(),
+        };
+        let known = Rc::new(known);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        // Any mount elsewhere may come between while the tests run.
+        if let Ok(reached) = walk(&known, root(), &dir) {
+            assert!(reached.find(OsStr::new("a.txt")).is_ok());
+        }
+        if let Some(_silent) = Silent::mount(&dir) {
+            assert!(is_refused(&walk(&known, root(), &dir).err().unwrap()));
+            assert!(is_refused(&mounts.folder_of(None, &file).err().unwrap()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// In a tree of its own, so its list was read less than a second ago.
+    #[test]
+    fn a_container_that_mounts_over_its_own_mount_stops_nothing() {
+        let dir = folder();
+        let point = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        let Ok(daemon) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+        else {
+            eprintln!("skipped: needs root and /dev/fuse");
+            return;
+        };
+        let data = format!(
+            "fd={},rootmode=40000,user_id=0,group_id=0",
+            daemon.as_raw_fd()
+        );
+        let data = std::ffi::CString::new(data).unwrap();
+        let mount = |kind: &std::ffi::CStr, flags, data: *const libc::c_char| {
+            // SAFETY: all strings end with NUL and outlive the call.
+            unsafe {
+                libc::mount(
+                    kind.as_ptr(),
+                    point.as_ptr(),
+                    kind.as_ptr(),
+                    flags,
+                    data.cast(),
+                )
+            }
+        };
+        // SAFETY: the child only makes system calls.
+        let pid = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                let alone = libc::unshare(libc::CLONE_NEWNS) == 0
+                    && libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) == 0;
+                if alone && mount(c"tmpfs", 0, std::ptr::null()) == 0 {
+                    libc::usleep(400_000);
+                    mount(c"fuse", 0, data.as_ptr());
+                    libc::pause();
+                }
+                libc::_exit(1);
+            }
+            pid
+        };
+        let start = super::super::process_start_time(pid).unwrap_or_default();
+        let inside = Some((Key { pid, start }, 7));
+        let file = dir.join("a.txt");
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mounts = Mounts::default();
+            let look = || {
+                let folder = mounts.folder_of(inside, &file)?;
+                folder.find(OsStr::new("a.txt")).map(|_| ())
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            let before = look().unwrap_err().kind();
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = ended.send((before, look().is_err_and(|e| is_refused(&e))));
+        });
+        let looks = end.recv_timeout(Duration::from_secs(5));
+        // SAFETY: the child from above, not yet waited for.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        drop(daemon);
+        std::fs::remove_dir_all(dir).unwrap();
+        let missing = std::io::ErrorKind::NotFound;
+        assert_eq!(looks, Ok((missing, true)), "the worker hangs or did look");
+    }
+
+    /// The name of a program leads to what is mounted there now, not to it.
+    #[test]
+    fn a_program_on_a_mount_that_is_gone_is_not_touched() {
+        let dir = folder();
+        let point = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: all strings end with NUL and outlive the call.
+        let done = unsafe {
+            let (kind, data) = (c"tmpfs".as_ptr(), std::ptr::null());
+            libc::mount(kind, point.as_ptr(), kind, 0, data)
+        };
+        if done != 0 {
+            eprintln!("skipped: needs the right to mount");
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let program = dir.join("waits");
+        std::fs::copy("/bin/sh", &program).unwrap();
+        let mut waits = std::process::Command::new(&program);
+        waits.args(["-c", "read line"]);
+        let mut child = waits.stdin(std::process::Stdio::piped()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mounts = Mounts::default();
+        let program_of = || mounts.program_of(None, child.id() as i32);
+        // Other tests mount too: try again.
+        let found = (0..20).any(|_| program_of().is_ok_and(|f| f.metadata().unwrap().is_file()));
+        // SAFETY: a valid string.
+        unsafe { libc::umount2(point.as_ptr(), libc::MNT_DETACH) };
+        let gone = program_of();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(found);
+        assert!(is_refused(&gone.err().unwrap()));
     }
 
     fn kernel_has_openat2() -> bool {

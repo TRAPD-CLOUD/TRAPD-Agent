@@ -104,12 +104,10 @@ const MIRRORS: &[&str] = &[
     "git",
 ];
 
-/// Whether `pid` runs one of [`MIRRORS`] as installed on this host.
+/// Whether this program of the host is one of [`MIRRORS`] as installed on it.
 #[cfg(target_os = "linux")]
-pub fn is_mirror(pid: i32) -> bool {
-    host_program(pid).is_some_and(|(path, owner, mode)| {
-        MIRRORS.contains(&file_name(&path)) && is_installed(&path, owner, mode)
-    })
+pub fn is_mirror_program(path: &str, owner: u32, mode: u32) -> bool {
+    MIRRORS.contains(&file_name(path)) && is_installed(path, owner, mode)
 }
 
 #[cfg(target_os = "linux")]
@@ -139,14 +137,15 @@ pub fn is_critical(pid: i32) -> bool {
 }
 
 /// The path of a program, from what `/proc/<pid>/exe` links to, if it is one that
-/// [`is_critical`] or [`is_mirror`] looks for. Those two access the file, which can
-/// take for ever on a network or FUSE file system; this decides by name.
+/// [`is_critical_program`] or [`is_mirror_program`] can say yes to. For callers that
+/// must not touch the file of any program: on a network or FUSE file system that
+/// can take for ever.
 #[cfg(target_os = "linux")]
-pub fn notable_program(link: &std::path::Path) -> Option<std::path::PathBuf> {
+pub fn notable_program(link: &std::path::Path) -> Option<String> {
     let path = link.to_string_lossy();
     let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
     let named = is_critical_name(path) || MIRRORS.contains(&file_name(path));
-    (named && is_system_path(path)).then(|| path.into())
+    (named && is_system_path(path)).then(|| path.to_owned())
 }
 
 /// Path, owner and mode of the program `pid` runs, if it is one of the host's.
@@ -169,8 +168,9 @@ fn host_program(pid: i32) -> Option<(String, u32, u32)> {
     of_the_host.then(|| (path.to_owned(), running.uid(), running.mode()))
 }
 
+/// The same for a program of the host whose path, owner and mode are known.
 #[cfg(target_os = "linux")]
-fn is_critical_program(path: &str, owner: u32, mode: u32) -> bool {
+pub fn is_critical_program(path: &str, owner: u32, mode: u32) -> bool {
     is_critical_name(path) && is_installed(path, owner, mode)
 }
 
@@ -479,7 +479,7 @@ mod tests {
         ] {
             let found = notable_program(std::path::Path::new(link));
             assert_eq!(found.is_some(), notable, "{link}");
-            assert!(found.is_none_or(|path| link.starts_with(path.to_str().unwrap())));
+            assert!(found.is_none_or(|path| link.starts_with(&path)));
         }
     }
 

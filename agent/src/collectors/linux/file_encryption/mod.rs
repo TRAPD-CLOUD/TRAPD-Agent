@@ -31,7 +31,7 @@ mod mounts;
 mod proof;
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -82,6 +82,8 @@ const LOOKS_MS: [u64; 8] = [0, 2, 10, 40, 150, 500, 2000, 6000];
 /// as it has been open, at most this: a program can open files long before it
 /// encrypts them.
 const LATE: Duration = Duration::from_secs(60);
+/// Descriptors of a process that are looked through to find a file.
+const MAX_OPEN: usize = 1024;
 const LOOK_LATE: Duration = Duration::from_secs(6);
 /// Records of a process or parent not known yet are tried again.
 const RETRY: Duration = Duration::from_millis(8);
@@ -348,7 +350,9 @@ fn run(
         tracker.busy = records.are_many();
         tracker.proofs.drain();
         tracker.look(Instant::now());
-        tracker.mounts.let_go();
+        if !tracker.busy {
+            tracker.mounts.let_go();
+        }
         let after = std::mem::take(&mut tracker.suspected.after);
         if after > 0 {
             detectors::count(COMPONENT, "files_after_finding", after);
@@ -1471,17 +1475,21 @@ impl Tracker {
         };
         if !self.open.as_ref().is_some_and(known) {
             let all = std::fs::read_dir(format!("/proc/{}/fd", who.pid));
-            let links = all.into_iter().flatten().flatten();
+            let mut all = all.into_iter().flatten().flatten();
+            let links = all.by_ref().take(MAX_OPEN);
             let links = links.filter_map(|fd| std::fs::read_link(fd.path()).ok());
-            let names = links.filter_map(|to| Some(to.file_name()?.to_owned()));
-            let names = names.collect();
+            let mut names: HashSet<_> = links
+                .filter_map(|to| Some(to.file_name()?.to_owned()))
+                .collect();
+            // Of so many some are not known: the file may be among them.
+            names.extend(all.next().map(|_| OsString::new()));
             self.open = runs(who).then_some((who, now, names));
         }
         let names = self.open.as_ref().map(|(.., names)| names);
         let name = file.1.file_name();
         names
             .zip(name)
-            .is_some_and(|(names, name)| names.contains(name))
+            .is_some_and(|(names, name)| names.contains(name) || names.contains(OsStr::new("")))
     }
 
     /// A new unreadable file: did it cost an original? If its name does not say
@@ -1545,39 +1553,55 @@ impl Tracker {
     /// Whether `key` must not pay for what runs below it. What a service starts
     /// is not the doing of the service manager.
     fn is_spared(&mut self, key: Key) -> bool {
-        use crate::prevention::process::is_critical;
+        use crate::prevention::process::is_critical_program;
         key.pid == std::process::id() as i32
-            || runs(key) && self.runs_notable(key, true, is_critical)
+            || key.pid <= 1
+            || runs(key) && self.runs_notable(key, true, is_critical_program)
     }
 
-    /// Ask `is` about the program of `key` only if its name says it is worth it,
-    /// and the file is on no file system that may never answer.
-    fn runs_notable(&mut self, key: Key, unknown: bool, is: fn(i32) -> bool) -> bool {
-        // The name of some kernel thread or a program that cannot be read.
+    /// Ask `is` about path, owner and mode of the program `key` runs. As
+    /// `is_critical` of the response does, but only if the name is worth it and the
+    /// file is on no file system that may never answer. `unknown` is the answer if
+    /// it cannot be told.
+    fn runs_notable(&mut self, key: Key, unknown: bool, is: fn(&str, u32, u32) -> bool) -> bool {
+        // Kernel threads have no program.
         let Ok(link) = std::fs::read_link(format!("/proc/{}/exe", key.pid)) else {
             return unknown;
         };
-        let Some(path) = crate::prevention::process::notable_program(&link) else {
+        let Some(program) = crate::prevention::process::notable_program(&link) else {
             return false;
         };
-        let Some(root) = self.root_of(key) else {
-            return unknown;
+        let inside = match self.root_of(key) {
+            Some(Root::Host) => None,
+            Some(Root::Of(through, tree)) => Some((through, tree)),
+            None => return unknown,
         };
-        // `is` looks in the tree of the host too.
-        for root in [root, Root::Host] {
-            let of_host = root == Root::Host;
-            let place = Place {
-                root,
-                path: path.clone(),
-            };
-            let found = place.find(&self.mounts);
-            if found.is_err_and(|e| mounts::is_refused(&e)) {
+        let host = Place {
+            root: Root::Host,
+            path: PathBuf::from(&program),
+        };
+        let running = self.mounts.program_of(inside, key.pid);
+        let running = match running.and_then(|file| file.metadata()) {
+            Ok(meta) => meta,
+            Err(e) if mounts::is_refused(&e) => {
                 detectors::count(COMPONENT, SKIPPED, 1);
-                // Not a program of this host, or one that cannot be told.
-                return of_host && unknown;
+                // What a container brings along is no program of this host.
+                return unknown && inside.is_none();
             }
-        }
-        is(key.pid)
+            Err(_) => return unknown,
+        };
+        // Replaced by an update while running: there is nothing to compare.
+        let replaced = link.as_os_str() != host.path.as_os_str();
+        let of_the_host = replaced
+            || match host.find(&self.mounts).and_then(|file| file.metadata()) {
+                Ok(meta) => (meta.dev(), meta.ino()) == (running.dev(), running.ino()),
+                Err(e) if mounts::is_refused(&e) => {
+                    detectors::count(COMPONENT, SKIPPED, 1);
+                    return unknown;
+                }
+                Err(_) => false,
+            };
+        of_the_host && is(&program, running.uid(), running.mode())
     }
 
     /// The writer always stays: it is reported even if nothing may stop it.
@@ -1621,7 +1645,7 @@ impl Tracker {
     ) -> Option<Doubt> {
         let mut chain = proven.chain;
         // The writer only: anybody can have such a program start another one.
-        let is_mirror = crate::prevention::process::is_mirror;
+        let is_mirror = crate::prevention::process::is_mirror_program;
         if chain
             .first()
             .is_some_and(|writer| self.runs_notable(*writer, false, is_mirror))

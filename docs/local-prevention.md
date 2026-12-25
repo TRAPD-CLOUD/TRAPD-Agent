@@ -105,10 +105,12 @@ mounting a FUSE file system over it.** On the file server it is
 seen only if a process there opens the files, as Samba does; the finding then names the
 server process. The servers in the kernel (nfsd, ksmbd) make no system calls. Neither was
 tested. The worker enters a path folder by folder and follows links itself, so a folder
-that is swapped for a link does not lead it there. With `openat2` (Linux 5.6) it does not
-enter a mount made after it read the table either. On older kernels, or if the service filter
-refuses the call, a mount made in that instant can still block it, and so can an
-overlay file system with a layer on a share, which the table does not show.
+that is swapped for a link does not lead it there. It asks the kernel after entering a mount
+whether the table still holds, and with `openat2` (Linux 5.6) it does not enter a mount that is
+missing from the table either. What can still block it: on older kernels, or if the service
+filter refuses `openat2`, a mount made in the instant between table and call; an overlay file
+system with a layer on a share, which the table does not show; and a process whose root
+directory or program is on NFS, in the instant the share fails.
 
 **Leases.** With `fcntl(F_SETLEASE)` a user can keep others from opening its files. Such a
 file is tried again after 0.1, 1 and 5 seconds and then after each time the kernel has ended
