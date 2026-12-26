@@ -37,7 +37,7 @@ impl ProcessIdentity {
         )
     }
 
-    fn describe(
+    pub(super) fn describe(
         windows: bool,
         ticks_per_second: Option<u64>,
         host_boot: bool,

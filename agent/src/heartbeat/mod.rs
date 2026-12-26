@@ -11,6 +11,8 @@
 //! same shape.
 
 pub mod echo;
+#[cfg(test)]
+mod golden_tests;
 pub mod lifecycle;
 pub mod process_identity;
 pub mod suspend;
