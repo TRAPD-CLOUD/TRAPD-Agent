@@ -136,6 +136,7 @@ fn pipeline() -> PipelineCounters {
             transport_events_sent_total: 985,
             transport_events_acknowledged_total: 980,
             collector_events_dropped_total: 10,
+            security_events_dropped_total: 6,
             collector_events_dropped_by_reason: map(&[("kernel_ringbuffer_full", 10)]),
             fs_events_filtered_by_reason: map(&[("noisy:tmp:create", 3)]),
             spool_priority_evicted_total: 1,
@@ -267,5 +268,5 @@ fn heartbeat_golden_has_every_optional_field() {
     // value that the serializer leaves out as empty.
     let fields = |v: &serde_json::Value| v.as_object().unwrap().len();
     assert_eq!(fields(&beat["coverage"]), 42);
-    assert_eq!(fields(&beat), 22);
+    assert_eq!(fields(&beat), 23);
 }
