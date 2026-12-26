@@ -471,25 +471,47 @@ jobs:
       # Downloaded aside, and only the expected JSON files are copied: these
       # jobs run other code (backend, Windows runner) and must not be able to
       # replace a release binary or the signer's source.
-      - name: Download the recorded compatibility events
-        if: needs.compat-events-linux.result == 'success' || needs.compat-events-windows.result == 'success'
-        continue-on-error: true
+      # One step per artifact, by name: since v5 the action extracts a `pattern`
+      # that matches a single artifact into `path` itself instead of into
+      # `path/<artifact>/`. That is how v0.8.7 lost compat-events-linux.json.
+      - name: Download the recorded Linux events
+        if: needs.compat-events-linux.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: compat-events-*
-          path: ${{ runner.temp }}/compat-in
+          name: compat-events-linux
+          path: ${{ runner.temp }}/compat-in/compat-events-linux
+      - name: Download the recorded Windows events
+        if: needs.compat-events-windows.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compat-events-windows
+          path: ${{ runner.temp }}/compat-in/compat-events-windows
       - name: Download the compatibility proof
         if: needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true'
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: compat-proof
           path: ${{ runner.temp }}/compat-in/compat-proof
+      # A published release is immutable, so a file that was produced but got
+      # lost on the way fails the job here, before anything is published. The
+      # upload below only warns about a missing file.
       - name: Take over the compatibility files
+        env:
+          LINUX_RECORDED: ${{ needs.compat-events-linux.result == 'success' }}
+          WINDOWS_RECORDED: ${{ needs.compat-events-windows.result == 'success' }}
+          PROOF_MADE: ${{ needs.compat-gate.result == 'success' && needs.compat-gate.outputs.proof == 'true' }}
         run: |
-          for name in compat-events-linux compat-events-windows compat-proof; do
+          for spec in "compat-events-linux:${LINUX_RECORDED}" \
+                      "compat-events-windows:${WINDOWS_RECORDED}" \
+                      "compat-proof:${PROOF_MADE}"; do
+            name="${spec%%:*}"
+            [ "${spec#*:}" = "true" ] || continue
             file="${RUNNER_TEMP}/compat-in/${name}/${name}.json"
-            if [ -f "${file}" ] && [ ! -L "${file}" ]; then cp "${file}" "${name}.json"; fi
+            if [ ! -s "${file}" ] || [ -L "${file}" ]; then
+              echo "::error::${name}.json is missing although its job succeeded"
+              exit 1
+            fi
+            cp "${file}" "${name}.json"
           done
 
       - name: Check standalone bootstrap verification

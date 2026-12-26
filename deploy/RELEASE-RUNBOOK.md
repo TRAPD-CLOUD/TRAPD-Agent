@@ -166,6 +166,9 @@ A release can only be promoted with a signed compatibility attestation
 `release` signs the proof and publishes the recordings as
 `compat-events-<os>.json`. If any of the three jobs fails or is skipped, the
 beta ships **without** a proof and stays beta; the fix is a new patch version.
+If a job succeeded but its file does not reach `release` (v0.8.7 lost
+`compat-events-linux.json` that way), `release` fails before it publishes
+anything; re-run it.
 Do not re-run a failed job after the release exists: GitHub re-runs the
 dependent `release` job too (see above).
 
