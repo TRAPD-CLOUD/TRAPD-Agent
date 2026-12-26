@@ -304,6 +304,7 @@ Verification record:
 | Release | Date | Result |
 | --- | --- | --- |
 | v0.7.11 | 2026-11-26 | Linux and Windows statements verify against `TRAPD_HOSTED_RELEASE_PUBKEY`; Linux binary and eBPF digests match |
+| v0.8.7 | 2026-12-26 | Linux and Windows statements verify against `TRAPD_HOSTED_RELEASE_PUBKEY`; Linux binary and eBPF digests match |
 
 ## Rotating the release key
 
