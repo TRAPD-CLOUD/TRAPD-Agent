@@ -2147,6 +2147,7 @@ dependencies = [
  "chrono",
  "globset",
  "libc",
+ "proc-macro2",
  "serde",
  "serde_json",
  "tracing",

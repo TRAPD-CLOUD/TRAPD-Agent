@@ -2,27 +2,29 @@
 
 Generated once from the catalog of the retired agent rule engine; the generator
 is gone, so changes to `crates/trapd-detection/sensor-rules.json` and
-`rule-catalog.json` are carried over by hand. A technique is
+`rule-catalog.json` are carried over by hand. A rule id the agent source names
+but `sensor-rules.json` does not fails `cargo test -p trapd-detection`
+(`sensor_policy_rule_scan.rs`): such a finding could never alert. A technique is
 listed when a rule exists for it. That says nothing about detection quality:
 the per-technique true-positive and false-positive rates still have to be
 measured (adversary emulation and a week of idle use per host profile).
 
-144 rules, 91 techniques.
+154 rules, 91 techniques.
 
 | Tactic | Techniques | Rules | alert | signal | shadow |
 |---|---|---|---|---|---|
 | TA0001 Initial Access | 2 | 2 | 2 | 0 | 0 |
 | TA0002 Execution | 9 | 14 | 7 | 3 | 4 |
-| TA0003 Persistence | 20 | 30 | 16 | 6 | 8 |
+| TA0003 Persistence | 20 | 31 | 16 | 7 | 8 |
 | TA0004 Privilege Escalation | 7 | 12 | 11 | 0 | 1 |
-| TA0005 Defense Evasion | 26 | 40 | 24 | 4 | 12 |
+| TA0005 Defense Evasion | 28 | 52 | 32 | 8 | 12 |
 | TA0006 Credential Access | 15 | 18 | 14 | 3 | 1 |
 | TA0007 Discovery | 3 | 3 | 1 | 2 | 0 |
 | TA0008 Lateral Movement | 1 | 1 | 1 | 0 | 0 |
 | TA0009 Collection | 1 | 1 | 0 | 1 | 0 |
 | TA0010 Exfiltration | 2 | 2 | 2 | 0 | 0 |
 | TA0011 Command and Control | 7 | 13 | 10 | 1 | 2 |
-| TA0040 Impact | 4 | 8 | 7 | 1 | 0 |
+| TA0040 Impact | 4 | 9 | 8 | 1 | 0 |
 
 ## TA0001 Initial Access
 
@@ -59,7 +61,7 @@ measured (adversary emulation and a week of idle use per host profile).
 | T1543.002 | `persistence.systemd_unit` (alert) |
 | T1543.003 | `persistence.service_user_path` (shadow), `persistence.service_installed` (signal), `persistence.service_image_userpath` (shadow), `persistence.service_image_suspicious` (alert) |
 | T1546.003 | `persistence.wmi_subscription` (signal), `persistence.wmi_command_consumer` (alert) |
-| T1546.004 | `persistence.rc_edit` (signal) |
+| T1546.004 | `persistence.rc_edit` (signal), `persistence.shell_init_modified` (signal) |
 | T1546.010 | `persistence.appinit_dlls` (alert) |
 | T1546.012 | `persistence.ifeo_debugger` (alert) |
 | T1546.015 | `persistence.com_hijack` (shadow) |
@@ -89,20 +91,22 @@ measured (adversary emulation and a week of idle use per host profile).
 | T1014 | `rootkit.` (alert) |
 | T1036.004 | `evasion.masquerade_kernel_thread` (alert) |
 | T1036.005 | `evasion.masquerade_system_name` (alert) |
-| T1055 | `memory.anon_exec` (alert), `yara_mem.` (alert) |
+| T1055 | `memory.anon_exec` (alert), `yara_mem.` (alert), `selfprotect.process_injection` (alert) |
 | T1055.001 | `memory.injected_pe` (alert) |
-| T1070 | `deception.honeytoken_tamper` (alert) |
+| T1068 | `selfprotect.driver_installed_while_down` (signal) |
+| T1070 | `deception.honeytoken_tamper` (alert), `selfprotect.spool_tampered` (alert) |
 | T1070.001 | `defense_evasion.eventlog_clear` (alert) |
 | T1070.002 | `evasion.log_or_history_clear` (alert) |
-| T1070.003 | `evasion.history_clear` (signal) |
+| T1070.003 | `evasion.history_clear` (signal), `antiforensics.history_cleared` (alert) |
 | T1070.006 | `evasion.timestomp` (shadow) |
 | T1112 | `persistence.registry_object_renamed` (signal) |
 | T1218.005 | `lolbin.mshta_remote` (shadow) |
 | T1218.010 | `lolbin.regsvr32_remote` (alert) |
 | T1218.011 | `lolbin.rundll32_script` (shadow), `lolbin.rundll32_no_args` (shadow), `lolbin.rundll32_remote` (shadow) |
 | T1222.002 | `evasion.chattr_tamper` (shadow) |
+| T1543.003 | `selfprotect.service_installed_while_down` (signal) |
 | T1562 | `selfprotect.unclean_shutdown` (signal) |
-| T1562.001 | `evasion.amsi_patched` (alert), `evasion.security_service_stopped` (alert), `defense_evasion.amsi_bypass` (shadow), `defense_evasion.defender_tamper` (alert), `defense_evasion.defender_exclusion` (alert), `defense_evasion.defender_disabled` (alert) |
+| T1562.001 | `evasion.amsi_patched` (alert), `evasion.security_service_stopped` (alert), `defense_evasion.amsi_bypass` (shadow), `defense_evasion.defender_tamper` (alert), `defense_evasion.defender_exclusion` (alert), `defense_evasion.defender_disabled` (alert), `selfprotect.binary_modified` (alert), `selfprotect.service_acl_changed` (alert), `selfprotect.service_registry_changed` (alert), `selfprotect.service_start_type_changed` (alert), `selfprotect.service_terminated_while_down` (alert), `selfprotect.service_stopped_while_down` (signal), `selfprotect.service_stop_authorized` (signal) |
 | T1562.002 | `defense_evasion.eventlog_disabled` (shadow), `defense_evasion.audit_policy_disabled` (shadow), `selfprotect.audit_policy_changed` (alert) |
 | T1562.004 | `evasion.firewall_disabled` (shadow) |
 | T1562.006 | `evasion.etw_patched` (alert), `selfprotect.etw_session_stopped` (alert) |

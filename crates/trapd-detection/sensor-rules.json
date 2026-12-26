@@ -349,5 +349,95 @@
     "base_from_event": false,
     "tactic": "TA0040 Impact",
     "technique": "T1486"
+  },
+  {
+    "id": "selfprotect.process_injection",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1055"
+  },
+  {
+    "id": "selfprotect.service_acl_changed",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.service_registry_changed",
+    "base": "high",
+    "max": "critical",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.service_start_type_changed",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.service_terminated_while_down",
+    "base": "high",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.spool_tampered",
+    "base": "medium",
+    "max": "high",
+    "mode": "alert",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1070"
+  },
+  {
+    "id": "selfprotect.service_stopped_while_down",
+    "base": "medium",
+    "max": "high",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
+  },
+  {
+    "id": "selfprotect.driver_installed_while_down",
+    "base": "high",
+    "max": "critical",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1068"
+  },
+  {
+    "id": "selfprotect.service_installed_while_down",
+    "base": "low",
+    "max": "medium",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1543.003"
+  },
+  {
+    "id": "selfprotect.service_stop_authorized",
+    "base": "info",
+    "max": "high",
+    "mode": "signal",
+    "base_from_event": false,
+    "tactic": "TA0005 Defense Evasion",
+    "technique": "T1562.001"
   }
 ]
