@@ -52,6 +52,8 @@ pub struct DropMonitor {
     map: PerCpuArray<MapData, u64>,
     prev_per_slot: [u64; SLOT_COUNT],
     prev_total: u64,
+    /// Lost before this map existed: a restarted sensor counts from zero.
+    lost_before: u64,
 }
 
 impl DropMonitor {
@@ -60,11 +62,12 @@ impl DropMonitor {
             map,
             prev_per_slot: [0; SLOT_COUNT],
             prev_total: 0,
+            lost_before: crate::telemetry::metrics::metrics().ebpf_events_lost(),
         }
     }
 
     /// Read every slot, summing the per-CPU values into a single total per slot.
-    /// The counters are monotonic since agent start.
+    /// The counters are monotonic since the programs were loaded.
     fn read(&self) -> ([u64; SLOT_COUNT], u64) {
         let mut per_slot = [0u64; SLOT_COUNT];
         let mut total = 0u64;
@@ -87,7 +90,8 @@ impl DropMonitor {
         // Publish unconditionally — the kernel-loss gauge has to be current in
         // the diagnostics report even on a poll where nothing changed, so an
         // operator can distinguish "no drops" from "not measured".
-        crate::telemetry::metrics::metrics().set_ebpf_events_lost(total);
+        crate::telemetry::metrics::metrics()
+            .set_ebpf_events_lost(self.lost_before.saturating_add(total));
 
         let delta = total.saturating_sub(self.prev_total);
         if delta == 0 {

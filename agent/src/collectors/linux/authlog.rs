@@ -15,17 +15,16 @@ use crate::schema::{
 /// RHEL/Fedora/SUSE use `secure`. The first readable one wins.
 const AUTH_LOG_CANDIDATES: &[&str] = &["/var/log/auth.log", "/var/log/secure"];
 
-pub struct AuthLogCollector;
+#[derive(Default)]
+pub struct AuthLogCollector {
+    /// Last journal record read. A restarted collector goes on after it. (A
+    /// tailed file is read from its end again, as at the start of the agent.)
+    journal_cursor: Option<String>,
+}
 
 impl AuthLogCollector {
     pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for AuthLogCollector {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
@@ -57,7 +56,15 @@ impl Collector for AuthLogCollector {
                     return tail_file(path, file, tx, agent_id, hostname).await;
                 }
                 AuthSource::Journal(bin) => {
-                    return run_journal(bin, tx, agent_id, hostname, coverage).await;
+                    return run_journal(
+                        bin,
+                        &mut self.journal_cursor,
+                        tx,
+                        agent_id,
+                        hostname,
+                        coverage,
+                    )
+                    .await;
                 }
                 AuthSource::Unavailable => {
                     coverage.set_failed(true);
@@ -348,25 +355,18 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 /// history nor (when a cursor is known) drops events.
 async fn run_journal(
     journalctl: &'static str,
+    cursor: &mut Option<String>,
     tx: Sender<AgentEvent>,
     agent_id: String,
     hostname: String,
     mut coverage: crate::telemetry::coverage::SourceCoverage,
 ) -> Result<()> {
     info!("AuthLogCollector: no auth log file; following systemd journal via {journalctl}");
-    let mut cursor: Option<String> = None;
     let mut backoff = JOURNAL_BACKOFF_MIN;
     loop {
         let started = std::time::Instant::now();
-        match follow_journal_once(
-            journalctl,
-            &mut cursor,
-            &tx,
-            &agent_id,
-            &hostname,
-            &mut coverage,
-        )
-        .await
+        match follow_journal_once(journalctl, cursor, &tx, &agent_id, &hostname, &mut coverage)
+            .await
         {
             Ok(true) => return Ok(()), // event channel closed
             Ok(false) => warn!("AuthLogCollector: journalctl exited; restarting in {backoff:?}"),

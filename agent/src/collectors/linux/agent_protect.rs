@@ -445,15 +445,18 @@ impl Collector for AgentProtectCollector {
         let layout = self.layout.clone();
         let (ap_tx, mut ap_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
 
-        std::thread::spawn(move || {
-            run_protect_sync(ap_tx, agent_id, hostname, layout);
-        });
+        // The thread ends when `ap_rx` is dropped, within one rescan interval.
+        std::thread::Builder::new()
+            .name("agent-protect".into())
+            .spawn(move || run_protect_sync(ap_tx, agent_id, hostname, layout))?;
 
         while let Some(event) = ap_rx.recv().await {
             if tx.send(event).await.is_err() {
                 return Ok(());
             }
         }
+        // It only gives up on its own after a failure (logged there).
+        anyhow::ensure!(tx.is_closed(), "the tamper watch ended");
         Ok(())
     }
 }
@@ -513,6 +516,7 @@ fn run_protect_sync(
             return;
         }
     };
+    crate::telemetry::coverage::set_collector_failed("AgentProtectCollector/inotify", false);
     let plan = watch_plan(&layout);
     let unit_layout = layout.binary.as_deref().and_then(units::Layout::from_exe);
     let mut wd_map: HashMap<inotify::WatchDescriptor, PathBuf> = HashMap::new();
