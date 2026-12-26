@@ -17,7 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use tokio::sync::mpsc::Sender;
 use tracing::{info, warn};
@@ -153,7 +153,9 @@ impl Collector for DeviceCollector {
         agent_id: String,
         hostname: String,
     ) -> Result<()> {
-        let fd = open_socket().map_err(|e| anyhow!("uevent socket unavailable: {e}"))?;
+        let fd = open_socket()
+            .context("uevent socket unavailable")
+            .map_err(super::host_limits::socket_error)?;
         info!("DeviceCollector: listening for kernel uevents (usb, block)");
         let config = Arc::clone(&self.config);
         tokio::task::spawn_blocking(move || {

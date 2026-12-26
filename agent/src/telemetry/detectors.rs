@@ -21,7 +21,7 @@ use super::coverage::Coverage;
 use crate::config::AgentConfig;
 
 /// Bump when a catalog entry is added, removed or remapped.
-pub const CATALOG_VERSION: u32 = 1;
+pub const CATALOG_VERSION: u32 = 2;
 
 /// Upper bound on tracked detectors; collector names are static, so this only
 /// guards against a bug registering names in a loop.
@@ -93,6 +93,7 @@ pub fn capability_of(detector: &str) -> &'static str {
         "EbpfSyscallCollector" => "syscall_activity",
         "FilesystemCollector"
         | "FilesystemWatcher"
+        | "HoneytokenFileWatcher"
         | "WindowsFilesystemCollector"
         | "FimCollector" => "file_activity",
         "WindowsEtwFileActorCollector" => "file_writer_attribution",
@@ -109,6 +110,7 @@ pub fn capability_of(detector: &str) -> &'static str {
         "ContainerWatchCollector" => "container_activity",
         "WindowsHoneytokenCollector" => "deception",
         "AgentProtectCollector"
+        | "AntiPtraceMonitor"
         | "BinaryIntegrityMonitor"
         | "ProcessIntegrityMonitor"
         | "NetworkGuard" => "agent_self_protection",
@@ -223,9 +225,9 @@ pub(crate) const POLICY_GATES: &[(&str, Gate)] = &[
     ("LogCollector", |c| c.logs_enabled),
     // Rechecked every poll: windows/eventlog.rs run loop skips all channels.
     ("WindowsEventLogCollector", |c| c.logs_enabled),
-    // Rechecked every tick: linux/fim.rs returns Ok on hot-disable, so the
-    // lifecycle turns it to stopped as well (no hot re-enable before restart).
-    ("FimCollector", |c| c.fim_enabled),
+    // Rechecked every tick: linux/fim.rs run loop, which also has nothing to
+    // do without paths.
+    ("FimCollector", |c| c.fim_enabled && !c.fim_paths.is_empty()),
     // Rechecked every watcher pass: windows/honeytokens.rs configured_paths()
     // returns no decoys while disabled.
     ("WindowsHoneytokenCollector", |c| {
@@ -847,17 +849,13 @@ mod tests {
     }
 
     /// A collector's `run()` called anywhere but a registration point never
-    /// reaches the registry. Allowed: `supervise()`, the spawn macros
-    /// (main.rs, winsvc/run.rs) and `SensorSupervisor`'s hooked ETW loops.
+    /// reaches the registry. Allowed: `supervise()`, which both runtimes spawn
+    /// every collector with, and `SensorSupervisor`'s hooked ETW loops.
     #[test]
     fn collectors_only_run_through_registration_points() {
         let allowed = [
             "collectors/supervisor.rs",
-            "main.rs",
-            "winsvc/run.rs",
             "collectors/windows/sensor_supervisor.rs",
-            // Hooks its nested FimCollector itself (started/finished/report_failure).
-            "collectors/linux/filesystem.rs",
             // Compiled for tests only: the lab run needs the real sensor.
             "prevention/engine/ransomware_lab_tests.rs",
             // This test's own pattern literal.

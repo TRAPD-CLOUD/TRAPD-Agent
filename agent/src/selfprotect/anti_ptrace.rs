@@ -15,46 +15,71 @@
 
 use std::time::Duration;
 
+use anyhow::Result;
+use async_trait::async_trait;
 use tokio::sync::mpsc::Sender;
 use tokio::time::interval;
 use tracing::warn;
 
+use crate::collectors::Collector;
 use crate::schema::{AgentEvent, AgentTamperData, EventAction, EventClass, EventData, Severity};
 
 const CHECK_INTERVAL_SECS: u64 = 10;
 
-/// Async task — runs indefinitely, polling `/proc/self/status`.
-pub async fn run(tx: Sender<AgentEvent>, agent_id: String, hostname: String) {
-    let mut ticker = interval(Duration::from_secs(CHECK_INTERVAL_SECS));
-    let mut prev_tracer: u32 = 0;
+/// Polls `/proc/self/status` until the pipeline closes.
+#[derive(Default)]
+pub struct AntiPtraceMonitor {
+    /// Kept across a restart: a tracer still attached is not a new one.
+    prev_tracer: u32,
+}
 
-    loop {
-        ticker.tick().await;
+#[async_trait]
+impl Collector for AntiPtraceMonitor {
+    fn name(&self) -> &'static str {
+        "AntiPtraceMonitor"
+    }
 
-        let tracer = read_tracer_pid();
+    async fn run(
+        &mut self,
+        tx: Sender<AgentEvent>,
+        agent_id: String,
+        hostname: String,
+    ) -> Result<()> {
+        let mut ticker = interval(Duration::from_secs(CHECK_INTERVAL_SECS));
 
-        if tracer != 0 && tracer != prev_tracer {
-            warn!(
-                tracer_pid = tracer,
-                agent_pid = std::process::id(),
-                "ANTI-TAMPER: ptrace attachment detected on agent process"
-            );
+        loop {
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = ticker.tick() => {}
+            }
 
-            let ev = AgentEvent::new(
-                agent_id.clone(),
-                hostname.clone(),
-                EventClass::Process,
-                EventAction::AgentTamper,
-                Severity::Critical,
-                EventData::AgentTamper(AgentTamperData {
-                    path: format!("/proc/{}/status [TracerPid={}]", std::process::id(), tracer),
-                    action: "ptrace_attach_detected".to_string(),
-                }),
-            );
-            let _ = tx.send(ev).await;
+            let tracer = read_tracer_pid();
+
+            let is_new = tracer != 0 && tracer != self.prev_tracer;
+            self.prev_tracer = tracer;
+            if is_new {
+                warn!(
+                    tracer_pid = tracer,
+                    agent_pid = std::process::id(),
+                    "ANTI-TAMPER: ptrace attachment detected on agent process"
+                );
+
+                let ev = AgentEvent::new(
+                    agent_id.clone(),
+                    hostname.clone(),
+                    EventClass::Process,
+                    EventAction::AgentTamper,
+                    Severity::Critical,
+                    EventData::AgentTamper(AgentTamperData {
+                        path: format!("/proc/{}/status [TracerPid={}]", std::process::id(), tracer),
+                        action: "ptrace_attach_detected".to_string(),
+                    }),
+                );
+                if tx.send(ev).await.is_err() {
+                    return Ok(());
+                }
+            }
         }
-
-        prev_tracer = tracer;
     }
 }
 
@@ -70,4 +95,25 @@ fn read_tracer_pid() -> u32 {
                 .and_then(|s| s.trim().parse::<u32>().ok())
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_monitor_ends_with_the_pipeline() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(async move {
+            AntiPtraceMonitor::default()
+                .run(tx, "a".into(), "h".into())
+                .await
+        });
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("kept a sender of the closed pipeline")
+            .unwrap()
+            .unwrap();
+    }
 }
