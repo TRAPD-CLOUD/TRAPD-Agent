@@ -344,7 +344,26 @@ pub struct Verifier {
     nonces: Option<Arc<Mutex<NonceStore>>>,
     /// Envelope-v2 verifier (trust store + policy + identity). `None` means
     /// v2 commands are refused and only v1 is processed.
-    v2: Option<Arc<trapd_sig::Verifier>>,
+    v2: V2,
+}
+
+/// Where the current v2 verifier comes from. Asked for every message, so that
+/// a rotated control key counts without a restart.
+#[derive(Clone)]
+pub enum V2 {
+    None,
+    Fixed(Arc<trapd_sig::Verifier>),
+    Live(fn() -> Option<Arc<trapd_sig::Verifier>>),
+}
+
+impl V2 {
+    pub fn current(&self) -> Option<Arc<trapd_sig::Verifier>> {
+        match self {
+            V2::None => None,
+            V2::Fixed(v) => Some(Arc::clone(v)),
+            V2::Live(get) => get(),
+        }
+    }
 }
 
 /// Load the operator-provisioned **raw 32-byte** Ed25519 verifying key from
@@ -396,14 +415,20 @@ impl Verifier {
             key,
             agent_id,
             nonces: Some(nonces),
-            v2: None,
+            v2: V2::None,
         })
     }
 
     /// Also accept envelope-v2 commands, verified by `v2`. The v2 policy
     /// decides whether legacy v1 commands are still accepted.
     pub fn with_v2(mut self, v2: Arc<trapd_sig::Verifier>) -> Self {
-        self.v2 = Some(v2);
+        self.v2 = V2::Fixed(v2);
+        self
+    }
+
+    /// [`Self::with_v2`] with whatever `v2` returns when a command arrives.
+    pub fn with_live_v2(mut self, v2: fn() -> Option<Arc<trapd_sig::Verifier>>) -> Self {
+        self.v2 = V2::Live(v2);
         self
     }
 
@@ -415,7 +440,7 @@ impl Verifier {
             key: load_verifying_key(pubkey_path)?,
             agent_id,
             nonces: None,
-            v2: None,
+            v2: V2::None,
         })
     }
 
@@ -426,7 +451,13 @@ impl Verifier {
         cmd: &WireCommand,
         now: DateTime<Utc>,
     ) -> std::result::Result<CommandEnvelope, Rejection> {
-        let authentic = authenticate(&self.key, self.v2.as_deref(), &self.agent_id, cmd, now)?;
+        let authentic = authenticate(
+            &self.key,
+            self.v2.current().as_deref(),
+            &self.agent_id,
+            cmd,
+            now,
+        )?;
         check_window(&authentic.envelope, now)?;
         Ok(authentic.envelope)
     }
@@ -450,7 +481,13 @@ impl Verifier {
     }
 
     fn consume_at(&self, cmd: &WireCommand, now: DateTime<Utc>) -> Verdict {
-        match authenticate(&self.key, self.v2.as_deref(), &self.agent_id, cmd, now) {
+        match authenticate(
+            &self.key,
+            self.v2.current().as_deref(),
+            &self.agent_id,
+            cmd,
+            now,
+        ) {
             Ok(authentic) => self.check_envelope(&authentic.envelope, now),
             Err(rejection) => Verdict::Rejected(rejection),
         }

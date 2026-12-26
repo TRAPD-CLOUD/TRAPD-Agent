@@ -96,6 +96,11 @@ struct HeartbeatPayload {
     /// Asks for a signed time (`signed_time` in the response); single use.
     #[serde(skip_serializing_if = "Option::is_none")]
     time_nonce: Option<String>,
+    /// Which command keys this agent trusts now, durably (B-0020). It is the
+    /// acknowledgement of a rotation; a non-empty `root_key_ids` also says that
+    /// the agent reads `control_delegation` in the response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_keys: Option<trapd_command::trust::control_keys::ControlKeysReport>,
 }
 
 fn local_prevention() -> serde_json::Value {
@@ -456,6 +461,7 @@ impl Heartbeat {
             trust_state: trust.report,
             local_prevention: local_prevention(),
             time_nonce: trust.time_nonce,
+            control_keys: trust.control_keys,
         };
         let bearer = self.tokens.current().await;
         match self
@@ -469,13 +475,20 @@ impl Heartbeat {
             Ok(resp) if resp.status().is_success() => {
                 debug!("Heartbeat sent successfully");
                 crate::update::confirm_healthy();
-                if self.echo.is_some() || payload.time_nonce.is_some() {
+                let delegable = payload
+                    .control_keys
+                    .as_ref()
+                    .is_some_and(|c| !c.root_key_ids.is_empty());
+                if self.echo.is_some() || payload.time_nonce.is_some() || delegable {
                     // Bounded read: an oversized (or chunked) body is abandoned, not buffered.
                     if let Ok(body) =
                         crate::http::bounded_body(resp, echo::MAX_RESPONSE_BYTES).await
                     {
                         if payload.time_nonce.is_some() {
                             crate::trust::accept_signed_time(&body);
+                        }
+                        if delegable {
+                            crate::trust::accept_control_delegation(&body);
                         }
                         if let Some(echo) = &self.echo {
                             echo.handle(&body);
@@ -768,6 +781,7 @@ mod tests {
                 trust_state: None,
                 local_prevention: local_prevention(),
                 time_nonce: None,
+                control_keys: None,
             })
             .unwrap()
         }

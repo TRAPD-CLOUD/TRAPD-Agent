@@ -43,10 +43,16 @@ impl Authority for HostAuthority {
         let creds =
             crate::enrollment::load_persisted_blocking().context("this agent is not enrolled")?;
         let command_key = crate::prevention::command_pubkey_path();
-        let v2 = crate::sigv2::build_from_pins(&creds.agent_id, &creds.project_id)?;
+        // Pins an offered root first: a backend sends a delegation only to an
+        // agent that reports a pinned root.
+        if let Err(e) = self.installation_root() {
+            tracing::warn!(error = %e, "installation root unusable");
+        }
+        let built = crate::sigv2::build_from_pins(&creds.agent_id, &creds.project_id)?;
         Ok(Keys {
             v1: crate::prevention::commands::load_verifying_key(&command_key)?,
-            v2: Some(std::sync::Arc::new(v2)),
+            v2: Some(built.verifier),
+            control: built.control,
             agent_id: creds.agent_id.clone(),
         })
     }

@@ -1,7 +1,7 @@
 //! The pin of this installation's own root (B-0020 §2, §8 "local path").
 //!
-//! It is the trust anchor of recovery and unrelated to the vendor's root, which
-//! signs releases. An administrator or a package places the public root set as
+//! It is the trust anchor of recovery and of delegated control keys, unrelated
+//! to the vendor's root, which signs releases. An administrator or a package places the public root set as
 //! `installation-root.json` in the root-owned release key directory. The helper
 //! copies it into the trust directory at first use; from then on only the copy
 //! counts, so a later file cannot replace the root. Both directories are
@@ -32,6 +32,13 @@ pub fn pinned(trust_dir: &Path, release_dir: &Path) -> Result<Option<RootSet>> {
     crate::paths::write_atomic(&pin, &bytes, 0o600).context("cannot pin the installation root")?;
     tracing::info!(key_ids = ?root.key_ids(), "installation root pinned");
     Ok(Some(root))
+}
+
+/// The root that is already pinned. For readers that cannot or must not pin one.
+pub fn stored(trust_dir: &Path) -> Result<Option<RootSet>> {
+    read_protected(&trust_dir.join(FILE))?
+        .map(|bytes| parse(&bytes))
+        .transpose()
 }
 
 fn parse(bytes: &[u8]) -> Result<RootSet> {
@@ -125,9 +132,15 @@ mod tests {
         let dirs = Dirs::new();
         assert!(dirs.pinned().unwrap().is_none(), "nothing pinned");
         dirs.offer(&root(1).to_json());
+        let trust = dirs.0.join("trust");
+        assert!(stored(&trust).unwrap().is_none(), "an offer is not a pin");
         assert_eq!(dirs.pinned().unwrap().unwrap().key_ids(), root(1).key_ids());
         dirs.offer(&root(2).to_json());
         assert_eq!(dirs.pinned().unwrap().unwrap().key_ids(), root(1).key_ids());
+        assert_eq!(
+            stored(&trust).unwrap().unwrap().key_ids(),
+            root(1).key_ids()
+        );
         // A damaged pin is an error, never a reason to pin again.
         std::fs::write(dirs.0.join("trust").join(FILE), "{").unwrap();
         assert!(dirs.pinned().is_err());

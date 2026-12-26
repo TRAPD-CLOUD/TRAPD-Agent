@@ -29,9 +29,11 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+use trapd_command::trust::control_keys::ControlKeysReport;
 use trapd_command::trust::protocol::{
-    Answer, CommandOutcome, ConfigOutcome, OpenCommand, Request, Response, Status, TrustReport,
+    Answer, CommandOutcome, ConfigOutcome, ControlDelegationOutcome, OpenCommand, Request,
+    Response, Status, TrustReport,
 };
 use trapd_command::trust::record::TrustRecord;
 use trapd_command::trust::time::{TimeView, JUMP_THRESHOLD_MS};
@@ -240,6 +242,8 @@ fn status_without_helper(record: &TrustRecord) -> Status {
             fresh_signed: None,
         },
         boot_ms: host::HostClock.boot_ms(),
+        // Not decided here; `beat` reports what this process verifies with.
+        control_keys: None,
     }
 }
 
@@ -358,15 +362,17 @@ pub struct Beat {
     pub capable: bool,
     pub report: Option<TrustReport>,
     pub time_nonce: Option<String>,
+    pub control_keys: Option<ControlKeysReport>,
 }
 
 pub fn beat() -> Beat {
-    match decide(Request::NewTimeNonce {}, || ()) {
+    let mut beat = match decide(Request::NewTimeNonce {}, || ()) {
         Ok(Decided::Record(Answer::TimeNonce(time_nonce))) => Beat {
             // Statements exist only in envelope v2.
             capable: released(cfg!(windows)) && crate::sigv2::get().is_some(),
             report: report(),
             time_nonce,
+            control_keys: with_known(|k| k.status.control_keys.clone()).flatten(),
         },
         Ok(_) => Beat::default(),
         Err(e) => {
@@ -376,7 +382,60 @@ pub fn beat() -> Beat {
                 ..Beat::default()
             }
         }
+    };
+    if let Some(now) = &beat.control_keys {
+        crate::sigv2::refresh(now);
     }
+    // Without a helper there is no delegation, but which key is pinned still
+    // tells the backend whether it may retire it.
+    beat.control_keys = beat.control_keys.or_else(crate::sigv2::control_keys);
+    beat
+}
+
+/// `control_delegation` of a heartbeat response body: control keys delegated by
+/// the installation root. The trust service decides; the next heartbeat reports
+/// the result, which is the acknowledgement.
+pub fn accept_control_delegation(body: &[u8]) {
+    #[derive(serde::Deserialize)]
+    struct Part {
+        control_delegation: Option<serde_json::Value>,
+    }
+    let Some(envelope) = serde_json::from_slice::<Part>(body)
+        .ok()
+        .and_then(|p| p.control_delegation)
+    else {
+        return;
+    };
+    match decide(Request::ControlDelegation { envelope }, || ()) {
+        Ok(Decided::Record(Answer::ControlDelegation(outcome))) => match outcome {
+            ControlDelegationOutcome::Accepted {} => {
+                info!("control key delegation accepted");
+                if let Some(now) = with_known(|k| k.status.control_keys.clone()).flatten() {
+                    crate::sigv2::refresh(&now);
+                }
+            }
+            ControlDelegationOutcome::AlreadyInForce {} => {}
+            ControlDelegationOutcome::Refused { reason } => {
+                warn!(%reason, "control key delegation refused");
+            }
+        },
+        Ok(Decided::Record(_)) => warn!("trust state: unexpected answer"),
+        Ok(Decided::Legacy(())) => debug!("control key delegation ignored: no trust record"),
+        Err(e) => warn!(error = %e, "control key delegation not accepted"),
+    }
+}
+
+/// The pinned root of this installation, read-only. An unusable pin counts as
+/// none here: a stored delegation is then unusable too and fails closed.
+pub(crate) fn installation_root() -> Option<trapd_sig::RootSet> {
+    #[cfg(target_os = "linux")]
+    return installation_root::stored(&trust_dir()).unwrap_or_else(|e| {
+        warn!(error = %e, "installation root unusable");
+        None
+    });
+    // The pin exists only on Linux so far; see `installation_root`.
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// `signed_time` of a heartbeat response body.

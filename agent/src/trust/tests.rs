@@ -160,6 +160,7 @@ fn known(lower_bound: i64, boot_ms: u64, offset_ms: i64) -> Known {
                 fresh_signed: Some(lower_bound),
             },
             boot_ms,
+            control_keys: None,
         },
         offset_ms,
     }
@@ -355,4 +356,88 @@ mod socket {
         assert!(!asked);
         let _ = child.wait().unwrap();
     }
+}
+
+/// The whole path of a control key rotation as the heartbeat drives it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_delegation_in_a_heartbeat_response_changes_the_command_keys_durably() {
+    use trapd_command::trust::control_keys::KeySource;
+    use trapd_sig::{
+        CompositeSigner, Context, DelegatedKey, Delegation, Ed25519Signer, PartSigner,
+        PublicKeyPart, Role, Scope, SigAlg, SlhDsaSigner,
+    };
+    let root = || -> Vec<Box<dyn PartSigner>> {
+        vec![
+            Box::new(SlhDsaSigner::from_seeds(&[5; 24], &[5; 24], &[5; 24])),
+            Box::new(Ed25519Signer::from_seed(&[5; 32])),
+        ]
+    };
+    let host = TestHost::new();
+    let root_set: Vec<_> = root()
+        .iter()
+        .map(|p| PublicKeyPart::new(p.alg(), &p.public_key()))
+        .collect();
+    let pin = host.trust().join("installation-root.json");
+    let root_set =
+        serde_json::json!({"format": "trapd/root-set/v1", "keys": [{"parts": root_set}]});
+    std::fs::write(&pin, serde_json::to_vec(&root_set).unwrap()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    host.up();
+    let before = beat().control_keys.expect("a report");
+    assert_eq!((before.source, before.epoch), (KeySource::Pinned, 0));
+    assert_eq!(before.key_ids.len(), 1);
+    assert_eq!(before.root_key_ids.len(), 1);
+
+    let (from, to) = (Utc::now().timestamp() - 60, Utc::now().timestamp() + 86_400);
+    let delegation = Delegation {
+        cell: Some("0b9f6a52-6f0e-4a58-9c65-0f1d7f1f2a10".into()),
+        epoch: 1,
+        release_policy_epoch: 0,
+        keys: [1u8, 2]
+            .iter()
+            .map(|seed| DelegatedKey {
+                role: Role::Control,
+                parts: vec![PublicKeyPart::new(
+                    SigAlg::Ed25519,
+                    &Ed25519Signer::from_seed(&[*seed; 32]).public_key(),
+                )],
+                not_after: to,
+            })
+            .collect(),
+    };
+    let envelope = CompositeSigner::new(root())
+        .unwrap()
+        .sign(
+            Context::Delegation,
+            Scope::global(),
+            from,
+            Some(to),
+            &delegation,
+        )
+        .unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({"ok": true, "control_delegation": envelope}))
+        .unwrap();
+    assert!(body.len() < crate::heartbeat::echo::MAX_RESPONSE_BYTES);
+
+    // Before the first policy statement nothing changes; an older server sends
+    // no such field.
+    accept_control_delegation(&body);
+    accept_control_delegation(br#"{"ok":true}"#);
+    assert_eq!(beat().control_keys.as_ref(), Some(&before));
+
+    accept_statement();
+    // The helper commits and dies before it answers: the next beat reports it.
+    host.loses_answers();
+    accept_control_delegation(&body);
+    host.up();
+    let after = beat().control_keys.expect("a report");
+    assert_eq!((after.source, after.epoch), (KeySource::Delegated, 1));
+    assert_eq!(after.key_ids.len(), 2);
+    assert!(after.key_ids.contains(&before.key_ids[0]));
+    // Delivered again: no change.
+    accept_control_delegation(&body);
+    assert_eq!(beat().control_keys.as_ref(), Some(&after));
 }

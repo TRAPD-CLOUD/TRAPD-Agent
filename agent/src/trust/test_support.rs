@@ -10,13 +10,15 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use trapd_command::trust::control_keys;
 use trapd_command::trust::protocol::{Request, Response};
 use trapd_command::trust::service::{AuthenticConfig, Authority, Keys, TrustService};
 use trapd_command::trust::store::LegacyFiles;
 use trapd_command::trust::time::Clock;
 use trapd_sig::policy_trust::content_sha256;
 use trapd_sig::{
-    CompositeSigner, Context, Ed25519Signer, Identity, Scope, TrustStore, Verifier, VerifierPolicy,
+    CompositeSigner, Context, Ed25519Signer, Identity, MemoryEpochStore, Scope, TrustStore,
+    Verifier, VerifierPolicy,
 };
 
 use super::{host, Reached};
@@ -72,15 +74,39 @@ fn signer() -> CompositeSigner {
     CompositeSigner::new(vec![Box::new(Ed25519Signer::from_seed(&[1; 32]))]).unwrap()
 }
 
-pub struct TestAuthority;
+/// With the trust directory: the helper runs on a thread of its own.
+pub struct TestAuthority(PathBuf);
 
 impl Authority for TestAuthority {
     fn keys(&self) -> Result<Keys> {
+        // As `HostAuthority`, with the directories of this host.
+        let dir = &self.0;
+        let root = self.installation_root()?;
+        let stored = control_keys::load(dir, AGENT, root.as_ref());
+        let mut built = crate::sigv2::build_with(
+            AGENT,
+            PROJECT,
+            &dir.with_file_name("command_signing.pub"),
+            &dir.with_file_name("release"),
+            &crate::sigv2::EpochFiles {
+                policy: Box::<MemoryEpochStore>::default(),
+                control: Box::<MemoryEpochStore>::default(),
+            },
+            &stored,
+        )?;
+        built.control.root_key_ids = root.map(|r| r.key_ids().to_vec()).unwrap_or_default();
         Ok(Keys {
             agent_id: AGENT.into(),
             v1: ed25519_dalek::VerifyingKey::from_bytes(&key_bytes())?,
-            v2: Some(Arc::new(verifier())),
+            v2: Some(built.verifier),
+            control: built.control,
         })
+    }
+    fn installation_root(&self) -> Result<Option<trapd_sig::RootSet>> {
+        #[cfg(target_os = "linux")]
+        return super::installation_root::stored(&self.0);
+        #[cfg(not(target_os = "linux"))]
+        Ok(None)
     }
     fn authenticate_config(
         &self,
@@ -125,6 +151,7 @@ impl TestHost {
         let root = std::env::temp_dir().join(format!("trapd-trust-host-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("trust")).unwrap();
         std::fs::create_dir_all(root.join("state")).unwrap();
+        write_pubkey(&root);
         DIR.with(|d| *d.borrow_mut() = Some(root.join("trust")));
         Self {
             root,
@@ -144,7 +171,7 @@ impl TestHost {
             TrustService::open(
                 &self.trust(),
                 LegacyFiles::in_state_dir(&self.state()),
-                TestAuthority,
+                TestAuthority(self.trust()),
                 self.clock.clone(),
             )
         };

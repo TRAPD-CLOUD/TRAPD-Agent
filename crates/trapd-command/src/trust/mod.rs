@@ -3,6 +3,7 @@
 //!
 //! * [`record`]: the record itself and its on-disk form,
 //! * [`store`]: loading, migration and the atomic commit,
+//! * [`control_keys`]: the control keys the installation root delegated,
 //! * [`time`]: the trusted lower bound and its freshness,
 //! * [`service`]: the decisions; every request is verified again from the
 //!   pinned keys and committed before it is confirmed,
@@ -13,6 +14,7 @@
 //! is SYSTEM and nothing below it could protect the file, it runs in process
 //! (switched off there until verified, see `agent/src/trust`).
 
+pub mod control_keys;
 pub mod protocol;
 pub mod record;
 pub mod service;
