@@ -6,12 +6,16 @@ A tag such as `@v2` can be moved to other code by whoever controls the action.
 Actions run in the jobs that build and publish the agent, so each one is pinned
 to a commit; Dependabot (.github/dependabot.yml) proposes the updates.
 """
+import base64
+import hashlib
+import json
 import os
 import pathlib
 import re
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 
 WORKFLOWS = {
@@ -138,6 +142,24 @@ class ReleaseArtifacts(unittest.TestCase):
                 self.assertIn(f"          path: ${{{{ runner.temp }}}}/compat-in/{name}\n", block)
                 self.assertNotIn("continue-on-error", block)
 
+    def test_windows_is_recorded_by_default_and_for_every_release(self):
+        job = re.search(r"^  compat-events-windows:\n(.*?)^  # Runs the backend", self.RELEASE, re.M | re.S).group(1)
+        self.assertNotRegex(job, r"(?m)^    if:")
+        self.assertNotIn("continue-on-error", job)
+        self.assertIn("runs-on: ${{ vars.COMPAT_WINDOWS_RUNNER || 'windows-latest' }}\n", job)
+        self.assertIn("if-no-files-found: error", job)
+        # Reference and candidate come from the same kind of machine.
+        self.assertIn("runs-on: ${{ vars.COMPAT_WINDOWS_RUNNER || 'windows-latest' }}\n", WORKFLOWS["compat-record.yml"])
+
+    def test_recording_and_measuring_cannot_change_a_channel(self):
+        for name in ("compat-record.yml", "channel-distance.yml"):
+            with self.subTest(name):
+                text = WORKFLOWS[name]
+                self.assertIn("\npermissions:\n  contents: read\n\n", text)
+                self.assertEqual(text.count("permissions:"), 1)
+                for forbidden in ("secrets.", "secrets:", "environment:", "id-token", "write", "release-cdn.sh"):
+                    self.assertNotIn(forbidden, text)
+
     def test_the_msi_statement_is_signed_checked_and_published(self):
         bundle = "release-windows-msi.bundle.json"
         sign = step(self.RELEASE, "Sign v2 release bundles (opt-in)")
@@ -148,6 +170,51 @@ class ReleaseArtifacts(unittest.TestCase):
         # "windows" is what agents accept as their own platform.
         statements = sign.split("cargo run ")
         self.assertFalse([s for s in statements if ".msi" in s.split("> release")[0] and "--os windows " in s])
+
+
+class Promotion(unittest.TestCase):
+    def attestation_step(self, **changes):
+        """Runs the attestation check of promote-release.yml on a signed attestation."""
+        block = step(WORKFLOWS["promote-release.yml"], "Require a valid compatibility attestation (TRAPD B-0027 D4.1)")
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            work = temp / "compat"
+            work.mkdir()
+            (temp / "bin").mkdir()
+            gh = temp / "bin/gh"  # the files are "downloaded" already
+            gh.write_text("#!/bin/sh\n")
+            gh.chmod(0o755)
+
+            def openssl(*args):
+                return subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=temp).stdout
+
+            openssl("genpkey", "-algorithm", "ed25519", "-out", "key.pem")
+            public = openssl("pkey", "-in", "key.pem", "-pubout", "-outform", "DER")[-32:]
+            (work / "release-statements.ndjson").write_text("statements")
+            payload = json.dumps({
+                "release_id": "v1.2.3", "version": "1.2.3", "issued_at": int(time.time()) - 60,
+                "manifest_sha256": hashlib.sha256(b"statements").hexdigest(),
+                "proof": {"status": "compatible", "candidate": "1.2.3"}, **changes})
+            (temp / "message").write_text("trapd/compat/v1\n" + payload)
+            signature = openssl("pkeyutl", "-sign", "-inkey", "key.pem", "-rawin", "-in", "message")
+            (work / "compat-attestation.json").write_text(json.dumps({
+                "context": "trapd/compat/v1", "payload": payload, "signature": base64.b64encode(signature).decode()}))
+            env = {"PATH": f"{temp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(temp), "TAG": "v1.2.3",
+                   "REPO": "x/y", "PINNED_PUBKEY": base64.b64encode(public).decode()}
+            return subprocess.run(["bash", "-e", "-c", run_script(block)], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_a_fresh_matching_proof_passes(self):
+        result = self.attestation_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_stale_or_foreign_proof_stops_before_the_pointer_moves(self):
+        now = int(time.time())
+        for changes in ({"issued_at": now - 31 * 86400}, {"issued_at": now + 3600}, {"issued_at": None},
+                        {"version": "1.2.4"}, {"proof": {"status": "untested", "candidate": "1.2.3"}}):
+            with self.subTest(changes):
+                self.assertNotEqual(self.attestation_step(**changes).returncode, 0)
+        promote = WORKFLOWS["promote-release.yml"]
+        self.assertLess(promote.index("Require a valid compatibility attestation"), promote.index("set-channel stable"))
 
 
 if __name__ == "__main__":
