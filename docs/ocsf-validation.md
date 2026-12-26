@@ -50,7 +50,7 @@ attributes are not treated as required.
 | Source | OCSF class / activity |
 | --- | --- |
 | Process create, exec, fork | Process Activity 1007 / Launch 1 |
-| Process terminate, ptrace, setuid | 1007 / Terminate 2, Open 3, Set User ID 5 |
+| Process terminate, ptrace, process_access, setuid | 1007 / Terminate 2, Open 3, Open 3, Set User ID 5 |
 | Filesystem create, modify, integrity_violation, delete, unlink, rename, chown, chmod, open | File System Activity 1001 / 1, 3, 3, 4, 4, 5, 6, 7, 14 |
 | Network connection, accept, bind | Network Activity 4001 / Open 1, Open 1, Listen 7; closed connections use Close 2 |
 | Network tls_handshake | Network Activity 4001 / Other 99 |

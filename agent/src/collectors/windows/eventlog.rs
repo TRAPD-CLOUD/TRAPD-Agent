@@ -121,6 +121,11 @@ const CHANNELS: [&str; 6] = windows_native::EVENTLOG_CHANNELS;
 fn fits_batch(retained: usize, next: usize) -> bool {
     next <= MAX_BATCH_BYTES.saturating_sub(retained)
 }
+/// A process start waits for its audit record (`pipeline::process_merge`): give
+/// Windows this long to write it before reading.
+const EARLY_READ_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+/// Early reads are at least this far apart, however many starts wait.
+const EARLY_READ_SPACING: std::time::Duration = std::time::Duration::from_secs(1);
 /// Events drained per channel in one tick before yielding to the other
 /// channels and persisting the cursor. A backlog continues on the next pass
 /// without waiting for the timer.
@@ -406,13 +411,21 @@ fn decoy_access(
         .and_then(|t| t.timestamp_millis().checked_add(11_644_473_600_000))
         .and_then(|t| u64::try_from(t).ok())
         .and_then(|t| t.checked_mul(10_000));
-    if windows_decoy::is_agent_self_read(
-        &accessor,
-        pid,
-        &exe,
-        crate::telemetry::identity::process_start_time(pid),
-        observed_filetime,
-    ) {
+    let started = crate::telemetry::identity::process_start_time(pid);
+    if windows_decoy::is_agent_self_read(&accessor, pid, &exe, started, observed_filetime) {
+        return None;
+    }
+    if crate::heartbeat::lifecycle::begin_process()
+        .previous_run()
+        .is_some_and(|run| {
+            windows_decoy::is_previous_agent_read(
+                &accessor,
+                (run.pid, &run.exe, run.started),
+                started,
+                observed_filetime,
+            )
+        })
+    {
         return None;
     }
     accessor.signed_trusted = super::sweeper_identity::verified(&accessor, observed_filetime);
@@ -590,13 +603,27 @@ impl Collector for EventLogCollector {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // A channel hit the per-tick cap: read again without waiting.
         let mut backlog = false;
+        let mut last_read = tokio::time::Instant::now();
         let mut policy_read_at: Option<std::time::Instant> = None;
         crate::telemetry::liveness::expect(self.name(), std::time::Duration::from_secs(120));
         loop {
             crate::telemetry::liveness::beat("WindowsEventLogCollector");
+            // An early read looks only where process starts are recorded.
+            let mut early = false;
             if !backlog {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = async {
+                        crate::pipeline::process_merge::audit_wanted().notified().await;
+                        let now = tokio::time::Instant::now();
+                        tokio::time::sleep_until(
+                            (now + EARLY_READ_DELAY).max(last_read + EARLY_READ_SPACING),
+                        )
+                        .await;
+                    } => early = true,
+                }
             }
+            last_read = tokio::time::Instant::now();
             backlog = false;
             let logs_enabled = self.config.read().map(|c| c.logs_enabled).unwrap_or(true);
             crate::telemetry::detectors::set_policy_enabled(
@@ -649,6 +676,9 @@ impl Collector for EventLogCollector {
                 });
             }
             for channel in CHANNELS {
+                if early && !windows_native::PROCESS_START_CHANNELS.contains(&channel) {
+                    continue;
+                }
                 let previous_cursor = cursors.get(channel).copied();
                 let mut drained = 0usize;
                 loop {

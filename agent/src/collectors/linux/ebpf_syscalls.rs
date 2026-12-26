@@ -65,6 +65,7 @@ use crate::selfprotect::process_access as pa;
 use std::collections::{HashMap as StdHashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 use std::{fs, net::Ipv4Addr};
 
 use anyhow::{Context, Result};
@@ -85,6 +86,7 @@ use tokio::time::{interval, Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::collectors::linux::ebpf_drops::DropMonitor;
+use crate::collectors::linux::file_encryption;
 use crate::collectors::linux::privilege_change;
 use crate::collectors::linux::writer_image;
 use crate::collectors::Collector;
@@ -418,6 +420,9 @@ pub struct EbpfSyscallCollector {
     /// reconciler arms/disarms the affected token immediately instead of waiting
     /// for the next periodic tick. `None` falls back to pure interval polling.
     reconcile_signal: Option<Arc<Notify>>,
+    /// Let the kernel prove who writes a file. Costs time at every system call
+    /// and memory, so only where something may act on it.
+    proves_writers: bool,
 }
 
 impl EbpfSyscallCollector {
@@ -426,7 +431,15 @@ impl EbpfSyscallCollector {
             ebpf_path: Self::locate_binary(),
             cfg: None,
             reconcile_signal: None,
+            proves_writers: file_encryption::is_released(),
         }
+    }
+
+    /// The switch of the lab, where nothing has to be released for it.
+    #[cfg(test)]
+    pub fn proving_writers(mut self, on: bool) -> Self {
+        self.proves_writers = on;
+        self
     }
 
     /// Attach the live config so honeytoken detection can be enabled and its
@@ -1446,6 +1459,24 @@ fn fork_data(
     }
 }
 
+/// `dirfd` arguments of a path record and the time of the call, which follow
+/// the program file (16 bytes) after the start time at `fixed`. `None` for the
+/// shorter record of an older eBPF object.
+fn call_details<const N: usize>(bytes: &[u8], fixed: usize) -> Option<([i32; N], SystemTime)> {
+    let at = fixed + 8 + 16;
+    let mut dirfds = [0; N];
+    for (i, fd) in dirfds.iter_mut().enumerate() {
+        *fd = i32::from_ne_bytes(bytes.get(at + 4 * i..at + 4 * i + 4)?.try_into().ok()?);
+    }
+    let ns = u64::from_ne_bytes(bytes.get(at + 4 * N..at + 4 * N + 8)?.try_into().ok()?);
+    Some((dirfds, file_encryption::wall_time(ns)?))
+}
+
+/// A path that fills the buffer may be cut off and name another file.
+fn whole_path(path: &str) -> Option<String> {
+    (!path.is_empty() && path.len() < PATH_LEN - 1).then(|| path.to_string())
+}
+
 /// Where the fixed part of a file-open record ends: after `filename_len`, not
 /// at the padded size of the struct.
 const FILE_OPEN_FIXED: usize = std::mem::offset_of!(RawFileOpenEvent, filename_len) + 4;
@@ -1495,8 +1526,22 @@ impl Collector for EbpfSyscallCollector {
 
         let bytes = fs::read(path).with_context(|| format!("cannot read eBPF binary: {path}"))?;
 
-        let mut bpf = super::tracepoint_layout::load(&bytes)
-            .context("failed to load eBPF program (requires Linux ≥ 5.8 and CAP_BPF)")?;
+        // The large maps of the proof must not cost the other sensors their start.
+        let mut with_proof = None;
+        if self.proves_writers {
+            match super::tracepoint_layout::load_with_proof(&bytes) {
+                Ok(bpf) => with_proof = Some(bpf),
+                Err(e) => {
+                    warn!(error = %e, "no room to prove who writes files — encryption is only reported");
+                }
+            }
+        }
+        let proves_writers = with_proof.is_some();
+        let mut bpf = match with_proof {
+            Some(bpf) => bpf,
+            None => super::tracepoint_layout::load(&bytes)
+                .context("failed to load eBPF program (requires Linux ≥ 5.8 and CAP_BPF)")?,
+        };
 
         // ── Attach tracepoints ────────────────────────────────────────────────
         macro_rules! attach_tp {
@@ -1863,6 +1908,33 @@ impl Collector for EbpfSyscallCollector {
         // per-CPU map whenever a ring buffer is full and an event is dropped.
         // Poll it on an interval, log sustained drops and export them as an
         // event. Gracefully no-ops on an older eBPF binary that lacks the map.
+        let proof = proves_writers
+            .then(|| file_encryption::Source::attach(&mut bpf))
+            .and_then(|proof| {
+                proof
+                    .inspect_err(|e| warn!(error = %format!("{e:#}"), "writers of files are not proven — encryption is only reported"))
+                    .ok()
+            });
+        // Not wanted is no gap in the coverage.
+        if self.proves_writers {
+            crate::telemetry::coverage::update(|c| {
+                c.ebpf_telemetry_programs
+                    .insert("file_encryption/proof".into(), proof.is_some());
+            });
+        }
+        let encryption =
+            file_encryption::spawn(proof, tx.clone(), agent_id.clone(), hostname.clone())
+                .map(Arc::new);
+        macro_rules! watch_encryption {
+            ($record:expr) => {
+                if let Some(feed) = &encryption {
+                    // A record without process start time names no process.
+                    if let Some(record) = (|| $record)() {
+                        feed.send(record);
+                    }
+                }
+            };
+        }
         let mut drop_monitor = match bpf.take_map("DROPPED") {
             Some(map) => match PerCpuArray::<_, u64>::try_from(map) {
                 Ok(arr) => Some(DropMonitor::new(arr)),
@@ -1905,7 +1977,7 @@ impl Collector for EbpfSyscallCollector {
         // sensor policy sets the final severity and mode from the rule catalog;
         // the event severity here is a placeholder it overrides.
         macro_rules! emit_fs_rule {
-            ($path:expr, $change:expr, $exe:expr, $uid:expr) => {{
+            ($path:expr, $change:expr, $exe:expr, $uid:expr, $pid:expr, $start:expr) => {{
                 if let Some(hit) = trapd_detection::fs_rules::classify($path, $change, $exe) {
                     emit!(
                         EventClass::Detection,
@@ -1924,6 +1996,8 @@ impl Collector for EbpfSyscallCollector {
                                 "path": $path,
                                 "writer_exe": $exe,
                                 "uid": $uid,
+                                "pid": $pid,
+                                "process_start_time": $start,
                             }),
                             ..Default::default()
                         }))
@@ -1985,11 +2059,22 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.filename), cstr(&ev.comm), "write");
                                        let username = proc_username(ev.uid);
+                                       watch_encryption!({
+                                           let start = start_time_after(ev.pid, &item, FILE_OPEN_FIXED)?;
+                                           let ([dirfd], at) = call_details(&item, FILE_OPEN_FIXED)?;
+                                           Some(file_encryption::Record::Open {
+                                               who: file_encryption::Key { pid: ev.pid as i32, start },
+                                               path: whole_path(cstr(&ev.filename))?,
+                                               dirfd,
+                                               flags: ev.flags,
+                                               at,
+                                           })
+                                       });
                                        stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(ev.pid, &item, FILE_OPEN_FIXED));
                                        let path = cstr(&ev.filename).to_string();
                                        let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
                                        if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
-                                           emit_fs_rule!(&path, change, exe.as_deref(), ev.uid);
+                                           emit_fs_rule!(&path, change, exe.as_deref(), ev.uid, ev.pid, start_time_after(ev.pid, &item, FILE_OPEN_FIXED));
                                        }
                                        emit!(EventClass::Filesystem, EventAction::Open, Severity::Info, EventData::FileOpen(FileOpenData {
                                                pid: ev.pid as i32,
@@ -2047,13 +2132,18 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_process(ev.child_pid as i32, cstr(&ev.child_comm));
                                        let tail = item.get(std::mem::size_of::<RawForkEvent>()..);
+                                       let fork = fork_data(&ev, tail, super::recent_exec::start_ticks);
+                                       watch_encryption!(Some(file_encryption::Record::Fork {
+                                           child: file_encryption::Key { pid: fork.child_pid, start: fork.process_start_time? },
+                                           parent: file_encryption::Key { pid: fork.parent_pid, start: fork.parent_start_time? },
+                                       }));
                                        let event = AgentEvent::new(
                                            agent_id.clone(),
                                            hostname.clone(),
                                            EventClass::Process,
                                            EventAction::Fork,
                                            Severity::Info,
-                                           EventData::Fork(fork_data(&ev, tail, super::recent_exec::start_ticks)),
+                                           EventData::Fork(fork),
                                        )
                                        .observed_at(super::recent_exec::tail_u64(tail, FORK_NS).and_then(trapd_platform::procstart::own_monotonic_ns));
                                        if !crate::pipeline::try_emit(&tx, event, "ebpf_syscalls") && tx.is_closed() { return Ok(()); }
@@ -2064,11 +2154,21 @@ impl Collector for EbpfSyscallCollector {
                                        crate::rootkit::kernel_view::kernel_view()
                                            .record_path(cstr(&ev.path), cstr(&ev.comm), "unlink");
                                        let username = proc_username(ev.uid);
+                                       watch_encryption!({
+                                           let fixed = std::mem::size_of::<RawFileUnlinkEvent>();
+                                           let start = start_time_after(ev.pid, &item, fixed)?;
+                                           let ([dirfd], _) = call_details(&item, fixed)?;
+                                           Some(file_encryption::Record::Unlink {
+                                               who: file_encryption::Key { pid: ev.pid as i32, start },
+                                               path: whole_path(cstr(&ev.path))?,
+                                               dirfd,
+                                           })
+                                       });
                                        stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()));
                                        record_rotated_log_unlink(&ev, &item);
                                        let path = cstr(&ev.path).to_string();
                                        let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
-                                       emit_fs_rule!(&path, trapd_detection::fs_rules::FileChange::Unlink, exe.as_deref(), ev.uid);
+                                       emit_fs_rule!(&path, trapd_detection::fs_rules::FileChange::Unlink, exe.as_deref(), ev.uid, ev.pid, start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()));
                                        emit!(EventClass::Filesystem, EventAction::Unlink, Severity::Low, EventData::FileUnlink(FileUnlinkData {
                                                pid: ev.pid as i32,
                                                uid: ev.uid,
@@ -2088,6 +2188,17 @@ impl Collector for EbpfSyscallCollector {
                                        view.record_path(cstr(&ev.new_path), cstr(&ev.comm), "rename");
                                        let username = proc_username(ev.uid);
                                        let start = start_time_after(ev.pid, &item, std::mem::size_of::<RawFileRenameEvent>());
+                                       watch_encryption!({
+                                           let fixed = std::mem::size_of::<RawFileRenameEvent>();
+                                           let ([old_dirfd, new_dirfd], _) = call_details(&item, fixed)?;
+                                           Some(file_encryption::Record::Rename {
+                                               who: file_encryption::Key { pid: ev.pid as i32, start: start? },
+                                               old: whole_path(cstr(&ev.old_path))?,
+                                               old_dirfd,
+                                               new: whole_path(cstr(&ev.new_path))?,
+                                               new_dirfd,
+                                           })
+                                       });
                                        stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
                                        stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
                                        emit!(EventClass::Filesystem, EventAction::Rename, Severity::Info, EventData::FileRename(FileRenameData {

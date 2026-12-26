@@ -484,6 +484,32 @@
    "window_s": 3600
   },
   {
+   "base": "high",
+   "base_from_event": false,
+   "container_bump": false,
+   "dedup": "process",
+   "id": "evasion.amsi_patched",
+   "max": "high",
+   "mode": "alert",
+   "root_bump": false,
+   "tactic": "TA0005 Defense Evasion",
+   "technique": "T1562.001",
+   "window_s": 3600
+  },
+  {
+   "base": "high",
+   "base_from_event": false,
+   "container_bump": false,
+   "dedup": "process",
+   "id": "evasion.etw_patched",
+   "max": "high",
+   "mode": "alert",
+   "root_bump": false,
+   "tactic": "TA0005 Defense Evasion",
+   "technique": "T1562.006",
+   "window_s": 3600
+  },
+  {
    "base": "low",
    "base_from_event": false,
    "container_bump": false,
@@ -1145,6 +1171,19 @@
    "tactic": "TA0040 Impact",
    "technique": "T1490",
    "window_s": 3600
+  },
+  {
+   "base": "critical",
+   "base_from_event": false,
+   "container_bump": false,
+   "dedup": "subject",
+   "id": "ransomware.file_encryption",
+   "max": "critical",
+   "mode": "alert",
+   "root_bump": false,
+   "tactic": "TA0040 Impact",
+   "technique": "T1486",
+   "window_s": 900
   },
   {
    "base": "high",

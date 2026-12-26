@@ -233,7 +233,7 @@ after the 0.7.7 changes, distributions other than Debian/Ubuntu.
 | Kernel-side exec blocking of any kind (needs a driver) | Windows |
 | Memory-injection prevention (detection only today) | both |
 | Rootkit cross-view detection | Windows (not planned) |
-| LSASS handle-access telemetry without Sysmon | Windows |
+| LSASS handle-access telemetry without Sysmon on by default (opt-in today, `TRAPD_ETW_PROCESS_ACCESS=1`) | Windows |
 | TLS SNI/JA3 and network byte/RTT depth | Windows |
 | DNS client/server address and transaction ID (ETW does not provide them) | Windows |
 | Package install/remove/upgrade commands | Windows |
@@ -262,7 +262,7 @@ the configured backend. Retention is set by the backend operator.
 | DNS | queried name, type, answers | **Domain names are collected.** DoH/DoT is not visible. |
 | TLS (Linux) | SNI, version, JA3/JA3S | no certificate contents, no payloads |
 | Logins and logs | usernames, source IPs, log message text | **Log lines can contain personal data.** Limit sources with `logs`. |
-| Files | paths and hashes | Contents are never sent. The ransomware check reads up to 8 MiB locally for entropy and sends only the value. |
+| Files | paths and hashes | Contents are never sent. The ransomware check reads up to 8 MiB locally for entropy and sends only the value. On Linux the encryption check reads up to 12 KiB of a document that was just written and sends nothing of it. |
 | PowerShell script text (Windows) | script blocks | only with `script_block_capture_enabled` (off); can contain credentials |
 | Devices | vendor, product | serial numbers only with `device_serial_capture_enabled` (off) |
 | Inventory | OS, hardware incl. serial and machine ID, packages, users, ports, modules/drivers, posture results | serial and machine ID are persistent identifiers |
@@ -375,6 +375,7 @@ agent logs which collectors did not start and keeps running.
 | `TRAPD_SPOOL_MAX`, `TRAPD_SPOOL_MAX_BYTES` | 16 384 events, 16 MiB | resident spool ceilings; lower values are supported and FIFO evictions are counted. When replay of an older journal exceeds either new limit, its original is preserved beside it as `queue.journal.pre-budget` for operator recovery. If that archive already exists, the agent preserves both originals and reports degraded durability until the operator moves the archive and restarts |
 | `TRAPD_TLS_ALLOW_SYSTEM_ROOTS` | off | not recommended |
 | `TRAPD_EXEC_HASH` | on | `off` disables executable hashing |
+| `TRAPD_FILE_ENCRYPTION` | on | `off` keeps the detector for encrypted documents from starting (Linux), see `docs/local-prevention.md` |
 | `TRAPD_ROOTKIT*` | on | rootkit sweep knobs, CAPABILITIES.md §2b |
 | `TRAPD_FOLD_FORKS` | off | `1`: a process start is one event instead of two (Linux), see `docs/investigations/event-volume.md` |
 | `TRAPD_FOLD_OPENS` | off | `1`: files opened for writing that no built-in rule needs become one event per process, directory, file type and minute (Linux). Name the directories of your own file rules in the next setting first |

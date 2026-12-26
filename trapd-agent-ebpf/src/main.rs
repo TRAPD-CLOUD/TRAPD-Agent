@@ -7,6 +7,7 @@ mod dropcount;
 mod exec;
 mod file_manip;
 mod file_open;
+mod file_proof;
 mod fork;
 mod kill;
 mod memfd;

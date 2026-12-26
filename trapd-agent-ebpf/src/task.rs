@@ -92,6 +92,28 @@ pub(crate) fn current_parent() -> (u32, u64) {
     (pid, started.unwrap_or(0))
 }
 
+/// Task, process id and start time of the parent process of `task`; zeros when
+/// unknown. See [`current_parent`] for why the pointers stay valid.
+#[inline(always)]
+pub(crate) fn parent_of(task: usize) -> (usize, u32, u64) {
+    if task == 0 || TASK_LAYOUT.get(1).copied() != Some(1) || TASK_LAYOUT.get(11).copied() != Some(1)
+    {
+        return (0, 0, 0);
+    }
+    let (Some(start), Some(leader), Some(real_parent), Some(tgid)) =
+        (layout(0), layout(2), layout(9), layout(10))
+    else {
+        return (0, 0, 0);
+    };
+    let parent = read_ptr(read_ptr(task, real_parent), leader);
+    if parent == 0 {
+        return (0, 0, 0);
+    }
+    let pid = unsafe { bpf_probe_read_kernel(parent.wrapping_add(tgid) as *const u32) };
+    let started = unsafe { bpf_probe_read_kernel(parent.wrapping_add(start) as *const u64) };
+    (parent, pid.unwrap_or(0), started.unwrap_or(0))
+}
+
 /// Both sides of a fork, by process rather than by thread.
 pub(crate) struct Fork {
     pub parent_tgid: u32,

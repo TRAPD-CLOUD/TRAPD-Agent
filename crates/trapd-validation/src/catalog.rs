@@ -25,6 +25,18 @@ pub const ALLOWED_PROGRAM_DIRS: &[&str] = &["/bin/", "/usr/bin/", "/sbin/", "/us
 /// user, mode `0700`; created for the step and removed after it.
 pub const DECOY_DIR: &str = "/dev/shm/trapd-validation";
 
+/// Names a [`Step::StartupFile`] may create in [`DECOY_DIR`]: files a shell runs
+/// when it starts. No shell looks for them there.
+pub const STARTUP_FILES: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+];
+
 /// Name of the memfd an [`Step::MemfdExec`] runs from (`/memfd:<name>`).
 pub const MEMFD_NAME: &str = "trapd-validation";
 
@@ -154,6 +166,11 @@ pub enum Step {
     /// looked up via the executable name) cannot run from a memfd, whose
     /// name is `memfd:trapd-validation`, while `sh` takes its name from argv.
     MemfdExec { program: String, hold_secs: u32 },
+    /// R1 only. The child creates the empty file `DECOY_DIR/<name>`
+    /// (`/bin/sh -c ': > "$1"' sh <path>`) and the runner removes it
+    /// afterwards. `name` is one of [`STARTUP_FILES`]. The file stays empty
+    /// and no shell reads it: only its name looks like a start-up file.
+    StartupFile { name: String },
 }
 
 fn localhost() -> Ipv4Addr {
@@ -198,13 +215,19 @@ impl Step {
             Self::MemfdExec { program, hold_secs } => format!(
                 "memfd_create(\"{MEMFD_NAME}\"); copy {program}; fexecve(sh -c 'sleep <memory-scan interval + {hold_secs}>; :')"
             ),
+            Self::StartupFile { name } => format!(
+                "open(\"{DECOY_DIR}/{name}\", O_WRONLY|O_CREAT|O_TRUNC); close() (stays empty; removed afterwards)"
+            ),
         }
     }
 
     /// Whether the step leaves a TRAPD-owned artefact behind for its run
-    /// (decoy file, memfd image): allowed only in risk class R1.
+    /// (decoy file, memfd image, empty start-up file): allowed only in risk class R1.
     pub fn needs_r1(&self) -> bool {
-        matches!(self, Self::ExecDecoy { .. } | Self::MemfdExec { .. })
+        matches!(
+            self,
+            Self::ExecDecoy { .. } | Self::MemfdExec { .. } | Self::StartupFile { .. }
+        )
     }
 }
 
@@ -303,12 +326,15 @@ pub fn check(catalog: &Catalog) -> Result<(), String> {
 fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
     if step.needs_r1() && s.risk < 1 {
         return Err(format!(
-            "{}: decoy and memfd steps need risk class R1",
+            "{}: decoy, memfd and start-up file steps need risk class R1",
             s.id
         ));
     }
     if step.needs_r1() && s.platform != Platform::Linux {
-        return Err(format!("{}: decoy and memfd steps are Linux-only", s.id));
+        return Err(format!(
+            "{}: decoy, memfd and start-up file steps are Linux-only",
+            s.id
+        ));
     }
     if s.platform == Platform::Windows {
         check_windows_step(s, step)?;
@@ -372,6 +398,11 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
             }
             if !(1..=120).contains(hold_secs) {
                 return Err(format!("{}: memfd hold must be 1..=120 s", s.id));
+            }
+        }
+        Step::StartupFile { name } => {
+            if !STARTUP_FILES.contains(&name.as_str()) {
+                return Err(format!("{}: {name:?} is not a start-up file name", s.id));
             }
         }
     }
@@ -581,6 +612,27 @@ mod tests {
             args: vec!["http://8.8.8.8/x".into()],
         }];
         assert!(check(&c).is_err());
+
+        let startup = |name: &str| Step::StartupFile { name: name.into() };
+        let (mut c, i) = first_r0();
+        c.scenarios[i].variants[0].steps = vec![startup(".profile")];
+        assert!(check(&c).unwrap_err().contains("R1"));
+        c.scenarios[i].risk = 1;
+        for name in STARTUP_FILES {
+            c.scenarios[i].variants[0].steps = vec![startup(name)];
+            check(&c).unwrap();
+        }
+        for bad in [
+            "",
+            "x",
+            ".bash_history",
+            "../.profile",
+            "/root/.profile",
+            ".profile/x",
+        ] {
+            c.scenarios[i].variants[0].steps = vec![startup(bad)];
+            assert!(check(&c).is_err(), "{bad:?}");
+        }
 
         let memfd = |program: &str, hold_secs| Step::MemfdExec {
             program: program.into(),

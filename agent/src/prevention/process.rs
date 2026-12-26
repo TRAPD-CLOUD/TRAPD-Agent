@@ -30,6 +30,10 @@ use super::policy::{Match, PolicyHandle, RuleAction};
 
 // Control primitives live in `trapd-response`; call sites keep `process::kill_observed`.
 pub use trapd_response::process::{freeze_observed, kill_observed, thaw_observed};
+#[cfg(target_os = "linux")]
+pub use trapd_response::process::{
+    has_ended, is_critical, is_critical_program, is_mirror_program, is_service, notable_program,
+};
 
 /// Kill the process an exec event describes. Where the event carries the
 /// process start time (Windows) the kill is bound to that identity, so a PID

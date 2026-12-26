@@ -791,11 +791,12 @@ mod tests {
         assert_eq!(block["exceptions"], true);
         let classes = block["classes"].as_array().unwrap();
         assert_eq!(classes[0]["class"], "ransomware");
-        assert_eq!(classes[0]["actions"]["kill_process"], "none");
-        let released = classes
-            .iter()
-            .flat_map(|c| c["actions"].as_object().unwrap().values());
-        assert!(released.into_iter().all(|state| state == "none"));
+        assert_eq!(classes[0]["revision"], 3);
+        for class in classes {
+            for (action, state) in class["actions"].as_object().unwrap() {
+                assert_eq!(state, "none", "{action}");
+            }
+        }
     }
 
     #[test]

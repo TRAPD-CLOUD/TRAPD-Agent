@@ -168,6 +168,17 @@ impl RecentProcesses {
         });
     }
 
+    /// Account and image of exactly this process generation, if it started
+    /// within [`WINDOW`]. Names processes that have already exited.
+    pub fn identity(&self, pid: i32, start: u64, now: Instant) -> Option<(String, String)> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| now.saturating_duration_since(e.seen) <= WINDOW)
+            .find(|e| e.data.pid == pid && e.data.process_start_time == Some(start))
+            .map(|e| (e.data.username.clone(), e.data.exe.clone()))
+    }
+
     fn expire(&mut self, now: Instant) {
         while self
             .entries
@@ -266,6 +277,11 @@ pub fn record_process(p: &ProcessCreateData) {
     if let Ok(mut g) = global().lock() {
         g.record(p, Instant::now());
     }
+}
+
+/// [`RecentProcesses::identity`] of the process-wide cache: account and image.
+pub fn recent_identity(pid: i32, start: u64) -> Option<(String, String)> {
+    global().lock().ok()?.identity(pid, start, Instant::now())
 }
 
 /// Look up who most likely touched `path`.
@@ -441,6 +457,29 @@ mod tests {
     }
 
     const DECOY: &str = "C:\\Users\\bob\\Documents\\bitlocker-recovery-key.txt";
+
+    #[test]
+    fn identity_names_only_the_exact_generation_within_the_window() {
+        let mut recent = RecentProcesses::default();
+        let now = Instant::now();
+        let mut p = ProcessCreateData {
+            pid: 40,
+            process_start_time: Some(100),
+            username: "LAB\\a".into(),
+            exe: "C:\\a.exe".into(),
+            ..Default::default()
+        };
+        recent.record(&p, now);
+        p.process_start_time = Some(200);
+        p.username = "LAB\\b".into();
+        recent.record(&p, now);
+        let user = |start, at| recent.identity(40, start, at).map(|(user, _)| user);
+        assert_eq!(user(100, now).as_deref(), Some("LAB\\a"));
+        assert_eq!(user(200, now).as_deref(), Some("LAB\\b"));
+        assert_eq!(user(150, now), None, "another generation of the pid");
+        assert_eq!(recent.identity(41, 100, now), None);
+        assert_eq!(user(100, now + WINDOW + Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn full_path_on_the_command_line_names_the_process_and_its_parent() {

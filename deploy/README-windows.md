@@ -73,9 +73,17 @@ configured. First enrollment needs a reachable backend and a valid token.
 
 The memory scanner reports any change to the first bytes of
 `AmsiScanBuffer`, `EtwEventWrite` and `NtTraceEvent` in processes that loaded
-`amsi.dll`. Other security products sometimes inline-hook these functions.
-**By default the allowlist is empty: no hook is excused, so every hook is
-reported.** Customers must opt in explicitly, one product directory at a time:
+`amsi.dll` (`evasion.amsi_patched`, `evasion.etw_patched`). Other security
+products sometimes inline-hook these functions. A hook is excused without any
+setting when it ends in a module with a valid signature below `Program Files`,
+`Program Files (x86)` or the Defender platform directory, only administrators,
+SYSTEM and TrustedInstaller can change that file and every directory above it,
+and the code it jumps to equals the file. A hook that ends in a signed file
+below `C:\Windows` is reported as a context signal, not as an alert.
+
+The allowlist is for products whose hook module does not meet this, for example
+because it is not signed. **It is empty by default.** List one product directory
+at a time:
 
 ```text
 TRAPD_API_HOOK_ALLOW=C:\Program Files\VendorEDR;C:\Program Files\OtherAV\bin
@@ -91,6 +99,10 @@ TRAPD_API_HOOK_ALLOW=C:\Program Files\VendorEDR;C:\Program Files\OtherAV\bin
   location and whose file and directory only administrators, SYSTEM or
   TrustedInstaller can write. Early returns, jumps into unbacked memory and any
   other byte change are never excused.
+- The list cannot excuse a hook that runs through private memory which does more
+  than jump: there is no module to match. Such hooks are reported as
+  `jump_to_unbacked_memory`; the backend keeps both rules in shadow until they
+  were measured with real products.
 - Add only directories of products you have verified. Every entry is a place
   where an attacker with admin rights could hide an AMSI/ETW bypass.
 

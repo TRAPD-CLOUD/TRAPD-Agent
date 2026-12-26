@@ -287,7 +287,7 @@ pub fn parse_mountstats(body: &str) -> BTreeSet<String> {
 /// Filesystems whose getattr is answered by a user daemon or a remote server.
 /// A stat there can hang forever and stall the whole sweep (F101), so their
 /// targets, and anything mounted beneath them, are never stat-ed.
-fn may_block_on_stat(fstype: &str) -> bool {
+pub(crate) fn may_block_on_stat(fstype: &str) -> bool {
     fstype == "fuse"
         || fstype == "fuseblk"
         || fstype.starts_with("fuse.")

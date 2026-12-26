@@ -90,6 +90,16 @@ pub fn recover(state: &Path) -> Option<Journal> {
     }
 }
 
+/// [`recover`] for tests. It removes the decoy directory all tests share, so
+/// it must not run while a runner test uses that directory.
+#[cfg(test)]
+pub(super) fn recover_alone(state: &Path) -> Option<Journal> {
+    let _g = super::registry::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    recover(state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +124,7 @@ mod tests {
     #[test]
     fn interrupted_run_is_recovered_once_and_scratch_is_removed() {
         let state = TempState::new();
-        assert!(recover(state.path()).is_none());
+        assert!(recover_alone(state.path()).is_none());
         let j = Journal {
             run_id: Uuid::new_v4(),
             trigger: trapd_validation::Trigger::Manual,
@@ -133,18 +143,18 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        assert_eq!(recover(state.path()), Some(j.clone()));
+        assert_eq!(recover_alone(state.path()), Some(j.clone()));
         assert!(!dir(state.path()).join("tmp").exists());
         // Kept until the report is stored: a stop before that recovers it again.
-        assert_eq!(recover(state.path()), Some(j.clone()));
+        assert_eq!(recover_alone(state.path()), Some(j.clone()));
         clear_run(state.path(), Uuid::new_v4());
         assert_eq!(
-            recover(state.path()),
+            recover_alone(state.path()),
             Some(j.clone()),
             "another run's journal stays"
         );
         clear_run(state.path(), j.run_id);
-        assert!(recover(state.path()).is_none());
+        assert!(recover_alone(state.path()).is_none());
     }
 
     #[test]
@@ -152,7 +162,7 @@ mod tests {
         let state = TempState::new();
         std::fs::create_dir_all(dir(state.path())).unwrap();
         std::fs::write(file(state.path()), b"{not json").unwrap();
-        assert!(recover(state.path()).is_none());
+        assert!(recover_alone(state.path()).is_none());
         assert!(!file(state.path()).exists());
     }
 }

@@ -7,6 +7,9 @@ use crate::schema::*;
 pub use crate::telemetry::coverage::{
     EVENTLOG_CHANNELS, POWERSHELL_CHANNEL, SYSMON_CHANNEL, WMI_CHANNEL,
 };
+/// Where Windows records a process start with its command line (4688, Sysmon 1).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const PROCESS_START_CHANNELS: [&str; 2] = ["Security", SYSMON_CHANNEL];
 /// The one WMI-Activity event worth keeping; the rest of that channel is
 /// high-volume provider chatter and query text.
 #[cfg_attr(not(windows), allow(dead_code))]

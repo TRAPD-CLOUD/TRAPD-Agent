@@ -120,9 +120,10 @@ if mode == "docker":
     catalog = {c["id"]: c for c in json.loads((d / "catalog.json").read_text())["scenarios"]}
     def kind(r, step):
         return next(iter(catalog[r["scenario"]]["variants"][r["variant"]]["steps"][step["step"]]))
-    # The same holds for `cat` and `chmod` with --version: they exit long
-    # before the next poll.
-    instant = {"lnx.creds.file_in_command", "lnx.privesc.setuid_in_command"}
+    # The same holds for `cat` and `chmod` with --version and for the shell
+    # that creates a start-up file: they exit long before the next poll.
+    instant = {"lnx.creds.file_in_command", "lnx.privesc.setuid_in_command",
+               "lnx.persistence.startup_file"}
     def ebpf_only(r, step):
         return kind(r, step) == "connect_loopback" or r["scenario"] in instant
     checked = [(r, s) for r in executed for s in r["steps"] if not ebpf_only(r, s)]

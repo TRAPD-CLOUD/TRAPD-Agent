@@ -122,6 +122,8 @@ struct Entry {
     state: Option<(DetectorState, Option<&'static str>)>,
     starts: u64,
     faults: u64,
+    /// What the detector counts about itself, e.g. what it did not look at.
+    counters: BTreeMap<&'static str, u64>,
 }
 
 fn registry() -> &'static Mutex<BTreeMap<String, Entry>> {
@@ -178,6 +180,15 @@ pub fn set_policy_enabled(name: &str, enabled: bool) {
             Some((DetectorState::DisabledFault, _)) if enabled => {}
             _ => e.state = Some(next),
         }
+    });
+}
+
+/// Add to a counter of a detector that is reported with its state.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn count(name: &str, counter: &'static str, n: u64) {
+    with_entry(name, |e| {
+        let sum = e.counters.entry(counter).or_default();
+        *sum = sum.saturating_add(n);
     });
 }
 
@@ -326,7 +337,7 @@ pub fn snapshot_with_policy(coverage: &Coverage, config: Option<&AgentConfig>) -
             let Some((state, cause)) = e.state else {
                 continue;
             };
-            let mut counters = BTreeMap::new();
+            let mut counters = e.counters.clone();
             if e.starts > 0 {
                 counters.insert("starts", e.starts);
             }
@@ -675,6 +686,27 @@ mod tests {
     }
 
     #[test]
+    fn process_access_runs_only_when_its_sensor_says_it_delivers() {
+        for (label, state) in [
+            (None, None),
+            (Some("off"), Some(CapabilityState::DisabledByPolicy)),
+            (Some("etw"), Some(CapabilityState::Running)),
+            (Some("shed"), Some(CapabilityState::Unavailable)),
+            (Some("unavailable"), Some(CapabilityState::Unavailable)),
+        ] {
+            let coverage = Coverage {
+                process_access_sensor: label.map(str::to_string),
+                ..Coverage::default()
+            };
+            assert_eq!(
+                cap(&snapshot(&coverage), "process_access"),
+                state,
+                "{label:?}"
+            );
+        }
+    }
+
+    #[test]
     fn stalled_component_overrides_running_state() {
         started("DetectorsTestStalled");
         let coverage = Coverage {
@@ -826,6 +858,8 @@ mod tests {
             "collectors/windows/sensor_supervisor.rs",
             // Hooks its nested FimCollector itself (started/finished/report_failure).
             "collectors/linux/filesystem.rs",
+            // Compiled for tests only: the lab run needs the real sensor.
+            "prevention/engine/ransomware_lab_tests.rs",
             // This test's own pattern literal.
             "telemetry/detectors.rs",
         ];

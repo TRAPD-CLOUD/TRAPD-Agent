@@ -28,7 +28,8 @@ else on Windows is type-checked and unit-tested on shared logic only.
 | Ransomware indicators (entropy, mass-write, extension, backup deletion) | ✅ | ✅ shared heuristics over registered local profile paths (including relocated/Entra profiles), plus the default Users tree; remote redirected folders need separate coverage |
 | Agent / binary tamper detection | 🟡 `/etc/trapd` (config) watched by `FilesystemCollector`; state dir not watched; `agent_protect` watches only `$HOME/.trapd` | ✅ config/install directories and their replacement; parent watches rearm protected paths, independent of generic scope changes; integrity-file changes reported immediately; update-aware |
 | FIM (periodic hashing) | ✅ | ✅ |
-| Process-memory injection scan | ✅ maps: RWX, memfd, deleted exec | ✅ `VirtualQueryEx`: thread started in unbacked executable memory (alert), injected PE (alert), RWX alone (context). 🧪 AMSI/ETW patch check (`memory.api_patched`): first 16 bytes of `AmsiScanBuffer`, `EtwEventWrite`, `NtTraceEvent` vs. the image on disk, only in processes that loaded `amsi.dll` (64-bit modules only); every sweep, plus an immediate single-process scan of PowerShell when it starts `csc.exe`. Inline hooks into modules under `TRAPD_API_HOOK_ALLOW` directories (other security products; empty by default, so customers opt in explicitly, see deploy/README-windows.md) are excused; early returns and jumps into unbacked memory never are |
+| Process-memory injection scan | ✅ maps: RWX, memfd, deleted exec | ✅ `VirtualQueryEx`: thread started in unbacked executable memory (alert), injected PE (alert), RWX alone (context). 🧪 AMSI/ETW patch check (`evasion.amsi_patched`, `evasion.etw_patched`): first bytes of `AmsiScanBuffer`, `EtwEventWrite` (16) and `NtTraceEvent` (24) vs. the image on disk with relocations applied, 64- and 32-bit modules, in processes that loaded `amsi.dll`; every sweep. Jumps are followed to where they end: hooks into signed modules in write-protected program directories or `TRAPD_API_HOOK_ALLOW` directories are excused, jumps into Windows files are a context signal, early returns, jumps into unbacked memory and damaged headers of the two modules always alert (also product hooks that run through private stubs; the backend keeps both rules in shadow until measured). Processes and functions that could not be compared are counted in coverage (`api_integrity_counters`). PowerShell that starts `csc.exe`, and the target of a remote thread while the process access sensor is on, get a full scan at once and after 3, 10 and 30 s. Limits: deeper patches, hardware breakpoints, patches undone between scans (see docs/telemetry-coverage-gaps.md) |
+| Process access and remote threads (LSASS access, injection) | 🟡 `ptrace`, `process_vm_writev` | 🧪 **off by default** (`TRAPD_ETW_PROCESS_ACCESS=1` in `agent.env`, needs `etw_enabled`; update the backend first, an older one rejects the events): own user-mode ETW session, no driver; `process/process_access` events for handles with memory, thread, duplication or clone rights on LSASS, other core processes and the agent, injection-capable handles on any process, and remote threads. Repeats are folded, every drop is counted, the heartbeat says `etw` only while both providers deliver. An administrator can stop the session; inherited and duplicated handles are not seen. Unit-tested on shared logic and covered by a native CI test; cost and reliability on real hosts are **not measured** (`docs/process-access-validation-windows.md`) |
 | Rootkit cross-view detection | ✅ | ⏳ not planned: depends on `/proc`, `getdents`, `sock_diag` |
 | Process kill / freeze (with PID-reuse guard) | ✅ automatic `SIGKILL` / `SIGSTOP` through a generation-checked pidfd | ✅ `TerminateProcess` / idempotent `NtSuspendProcess` bound to creation time; manual kill/freeze/thaw require the signed observed generation; core system processes are never targets |
 | Network containment (block IP, isolate) | ✅ nftables / iptables, current backend DNS/config allowances | ✅ native `INetFwPolicy2` / `INetFwRule`, current backend DNS/config allowances, requires every active profile to enforce local rules; preserves profile defaults; native CI |
@@ -64,7 +65,7 @@ streams safely.
 
 ## 1. Kernel & userspace telemetry (eBPF)
 
-The agent ships **18 eBPF program sources** (45 attach points: 42 tracepoints, 2 kprobes and 1 raw tracepoint; optional hooks attach only where the running kernel supports them), all ring-buffer based and consumed by the
+The agent ships **19 eBPF program sources** (47 attach points: 42 tracepoints, 2 kprobes and 3 raw tracepoints; optional hooks attach only where the running kernel supports them, the 2 of `file_proof` only for a released action), all ring-buffer based and consumed by the
 userspace collectors (`agent/src/collectors/linux/ebpf_*.rs`), with a per-program
 drop counter exported as `EbpfDrops` events:
 
@@ -76,6 +77,7 @@ drop counter exported as `EbpfDrops` events:
 | Network | `network` (connect/bind/accept), `dns` | ✅ |
 | Kernel/NS | `module_load`, `namespace` | ✅ |
 | Agent protection | `kill` (`kill_attempt`: signals sent to the agent's PID) | ✅ |
+| Proof of who wrote a file | `file_proof` (x86_64; raw tracepoints `sys_enter` and `writeback_dirty_folio`). Attached only where a local action is released for ransomware; none is, so it does not run | 🟡 |
 | Syscall fast path | `raw_syscalls` (x86_64; path-argument syscalls, replacing the per-syscall programs when present) | ✅ |
 | Response | `process_block` (`bpf_send_signal`), `dropcount` | ✅ / 🟡 |
 
@@ -113,6 +115,7 @@ back through the pipeline (persist + backend + prevention).
 | IOC matching (hash / IP / domain) | ✅ | hot-reloaded `<config>/iocs.json` |
 | Beaconing / DNS-tunnel / port-scan / lateral / IMDS | ✅ | cadence + windowed analytics |
 | Ransomware behaviour | ✅ | Shannon entropy + write-rate anomaly (`filesystem.rs`, eBPF `write`) |
+| Ransomware: process that encrypts documents | 🟡 | `file_encryption/`: existing documents replaced by unreadable content, reported only, with the probable process (`attribution: unproven`). The proof of the writer by eBPF is built but does not run. Network shares and FUSE mounts are not watched. Off with `TRAPD_FILE_ENCRYPTION=off`. Lab-tested on one kernel; limits in `docs/local-prevention.md` |
 | Privilege escalation (`setuid(0)`) | ✅ | direct + IOA chain |
 | **Sigma rule engine** | ✅ **NEW** | `detection/sigma/` — Sigma YAML → in-process rules; logsource gating, field modifiers (`contains`/`startswith`/`endswith`/`re`/`cased`/`all`), value lists, keyword search, full condition grammar (`and`/`or`/`not`, `N of`, `all of them`, wildcards). Loaded from `<config>/sigma/*.yml` **and** inline over the signed config channel. |
 | **Statistical anomaly baseline** | ✅ **NEW** | `detection/baseline.rs` — per-user binary novelty + EWMA exec-rate z-score (Poisson std floor), online-learning, bounded, runtime-gated. |
@@ -398,7 +401,7 @@ Provisioned files under `<config>` (default `/etc/trapd`): `ca.crt`, `agent.crt`
 
 ---
 
-_Last updated: 2026-10-22 — corrections after a code review of the Linux agent: eBPF program count and attach points, `kill` and `raw_syscalls` programs, package managers (`yum`, `zypper`, `upgrade`), exec-blocking and hash-blocking wording, tamper-detection coverage (`agent_protect`, state dir), and unverifiable parser and load-test claims. Earlier: 2026-10-08 — adds the platform matrix (§0) and Windows parity work (prevention, containment, quarantine, self-update, memory scan, ransomware heuristics, log collector, hardening). Earlier: 2026-09-08 — adds the generic Linux log collector
+_Last updated: 2026-12-25 — Linux names the process that encrypts documents. Earlier: 2026-10-22 — corrections after a code review of the Linux agent: eBPF program count and attach points, `kill` and `raw_syscalls` programs, package managers (`yum`, `zypper`, `upgrade`), exec-blocking and hash-blocking wording, tamper-detection coverage (`agent_protect`, state dir), and unverifiable parser and load-test claims. Earlier: 2026-10-08 — adds the platform matrix (§0) and Windows parity work (prevention, containment, quarantine, self-update, memory scan, ransomware heuristics, log collector, hardening). Earlier: 2026-09-08 — adds the generic Linux log collector
 (§6b: file/journal/syslog pipeline, inode-aware rotation, parsers for
 nginx/apache/postgres/mysql/docker/ssh/sudo/auditd, persisted offsets)
 and cross-view rootkit and manipulation detection (§2b: hidden

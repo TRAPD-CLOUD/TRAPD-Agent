@@ -112,6 +112,21 @@ impl Engine {
         self.prevent(event, &rule_id, target).await;
     }
 
+    /// Why this process is never stopped without a person deciding it. One that
+    /// is gone is left to the action, which checks the identity and says so.
+    #[cfg(target_os = "linux")]
+    fn spared(&self, action: LocalAction, target: ProcessTarget) -> Option<Withheld> {
+        let same =
+            trapd_platform::procstart::process_start_time(target.pid) == Some(target.start_time);
+        if action != LocalAction::KillProcess || !same || process::has_ended(target.pid) {
+            None
+        } else if process::is_critical(target.pid) {
+            Some(Withheld::CriticalProcess)
+        } else {
+            (self.is_service)(target.pid).then_some(Withheld::ServiceProcess)
+        }
+    }
+
     async fn prevent(&self, event: &AgentEvent, rule_id: &str, target: Option<ProcessTarget>) {
         let Some(class) = class_of(rule_id) else {
             return;
@@ -140,6 +155,11 @@ impl Engine {
                     continue;
                 }
             };
+            #[cfg(target_os = "linux")]
+            if let Some(withheld) = self.spared(action, target) {
+                self.report_withheld(rule_id, class, action, withheld, None);
+                continue;
+            }
             if !self.admit(class, action, target).await {
                 continue;
             }

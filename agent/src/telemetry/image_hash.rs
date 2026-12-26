@@ -200,10 +200,25 @@ fn cache() -> &'static Mutex<Cache> {
 /// unchanged after hashing. `Unreadable` results are not cached: a transient
 /// lock must not hide the image for good. The lock is not held while hashing.
 pub fn hash_image(path: &Path) -> HashOutcome {
-    hash_image_with(path, MAX_IMAGE_HASH_BYTES, cache())
+    hash_image_with(path, MAX_IMAGE_HASH_BYTES, None, cache())
 }
 
-fn hash_image_with(path: &Path, max: u64, cache: &Mutex<Cache>) -> HashOutcome {
+/// Hash the image of a process that is gone. Nothing ties the path to that
+/// process any more, so the file counts only when it has not changed since
+/// `start`, the creation FILETIME; a file moved to the path changes as well.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hash_image_of_exited(path: &Path, start: u64) -> HashOutcome {
+    let start = i64::try_from(start).unwrap_or(0);
+    hash_image_with(path, MAX_IMAGE_HASH_BYTES, Some(start), cache())
+}
+
+/// `not_after` has the unit of [`Stamp::changed`].
+fn hash_image_with(
+    path: &Path,
+    max: u64,
+    not_after: Option<i64>,
+    cache: &Mutex<Cache>,
+) -> HashOutcome {
     if path.as_os_str().is_empty() {
         return HashOutcome::NoPath;
     }
@@ -224,6 +239,9 @@ fn hash_image_with(path: &Path, max: u64, cache: &Mutex<Cache>) -> HashOutcome {
         (Ok(_), Ok(_)) => return HashOutcome::TooLarge,
         (Err(e), _) | (_, Err(e)) => return HashOutcome::Unreadable(classify_io(&e)),
     };
+    if not_after.is_some_and(|t| stamp.changed <= 0 || stamp.changed > t) {
+        return HashOutcome::Unreadable(EnrichmentError::ProcessExited);
+    }
     // Without an mtime an in-place rewrite of equal length is undetectable.
     let cacheable = stamp.modified.is_some();
     if cacheable {
@@ -302,23 +320,26 @@ mod tests {
     fn oversize_missing_and_empty_path_are_explicit() {
         let c = Mutex::new(Cache::default());
         let p = temp_file("big", b"0123456789");
-        assert_eq!(hash_image_with(&p, 4, &c), HashOutcome::TooLarge);
+        assert_eq!(hash_image_with(&p, 4, None, &c), HashOutcome::TooLarge);
         assert_eq!(
             HashOutcome::TooLarge.failure(),
             Some(EnrichmentError::Unsupported)
         );
         let c = Mutex::new(Cache::default()); // max is not part of the cache key
-        assert!(hash_image_with(&p, 64, &c).digest().is_some());
+        assert!(hash_image_with(&p, 64, None, &c).digest().is_some());
         std::fs::remove_file(&p).unwrap();
         assert_eq!(
-            hash_image_with(&p, 64, &c),
+            hash_image_with(&p, 64, None, &c),
             HashOutcome::Unreadable(EnrichmentError::ProcessExited)
         );
-        assert_eq!(hash_image_with(Path::new(""), 64, &c), HashOutcome::NoPath);
+        assert_eq!(
+            hash_image_with(Path::new(""), 64, None, &c),
+            HashOutcome::NoPath
+        );
         assert_eq!(HashOutcome::NoPath.failure(), None);
         // A directory is not an image.
         assert_eq!(
-            hash_image_with(&std::env::temp_dir(), 64, &c),
+            hash_image_with(&std::env::temp_dir(), 64, None, &c),
             HashOutcome::TooLarge
         );
     }
@@ -327,11 +348,11 @@ mod tests {
     fn cache_hits_and_invalidates_on_change() {
         let c = Mutex::new(Cache::default());
         let p = temp_file("cache", b"abc");
-        assert_eq!(hash_image_with(&p, 64, &c).digest(), Some(ABC));
+        assert_eq!(hash_image_with(&p, 64, None, &c).digest(), Some(ABC));
         assert_eq!(c.lock().unwrap().0.len(), 1);
         // Different length -> different key -> rehash.
         std::fs::write(&p, b"abcd").unwrap();
-        let second = hash_image_with(&p, 64, &c);
+        let second = hash_image_with(&p, 64, None, &c);
         assert_ne!(second.digest(), Some(ABC));
         assert!(second.digest().is_some());
         std::fs::remove_file(&p).unwrap();
@@ -342,19 +363,35 @@ mod tests {
         let c = Mutex::new(Cache::default());
         let p = temp_file("replay", b"abc");
         let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
-        assert_eq!(hash_image_with(&p, 64, &c).digest(), Some(ABC));
+        assert_eq!(hash_image_with(&p, 64, None, &c).digest(), Some(ABC));
         // Same length, mtime restored: only the change time / file id differ.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         (&f).write_all(b"xyz").unwrap();
         f.set_modified(mtime).unwrap();
         drop(f);
-        let again = hash_image_with(&p, 64, &c);
+        let again = hash_image_with(&p, 64, None, &c);
         assert!(again.digest().is_some());
         assert_ne!(
             again.digest(),
             Some(ABC),
             "replayed size+mtime must not hit the cache"
+        );
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_changed_after_the_start_is_not_taken_for_the_image() {
+        let cache = Mutex::new(Cache::default());
+        let p = temp_file("exited", b"abc");
+        let changed = stamp_of(&std::fs::File::open(&p).unwrap()).unwrap().changed;
+        let hash = |t| hash_image_with(&p, 100, Some(t), &cache);
+        assert_eq!(hash(changed).digest(), Some(ABC));
+        // Cached by now, and still refused for an earlier start.
+        assert_eq!(
+            hash(changed - 1),
+            HashOutcome::Unreadable(EnrichmentError::ProcessExited)
         );
         std::fs::remove_file(&p).unwrap();
     }

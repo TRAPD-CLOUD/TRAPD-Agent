@@ -1221,7 +1221,12 @@ impl DecodeState {
                     // What the callback read at delivery time wins; the late
                     // lookup only fills the gaps (exe, hash, or a field the
                     // early read could not get).
-                    let enrich = rec.captured.clone().unwrap_or_default().prefer_over(late);
+                    let mut enrich = rec.captured.clone().unwrap_or_default().prefer_over(late);
+                    if let (None, None, Some(start)) =
+                        (&enrich.exe_sha256, enrich.exe_sha256_error, event_start)
+                    {
+                        self.hash_exited(rec, &mut enrich, start);
+                    }
                     if let Some(mut data) = etw_map::process_start(rec, &self.devices, enrich) {
                         if data.exe.is_empty() {
                             warn_unnamed_start(rec);
@@ -1243,20 +1248,19 @@ impl DecodeState {
                         }
                         crate::deception::activity::record_exec(&data.username, &data.exe);
                         crate::detection::accessor_correlation::record_process(&data);
-                        // `Add-Type` compiling under PowerShell: check the
-                        // PowerShell parent's AMSI/ETW prologues now rather
-                        // than at the next sweep.
+                        // `Add-Type` compiling under PowerShell: scan the
+                        // PowerShell parent now and in the next seconds
+                        // rather than at the next sweep.
                         if let Some(parent_start) = data.parent_start_time {
-                            if crate::collectors::win_api_integrity::is_compiler_under_powershell(
+                            use crate::collectors::win_scan_trigger as trigger;
+                            if trigger::is_compiler_under_powershell(
                                 &data.exe,
                                 data.parent_exe.as_deref(),
                             ) {
-                                crate::collectors::win_api_integrity::request_scan(
-                                    crate::collectors::win_api_integrity::ScanRequest {
-                                        pid: data.ppid,
-                                        process_start_time: parent_start,
-                                        reason: crate::collectors::win_api_integrity::TRIGGER_COMPILER_UNDER_POWERSHELL,
-                                    },
+                                trigger::request_scan(
+                                    data.ppid,
+                                    parent_start,
+                                    trigger::COMPILER_UNDER_POWERSHELL,
                                 );
                             }
                         }
@@ -1604,6 +1608,27 @@ impl DecodeState {
         data.pid = Some(pid);
         data.process = name.filter(|n| !n.is_empty());
         data.process_start_time = Some(start);
+    }
+
+    /// The image hash of a process that was gone before [`Self::enrich_process`]
+    /// could look: most short-lived tools. No signature verdict, because that
+    /// can calm an alert and the file could have been swapped.
+    fn hash_exited(&self, rec: &EtwRecord, enrich: &mut ProcessEnrichment, start: u64) {
+        let Some(image) = enrich
+            .exe
+            .clone()
+            .or_else(|| etw_map::start_image(rec, &self.devices))
+        else {
+            return;
+        };
+        // Local drives only: a dead network share would block the decoder.
+        if image.as_bytes().get(1..3) != Some(br":\") {
+            return;
+        }
+        let hash =
+            crate::telemetry::image_hash::hash_image_of_exited(std::path::Path::new(&image), start);
+        enrich.exe_sha256 = hash.digest().map(str::to_owned);
+        enrich.exe_sha256_error = hash.failure();
     }
 
     /// Command line, account and image hash for a process that is (usually)

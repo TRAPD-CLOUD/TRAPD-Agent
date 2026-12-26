@@ -32,6 +32,11 @@ pub struct FileOpenEvent {
     /// process sets itself) is no longer the only name of the writer.
     pub exe_dev: [u8; 8],
     pub exe_ino: [u8; 8],
+    /// `dirfd` argument a relative `filename` starts from (`AT_FDCWD` for
+    /// calls without one), native-endian. Appended after `exe_ino`.
+    pub dirfd: [u8; 4],
+    /// `bpf_ktime_get_ns()` at the call, native-endian. Appended.
+    pub at_ns: [u8; 8],
 }
 
 // ── Honeytoken access kinds ─────────────────────────────────────────────────
@@ -446,7 +451,8 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
 fn try_file_open(ctx: &TracePointContext) -> Result<(), i64> {
     let filename_uptr: u64 = unsafe { ctx.read_at(crate::tp::sys(24)).map_err(|_| -1i64)? };
     let flags: u64 = unsafe { ctx.read_at(crate::tp::sys(32)).map_err(|_| -1i64)? };
-    open_enter(filename_uptr, flags, &crate::scratch::SCRATCH_OPENAT)
+    let dirfd: u64 = unsafe { ctx.read_at(crate::tp::sys(16)).map_err(|_| -1i64)? };
+    open_enter(dirfd, filename_uptr, flags, &crate::scratch::SCRATCH_OPENAT)
 }
 
 /// Shared by `sys_enter_openat` and the raw `sys_enter` dispatcher (which also
@@ -454,6 +460,7 @@ fn try_file_open(ctx: &TracePointContext) -> Result<(), i64> {
 /// telemetry.
 #[inline(always)]
 pub(crate) fn open_enter(
+    dirfd: u64,
     filename_uptr: u64,
     flags: u64,
     scratch: &crate::scratch::Scratch,
@@ -522,6 +529,8 @@ pub(crate) fn open_enter(
     ev.start_ns = crate::task::current_start_ns_call().to_ne_bytes();
     // SAFETY: exe_dev and exe_ino are 16 adjacent bytes of the record.
     unsafe { crate::task::current_image_into(ev.exe_dev.as_mut_ptr()) };
+    ev.dirfd = (dirfd as u32).to_ne_bytes();
+    ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
 
     entry.submit(0);
     Ok(())

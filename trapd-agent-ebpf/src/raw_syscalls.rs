@@ -44,6 +44,9 @@ const PT_REGS_CS: usize = 136;
 /// 16 bits are the selector: with FRED the same slot carries further state.
 const USER_CS_64: u64 = 0x33;
 
+/// `AT_FDCWD` for calls that take no directory descriptor.
+const CWD: u64 = -100i64 as u64;
+
 /// `creat(path, mode)` is `open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)`.
 const CREAT_FLAGS: u64 = 0x40 | 0x1 | 0x200;
 
@@ -65,13 +68,13 @@ pub fn raw_sys_enter(ctx: RawTracePointContext) -> i32 {
         return 0;
     }
     let _ = match nr {
-        2 => open_enter(arg(ARG0), arg(ARG1), S),     // open
-        257 => open_enter(arg(ARG1), arg(ARG2), S),   // openat
-        85 => open_enter(arg(ARG0), CREAT_FLAGS, S),  // creat
+        2 => open_enter(CWD, arg(ARG0), arg(ARG1), S), // open
+        257 => open_enter(arg(ARG0), arg(ARG1), arg(ARG2), S), // openat
+        85 => open_enter(CWD, arg(ARG0), CREAT_FLAGS, S), // creat
         437 => {
             // openat2: flags are the first field of the user `struct open_how`.
             match unsafe { bpf_probe_read_user(arg(ARG2) as *const u64) } {
-                Ok(flags) => open_enter(arg(ARG1), flags, S),
+                Ok(flags) => open_enter(arg(ARG0), arg(ARG1), flags, S),
                 Err(_) => Ok(()),
             }
         }
@@ -82,10 +85,10 @@ pub fn raw_sys_enter(ctx: RawTracePointContext) -> i32 {
         267 => gate(arg(ARG1), ACCESS_READLINK),  // readlinkat
         86 => gate(arg(ARG0), ACCESS_LINK),       // link (oldpath)
         265 => gate(arg(ARG1), ACCESS_LINK),      // linkat (oldpath)
-        87 => unlink_enter(arg(ARG0), S),            // unlink
-        263 => unlink_enter(arg(ARG1), S),           // unlinkat
-        82 => rename_enter(arg(ARG0), arg(ARG1), S), // rename
-        264 | 316 => rename_enter(arg(ARG1), arg(ARG3), S), // renameat, renameat2
+        87 => unlink_enter(CWD, arg(ARG0), S), // unlink
+        263 => unlink_enter(arg(ARG0), arg(ARG1), S), // unlinkat
+        82 => rename_enter(CWD, arg(ARG0), CWD, arg(ARG1), S), // rename
+        264 | 316 => rename_enter(arg(ARG0), arg(ARG1), arg(ARG2), arg(ARG3), S), // renameat, renameat2
         90 => chmod_enter(arg(ARG0), arg(ARG1)),  // chmod
         268 | 452 => chmod_enter(arg(ARG1), arg(ARG2)), // fchmodat, fchmodat2
         92 | 94 => chown_enter(arg(ARG0), arg(ARG1), arg(ARG2)), // chown, lchown

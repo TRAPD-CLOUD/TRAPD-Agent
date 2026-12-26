@@ -49,16 +49,26 @@ pub fn verified(a: &Accessor, observed: Option<u64>) -> bool {
     {
         return false;
     }
-    let Some(protected) = protected_image(&image) else {
+    signed_and_protected(&image)
+        && crate::telemetry::identity::process_start_time(a.pid) == Some(start)
+}
+
+/// The file carries a valid signature, and neither it nor any directory above
+/// it can be changed by anyone but SYSTEM, Administrators and TrustedInstaller.
+/// Blocking: hashes the file.
+pub(super) fn signed_and_protected(image: &str) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let Some(protected) = protected_image(image) else {
         return false;
     };
-    use std::os::windows::io::AsRawHandle;
-    let handle = protected.last().unwrap().as_raw_handle();
+    let Some(file) = protected.last() else {
+        return false;
+    };
+    let handle = file.as_raw_handle();
     let path: Vec<u16> = image.encode_utf16().chain(Some(0)).collect();
     // Windows components (Search, Defender platform files) are mostly
     // catalog-signed, not embedded-signed; accept either, as Windows does.
-    let trusted = embedded_trusted(&path, handle) || catalog_trusted(&path, handle);
-    trusted && crate::telemetry::identity::process_start_time(a.pid) == Some(start)
+    embedded_trusted(&path, handle) || catalog_trusted(&path, handle)
 }
 
 /// Embedded Authenticode signature of the locked image.

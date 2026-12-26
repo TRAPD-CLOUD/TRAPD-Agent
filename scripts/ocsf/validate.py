@@ -88,7 +88,7 @@ def upstream_schema():
 # TRAPD mapping policy reviewed against upstream activity descriptions. Unknown
 # source combinations deliberately remain Base Event / Other, preserving evidence.
 MAPPING = {
-    "process": (1007, {"create": 1, "exec": 1, "fork": 1, "terminate": 2, "ptrace": 3, "setuid": 5, "privilege_change": 5}),
+    "process": (1007, {"create": 1, "exec": 1, "fork": 1, "terminate": 2, "ptrace": 3, "process_access": 3, "setuid": 5, "privilege_change": 5}),
     "filesystem": (1001, {"create": 1, "modify": 3, "integrity_violation": 3, "delete": 4,
                          "unlink": 4, "rename": 5, "chmod": 7, "chown": 6, "open": 14}),
     "network": (4001, {"connection": 1, "bind": 7, "accept": 1, "tls_handshake": 99}),
@@ -180,6 +180,13 @@ def main():
             target = event.get("process", {})
             if actor.get("pid") != 77 or actor.get("name") != "gdb" or target.get("pid") != 88 or "name" in target:
                 failures.append("typed/ptrace: actor gdb77 / unnamed target88 required")
+        if item["name"] == "typed/process-access":
+            actor = event.get("actor", {})
+            source, target = actor.get("process", {}), event.get("process", {})
+            if source.get("pid") != 77 or source.get("file", {}).get("name") != "dump.exe" or \
+                    actor.get("user", {}).get("name") != "LAB\\fixture" or \
+                    target.get("pid") != 88 or target.get("file", {}).get("name") != "lsass.exe":
+                failures.append("typed/process-access: actor dump.exe77 / target lsass.exe88 required")
         if uid == 3002 and isinstance(item["source"]["data"].get("success"), bool):
             expected_status = 1 if item["source"]["data"]["success"] else 2
             if event.get("status_id") != expected_status:

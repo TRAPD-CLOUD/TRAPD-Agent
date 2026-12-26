@@ -247,6 +247,11 @@ pub fn start_image_name(rec: &EtwRecord) -> Option<String> {
         .filter(|image| !image.is_empty())
 }
 
+/// The started image as the kernel names it, with its drive letter.
+pub fn start_image(rec: &EtwRecord, devices: &DeviceMap) -> Option<String> {
+    start_image_name(rec).map(|p| device_to_dos(&p, devices))
+}
+
 /// Kernel-Process event 1 → process create.
 pub fn process_start(
     rec: &EtwRecord,
@@ -261,9 +266,7 @@ pub fn process_start(
         .int(&["ParentProcessID", "ParentId", "ParentProcessId"])
         .and_then(|p| i32::try_from(p).ok())
         .unwrap_or(0);
-    let image = start_image_name(rec)
-        .map(|p| device_to_dos(&p, devices))
-        .unwrap_or_default();
+    let image = start_image(rec, devices).unwrap_or_default();
     let exe = enrich.exe.filter(|e| !e.is_empty()).unwrap_or(image);
     let mut notes = crate::telemetry::Enrichment::new();
     if exe.is_empty() {
