@@ -160,7 +160,7 @@ A release can only be promoted with a signed compatibility attestation
 | Job | Does |
 | --- | --- |
 | `compat-events-linux` | Runs the built binary through the validation scenarios and records the events it emits (`agent/tests/compat_events_linux.sh`) |
-| `compat-events-windows` | The same on Windows (`compat_events_windows.ps1`). Skipped while `vars.COMPAT_WINDOWS_RUNNER` is unset |
+| `compat-events-windows` | The same on Windows (`compat_events_windows.ps1`), on a GitHub-hosted runner or the one named by `vars.COMPAT_WINDOWS_RUNNER` |
 | `compat-gate` | Runs the backend's gate over the candidate and every supported release, writes `compat-proof.json` |
 
 `release` signs the proof and publishes the recordings as
@@ -193,13 +193,34 @@ a backend checkout (`backend/compat/README.md` there).
    ```
 3. Optional: `vars.COMPAT_BACKEND_REF`, the backend ref to test against
    (default `dev`). Set it to the ref that is deployed if that differs.
-4. Windows (**open**, #420): neither the recording script nor the Windows
-   scenario runner has run on a Windows host. Run
-   `agent/tests/compat_events_windows.ps1` in an elevated shell on a disposable
-   lab VM, have the reference data accepted in the backend repository, then set
-   `vars.COMPAT_WINDOWS_RUNNER` to a runner label. That runner must be online when a
-   release is tagged: `release` waits for a queued recording. Without it Windows stays
-   `untested` and no release gets a proof.
+4. Windows (**not yet proven**, #420): the recording runs on `windows-latest`.
+   Its sensors are user-mode ETW, so it needs no driver, no reboot and no lab.
+   But neither the script nor the Windows scenario runner has run on a Windows
+   host yet: start with **Compatibility recording** (below), not with a tag. If
+   a hosted runner turns out to be unsuitable, run the script in an elevated
+   shell on a disposable VM and set `vars.COMPAT_WINDOWS_RUNNER` to the label of
+   such a runner. It must be online when a release is tagged: `release` waits
+   for a queued recording.
+
+### Recording a release that is already published
+
+The gate compares the candidate with the recordings of the supported releases
+in the backend repository. A supported release without a recording for a
+platform, or without events for a scenario the gate expects, is `untested`, and
+no new release gets a proof. The workflow **Compatibility recording**
+(`compat-record.yml`) records a published release on both platforms:
+
+```sh
+gh workflow run compat-record.yml -R TRAPD-CLOUD/TRAPD-Agent -f tag=v0.7.16 -f runner_tag=v0.8.7
+```
+
+It checks the binaries against their signed statements, runs the scenarios of
+`runner_tag` next to the agent of `tag`, and keeps `compat-events-linux` and
+`compat-events-windows` as workflow artifacts for 30 days. Releases before
+0.8.0 (Windows: before 0.8.5) cannot run scenarios themselves and need a newer
+`runner_tag`. It publishes nothing. A person reviews the files and commits them
+in the backend repository (`backend/compat/README.md` there). Never edit a
+recording and never use one release's recording for another.
 
 After a promotion, accept the release as a reference in the backend repository
 (`backend/compat/README.md`) before tagging the next one; a supported release
@@ -218,7 +239,7 @@ It promotes the same artifacts, nothing is rebuilt:
    only overrides a *missing* signature (never a broken one) and leaves a
    warning with the actor in the run log. Remove that input once signing works;
 1. checks that the GitHub release exists and carries a valid compatibility
-   attestation ("Compatibility proof" above), and that the CDN has the complete
+   attestation of at most 30 days ("Compatibility proof" above), and that the CDN has the complete
    release (`SHA256SUMS`, `release-linux.json` and, for every version after
    0.7.16, `release-windows-msi.bundle.json`: the console's Windows installer
    refuses a release without it, so v0.7.17 to v0.8.7 cannot become stable);
@@ -233,7 +254,113 @@ It promotes the same artifacts, nothing is rebuilt:
 Every step is idempotent: a failed run is fixed by running it again with the
 same tag. Pointing stable at an older version than the current stable needs
 the input `allow_downgrade` (rollback for new installs only; installed hosts
-never downgrade).
+never downgrade) and works only for a release with a proof that is still valid.
+
+### What a promotion requires, and where it comes from
+
+| Evidence | Checked by | Produced by |
+| --- | --- | --- |
+| Complete release on the CDN (`SHA256SUMS`, `release-linux.json`) | `release-cdn.sh` | `release.yml` |
+| Signed MSI statement (`release-windows-msi.bundle.json`), after 0.7.16 | `release-cdn.sh`, console installer | `release.yml`, only with `vars.TRAPD_PUBLISH_V2_BUNDLES=true`. In no release up to 0.8.7 |
+| Valid Authenticode signature of the MSI | `promote-release.yml` | `windows-package.yml` once SignPath is configured (#205). Not produced today |
+| Recorded events of the candidate, Linux and Windows | gate | `release.yml` |
+| Recordings and inventories of every supported release, per platform | gate | `compat-record.yml`, then a reviewed commit in the backend repository. Windows: none accepted yet |
+| Expected rules for every recorded scenario | gate | backend repository, `backend/compat/expectations.json` |
+| At least one rolled-out stable release per platform (support window) | gate | operator: rollout in the backend |
+| Passing gate and signed `compat-attestation.json`, at most 30 days old | `promote-release.yml`, backend | `release.yml` once the environment `compat-gate` is configured. Not produced today |
+| Proof covers all releases still supported when promoting | backend | the window read when the tag was built |
+
+Everything but the last four rows is fixed when the tag is built: a release that
+lacks a file never gets it later. Prepare first, tag last.
+
+### Distance between stable and beta
+
+**Channel distance** (`channel-distance.yml`) runs weekly and after every beta.
+It compares the two channel pointers and lists what the current beta lacks for a
+promotion. The weekly run **fails** above a limit; after a beta it only warns. It
+reads public data and never promotes. Run it by hand with
+`python3 scripts/channel_distance.py`.
+
+| Limit (**proposed**, owner to confirm) | Default | Override |
+| --- | --- | --- |
+| Published releases ahead of stable | 5 | `vars.CHANNEL_MAX_VERSIONS` |
+| Days since the stable pointer was last written, while beta is newer | 30 | `vars.CHANNEL_MAX_DAYS` |
+
+Raising a limit does not make a release promotable; it only hides the distance.
+
+## First stable release of the 0.8 line
+
+State on 2026-12-26: stable is 0.7.16 (promoted 2026-12-07), beta is 0.8.7, nine
+releases ahead. **None of 0.7.17 to 0.8.7 can become stable**: they have no signed
+MSI statement and no proof, and published files are immutable. The first stable
+is a new version, called `vX` here. Do the steps in this order; a skipped one
+costs another version number.
+
+1. **Trust anchors.** Check "Before the first production release": a stable
+   build must not carry the values of a development stack.
+2. **Backend.** It serves `GET /api/v1/agent-releases/window`, and 0.7.16 is
+   registered as stable with a rollout above 0 % for Linux **and** Windows. If a
+   platform has no such release, the gate refuses to run at all; a first stable
+   without a reference is then an owner decision, not a workaround here.
+3. **Gate environment.** Set up `compat-gate` ("Compatibility proof", *Setup*
+   1 to 3).
+4. **Reference recordings.** Read the window (step 2). Run *Compatibility
+   recording* for every version in it, with `runner_tag` set to the newest beta.
+   The first run is also the first run of the Windows recording at all. If it
+   fails, fix the script before going on.
+5. **Backend repository.** Review and commit the recordings and inventories, and
+   add the expected rules of every scenario that is new since the last accepted
+   recording. 0.8.7 brought three new Linux scenarios
+   (`lnx.privesc.setuid_in_command`, `lnx.creds.file_in_command`,
+   `lnx.persistence.startup_file`); without entries Linux is `untested` too.
+6. **Trial.** Run *Compatibility recording* for the newest beta, then the gate in
+   a backend checkout against those files. Go on only when it is `compatible` on
+   both platforms.
+7. **Signing.** `vars.TRAPD_PUBLISH_V2_BUNDLES` is `true`. Configure SignPath
+   (#205). Without it the promotion needs `allow_unsigned_windows`, an owner
+   decision that customers see as an unsigned installer.
+8. **Tag `vX`** ("Cutting a release"). In the run, `compat-events-linux`,
+   `compat-events-windows` and `compat-gate` are green, and the release carries
+   `compat-attestation.json` and `release-windows-msi.bundle.json`. If not, find
+   the cause and cut the next patch version.
+9. **Try the upgrade** from 0.7.16 on one Linux and one Windows test host, by the
+   paths below, while `vX` is still beta. Let it run for as long as the owner
+   decides, but promote within 30 days of the tag: then the proof expires.
+10. **Promote** `vX`, then raise the rollout in the backend in steps. A promotion
+    leaves it paused at 0 %.
+11. **Afterwards** accept the recordings of `vX` in the backend repository before
+    the next tag.
+
+**Upgrade path from 0.7.16.** No intermediate version is needed; the release
+policy epoch is still 0, so 0.7.16 accepts the statements of `vX`. The
+compatibility proof does not cover updates; step 9 is their only test.
+
+- *Linux:* the backend rollout (self-update) or `trapd-update.sh`. A self-update
+  replaces the binary and the eBPF object only; `vX` repairs old systemd units
+  itself ("Transition", step 1).
+- *Windows:* the backend rollout replaces the executable; the new MSI is a major
+  upgrade. Configuration and device identity survive both.
+- When the rollout of `vX` starts, the support window becomes `vX` and 0.7.16.
+  Older agents are shown as "upgrade required" and still get the update offer.
+
+**Rollback.** There is none for installed hosts: agents refuse an older version
+and the MSI refuses a downgrade. The way back is a fixed, newer version.
+
+1. Pause or revoke `vX` in the backend. No further host is ordered to install it.
+2. Stop new installs from getting it. The promote workflow cannot go back to
+   0.7.16, even with `allow_downgrade`: that release has no attestation. An AWS
+   administrator moves the pointer with the same script:
+
+   ```sh
+   RELEASE_CDN_DISTRIBUTION_ID=<distribution id> \
+     scripts/release-cdn.sh set-channel stable v0.7.16 --allow-downgrade
+   gh release edit v0.7.16 -R TRAPD-CLOUD/TRAPD-Agent --latest
+   gh release edit vX -R TRAPD-CLOUD/TRAPD-Agent --prerelease
+   ```
+
+   This works for Windows only while the console still accepts the pinned MSI of
+   0.7.16. Keep that exception until a second 0.8 release is stable.
+3. Release the fix as a new version and promote it with its own proof.
 
 ## Recovering from a broken beta
 
