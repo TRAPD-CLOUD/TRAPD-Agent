@@ -37,11 +37,12 @@ sudo install -m 0644 -o root -g root root-set.json /etc/trapd-release/installati
 
 The trust helper copies it to `/var/lib/trapd-trust/installation-root.json` at
 the first `trapdctl recovery` command. From then on only that copy counts and
-later changes of the first file have no effect. `trapdctl recovery challenge`
+later changes of the first file have no effect. (An agent build with control key
+delegations pins it at the first heartbeat as well.) `trapdctl recovery challenge`
 prints the fingerprint; compare it with the one of your installation.
 
 The root itself comes from a key ceremony (ADR B-0020) whose production tooling
-does not exist yet, and there is no rotation: a wrong pin is corrected only by
+does not exist yet, and the root itself cannot be rotated: a wrong pin is corrected only by
 removing the copy as root while no recovery is open. Until the ceremony is done,
 use this in test installations only.
 

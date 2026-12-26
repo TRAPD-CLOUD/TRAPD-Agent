@@ -143,6 +143,9 @@ Rules:
   bundles (see the transition in `RELEASE-RUNBOOK.md`).
 * Global delegations may only carry release keys. Control and maintenance keys
   need a cell-scoped delegation.
+* This root never delegates control keys. Agents accept those only from the
+  installation root (B-0020), with the installation id as `--cell` and at most
+  `--days 90`; see `docs/runbooks/command-key-rotation.md` in TRAPD.
 
 ## Test environments
 

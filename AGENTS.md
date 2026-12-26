@@ -282,6 +282,12 @@ accepted:
 - Response body: JSON array of `SignedCommand`.
 - Poll cadence: `command_poll_interval_secs`, minimum 2 seconds.
 - Every command must verify against raw 32-byte Ed25519 public key `<config>/command_signing.pub`.
+- Control key rotation (B-0020): a delegation of the *installation* root
+  (`crates/trapd-command/src/trust/control_keys.rs`, `control-keys-<id>.{json,floor}`
+  in the trust dir) replaces that file for good and ends v1. It arrives as
+  `control_delegation` in the heartbeat response; the heartbeat field `control_keys`
+  acknowledges it and must name only what is stored durably. Damaged state trusts no
+  control key; it never falls back to the file.
 - Signature input is canonical JSON serialization of `CommandEnvelope`.
 - Accepted command nonces are stored in `<state>/command_nonces.json`; replayed nonces are rejected. With a policy trust record the nonces live there instead.
 
