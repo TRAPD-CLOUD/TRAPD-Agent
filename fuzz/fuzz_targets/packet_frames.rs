@@ -48,6 +48,12 @@ mod telemetry {
     }
 }
 
+// Only the socket setup uses it, which this target never runs.
+mod host_limits {
+    pub fn socket_error(error: anyhow::Error) -> anyhow::Error {
+        error
+    }
+}
 #[allow(dead_code)]
 #[path = "../../agent/src/collectors/linux/packet_capture.rs"]
 mod packet_capture;
