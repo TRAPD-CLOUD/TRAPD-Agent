@@ -439,6 +439,9 @@ enum Fold {
 
 // ── Collector ────────────────────────────────────────────────────────────────
 
+/// How soon a change of the config takes effect.
+const CONFIG_POLL: Duration = Duration::from_secs(1);
+
 pub struct MemScanCollector {
     cfg: Arc<RwLock<AgentConfig>>,
     /// Already-reported `pid:start:rule:region` keys, so standing conditions
@@ -446,6 +449,8 @@ pub struct MemScanCollector {
     /// YARA-scanned regions are remembered here too (`pid:start:yara:region`),
     /// so a region is read once per process generation, not every sweep.
     seen: HashSet<String>,
+    /// Where the next sweep starts in the sorted process list.
+    cursor: usize,
     #[cfg(feature = "yara")]
     yara: Arc<crate::detection::yara_scanner::YaraScanner>,
 }
@@ -455,6 +460,7 @@ impl MemScanCollector {
         Self {
             cfg,
             seen: HashSet::new(),
+            cursor: 0,
             #[cfg(feature = "yara")]
             yara: Arc::new(crate::detection::yara_scanner::YaraScanner::load_from(
                 &crate::paths::config_dir().join("rules"),
@@ -573,104 +579,122 @@ impl Collector for MemScanCollector {
         agent_id: String,
         hostname: String,
     ) -> Result<()> {
-        let (enabled, interval_secs) = {
-            let c = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-            (c.memory_scan_enabled, c.memory_scan_interval_secs)
-        };
-        if !enabled {
-            info!("memscan: disabled by config");
-            crate::telemetry::detectors::set_policy_enabled("memscan", false);
-            return Ok(());
-        }
-
-        let mut worker = Self {
-            cfg: Arc::clone(&self.cfg),
-            seen: std::mem::take(&mut self.seen),
-            #[cfg(feature = "yara")]
-            yara: Arc::clone(&self.yara),
-        };
-        let mut cursor = 0;
-        let own_pid = std::process::id() as i32;
-        let mut ticker = interval(Duration::from_secs(
-            interval_secs.clamp(30, 365 * 24 * 3600),
-        ));
+        // The loop stays while scanning is off, so that the signed config can
+        // switch it on again.
+        let mut ticker = interval(CONFIG_POLL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut active: Option<bool> = None;
+        let mut last_sweep: Option<tokio::time::Instant> = None;
         loop {
-            ticker.tick().await;
-
-            // Re-check the toggle so a hot config reload can switch us off.
-            let enabled = self
-                .cfg
-                .read()
-                .map(|c| c.memory_scan_enabled)
-                .unwrap_or(false);
-            crate::telemetry::detectors::set_policy_enabled("memscan", enabled);
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = ticker.tick() => {}
+            }
+            let (enabled, interval_secs) = {
+                let c = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+                (c.memory_scan_enabled, c.memory_scan_interval_secs)
+            };
+            if active != Some(enabled) {
+                active = Some(enabled);
+                info!(enabled, "memscan: switched by config");
+                crate::telemetry::detectors::set_policy_enabled("memscan", enabled);
+            }
             if !enabled {
+                last_sweep = None;
                 continue;
             }
+            let every = Duration::from_secs(interval_secs.clamp(30, 365 * 24 * 3600));
+            if last_sweep.is_some_and(|at| at.elapsed() < every) {
+                continue;
+            }
+            last_sweep = Some(tokio::time::Instant::now());
 
             let tx = tx.clone();
             let aid = agent_id.clone();
             let host = hostname.clone();
-            let sweep = tokio::task::spawn_blocking(move || {
-                let mut pids = live_pids();
-                pids.sort_unstable();
-                let live: HashSet<_> = pids.iter().copied().collect();
-                // Keys are `pid:start_time:...`; a recycled pid must not keep its
-                // previous occupant's keys. One start-time read per tracked pid.
-                let mut generation: std::collections::HashMap<i32, Option<u64>> =
-                    std::collections::HashMap::new();
-                worker.seen.retain(|k| {
-                    let mut fields = k.split(':');
-                    let (Some(pid), Some(start)) = (
-                        fields.next().and_then(|p| p.parse::<i32>().ok()),
-                        fields.next().and_then(|s| s.parse::<u64>().ok()),
-                    ) else {
-                        return false;
-                    };
-                    live.contains(&pid)
-                        && *generation
-                            .entry(pid)
-                            .or_insert_with(|| crate::telemetry::identity::process_start_time(pid))
-                            == Some(start)
-                });
-                let began = std::time::Instant::now();
-                let mut visited = 0;
-                let n = pids.len();
-                let start = if n == 0 { 0 } else { cursor % n };
-                for pid in pids.iter().cycle().skip(start).take(n) {
-                    if tx.is_closed() || began.elapsed() >= Duration::from_millis(250) {
-                        break;
-                    }
-                    visited += 1;
-                    if *pid == own_pid {
-                        continue;
-                    }
-                    for (key, severity, det) in worker.scan_pid(*pid) {
-                        let event = AgentEvent::new(
-                            aid.clone(),
-                            host.clone(),
-                            EventClass::Detection,
-                            EventAction::Detected,
-                            severity,
-                            EventData::Detection(Box::new(det)),
-                        );
-                        emit_or_forget(&mut worker.seen, &tx, key, event);
-                    }
-                }
-                (worker, start + visited, tx.is_closed())
-            })
-            .await?;
-            worker = sweep.0;
-            cursor = sweep.1;
-            if sweep.2 {
-                return Ok(());
-            }
+            self.on_blocking_pool(move |worker| worker.sweep(&tx, &aid, &host))
+                .await?;
         }
     }
 }
 
 impl MemScanCollector {
+    /// Run `work` with this collector's state on the blocking pool. The state
+    /// comes back even if `work` panics: without it a restart would report
+    /// every finding again, and start at the process it failed on.
+    async fn on_blocking_pool(
+        &mut self,
+        work: impl FnOnce(&mut Self) + Send + 'static,
+    ) -> Result<()> {
+        let mut worker = Self {
+            cfg: Arc::clone(&self.cfg),
+            seen: std::mem::take(&mut self.seen),
+            cursor: self.cursor,
+            #[cfg(feature = "yara")]
+            yara: Arc::clone(&self.yara),
+        };
+        let (worker, panicked) = tokio::task::spawn_blocking(move || {
+            let work = std::panic::AssertUnwindSafe(|| work(&mut worker));
+            let panicked = std::panic::catch_unwind(work).is_err();
+            (worker, panicked)
+        })
+        .await?;
+        self.seen = worker.seen;
+        self.cursor = worker.cursor;
+        anyhow::ensure!(!panicked, "the memory sweep panicked");
+        Ok(())
+    }
+
+    /// Scan the processes from the cursor on, for at most 250 ms.
+    fn sweep(&mut self, tx: &Sender<AgentEvent>, agent_id: &str, hostname: &str) {
+        let own_pid = std::process::id() as i32;
+        let mut pids = live_pids();
+        pids.sort_unstable();
+        let live: HashSet<_> = pids.iter().copied().collect();
+        // Keys are `pid:start_time:...`; a recycled pid must not keep its
+        // previous occupant's keys. One start-time read per tracked pid.
+        let mut generation: std::collections::HashMap<i32, Option<u64>> =
+            std::collections::HashMap::new();
+        self.seen.retain(|k| {
+            let mut fields = k.split(':');
+            let (Some(pid), Some(start)) = (
+                fields.next().and_then(|p| p.parse::<i32>().ok()),
+                fields.next().and_then(|s| s.parse::<u64>().ok()),
+            ) else {
+                return false;
+            };
+            live.contains(&pid)
+                && *generation
+                    .entry(pid)
+                    .or_insert_with(|| crate::telemetry::identity::process_start_time(pid))
+                    == Some(start)
+        });
+        let began = std::time::Instant::now();
+        let n = pids.len();
+        let start = if n == 0 { 0 } else { self.cursor % n };
+        self.cursor = start;
+        for pid in pids.iter().cycle().skip(start).take(n) {
+            if tx.is_closed() || began.elapsed() >= Duration::from_millis(250) {
+                break;
+            }
+            self.cursor += 1;
+            if *pid == own_pid {
+                continue;
+            }
+            for (key, severity, det) in self.scan_pid(*pid) {
+                let event = AgentEvent::new(
+                    agent_id.to_string(),
+                    hostname.to_string(),
+                    EventClass::Detection,
+                    EventAction::Detected,
+                    severity,
+                    EventData::Detection(Box::new(det)),
+                );
+                emit_or_forget(&mut self.seen, tx, key, event);
+            }
+        }
+    }
+
     /// Scan one pid's maps + environ, returning *new* detections (deduped).
     /// Returns each new finding with its dedup key, already marked seen; see
     /// [`emit_or_forget`] for undoing the mark when the event is not queued.
@@ -1150,6 +1174,71 @@ mod tests {
             classify_region(&r).is_none(),
             "a file-backed r-x text segment is benign"
         );
+    }
+
+    #[tokio::test]
+    async fn scanning_can_be_switched_on_and_off_while_the_agent_runs() {
+        let cfg = Arc::new(RwLock::new(AgentConfig {
+            memory_scan_enabled: false,
+            ..AgentConfig::default()
+        }));
+        // A process with a finding, so that a sweep is visible.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .env("LD_PRELOAD", "/tmp/trapd-test-switched-preload.so")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut collector = MemScanCollector::new(Arc::clone(&cfg));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let task = tokio::spawn(async move { collector.run(tx, "a".into(), "h".into()).await });
+        let quiet = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
+        assert!(quiet.is_err(), "scanned while switched off, or ended");
+        assert!(!task.is_finished());
+
+        // One sweep covers 250 ms of processes and the next is at least 30 s
+        // away; switching off and on starts one at once, from the cursor.
+        let mut found = false;
+        for _ in 0..10 {
+            cfg.write().unwrap().memory_scan_enabled = true;
+            let until = tokio::time::Instant::now() + Duration::from_millis(1600);
+            while let Ok(Some(event)) = tokio::time::timeout_at(until, rx.recv()).await {
+                if let EventData::Detection(d) = &event.data {
+                    found |= d.evidence["pid"] == pid;
+                }
+            }
+            if found {
+                break;
+            }
+            cfg.write().unwrap().memory_scan_enabled = false;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found, "no sweep after switching on");
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("did not end with the pipeline")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_panicking_sweep_keeps_what_was_reported_and_its_place() {
+        let mut collector = MemScanCollector::new(Arc::new(RwLock::new(AgentConfig::default())));
+        collector.seen.insert("1:2:old".into());
+        let result = collector
+            .on_blocking_pool(|worker| {
+                worker.cursor = 7;
+                worker.seen.insert("3:4:new".into());
+                panic!("simulated scan failure");
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(collector.cursor, 7);
+        assert!(collector.seen.contains("1:2:old") && collector.seen.contains("3:4:new"));
     }
 
     #[test]

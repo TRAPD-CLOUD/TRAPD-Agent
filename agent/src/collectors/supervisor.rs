@@ -1,11 +1,19 @@
 //! Generic collector supervision: restart a collector that exits with an error
-//! using capped exponential backoff, and surface the failure in coverage and
-//! metrics so a dead sensor is visible instead of silently missing.
+//! or panics, using capped exponential backoff, and surface the failure in
+//! coverage and metrics so a dead sensor is visible instead of silently missing.
 //!
 //! A collector that returns `Ok(())` finished on purpose (disabled by policy,
-//! pipeline closed) and is not restarted. `SensorSupervisor` keeps its own,
-//! sensor-specific restart logic and is only observed, not restarted, here.
+//! pipeline closed) and is not restarted. Neither is one whose error carries
+//! [`Permanent`]: what it needs cannot appear while this process runs, so a
+//! retry would only repeat the message. It stays reported as failed.
+//!
+//! `run()` is called again on the same collector, so what must survive a
+//! restart (a baseline, what was already reported) belongs in `self` and has to
+//! be back there whenever `run()` can fail or panic.
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::mpsc::Sender;
@@ -52,9 +60,39 @@ impl RestartPolicy {
     }
 }
 
-/// Run `collector` until it finishes on purpose or the pipeline closes,
-/// restarting it after errors. With `restart == false` a failure is only
-/// reported (used for collectors that own their restart logic).
+/// Marks an error (as its context) that a restart cannot cure while the agent
+/// runs: a missing capability, a kernel without the interface. Holds the cause
+/// reported for the detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permanent(pub &'static str);
+
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not possible on this host ({})", self.0)
+    }
+}
+
+/// The result of `future`, or `None` if it panicked. The panic hook has then
+/// logged message and location. The future is not polled again.
+async fn unless_panicked<F: Future>(future: F) -> Option<F::Output> {
+    tokio::pin!(future);
+    std::future::poll_fn(|cx| {
+        // Unwind safety: the collector is the only state that survives, and
+        // `run()` starts over on it.
+        match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Some(output)),
+            Err(_) => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
+/// Run `collector` until it finishes on purpose, cannot work on this host, or
+/// the pipeline closes, restarting it after errors and panics. With
+/// `restart == false` a failure is only reported (used for collectors that own
+/// their restart logic). Cancelling this future stops the collector, also
+/// while it waits for a restart.
 pub async fn supervise<C: Collector>(
     mut collector: C,
     tx: Sender<AgentEvent>,
@@ -66,11 +104,11 @@ pub async fn supervise<C: Collector>(
     let name = collector.name();
     let mut streak = 0u32;
     loop {
-        let _observe_panic = super::ObservePanic(name);
         let started = tokio::time::Instant::now();
         crate::telemetry::detectors::started(name);
         let outcome = {
-            let run = collector.run(tx.clone(), agent_id.clone(), hostname.clone());
+            let run =
+                unless_panicked(collector.run(tx.clone(), agent_id.clone(), hostname.clone()));
             tokio::pin!(run);
             let stable = tokio::time::sleep(policy.stable_after);
             tokio::pin!(stable);
@@ -89,33 +127,39 @@ pub async fn supervise<C: Collector>(
             }
         };
         match outcome {
-            Ok(()) => {
+            Some(Ok(())) => {
                 crate::telemetry::coverage::set_collector_failed(name, false);
                 crate::telemetry::detectors::finished(name);
                 return;
             }
-            Err(e) => {
-                super::report_failure(name);
-                streak = policy.next_streak(streak, started.elapsed());
+            Some(Err(e)) => {
+                if let Some(Permanent(cause)) = e.downcast_ref::<Permanent>() {
+                    super::report_failure_with(name, cause);
+                    error!("{name} stays off until the agent restarts: {e:#}");
+                    return;
+                }
+                super::report_failure_with(name, "exited_with_error");
                 error!("{name} exited with error: {e:#}");
-                if !restart {
-                    return;
-                }
-                if tx.is_closed() {
-                    return;
-                }
-                let delay = policy.delay(streak);
-                warn!(
-                    collector = name,
-                    attempt = streak,
-                    delay_s = delay.as_secs(),
-                    "restarting collector"
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = tx.closed() => return,
-                }
             }
+            None => {
+                super::report_failure_with(name, "panicked");
+                error!("{name} panicked");
+            }
+        }
+        if !restart || tx.is_closed() {
+            return;
+        }
+        streak = policy.next_streak(streak, started.elapsed());
+        let delay = policy.delay(streak);
+        warn!(
+            collector = name,
+            attempt = streak,
+            delay_s = delay.as_secs(),
+            "restarting collector"
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = tx.closed() => return,
         }
     }
 }
@@ -287,6 +331,193 @@ mod tests {
             "unavailable"
         );
         crate::telemetry::coverage::set_collector_failed("ContainerWatchCollector", false);
+    }
+
+    /// What a test collector does in one run.
+    type Step = fn(u32) -> Result<()>;
+
+    /// Runs `step` with the number of the run, counted in the collector itself.
+    struct Scripted {
+        name: &'static str,
+        run: u32,
+        runs: Arc<AtomicU32>,
+        step: Step,
+    }
+
+    impl Scripted {
+        fn new(name: &'static str, step: Step) -> (Self, Arc<AtomicU32>) {
+            let runs = Arc::new(AtomicU32::new(0));
+            let collector = Self {
+                name,
+                run: 0,
+                runs: Arc::clone(&runs),
+                step,
+            };
+            (collector, runs)
+        }
+    }
+
+    #[async_trait]
+    impl Collector for Scripted {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn run(&mut self, _: Sender<AgentEvent>, _: String, _: String) -> Result<()> {
+            self.run += 1;
+            self.runs.store(self.run, Ordering::SeqCst);
+            // The panic must be caught in a later poll as well.
+            tokio::task::yield_now().await;
+            (self.step)(self.run)
+        }
+    }
+
+    fn detector(name: &str) -> crate::telemetry::detectors::Detector {
+        crate::telemetry::detectors::snapshot(&crate::telemetry::coverage::snapshot())
+            .detectors
+            .into_iter()
+            .find(|d| d.id == name)
+            .unwrap()
+    }
+
+    fn is_marked_failed(name: &str) -> bool {
+        crate::telemetry::coverage::snapshot()
+            .failed_collectors
+            .iter()
+            .any(|n| n == name)
+    }
+
+    #[tokio::test]
+    async fn a_panic_is_a_failure_and_the_collector_runs_again_with_its_state() {
+        let (c, runs) = Scripted::new("SupervisorTestPanic", |run| match run {
+            1 | 2 => panic!("simulated collector failure"),
+            _ => Ok(()),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        supervise(c, tx, "a".into(), "h".into(), fast(), true).await;
+        // The count lives in the collector, so 3 also says it was kept.
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        let d = detector("SupervisorTestPanic");
+        assert_eq!(d.counters.get("faults"), Some(&2));
+        assert_eq!(d.counters.get("starts"), Some(&3));
+        assert!(!is_marked_failed("SupervisorTestPanic"));
+    }
+
+    #[tokio::test]
+    async fn a_panicked_collector_is_reported_with_its_cause() {
+        let (c, _) = Scripted::new("SupervisorTestPanicked", |_| panic!("simulated"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        supervise(c, tx, "a".into(), "h".into(), fast(), false).await;
+        let d = detector("SupervisorTestPanicked");
+        assert_eq!(
+            d.state,
+            crate::telemetry::detectors::DetectorState::DisabledFault
+        );
+        assert_eq!(d.cause.as_deref(), Some("panicked"));
+        assert!(is_marked_failed("SupervisorTestPanicked"));
+        crate::telemetry::coverage::set_collector_failed("SupervisorTestPanicked", false);
+    }
+
+    #[tokio::test]
+    async fn a_permanent_failure_is_not_retried_and_stays_reported() {
+        let (c, runs) = Scripted::new("SupervisorTestPermanent", |_| {
+            Err(anyhow!("EPERM")
+                .context(Permanent("permission_denied"))
+                .context("open the sensor"))
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(c, tx, "a".into(), "h".into(), fast(), true),
+        )
+        .await
+        .expect("a permanent failure must end the supervision");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let d = detector("SupervisorTestPermanent");
+        assert_eq!(
+            d.state,
+            crate::telemetry::detectors::DetectorState::DisabledFault
+        );
+        assert_eq!(d.cause.as_deref(), Some("permission_denied"));
+        assert!(is_marked_failed("SupervisorTestPermanent"));
+        crate::telemetry::coverage::set_collector_failed("SupervisorTestPermanent", false);
+    }
+
+    /// Both ways the agent stops: the pipeline closes, or the task is aborted.
+    #[tokio::test]
+    async fn the_wait_for_a_restart_does_not_hold_up_the_shutdown() {
+        let waits = RestartPolicy {
+            initial_delay: Duration::from_secs(3600),
+            max_delay: Duration::from_secs(3600),
+            stable_after: Duration::from_secs(60),
+        };
+        for abort in [false, true] {
+            let (c, runs) = Scripted::new("SupervisorTestShutdown", |_| Err(anyhow!("boom")));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let task = tokio::spawn(supervise(c, tx, "a".into(), "h".into(), waits, true));
+            while runs.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!task.is_finished());
+            if abort {
+                task.abort();
+                // The consumer sees the end only when every sender is gone.
+                let end = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+                assert!(end.expect("a sender survived the abort").is_none());
+            } else {
+                drop(rx);
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .expect("the supervisor kept waiting for the restart")
+                    .unwrap();
+            }
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        }
+        crate::telemetry::coverage::set_collector_failed("SupervisorTestShutdown", false);
+    }
+
+    /// A restarted collector is reported as restarting until it was stable.
+    #[tokio::test]
+    async fn the_failed_mark_goes_once_the_restarted_collector_is_stable() {
+        struct Recovers {
+            failed: bool,
+        }
+        #[async_trait]
+        impl Collector for Recovers {
+            fn name(&self) -> &'static str {
+                "SupervisorTestRecovers"
+            }
+            async fn run(&mut self, tx: Sender<AgentEvent>, _: String, _: String) -> Result<()> {
+                if !std::mem::replace(&mut self.failed, true) {
+                    return Err(anyhow!("boom"));
+                }
+                tx.closed().await;
+                Ok(())
+            }
+        }
+        let policy = RestartPolicy {
+            stable_after: Duration::from_millis(300),
+            ..fast()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let c = Recovers { failed: false };
+        let task = tokio::spawn(supervise(c, tx, "a".into(), "h".into(), policy, true));
+        let name = "SupervisorTestRecovers";
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(detector(name).cause.as_deref(), Some("restarting"));
+        for _ in 0..500 {
+            if !is_marked_failed(name) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!is_marked_failed(name));
+        assert_eq!(
+            detector(name).state,
+            crate::telemetry::detectors::DetectorState::Enabled
+        );
+        drop(rx);
+        task.await.unwrap();
     }
 
     #[tokio::test]

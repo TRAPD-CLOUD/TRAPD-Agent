@@ -632,7 +632,7 @@ impl Collector for EbpfExecCollector {
                 set_process_sensor("polling");
             }
         }
-        result
+        result.map_err(super::host_limits::ebpf_error)
     }
 }
 

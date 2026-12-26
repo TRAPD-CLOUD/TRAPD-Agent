@@ -77,10 +77,6 @@ pub trait Collector: Send + Sync + 'static {
 }
 
 /// Record a collector failure in metrics and coverage.
-pub(super) fn report_failure(name: &str) {
-    report_failure_with(name, "exited_with_error");
-}
-
 fn report_failure_with(name: &str, cause: &'static str) {
     crate::telemetry::metrics::metrics().collector_failed();
     if name == "WindowsProcessCollector" {
@@ -89,38 +85,6 @@ fn report_failure_with(name: &str, cause: &'static str) {
     }
     crate::telemetry::coverage::set_collector_failed(name, true);
     crate::telemetry::detectors::faulted(name, cause);
-}
-
-/// Tokio isolates a task panic. Record the lost collector even when its owner
-/// is waiting for service shutdown rather than polling the task handle.
-pub(crate) struct ObservePanic(pub(crate) &'static str);
-
-impl Drop for ObservePanic {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            report_failure_with(self.0, "panicked");
-        }
-    }
-}
-
-#[cfg(test)]
-mod panic_tests {
-    use super::ObservePanic;
-
-    #[tokio::test]
-    async fn unwinding_marks_the_collector_failed_but_cancellation_does_not() {
-        let result = tokio::spawn(async {
-            let _guard = ObservePanic("test-unwind");
-            panic!("simulated collector failure");
-        })
-        .await;
-        assert!(result.unwrap_err().is_panic());
-        drop(ObservePanic("test-normal-drop"));
-        let failed = crate::telemetry::coverage::snapshot().failed_collectors;
-        assert!(failed.iter().any(|name| name == "test-unwind"));
-        assert!(!failed.iter().any(|name| name == "test-normal-drop"));
-        crate::telemetry::coverage::set_collector_failed("test-unwind", false);
-    }
 }
 
 // OS-neutral collectors (sysinfo-backed), shared by every platform build.
@@ -170,8 +134,7 @@ pub mod win_api_integrity;
 // Scans of one process on a trigger: queue, schedule, rate limit (pure).
 pub mod win_scan_trigger;
 
-// Restart-with-backoff wrapper for collectors; used by the Windows runtime.
-#[cfg(any(target_os = "windows", test))]
+// Restart-with-backoff wrapper for collectors, used by both runtimes.
 pub mod supervisor;
 
 // Device attach/detach parsing and bookkeeping shared by Linux and Windows.

@@ -547,52 +547,65 @@ impl Collector for ContainerWatchCollector {
             info!("containerwatch: cgroup v2 not mounted, container lifecycle unavailable");
             return Ok(());
         }
+        crate::telemetry::coverage::set_collector_failed(
+            "ContainerWatchCollector/cgroup-v2",
+            false,
+        );
         let (ctx, mut crx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
         let root2 = root.clone();
-        std::thread::spawn(move || {
-            let mut w = match Watcher::new(root2.clone()) {
-                Ok(w) => w,
-                Err(e) => {
-                    crate::telemetry::coverage::set_collector_failed(
-                        "ContainerWatchCollector/inotify",
-                        true,
-                    );
-                    warn!("containerwatch: inotify init failed: {e}");
-                    return;
-                }
-            };
-            info!(
-                watches = w.watch_count(),
-                "containerwatch: watching cgroup tree"
-            );
-            loop {
-                if ctx.is_closed() {
-                    return;
-                }
-                let mut fd = libc::pollfd {
-                    fd: w.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `fd` is a valid pollfd for the duration of the call.
-                unsafe { libc::poll(&mut fd, 1, POLL_MS) };
-                for l in w.step(Instant::now()) {
-                    if !crate::pipeline::try_emit(
-                        &ctx,
-                        to_event(&agent_id, &hostname, &root2, &l),
-                        "containerwatch",
-                    ) && ctx.is_closed()
-                    {
+        // The thread ends when `crx` is dropped, within one poll.
+        std::thread::Builder::new()
+            .name("containerwatch".into())
+            .spawn(move || {
+                let mut w = match Watcher::new(root2.clone()) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        crate::telemetry::coverage::set_collector_failed(
+                            "ContainerWatchCollector/inotify",
+                            true,
+                        );
+                        warn!("containerwatch: inotify init failed: {e}");
                         return;
                     }
+                };
+                crate::telemetry::coverage::set_collector_failed(
+                    "ContainerWatchCollector/inotify",
+                    false,
+                );
+                info!(
+                    watches = w.watch_count(),
+                    "containerwatch: watching cgroup tree"
+                );
+                loop {
+                    if ctx.is_closed() {
+                        return;
+                    }
+                    let mut fd = libc::pollfd {
+                        fd: w.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `fd` is a valid pollfd for the duration of the call.
+                    unsafe { libc::poll(&mut fd, 1, POLL_MS) };
+                    for l in w.step(Instant::now()) {
+                        if !crate::pipeline::try_emit(
+                            &ctx,
+                            to_event(&agent_id, &hostname, &root2, &l),
+                            "containerwatch",
+                        ) && ctx.is_closed()
+                        {
+                            return;
+                        }
+                    }
                 }
-            }
-        });
+            })?;
         while let Some(ev) = crx.recv().await {
             if tx.send(ev).await.is_err() {
-                break;
+                return Ok(());
             }
         }
+        // It only gives up on its own after a failure (logged there).
+        anyhow::ensure!(tx.is_closed(), "the cgroup watch ended");
         Ok(())
     }
 }

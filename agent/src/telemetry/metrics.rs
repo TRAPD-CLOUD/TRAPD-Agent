@@ -254,9 +254,14 @@ impl Metrics {
         self.ebpf_events_received.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn ebpf_events_lost(&self) -> u64 {
+        self.ebpf_events_lost.load(Ordering::Relaxed)
+    }
+
     /// Absolute kernel-drop total, as read from the eBPF `DROPPED` map.
     ///
-    /// The map counters are monotonic since agent start, so this is a `set`
+    /// The total is monotonic since agent start, so this is a `set`
     /// rather than an `add`; the delta is also folded into the per-reason drop
     /// breakdown under [`DropReason::KernelRingbufferFull`].
     pub fn set_ebpf_events_lost(&self, total: u64) {

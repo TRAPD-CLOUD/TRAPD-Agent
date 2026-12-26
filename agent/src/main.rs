@@ -55,8 +55,6 @@ use collectors::logs::LogCollector;
 #[cfg(target_os = "linux")]
 use collectors::system::SystemCollector;
 #[cfg(target_os = "linux")]
-use collectors::Collector;
-#[cfg(target_os = "linux")]
 use config::{AgentConfig, ConfigPuller};
 #[cfg(target_os = "linux")]
 use heartbeat::Heartbeat;
@@ -155,20 +153,9 @@ async fn main() -> Result<()> {
     }
 
     // `trapd-agent uninstall` — remove every host artifact the agent planted.
-    // On Windows that is the honeytoken decoy files + the registry decoys;
-    // Linux honeytokens are deployed/revoked over the signed command channel,
-    // so there is nothing to clean up locally.
+    // Honeytokens are deployed/revoked over the signed command channel, so
+    // there is nothing to clean up locally. (Windows: `winsvc::entry`.)
     if subcommand == Some("uninstall") {
-        #[cfg(target_os = "windows")]
-        {
-            paths::init_state_dir()?;
-            collectors::windows::honeytokens::uninstall();
-            crate::deception::activity::ActivityStore::purge(
-                &crate::deception::activity::state_path(),
-            );
-            info!("Uninstall cleanup complete (honeytoken files + registry decoys + activity profile removed)");
-        }
-        #[cfg(not(target_os = "windows"))]
         info!("Uninstall: no local honeytoken artifacts on this platform — nothing to do");
         return Ok(());
     }
@@ -391,8 +378,6 @@ async fn main() -> Result<()> {
     if let Ok(cfg) = agent_config.read() {
         selfprotect::network_guard::signed_pins::apply_signed_config(&cfg);
     }
-    #[cfg(windows)]
-    selfprotect::local_log::init_policy(Arc::clone(&agent_config));
     if let Ok(cfg) = agent_config.read() {
         apply_runtime_policy(&cfg);
     }
@@ -507,27 +492,17 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Each sensor has an independent failure domain and backoff.
     macro_rules! spawn_collector {
         ($collector:expr) => {{
-            let mut c = $collector;
-            let tx2 = tx.clone();
-            let aid = agent_id.clone();
-            let host = hostname.clone();
-            let cname = c.name();
-            handles.push(tokio::spawn(async move {
-                let _observe_panic = collectors::ObservePanic(cname);
-                telemetry::detectors::started(cname);
-                let result = c.run(tx2, aid, host).await;
-                if result.is_ok() {
-                    telemetry::detectors::finished(cname);
-                }
-                if let Err(e) = result {
-                    // A collector that exits is a blind spot, so it is counted
-                    // and surfaced in health rather than only logged.
-                    error!("{cname} exited with error: {e:#}");
-                    collectors::report_failure(cname);
-                }
-            }));
+            handles.push(tokio::spawn(collectors::supervisor::supervise(
+                $collector,
+                tx.clone(),
+                agent_id.clone(),
+                hostname.clone(),
+                collectors::supervisor::RestartPolicy::default(),
+                true,
+            )));
         }};
     }
 
@@ -574,48 +549,16 @@ async fn main() -> Result<()> {
         // sightings, when available, add the checks that see below both views.
         spawn_collector!(RootkitCollector::new());
         // Passive DNS-response + TLS-handshake capture (AF_PACKET). Best-effort:
-        // needs CAP_NET_RAW; logs and exits cleanly without it while the rest run.
+        // needs CAP_NET_RAW; stays off without it while the rest run.
         spawn_collector!(collectors::linux::packet_capture::PacketCaptureCollector::new());
 
-        let tx_ap = tx.clone();
-        let aid = agent_id.clone();
-        let host = hostname.clone();
-        handles.push(tokio::spawn(async move {
-            selfprotect::anti_ptrace::run(tx_ap, aid, host).await;
-        }));
+        spawn_collector!(selfprotect::anti_ptrace::AntiPtraceMonitor::default());
         // L3: periodic process-integrity self-checks (mappings, preload,
         // tracer). `anti_ptrace` above stays the 10 s fast path for TracerPid.
         spawn_collector!(selfprotect::process_integrity::ProcessIntegrityMonitor::new());
-    }
-
-    // Windows: OS-neutral system snapshots, a sysinfo-based process collector
-    // (create/terminate telemetry feeding the shared detection engine), and the
-    // honeytoken sentinel (decoy files via ReadDirectoryChangesW + registry
-    // decoys via RegNotifyChangeKeyValue). All of it emits the same OS-neutral
-    // events as the Linux agent, through the same pipeline → spool → ingest path.
-    #[cfg(target_os = "windows")]
-    {
-        spawn_collector!(SystemCollector::new());
-        spawn_collector!(
-            collectors::windows::sensor_supervisor::SensorSupervisor::new(Arc::clone(
-                &agent_config
-            ))
-        );
-        spawn_collector!(collectors::windows::device::DeviceCollector::new(
-            Arc::clone(&agent_config)
-        ));
-        spawn_collector!(collectors::windows::eventlog::EventLogCollector::new(
-            Arc::clone(&agent_config),
-            !offline
-        ));
-        crate::deception::activity::set_enabled(
-            agent_config
-                .read()
-                .map(|c| c.deception_activity_learning_enabled)
-                .unwrap_or(false),
-        );
-        spawn_collector!(collectors::windows::honeytokens::HoneytokenCollector::new(
-            Arc::clone(&agent_config)
+        // Reports what stopped beating (consumer, encryption worker).
+        handles.push(tokio::spawn(
+            selfprotect::runtime_guard::run_health_watchdog(),
         ));
     }
 
@@ -656,11 +599,16 @@ async fn main() -> Result<()> {
     info!(?reduction, "event reduction (off unless set in agent.env)");
     let reducer = Arc::new(Mutex::new(pipeline::reduce::Reducer::new(&reduction)));
     let reducer_for_consumer = Arc::clone(&reducer);
+    telemetry::liveness::expect("pipeline_consumer", CONSUMER_MAX_SILENCE);
     let mut consumer = tokio::spawn(async move {
         let reducer = reducer_for_consumer;
+        // Wakes an idle consumer, so that a missing beat means it is stuck.
+        let mut idle = tokio::time::interval(CONSUMER_MAX_SILENCE / 6);
+        idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut checkpoints = detection::CheckpointTracker::default();
         let mut batch = Vec::with_capacity(pipeline::MAX_BATCH);
         loop {
+            telemetry::liveness::beat("pipeline_consumer");
             let held_until = lock_reducer(&reducer)
                 .next_deadline()
                 .map(tokio::time::Instant::from_std);
@@ -678,6 +626,7 @@ async fn main() -> Result<()> {
                     let due = lock_reducer(&reducer).flush_due(std::time::Instant::now());
                     deliver_batch(ObservedBatch::of(due), &mode, &buf_for_consumer, &siem_fwd).await;
                 }
+                _ = idle.tick() => {}
             }
         }
         let rest = lock_reducer(&reducer).flush_all();
@@ -892,6 +841,11 @@ async fn main() -> Result<()> {
     // hang the exit. All state worth keeping is persisted above.
     std::process::exit(0);
 }
+
+/// The event consumer is reported as stalled after this long without a beat
+/// (as on Windows).
+#[cfg(target_os = "linux")]
+const CONSUMER_MAX_SILENCE: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// How long shutdown waits for the event consumer to drain what is queued.
 #[cfg(target_os = "linux")]
