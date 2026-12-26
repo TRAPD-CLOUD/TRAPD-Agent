@@ -556,6 +556,10 @@ async fn main() -> Result<()> {
         // L3: periodic process-integrity self-checks (mappings, preload,
         // tracer). `anti_ptrace` above stays the 10 s fast path for TracerPid.
         spawn_collector!(selfprotect::process_integrity::ProcessIntegrityMonitor::new());
+        // Reports what stopped beating (consumer, encryption worker).
+        handles.push(tokio::spawn(
+            selfprotect::runtime_guard::run_health_watchdog(),
+        ));
     }
 
     // Weak: the liveness echo must not keep the pipeline open at shutdown.
@@ -595,11 +599,16 @@ async fn main() -> Result<()> {
     info!(?reduction, "event reduction (off unless set in agent.env)");
     let reducer = Arc::new(Mutex::new(pipeline::reduce::Reducer::new(&reduction)));
     let reducer_for_consumer = Arc::clone(&reducer);
+    telemetry::liveness::expect("pipeline_consumer", CONSUMER_MAX_SILENCE);
     let mut consumer = tokio::spawn(async move {
         let reducer = reducer_for_consumer;
+        // Wakes an idle consumer, so that a missing beat means it is stuck.
+        let mut idle = tokio::time::interval(CONSUMER_MAX_SILENCE / 6);
+        idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut checkpoints = detection::CheckpointTracker::default();
         let mut batch = Vec::with_capacity(pipeline::MAX_BATCH);
         loop {
+            telemetry::liveness::beat("pipeline_consumer");
             let held_until = lock_reducer(&reducer)
                 .next_deadline()
                 .map(tokio::time::Instant::from_std);
@@ -617,6 +626,7 @@ async fn main() -> Result<()> {
                     let due = lock_reducer(&reducer).flush_due(std::time::Instant::now());
                     deliver_batch(ObservedBatch::of(due), &mode, &buf_for_consumer, &siem_fwd).await;
                 }
+                _ = idle.tick() => {}
             }
         }
         let rest = lock_reducer(&reducer).flush_all();
@@ -831,6 +841,11 @@ async fn main() -> Result<()> {
     // hang the exit. All state worth keeping is persisted above.
     std::process::exit(0);
 }
+
+/// The event consumer is reported as stalled after this long without a beat
+/// (as on Windows).
+#[cfg(target_os = "linux")]
+const CONSUMER_MAX_SILENCE: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// How long shutdown waits for the event consumer to drain what is queued.
 #[cfg(target_os = "linux")]
