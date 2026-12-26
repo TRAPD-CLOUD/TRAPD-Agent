@@ -143,6 +143,7 @@ jobs:
       - run: python3 scripts/test-release-cdn.py
       - run: python3 scripts/test-compat-proof.py
       - run: python3 scripts/test-workflow-pins.py
+      - run: python3 scripts/test-ignored-tests.py
 
   # RustSec advisory scan of Cargo.lock. cargo-audit (not cargo-deny): we only
   # need the advisory check, it needs no config file, and a prebuilt binary
