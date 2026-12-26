@@ -900,15 +900,20 @@ impl Tracker {
         let cwd = std::fs::read_link(format!("/proc/{}/cwd", who.pid)).ok();
         let root = self.root_of(who).filter(|_| runs(who));
         let Some(root) = root else {
-            // Gone: a child starts with the view of its parent.
+            // Gone: a child starts with the view of its parent. That one can be gone
+            // too, as the shell that `xargs` starts for each file.
             if let Some(view) = self.views.get(&who) {
                 return Some(view.clone());
             }
-            let parent = self.parent(who).filter(|p| p.pid > 1)?;
-            if runs(parent) {
-                return self.view(parent);
+            for above in self.chain(who).into_iter().skip(1) {
+                if runs(above) {
+                    return self.view(above);
+                }
+                if let Some(view) = self.views.get(&above) {
+                    return Some(view.clone());
+                }
             }
-            return self.views.get(&parent).cloned();
+            return None;
         };
         let mut view = View {
             root,
@@ -2443,6 +2448,32 @@ mod tests {
         };
         assert!(d.evidence.get("process_start_time").is_none());
         assert_eq!(d.evidence["process_exited"], true);
+    }
+
+    /// `xargs` with a shell per file: the tool and its shell are gone before the
+    /// record is handled, and only the process above them says where it was.
+    #[test]
+    fn a_tool_whose_parent_is_gone_too_is_placed_by_the_one_above() {
+        let mut f = Fixture::new();
+        let above = f.who;
+        // No process has such a number.
+        let gone = |i: usize| Key {
+            pid: i32::MAX - i as i32,
+            start: 1,
+        };
+        for i in 0..FILES {
+            let (shell, tool) = (gone(2 * i), gone(2 * i + 1));
+            for (child, parent) in [(shell, above), (tool, shell)] {
+                f.tracker.record(Record::Fork { child, parent });
+            }
+            f.who = tool;
+            f.open(format!("{i}.txt"), RDWR);
+            let path = f.path(&format!("{i}.txt"));
+            std::fs::write(&path, noise()).unwrap();
+        }
+        f.who = above;
+        assert_eq!(f.found(), 1);
+        assert_eq!(f.tracker.findings[0].named.key, above);
     }
 
     /// Someone holds old descriptors of files that a process of root opens. Only
