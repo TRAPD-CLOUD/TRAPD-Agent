@@ -138,6 +138,17 @@ class ReleaseArtifacts(unittest.TestCase):
                 self.assertIn(f"          path: ${{{{ runner.temp }}}}/compat-in/{name}\n", block)
                 self.assertNotIn("continue-on-error", block)
 
+    def test_the_msi_statement_is_signed_checked_and_published(self):
+        bundle = "release-windows-msi.bundle.json"
+        sign = step(self.RELEASE, "Sign v2 release bundles (opt-in)")
+        self.assertRegex(sign, rf"--os windows-msi [^>]*--file trapd-agent-windows-x86_64\.msi [^>]*> {re.escape(bundle)}")
+        self.assertRegex(sign, rf"--bundle {re.escape(bundle)} [^>]*--expect-os windows-msi [^>]*--artifact trapd-agent-windows-x86_64\.msi")
+        self.assertIn(bundle, step(self.RELEASE, "Require v2 bundles from release epoch 1"))
+        self.assertIn(f"            {bundle}\n", step(self.RELEASE, "Create GitHub Release"))
+        # "windows" is what agents accept as their own platform.
+        statements = sign.split("cargo run ")
+        self.assertFalse([s for s in statements if ".msi" in s.split("> release")[0] and "--os windows " in s])
+
 
 if __name__ == "__main__":
     unittest.main()

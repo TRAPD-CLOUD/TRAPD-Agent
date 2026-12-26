@@ -219,7 +219,9 @@ It promotes the same artifacts, nothing is rebuilt:
    warning with the actor in the run log. Remove that input once signing works;
 1. checks that the GitHub release exists and carries a valid compatibility
    attestation ("Compatibility proof" above), and that the CDN has the complete
-   release (`SHA256SUMS`, `release-linux.json`);
+   release (`SHA256SUMS`, `release-linux.json` and, for every version after
+   0.7.16, `release-windows-msi.bundle.json`: the console's Windows installer
+   refuses a release without it, so v0.7.17 to v0.8.7 cannot become stable);
 2. writes `agent/channels/stable.json` and invalidates `/agent/channels/*`,
    then reads the pointer back through the CDN;
 3. marks the GitHub release as a full release and as latest, and renames it
@@ -422,25 +424,42 @@ installs, it never weakens them):
    console (`frontend/config/agent-install/install.sh` in the TRAPD repo) and
    deploy it.
 3. Only then set `vars.TRAPD_PUBLISH_V2_BUNDLES=true`. The release job then
-   signs `release-linux.bundle.json`, `release-updater.bundle.json` and
-   `release-windows.bundle.json` (`trapd-agent-windows-x86_64.exe`), checks
+   signs `release-linux.bundle.json`, `release-updater.bundle.json`,
+   `release-windows.bundle.json` (`trapd-agent-windows-x86_64.exe`) and
+   `release-windows-msi.bundle.json` (the MSI), checks
    each with the freshly built verifier against the compiled root set (an
    empty root set fails the release), publishes them and registers the Linux
    and Windows agent bundles with the backend. `scripts/release-cdn.sh`
-   uploads all three or none.
+   uploads the first three together or not at all.
 
 Until step 2 is deployed a release must not carry bundles, and v2-only
 releases (no v1 statements) must not be pointed at by the channels installers
 read: installers pinned before step 2 only understand v1. The Windows
 installer (`install.ps1`) verifies the MSI by SHA-256 and Authenticode
-thumbprint and is unchanged; the Windows bundle is consumed only by the
-agent's self-update (via the backend directive).
+thumbprint and is unchanged; `release-windows.bundle.json` is consumed only by
+the agent's self-update (via the backend directive).
+
+**MSI statement:** the console's own Windows installer (`/install.ps1`,
+`frontend/lib/api/agent-installer.ts` in the TRAPD repo) checks the MSI against
+`release-windows-msi.bundle.json` with `trapd-verify-release-windows-x86_64.exe`,
+which it pins by tag and SHA-256. The statement names `os` `windows-msi`, so no
+agent accepts it as a self-update. It is never registered in the backend. The
+console accepts exactly one release without it, 0.7.16, whose MSI digest it
+pins. Do not switch `vars.TRAPD_PUBLISH_V2_BUNDLES` off again: a release
+without the bundle cannot become stable. Check a published one with:
+
+```sh
+./trapd-verify-release-linux-x86_64 --bundle release-windows-msi.bundle.json \
+  --artifact trapd-agent-windows-x86_64.msi --expect-version X.Y.Z \
+  --expect-os windows-msi --expect-arch x86_64 \
+  --expect-asset-name trapd-agent-windows-x86_64.msi
+```
 
 **Fail-closed epoch guard:** a build with `BUILD_RELEASE_EPOCH >= 1` refuses
 v1 statements, so its successors reach Linux and Windows hosts only as v2
 bundles. The release job reads the constant from
 `agent/src/update/trust_state.rs` and refuses to publish such a build unless
-all three bundles were signed (`vars.TRAPD_PUBLISH_V2_BUNDLES=true`).
+all four bundles were signed (`vars.TRAPD_PUBLISH_V2_BUNDLES=true`).
 
 **Transition:**
 

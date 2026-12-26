@@ -33,7 +33,13 @@ STATEMENTS=(release-statements.ndjson release-linux.json release-updater.json)
 # Optional, uploaded after the artifacts and before STATEMENTS. Installers treat
 # published v2 bundles as mandatory, so the bundles come as a set or not at all.
 V2_BUNDLES=(release-linux.bundle.json release-updater.bundle.json release-windows.bundle.json)
-OPTIONAL_STATEMENTS=("${V2_BUNDLES[@]}" release-verifier.json)
+# Statement for the MSI, read by the console's Windows installer. Not part of
+# V2_BUNDLES: releases up to 0.8.7 carry that set without it.
+MSI_BUNDLE="release-windows-msi.bundle.json"
+# The console pins this version's MSI by digest. It refuses every other release
+# that has no MSI bundle, so stable must not point at one.
+LAST_STABLE_WITHOUT_MSI_BUNDLE="0.7.16"
+OPTIONAL_STATEMENTS=("${V2_BUNDLES[@]}" "$MSI_BUNDLE" release-verifier.json)
 COMPLETION_MARKER="SHA256SUMS"
 
 die() { echo "::error::$*" >&2; exit 1; }
@@ -213,6 +219,10 @@ cmd_set_channel() {
         || die "${tag} is not published on the release CDN (no ${COMPLETION_MARKER})"
     fetch_cdn "${CDN}/${RELEASES}/${tag}/release-linux.json" "$probe/release-linux.json" \
         || die "${tag} has no release-linux.json on the release CDN"
+    if [[ "$channel" == stable ]] && version_lt "$LAST_STABLE_WITHOUT_MSI_BUNDLE" "$version"; then
+        fetch_cdn "${CDN}/${RELEASES}/${tag}/${MSI_BUNDLE}" "$probe/${MSI_BUNDLE}" \
+            || die "${tag} has no ${MSI_BUNDLE} on the release CDN; the console's Windows installer would refuse it. Cut a new version."
+    fi
     rm -rf "$probe"
 
     current="$(current_pointer_version "$channel")"

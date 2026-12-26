@@ -783,7 +783,18 @@ jobs:
             --version "${version}" --os windows --arch x86_64 --tag "${GITHUB_REF_NAME}" \
             --asset-name trapd-agent-windows-x86_64.exe --file trapd-agent-windows-x86_64.exe \
             > release-windows.bundle.json
+          # The MSI, for installers (the console's install.ps1). Its os is
+          # "windows-msi", not "windows": agents compare os with their own
+          # platform, so this statement can never pass as a self-update and
+          # replace trapd-agent.exe with an MSI. Never registered in the backend.
+          cargo run --release -q -p xtask -- sign-release --v2 --delegation delegation.json \
+            --version "${version}" --os windows-msi --arch x86_64 --tag "${GITHUB_REF_NAME}" \
+            --asset-name trapd-agent-windows-x86_64.msi --file trapd-agent-windows-x86_64.msi \
+            > release-windows-msi.bundle.json
           rm delegation.json
+          ./trapd-verify-release-linux-x86_64 --bundle release-windows-msi.bundle.json \
+            --expect-version "${version}" --expect-os windows-msi --expect-arch x86_64 \
+            --expect-asset-name trapd-agent-windows-x86_64.msi --artifact trapd-agent-windows-x86_64.msi
           ./trapd-verify-release-linux-x86_64 --bundle release-windows.bundle.json \
             --expect-version "${version}" --expect-os windows --expect-arch x86_64 \
             --expect-asset-name trapd-agent-windows-x86_64.exe --artifact trapd-agent-windows-x86_64.exe
@@ -805,6 +816,7 @@ jobs:
             echo "TRAPD_VERIFIER_SHA256_X86_64=\"$(sha256sum trapd-verify-release-linux-x86_64 | awk '{print $1}')\""
             echo "TRAPD_VERIFIER_SHA256_AARCH64=\"$(sha256sum trapd-verify-release-linux-aarch64 | awk '{print $1}')\""
             echo '```'
+            echo "Windows (WINDOWS_VERIFIER in the console's frontend/lib/api/agent-installer.ts): \`$(sha256sum trapd-verify-release-windows-x86_64.exe | awk '{print $1}')\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Require v2 bundles from release epoch 1
@@ -823,7 +835,7 @@ jobs:
             echo "BUILD_RELEASE_EPOCH is 0: v2 bundles optional."
             exit 0
           fi
-          for b in release-linux.bundle.json release-updater.bundle.json release-windows.bundle.json; do
+          for b in release-linux.bundle.json release-updater.bundle.json release-windows.bundle.json release-windows-msi.bundle.json; do
             if [ ! -s "${b}" ]; then
               echo "::error::BUILD_RELEASE_EPOCH is ${epoch} but ${b} was not signed (vars.TRAPD_PUBLISH_V2_BUNDLES must be true)"
               exit 1
@@ -863,6 +875,7 @@ jobs:
             release-linux.bundle.json
             release-updater.bundle.json
             release-windows.bundle.json
+            release-windows-msi.bundle.json
             trapd-verify-release-linux-x86_64
             trapd-verify-release-linux-x86_64.sha256
             trapd-verify-release-linux-aarch64
