@@ -261,3 +261,22 @@ ETW path; the network stage; a slower disk than this box's.
 Regression tests (fast, no clocks): a burst of exactly `CHANNEL_CAPACITY`
 events with a stalled consumer is not dropped and fully reaches the spool;
 overflow beyond capacity is counted exactly.
+
+### Attack inside an overload (2026-12-26)
+
+The table above predates the small channel and the lanes (`AGENTS.md`, "Lanes").
+`agent/src/pipeline/attack_load.rs` runs the chain of issue #335 inside ten times
+the load the consumer takes, without clocks or threads, through the real
+`try_emit`, consumer batches and durable spool. The steps of the chain follow
+each other, one in every fourth of 200 rounds (50 events), next to 64,000 noise
+events; the spool holds 2,000. Kept means delivered or still queued at the end.
+
+| noise | chain events kept before | after | noise kept before | after |
+|---|---|---|---|---|
+| file events and forks | 0 of 50 | 50 of 50 | 2,800 | 2,750 |
+| connections | 7 of 50 | 50 of 50 | 2,793 | 2,750 |
+| program starts | 7 of 50 | 50 of 50 | 2,793 | 2,750 |
+
+These are deterministic counts, not rates. Not covered: the kernel ring buffers
+(`kernel_ringbuffer_full`), the queue of the Windows ETW callback, and a flood by
+the same program and user as the attack.

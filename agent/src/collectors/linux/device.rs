@@ -205,9 +205,7 @@ impl Collector for DeviceCollector {
                                 Severity::Info,
                                 EventData::Device(data),
                             );
-                            if tx.try_send(ev).is_err() {
-                                metrics().event_dropped(DropReason::UserspaceChannelFull);
-                            }
+                            crate::pipeline::try_emit(&tx, ev, "device");
                         }
                     },
                 }

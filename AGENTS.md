@@ -58,6 +58,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - Test agent: `cargo test --manifest-path agent/Cargo.toml`
 - Clippy: `cargo clippy --manifest-path agent/Cargo.toml -- -D warnings`
 - Build eBPF programs: `cargo xtask build-ebpf --release`
+- `#[ignore]`d tests: every one is listed in `scripts/ignored-tests.txt` with the place where it runs (`python3 scripts/test-ignored-tests.py`). The privileged ones run weekly in `privileged-linux.yml`, by hand with `agent/tests/native_linux_privileged.sh LANE`.
 - eBPF prerequisites: `bpf-linker`, pinned nightly toolchain from `trapd-agent-ebpf/rust-toolchain.toml`, `rust-src`.
 
 ## Runtime Modes
@@ -142,16 +143,48 @@ prefix cannot drive an unbounded allocation during recovery.
 
 The durable spool retains at most 16,384 events and 16 MiB of serialized
 payload. Operators can lower either ceiling with `TRAPD_SPOOL_MAX` or
-`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest bulk** event (see
-`pipeline::is_bulk`: plain file opens, DNS/TLS metadata, fork/exit and file
-create/modify/delete/rename outside `pipeline::is_security_sensitive_path`) is
-evicted first, looking at most 1024 entries from the front; otherwise the
-oldest event goes. Either way it is counted as `persistent_queue_full`: during
-an outage an operator investigating a live incident needs the last few minutes,
-and refusing new events would blind the agent for the rest of the outage. The
-same `is_bulk` classification keeps `RESERVED_CRITICAL_SLOTS` of the collector
-channel free for non-bulk events, so local load noise (issue #335) is shed
-before exec, persistence and credential events.
+`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest bulk** event goes first
+(`pipeline::is_bulk`), wherever it is in the queue. Without bulk events, a source
+that holds more than a quarter of the queue gives up its oldest event
+(`pipeline/fairness.rs`: the program and user of an event, the rule of a finding,
+the directory of a file change), and without such a flood the oldest event goes.
+It is counted as `persistent_queue_full`: during an outage an operator
+investigating a live incident needs the last few minutes, and refusing new events
+would blind the agent for the rest of the outage. No class of events is protected
+for good, see `docs/adr/0001-spool-disk-overflow.md`.
+
+### Lanes: what survives overload
+
+The collector channel holds 64 events. `pipeline::try_emit` never blocks a sensor;
+what finds no slot waits in `pipeline/overflow.rs`, on Linux and Windows, in one
+queue per `pipeline::Lane`, each bounded in bytes:
+
+| Lane | Events | Bytes |
+|---|---|---|
+| `Evidence` | findings, prevention, tampering, honeytokens, watched files, writes to protected paths, privileges gained | 4 MiB |
+| `Activity` | program starts, connections, permissions, paths that cannot be resolved | 8 MiB |
+| `Bulk` | `is_bulk`: other file events, forks | 8 MiB |
+
+- The consumer takes evidence first, then the channel, then activity, then bulk.
+  Activity and bulk keep four of the 32 places of a batch each.
+- A full lane drops from the source that holds most of it, so a flood displaces
+  itself and not the attack hidden in it. A flood by the same program and user as
+  the attack is the same source and is not told apart.
+- Order holds within the activity lane, exits included. Between lanes, and against
+  collectors that use `Sender::send`, it does not: use the time and the process
+  start time of an event, not its position.
+- Captured DNS and TLS never wait, and exits only behind a waiting start.
+- New sensors send with `try_emit`, not `try_send`, which bypasses the lanes.
+
+Dropped events count as `userspace_channel_full`. `security_dropped` in the
+heartbeat's `pipeline` block (`security_events_dropped_total` in the diagnostics
+report) counts those of all full-queue drops that were **not** bulk: above zero the
+agent was overloaded beyond the noise it can shed, and an attack may be missing.
+What the kernel's ring buffers lose is `kernel_ringbuffer_full`; nobody knows what
+that was, so it is not in `security_dropped`.
+
+The gate is `pipeline/attack_load.rs`: the chain of issue #335 inside ten times the
+load the consumer takes. It runs with the normal tests.
 
 A full disk or read-only mount does not stop the agent: the journal is marked
 degraded, collection continues in memory, and the lost durability is logged and

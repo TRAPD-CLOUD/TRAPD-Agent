@@ -599,9 +599,11 @@ async fn main() -> Result<()> {
     info!(?reduction, "event reduction (off unless set in agent.env)");
     let reducer = Arc::new(Mutex::new(pipeline::reduce::Reducer::new(&reduction)));
     let reducer_for_consumer = Arc::clone(&reducer);
+    let overflow_for_consumer = Arc::clone(&overflow);
     telemetry::liveness::expect("pipeline_consumer", CONSUMER_MAX_SILENCE);
     let mut consumer = tokio::spawn(async move {
         let reducer = reducer_for_consumer;
+        let overflow = overflow_for_consumer;
         // Wakes an idle consumer, so that a missing beat means it is stuck.
         let mut idle = tokio::time::interval(CONSUMER_MAX_SILENCE / 6);
         idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -816,6 +818,14 @@ async fn main() -> Result<()> {
         let _ = consumer.await;
         let rest = lock_reducer(&reducer).flush_all();
         deliver_batch(ObservedBatch::of(rest), &mirror, &ring_buffer, &siem).await;
+        // Under load events can still wait; they were accepted, so keep them.
+        let waiting = observe_batch(
+            overflow.take_all(),
+            &mut detection::CheckpointTracker::default(),
+            None,
+            PreventionTee::All,
+        );
+        deliver_batch(waiting, &mirror, &ring_buffer, &siem).await;
     }
 
     mirror.drain().await;

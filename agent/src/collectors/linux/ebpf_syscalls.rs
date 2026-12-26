@@ -1028,9 +1028,7 @@ fn spawn_privilege_check(
                     sev,
                     EventData::PrivilegeChange(data),
                 );
-                if tx.try_send(event).is_err() {
-                    metrics().event_dropped(DropReason::UserspaceChannelFull);
-                }
+                crate::pipeline::try_emit(&tx, event, "privilege_change");
             }
             Verdict::NotEscalated | Verdict::Unprovable => {
                 if verdict == Verdict::Unprovable {

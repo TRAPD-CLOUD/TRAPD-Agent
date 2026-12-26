@@ -155,6 +155,11 @@ struct PipelineCounters {
     /// Events discarded, all reasons.
     dropped_total: u64,
     dropped_by_reason: BTreeMap<String, u64>,
+    /// Subset of `dropped_total`: events that were not bulk telemetry and were
+    /// lost because the channel or the queue was full. Above zero the agent
+    /// was overloaded beyond what it can shed as noise, and an attack in that
+    /// time can be missing. Additive; older backends ignore it.
+    security_dropped: u64,
     /// Generic file events withheld on purpose (noise class or repeat inside
     /// the coalescing window), keyed `reason:class:action`. Not loss. Also
     /// holds the numbered events withheld on purpose, see
@@ -201,6 +206,7 @@ impl PipelineCounters {
             acked: s.transport_events_acknowledged_total,
             dropped_total: s.collector_events_dropped_total,
             dropped_by_reason: s.collector_events_dropped_by_reason.clone(),
+            security_dropped: s.security_events_dropped_total,
             filtered_by_reason: s.fs_events_filtered_by_reason.clone(),
             priority_evicted: s.spool_priority_evicted_total,
             local_mirror_misses_total: s.local_mirror_misses_total,
@@ -826,6 +832,7 @@ mod tests {
             "sent",
             "acked",
             "dropped_total",
+            "security_dropped",
             "replayed_from_disk",
             "queued",
         ] {

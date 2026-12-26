@@ -18,6 +18,7 @@ use crate::telemetry::{metrics::metrics, DropReason};
 
 pub mod backoff;
 pub mod exec_repeat;
+mod fairness;
 pub mod journal;
 #[cfg(any(windows, test))]
 pub mod logical_parent;
@@ -55,34 +56,29 @@ pub const RESERVED_CRITICAL_SLOTS: usize = 16;
 /// A separate batch remains live while output and spool work completes.
 pub const MAX_BATCH: usize = 32;
 
+/// Places of a batch that activity and bulk events each keep while more
+/// important ones wait.
+const BATCH_SHARE: usize = 4;
+
 /// Wait for at least one event, then take everything already queued, up to
 /// [`MAX_BATCH`]. Returns `false` once the channel is closed and drained.
 ///
 /// Cancel-safe: the only await is the first `recv`, and `batch` is untouched
 /// until it completes, so dropping this future (e.g. in a `select!`) loses
 /// nothing.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub async fn next_batch(rx: &mut mpsc::Receiver<AgentEvent>, batch: &mut Vec<AgentEvent>) -> bool {
     next_batch_with(rx, None, batch).await
 }
 
-/// [`next_batch`] for a channel with an [`overflow`]: events of the channel go
-/// first, the batch is filled up with waiting bulk events.
+/// [`next_batch`] for a channel with an [`overflow`], see [`fill_batch`].
 pub async fn next_batch_with(
     rx: &mut mpsc::Receiver<AgentEvent>,
-    overflow: Option<&overflow::BulkOverflow>,
+    overflow: Option<&overflow::Overflow>,
     batch: &mut Vec<AgentEvent>,
 ) -> bool {
     loop {
-        while batch.len() < MAX_BATCH {
-            match rx.try_recv() {
-                Ok(event) => batch.push(event),
-                Err(_) => break,
-            }
-        }
-        if let Some(overflow) = overflow {
-            overflow.drain_into(batch, MAX_BATCH);
-        }
+        fill_batch(rx, overflow, batch);
         if !batch.is_empty() {
             return true;
         }
@@ -97,14 +93,43 @@ pub async fn next_batch_with(
                 Some(event) => batch.push(event),
                 None => {
                     // Closed: only what still waits is left.
-                    if let Some(overflow) = overflow {
-                        overflow.drain_into(batch, MAX_BATCH);
-                    }
+                    fill_batch(rx, overflow, batch);
                     return !batch.is_empty();
                 }
             },
             () = added => {}
         }
+    }
+}
+
+/// Take what is there, without waiting: evidence first, then the channel, then
+/// the activity that queued up behind it, then bulk. Every kind that waits
+/// keeps a few places of the batch, so that none starves behind another.
+fn fill_batch(
+    rx: &mut mpsc::Receiver<AgentEvent>,
+    overflow: Option<&overflow::Overflow>,
+    batch: &mut Vec<AgentEvent>,
+) {
+    let mut channel = |batch: &mut Vec<AgentEvent>, limit: usize| {
+        while batch.len() < limit {
+            match rx.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(_) => break,
+            }
+        }
+    };
+    let Some(overflow) = overflow else {
+        return channel(batch, MAX_BATCH);
+    };
+    for (evidence, activity) in [
+        (MAX_BATCH - 2 * BATCH_SHARE, MAX_BATCH - BATCH_SHARE),
+        // Places nobody claimed.
+        (MAX_BATCH, MAX_BATCH),
+    ] {
+        overflow.drain_into(Lane::Evidence, batch, evidence);
+        channel(batch, activity);
+        overflow.drain_into(Lane::Activity, batch, activity);
+        overflow.drain_into(Lane::Bulk, batch, MAX_BATCH);
     }
 }
 
@@ -147,35 +172,111 @@ pub fn emit_startup_finding(
 ///
 /// Accepted events are counted by the consumer, not here — see [`accepted`].
 pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, mut event: AgentEvent, source: &str) -> bool {
+    let overflow = overflow::of(tx);
+    let queue_up = overflow.as_ref().is_some_and(|o| o.activity_waits());
     // Fold identical execs once half the channel is taken, so an exec loop of
     // a benign binary cannot crowd out the events it is meant to hide.
-    let under_pressure = tx.capacity() <= tx.max_capacity() / 2;
+    let under_pressure = queue_up || tx.capacity() <= tx.max_capacity() / 2;
     if exec_repeat::check_global(&mut event, under_pressure) == exec_repeat::Verdict::Fold {
         metrics().event_dropped(DropReason::ExecRepeatFolded);
         return true;
     }
-    if is_bulk(&event) && tx.capacity() <= RESERVED_CRITICAL_SLOTS && !tx.is_closed() {
-        let event = match overflow::keep(tx, event) {
+    let lane = lane(&event);
+    let no_slot = match lane {
+        Lane::Evidence => false,
+        Lane::Activity => queue_up,
+        Lane::Bulk => {
+            tx.capacity() <= RESERVED_CRITICAL_SLOTS
+                || (queue_up && matches!(event.data, crate::schema::EventData::ProcessTerminate(_)))
+        }
+    };
+    let event = if no_slot && !tx.is_closed() {
+        event
+    } else {
+        match tx.try_send(event) {
             Ok(()) => return true,
-            Err(event) => event,
-        };
+            Err(mpsc::error::TrySendError::Full(event)) => event,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                // The consumer is gone — shutdown, or a panicked task.
+                metrics().event_dropped(DropReason::InternalError);
+                return false;
+            }
+        }
+    };
+    let id = event.event_id;
+    let lost = match overflow {
+        Some(overflow) => overflow.push(lane, event),
+        None => vec![event],
+    };
+    let mut accepted = true;
+    for event in &lost {
+        accepted &= event.event_id != id;
         metrics().event_dropped(DropReason::UserspaceChannelFull);
-        warn_throttled(DropReason::UserspaceChannelFull, source, &event);
-        return false;
-    }
-    match tx.try_send(event) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(ev)) => {
-            metrics().event_dropped(DropReason::UserspaceChannelFull);
-            warn_throttled(DropReason::UserspaceChannelFull, source, &ev);
-            false
+        if !is_bulk(event) {
+            metrics().security_events_dropped(1);
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            // The consumer is gone — shutdown, or a panicked task.
-            metrics().event_dropped(DropReason::InternalError);
-            false
-        }
+        warn_throttled(DropReason::UserspaceChannelFull, source, event);
     }
+    accepted
+}
+
+/// What an event is worth when not everything fits, most important first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// Findings and what the agent did about them, tampering, changes of
+    /// protected files, reads of watched ones. Rare on a healthy host.
+    Evidence,
+    /// What programs do: starts, connections, permissions. Needed to follow an
+    /// attack, and any local user can produce a flood of it.
+    Activity,
+    /// See [`is_bulk`].
+    Bulk,
+}
+
+pub fn lane(event: &AgentEvent) -> Lane {
+    use crate::schema::EventData;
+    if is_bulk(event) {
+        return Lane::Bulk;
+    }
+    // A path that cannot be resolved is kept because it could be a protected
+    // one, not because it is.
+    let evidence = match &event.data {
+        EventData::Filesystem(f) => {
+            is_resolved(&f.path) || f.integrity == crate::schema::IntegrityStatus::Violation
+        }
+        EventData::FileUnlink(f) => is_resolved(&f.path),
+        EventData::FileRename(f) => [&f.old_path, &f.new_path]
+            .into_iter()
+            .any(|p| is_resolved(p) && is_security_sensitive_path(p)),
+        EventData::FileOpen(_)
+        | EventData::Detection(_)
+        | EventData::Prevention(_)
+        | EventData::HoneytokenAccess(_)
+        | EventData::ProcessAccess(_)
+        | EventData::AgentTamper(_)
+        | EventData::KillAttempt(_)
+        | EventData::PrivilegeChange(_)
+        | EventData::IntegrityViolation(_)
+        | EventData::RansomwareIndicator(_)
+        | EventData::WriteRateAnomaly(_)
+        | EventData::MemoryAnomaly(_)
+        | EventData::ModuleLoad(_)
+        | EventData::Ptrace(_)
+        | EventData::Registry(_)
+        | EventData::UserLogon(_)
+        | EventData::Device(_)
+        | EventData::EbpfDrops(_) => true,
+        _ => false,
+    };
+    if evidence {
+        Lane::Evidence
+    } else {
+        Lane::Activity
+    }
+}
+
+fn is_resolved(path: &str) -> bool {
+    is_absolute_path(path) && !is_unnormalised(path)
 }
 
 /// High-volume telemetry that must not displace security-critical events:
@@ -190,7 +291,16 @@ pub fn try_emit(tx: &mpsc::Sender<AgentEvent>, mut event: AgentEvent, source: &s
 pub fn is_bulk(event: &AgentEvent) -> bool {
     use crate::schema::EventData;
     match &event.data {
-        EventData::FileOpen(open) => open.sensitive_class.is_none(),
+        // Opened for writing in a protected place: the first sign of a new
+        // cron job or SSH key. Relative paths stay bulk here, unlike below:
+        // every compiler opens its output that way, and the file watcher
+        // reports the change with its full path.
+        EventData::FileOpen(open) => {
+            open.sensitive_class.is_none()
+                && !(trapd_detection::fs_rules::change_from_open_flags(open.flags).is_some()
+                    && is_resolved(&open.path)
+                    && is_security_sensitive_path(&open.path))
+        }
         EventData::DnsResolution(_) | EventData::TlsHandshake(_) => true,
         EventData::Fork(_) | EventData::ProcessTerminate(_) => true,
         EventData::Filesystem(fs) => {
@@ -350,6 +460,9 @@ mod tests;
 
 #[cfg(test)]
 mod burst;
+
+#[cfg(test)]
+mod attack_load;
 
 #[cfg(test)]
 mod accounting_tests {
