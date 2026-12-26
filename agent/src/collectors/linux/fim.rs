@@ -11,6 +11,11 @@
 //! is caught on the next start — the baseline survives restarts, and only a
 //! genuine first run (no baseline yet) establishes silently.
 //!
+//! The config is followed while the agent runs. What was not watched is not a
+//! violation: switching FIM off discards the baseline and switching it on takes
+//! a new one, and after a change of `fim_paths` the files of a new root join the
+//! baseline silently and those of a removed one leave it.
+//!
 //! Bounds (so a big `/usr` tree can't stall or bloat the agent):
 //!   * per-file size cap [`MAX_FILE_BYTES`];
 //!   * per-scan file cap [`MAX_FILES`];
@@ -20,14 +25,14 @@
 //! and disengaged entirely with `TRAPD_FIM=off`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, Duration, Instant};
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
@@ -55,6 +60,9 @@ struct FileState {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Baseline {
     files: HashMap<String, FileState>,
+    /// The roots it covers. Absent in a file of an older agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roots: Option<Vec<String>>,
 }
 
 /// What happened to a file versus the baseline.
@@ -75,17 +83,121 @@ struct Change {
     size_delta: i64,
 }
 
+/// How soon a change of the config takes effect.
+const CONFIG_POLL: Duration = Duration::from_secs(1);
+
 pub struct FimCollector {
     cfg: Arc<RwLock<AgentConfig>>,
+    baseline_path: PathBuf,
+    config_poll: Duration,
 }
 
 impl FimCollector {
     pub fn new(cfg: Arc<RwLock<AgentConfig>>) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            baseline_path: crate::paths::state_dir().join("fim_baseline.json"),
+            config_poll: CONFIG_POLL,
+        }
     }
 
-    fn baseline_path() -> std::path::PathBuf {
-        crate::paths::state_dir().join("fim_baseline.json")
+    /// The roots to watch and the scan interval; `None` while there is nothing
+    /// to do.
+    fn settings(&self) -> Option<(Vec<String>, Duration)> {
+        let c = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        let every = Duration::from_secs(c.fim_interval_secs.clamp(60, 365 * 24 * 3600));
+        (c.fim_enabled && !c.fim_paths.is_empty()).then(|| (c.fim_paths.clone(), every))
+    }
+}
+
+/// `path` is one of `roots` or lies below one.
+fn is_covered(path: &str, roots: &[String]) -> bool {
+    roots.iter().any(|root| Path::new(path).starts_with(root))
+}
+
+/// What the files are compared with, and its copy on disk.
+struct Watched {
+    path: PathBuf,
+    known: HashMap<String, FileState>,
+    roots: Option<Vec<String>>,
+    established: bool,
+}
+
+impl Watched {
+    fn load(path: &Path) -> Self {
+        let Baseline { files, roots } = load_baseline(path).unwrap_or_default();
+        Self {
+            path: path.to_path_buf(),
+            established: !files.is_empty(),
+            known: files,
+            roots,
+        }
+    }
+
+    /// FIM is off: from here on nobody knows what changed, so the baseline
+    /// must not be compared with anything later, also not after a restart.
+    fn discard(&mut self) {
+        if !self.known.is_empty() {
+            save_baseline(&self.path, &HashMap::new(), None);
+        }
+        self.known.clear();
+        self.roots = None;
+        self.established = false;
+    }
+
+    /// Bring the baseline to `roots` before `current`, a scan of them, is
+    /// compared with it.
+    fn cover(&mut self, roots: &[String], current: &HashMap<String, FileState>) {
+        let old = self.roots.replace(roots.to_vec());
+        let Some(old) = old.filter(|old| old != roots && self.established) else {
+            return;
+        };
+        self.known.retain(|path, _| is_covered(path, roots));
+        let mut added = 0usize;
+        for (path, state) in current {
+            if self.known.len() >= MAX_FILES {
+                break;
+            }
+            if !is_covered(path, &old) && !self.known.contains_key(path) {
+                self.known.insert(path.clone(), state.clone());
+                added += 1;
+            }
+        }
+        info!(
+            ?roots,
+            added, "FIM: watched paths changed, baseline adjusted"
+        );
+    }
+
+    /// The changes in `current`, a scan of `roots`; none if it is the first.
+    /// It becomes the baseline with [`Self::commit`].
+    fn compare(
+        &mut self,
+        roots: &[String],
+        current: &mut HashMap<String, FileState>,
+        complete: bool,
+    ) -> Vec<Change> {
+        self.cover(roots, current);
+        if !complete {
+            preserve_unobserved(current, &self.known, MAX_FILES);
+        }
+        if self.established {
+            diff(&self.known, current)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn commit(&mut self, current: HashMap<String, FileState>, complete: bool) {
+        if !self.established {
+            if !complete && current.is_empty() {
+                return;
+            }
+            info!(files = current.len(), "FIM baseline established");
+            self.established = true;
+        }
+        save_baseline(&self.path, &current, self.roots.as_deref());
+        self.known = current;
     }
 }
 
@@ -237,18 +349,20 @@ fn preserve_unobserved(
     }
 }
 
-fn load_baseline(path: &Path) -> Option<HashMap<String, FileState>> {
+fn load_baseline(path: &Path) -> Option<Baseline> {
     let bytes = crate::collectors::read_capped(path, 8 * 1024 * 1024).ok()?;
     let baseline: Baseline = serde_json::from_slice(&bytes).ok()?;
-    (baseline.files.len() <= MAX_FILES).then_some(baseline.files)
+    (baseline.files.len() <= MAX_FILES).then_some(baseline)
 }
 
-fn save_baseline(path: &Path, files: &HashMap<String, FileState>) {
+fn save_baseline(path: &Path, files: &HashMap<String, FileState>, roots: Option<&[String]>) {
     #[derive(Serialize)]
     struct Snapshot<'a> {
         files: &'a HashMap<String, FileState>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        roots: Option<&'a [String]>,
     }
-    let result = serde_json::to_vec(&Snapshot { files })
+    let result = serde_json::to_vec(&Snapshot { files, roots })
         .map_err(anyhow::Error::from)
         .and_then(|bytes| crate::paths::write_atomic(path, &bytes, 0o600));
     crate::telemetry::coverage::set_collector_failed("FimCollector/persistence", result.is_err());
@@ -287,46 +401,55 @@ impl Collector for FimCollector {
             })
             .unwrap_or(false);
 
-        let (enabled, paths, interval_secs) = {
-            let c = self
-                .cfg
-                .read()
-                .map_err(|_| anyhow::anyhow!("config lock poisoned"))?;
-            (c.fim_enabled, c.fim_paths.clone(), c.fim_interval_secs)
-        };
-        if env_off || !enabled {
-            info!("FIM disabled — skipping file-integrity monitoring");
+        let mut watched = Watched::load(&self.baseline_path);
+        if env_off {
+            info!("FIM disabled by TRAPD_FIM — skipping file-integrity monitoring");
+            watched.discard();
             return Ok(());
         }
-        if paths.is_empty() {
-            warn!("FIM enabled but fim_paths is empty — nothing to monitor");
-            return Ok(());
-        }
-
-        let baseline_path = Self::baseline_path();
-        let mut known = load_baseline(&baseline_path).unwrap_or_default();
-        let mut established = !known.is_empty();
-        info!(
-            paths = ?paths,
-            interval_secs,
-            baseline_files = known.len(),
-            "FIM started"
-        );
 
         let mut scan_status =
             crate::telemetry::coverage::SourceCoverage::new("FimCollector/scan".into());
-        let mut ticker = interval(Duration::from_secs(
-            interval_secs.clamp(60, 365 * 24 * 3600),
-        ));
+        // The loop stays while FIM is off, so that the signed config can
+        // switch it on again.
+        let mut ticker = interval(self.config_poll);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut active: Option<bool> = None;
+        let mut last_scan: Option<(Instant, Vec<String>)> = None;
         loop {
-            ticker.tick().await;
-            // Hot-disable: stop instead of scanning on, so the heartbeat's
-            // policy state matches what the loop does.
-            if !self.cfg.read().map(|c| c.fim_enabled).unwrap_or(true) {
-                info!("FIM disabled by config — stopping file-integrity monitoring");
-                return Ok(());
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = ticker.tick() => {}
             }
+            let settings = self.settings();
+            if active != Some(settings.is_some()) {
+                active = Some(settings.is_some());
+                crate::telemetry::detectors::set_policy_enabled(self.name(), settings.is_some());
+                match &settings {
+                    Some((paths, every)) => info!(
+                        ?paths,
+                        interval_secs = every.as_secs(),
+                        baseline_files = watched.known.len(),
+                        "FIM started"
+                    ),
+                    None => {
+                        info!("FIM is off or has no paths — the baseline is discarded");
+                        watched.discard();
+                        scan_status.set_failed(false);
+                        last_scan = None;
+                    }
+                }
+            }
+            let Some((paths, every)) = settings else {
+                continue;
+            };
+            if last_scan
+                .as_ref()
+                .is_some_and(|(at, scanned)| at.elapsed() < every && *scanned == paths)
+            {
+                continue;
+            }
+            last_scan = Some((Instant::now(), paths.clone()));
 
             // Hashing a large tree can take a while — keep it off the async
             // executor's worker so other tasks aren't starved.
@@ -340,24 +463,13 @@ impl Collector for FimCollector {
                         continue;
                     }
                 };
-
-            scan_status.set_failed(!complete);
-            if !complete {
-                preserve_unobserved(&mut current, &known, MAX_FILES);
-            }
-
-            if !established {
-                if !complete && current.is_empty() {
-                    continue;
-                }
-                info!(files = current.len(), "FIM baseline established");
-                established = true;
-                save_baseline(&baseline_path, &current);
-                known = current;
+            // Switched off during the scan: nothing of it is reported.
+            if self.settings().is_none() {
                 continue;
             }
 
-            let changes = diff(&known, &current);
+            scan_status.set_failed(!complete);
+            let changes = watched.compare(&paths, &mut current, complete);
             if !changes.is_empty() {
                 info!(count = changes.len(), "FIM: integrity changes detected");
             }
@@ -400,8 +512,7 @@ impl Collector for FimCollector {
                 }
             }
 
-            save_baseline(&baseline_path, &current);
-            known = current;
+            watched.commit(current, complete);
         }
     }
 }
@@ -496,6 +607,171 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("/etc/hosts".to_string(), state("h", 10));
         assert!(diff(&m, &m.clone()).is_empty());
+    }
+
+    fn files(paths: &[(&str, &str)]) -> HashMap<String, FileState> {
+        paths
+            .iter()
+            .map(|(path, sha)| (path.to_string(), state(sha, 1)))
+            .collect()
+    }
+
+    fn roots(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("trapd-fim-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_discarded_baseline_is_not_compared_even_after_a_restart() {
+        let dir = TempDir::new();
+        let path = dir.0.join("baseline.json");
+        let etc = roots(&["/etc"]);
+        let mut w = Watched::load(&path);
+        let mut first = files(&[("/etc/a", "1")]);
+        assert!(w.compare(&etc, &mut first, true).is_empty());
+        w.commit(first, true);
+        // It survives a restart as long as FIM is on.
+        let mut again = Watched::load(&path);
+        let mut changed = files(&[("/etc/a", "2")]);
+        assert_eq!(again.compare(&etc, &mut changed, true).len(), 1);
+
+        w.discard();
+        for mut w in [w, Watched::load(&path)] {
+            let mut later = files(&[("/etc/a", "3"), ("/etc/b", "1")]);
+            assert!(w.compare(&etc, &mut later, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn changed_roots_adjust_the_baseline_and_hide_no_change() {
+        let dir = TempDir::new();
+        let path = dir.0.join("baseline.json");
+        let mut w = Watched::load(&path);
+        let old = roots(&["/etc", "/boot"]);
+        let mut first = files(&[("/etc/a", "1"), ("/etc/b", "1"), ("/boot/k", "1")]);
+        w.compare(&old, &mut first, true);
+        w.commit(first, true);
+
+        // Also across a restart: the roots are kept with the files.
+        for mut w in [w, Watched::load(&path)] {
+            let new = roots(&["/etc", "/opt"]);
+            let mut scan = files(&[("/etc/a", "2"), ("/etc/c", "1"), ("/opt/x", "1")]);
+            let mut changes: Vec<_> = w
+                .compare(&new, &mut scan, true)
+                .into_iter()
+                .map(|c| (c.path, c.kind))
+                .collect();
+            changes.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                changes,
+                [
+                    ("/etc/a".to_string(), ChangeKind::Modified),
+                    ("/etc/b".to_string(), ChangeKind::Removed),
+                    ("/etc/c".to_string(), ChangeKind::Added),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_baseline_of_an_older_agent_is_still_compared() {
+        let dir = TempDir::new();
+        let path = dir.0.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"files":{"/etc/a":{"sha256":"1","size":1,"mtime":0}}}"#,
+        )
+        .unwrap();
+        let mut w = Watched::load(&path);
+        let mut scan = files(&[("/etc/a", "2")]);
+        assert_eq!(w.compare(&roots(&["/etc"]), &mut scan, true).len(), 1);
+    }
+
+    #[test]
+    fn roots_match_whole_path_components() {
+        let r = roots(&["/etc", "/boot/"]);
+        assert!(is_covered("/etc/passwd", &r) && is_covered("/boot/vmlinuz", &r));
+        assert!(!is_covered("/etcetera/x", &r));
+    }
+
+    #[tokio::test]
+    async fn fim_follows_the_config_while_the_agent_runs() {
+        let dir = TempDir::new();
+        let (a, b) = (dir.0.join("a"), dir.0.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(a.join("file"), "1").unwrap();
+        std::fs::write(b.join("other"), "1").unwrap();
+        let name = |p: &Path| p.to_string_lossy().into_owned();
+        let cfg = Arc::new(RwLock::new(AgentConfig {
+            fim_enabled: false,
+            fim_paths: vec![name(&a)],
+            ..AgentConfig::default()
+        }));
+        let baseline = dir.0.join("baseline.json");
+        let mut collector = FimCollector::new(Arc::clone(&cfg));
+        collector.baseline_path = baseline.clone();
+        collector.config_poll = Duration::from_millis(10);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(async move { collector.run(tx, "a".into(), "h".into()).await });
+        let wait_for_files = |n: usize| {
+            let baseline = baseline.clone();
+            async move {
+                for _ in 0..1000 {
+                    if load_baseline(&baseline).is_some_and(|b| b.files.len() == n) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("the baseline never held {n} files");
+            }
+        };
+
+        // Off at the start, then on.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished() && !baseline.exists());
+        cfg.write().unwrap().fim_enabled = true;
+        wait_for_files(1).await;
+
+        // What changes while it is off is no violation.
+        cfg.write().unwrap().fim_enabled = false;
+        wait_for_files(0).await;
+        std::fs::write(a.join("file"), "2").unwrap();
+        std::fs::write(a.join("new"), "1").unwrap();
+        cfg.write().unwrap().fim_enabled = true;
+        wait_for_files(2).await;
+        assert!(rx.try_recv().is_err(), "a stale baseline was compared");
+
+        // New paths are read at once; only the real change is reported.
+        std::fs::write(a.join("file"), "3").unwrap();
+        cfg.write().unwrap().fim_paths = vec![name(&a), name(&b)];
+        wait_for_files(3).await;
+        let event = rx.try_recv().expect("the change was not reported");
+        let EventData::Filesystem(data) = event.data else {
+            panic!("unexpected event");
+        };
+        assert_eq!(data.path, name(&a.join("file")));
+        assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("did not end with the pipeline")
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
