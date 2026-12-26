@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for compat_artifact.py and compat-gate.sh (no docker, no backend)."""
+"""Tests for compat_artifact.py, compat-gate.sh and compat-fetch.sh (no docker,
+no backend, no network)."""
+import base64
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -229,6 +232,95 @@ class Gate(unittest.TestCase):
         for f in (self.dir / "events").iterdir():
             f.unlink()
         self.assert_blocked(self.gate())
+
+
+FAKE_CURL = """#!/usr/bin/env python3
+import os, pathlib, shutil, sys
+url = next(a for a in sys.argv if a.startswith("https://"))
+source = pathlib.Path(os.environ["FAKE_CDN"]) / url.split("/agent/releases/")[1]
+if not source.is_file():
+    sys.exit(22)
+shutil.copyfile(source, sys.argv[sys.argv.index("-o") + 1])
+"""
+
+
+class Fetch(unittest.TestCase):
+    ASSETS = ("trapd-agent-linux-x86_64", "trapd-agent-exec", "trapd-agent-windows-x86_64.exe")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.release = self.dir / "cdn/v1.2.3"
+        self.release.mkdir(parents=True)
+        (self.dir / "bin").mkdir()
+        curl = self.dir / "bin/curl"
+        curl.write_text(FAKE_CURL)
+        curl.chmod(0o755)
+        self.pubkey = self.key("release")
+        for name in self.ASSETS:
+            (self.release / name).write_text(name)
+        self.publish()
+
+    def key(self, name):
+        path = self.dir / f"{name}.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", path], check=True)
+        der = subprocess.run(["openssl", "pkey", "-in", path, "-pubout", "-outform", "DER"], check=True,
+                             capture_output=True).stdout
+        return base64.b64encode(der[-32:]).decode()
+
+    def statement(self, key="release", **payload):
+        message = self.dir / "message"
+        message.write_text(json.dumps(payload))
+        signature = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", self.dir / f"{key}.pem", "-rawin",
+                                    "-in", message], check=True, capture_output=True).stdout
+        return json.dumps({"payload": message.read_text(), "signature": base64.b64encode(signature).decode()})
+
+    def publish(self, key="release", version="1.2.3", platforms=("linux", "windows")):
+        linux, ebpf, windows = (hashlib.sha256(n.encode()).hexdigest() for n in self.ASSETS)
+        fields = {"linux": {"sha256": linux, "ebpf": {"sha256": ebpf}}, "windows": {"sha256": windows}}
+        (self.release / "release-statements.ndjson").write_text(
+            "".join(self.statement(key, os=p, version=version, **fields[p]) + "\n" for p in platforms))
+
+    def fetch(self, tag="v1.2.3", pubkey=None):
+        out = self.dir / "out"
+        env = {**os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "FAKE_CDN": str(self.dir / "cdn"),
+               "PINNED_PUBKEY": self.pubkey if pubkey is None else pubkey}
+        run = subprocess.run([SCRIPTS / "compat-fetch.sh", tag, out], env=env, capture_output=True, text=True)
+        return run, sorted(p.name for p in out.iterdir()) if out.exists() else []
+
+    def assert_refused(self, reason, **kwargs):
+        run, files = self.fetch(**kwargs)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(reason, run.stderr)
+        self.assertEqual(files, [], "nothing unverified is left behind")
+
+    def test_verified_binaries_are_kept(self):
+        run, files = self.fetch()
+        self.assertEqual((run.returncode, files), (0, sorted(self.ASSETS)), run.stderr)
+
+    def test_changed_binaries_are_refused(self):
+        for name in self.ASSETS:
+            with self.subTest(name):
+                (self.release / name).write_text("other")
+                self.assert_refused(f"{name} of v1.2.3 does not match")
+                (self.release / name).write_text(name)
+
+    def test_foreign_statements_are_refused(self):
+        self.key("other")
+        self.publish(key="other")
+        self.assert_refused("does not verify against the pinned release key")
+        self.publish(version="1.2.2")
+        self.assert_refused("names another version")
+        for platforms in (("linux",), ("linux", "linux"), ()):
+            self.publish(platforms=platforms)
+            self.assert_refused("expected one statement each")
+
+    def test_bad_input_is_refused(self):
+        self.assert_refused("invalid release tag", tag="v1.2.3/../v1")
+        self.assert_refused("PINNED_PUBKEY is not set", pubkey="")
+        self.assert_refused("not a raw 32-byte", pubkey="AAAA")
+        self.assert_refused("no readable release-statements.ndjson", tag="v9.9.9")
 
 
 if __name__ == "__main__":

@@ -142,6 +142,7 @@ jobs:
       - run: python3 deploy/test-release-verification.py
       - run: python3 scripts/test-release-cdn.py
       - run: python3 scripts/test-compat-proof.py
+      - run: python3 scripts/test-channel-distance.py
       - run: python3 scripts/test-workflow-pins.py
       - run: python3 scripts/test-ignored-tests.py
 

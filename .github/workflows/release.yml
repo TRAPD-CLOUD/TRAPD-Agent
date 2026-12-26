@@ -272,13 +272,13 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # Not run yet: set vars.COMPAT_WINDOWS_RUNNER to the label of a disposable
-  # Windows runner once the recording has been accepted on one (#420). Skipped
-  # until then, so the gate reports Windows as untested and gives no proof.
+  # A GitHub-hosted runner is enough: the sensors are user-mode ETW (no driver,
+  # no reboot), the shell is elevated and the machine is disposable. Set
+  # vars.COMPAT_WINDOWS_RUNNER to record on another runner, for example a lab VM.
+  # If the recording fails, the gate reports Windows as untested (no proof).
   compat-events-windows:
     needs: windows-msi
-    if: vars.COMPAT_WINDOWS_RUNNER != ''
-    runs-on: ${{ vars.COMPAT_WINDOWS_RUNNER }}
+    runs-on: ${{ vars.COMPAT_WINDOWS_RUNNER || 'windows-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -978,3 +978,14 @@ jobs:
         env:
           RELEASE_CDN_DISTRIBUTION_ID: ${{ vars.RELEASE_CDN_DISTRIBUTION_ID }}
         run: scripts/release-cdn.sh set-channel beta "${GITHUB_REF_NAME}"
+
+  # Visible after every beta: how far stable is behind and what this release
+  # lacks for a promotion. A warning only; the weekly run fails.
+  channel-distance:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/channel-distance.yml
+    with:
+      warn_only: true
