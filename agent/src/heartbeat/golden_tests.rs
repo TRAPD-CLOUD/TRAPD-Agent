@@ -21,8 +21,13 @@ use crate::telemetry::detectors::{
     CapabilityState, CapabilityStatus, Detector, DetectorState, DetectorsBlock, CATALOG_VERSION,
 };
 use crate::telemetry::metrics::{MetricsSnapshot, ReserveState};
-use trapd_command::trust::{protocol::TrustReport, record::PolicyConflict};
+use trapd_command::trust::{
+    control_keys::{ControlKeysReport, KeySource},
+    protocol::TrustReport,
+    record::PolicyConflict,
+};
 
+#[cfg(target_os = "linux")]
 const FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/heartbeat-golden.json"
@@ -225,6 +230,12 @@ fn payload() -> HeartbeatPayload {
                 revision: 9,
                 content_sha256: hash("b"),
             }),
+        }),
+        control_keys: Some(ControlKeysReport {
+            source: KeySource::Delegated,
+            epoch: 2,
+            key_ids: vec![format!("k1-{}", "c".repeat(32))],
+            root_key_ids: vec![format!("k1-{}", "d".repeat(32))],
         }),
         local_prevention: local_prevention(),
         time_nonce: Some("0123456789abcdef".repeat(2)),

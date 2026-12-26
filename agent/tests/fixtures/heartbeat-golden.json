@@ -150,7 +150,7 @@
     "binary_integrity": true
   },
   "detectors": {
-    "catalog_version": 1,
+    "catalog_version": 2,
     "build": "0.0.0",
     "detectors": [
       {
@@ -231,5 +231,15 @@
     "exceptions": true,
     "v": 1
   },
-  "time_nonce": "0123456789abcdef0123456789abcdef"
+  "time_nonce": "0123456789abcdef0123456789abcdef",
+  "control_keys": {
+    "source": "delegated",
+    "epoch": 2,
+    "key_ids": [
+      "k1-cccccccccccccccccccccccccccccccc"
+    ],
+    "root_key_ids": [
+      "k1-dddddddddddddddddddddddddddddddd"
+    ]
+  }
 }
