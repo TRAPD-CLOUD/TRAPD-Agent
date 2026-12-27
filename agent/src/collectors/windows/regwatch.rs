@@ -22,9 +22,9 @@ use tracing::{info, warn};
 use super::registry::{self, Hive};
 use crate::collectors::registry_notify::WakeScheduler;
 use crate::collectors::registry_watch::{
-    encode_baseline, load_baseline, retain_unavailable, snapshot_with_preferred_users,
-    stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader, Snapshot, StormGate, Unread,
-    SPECS,
+    encode_baseline, encode_next_baseline, load_baseline, retain_unavailable,
+    snapshot_with_preferred_users, stable_event_id, PendingRegistryPoll, RegRoot, RegistryReader,
+    Snapshot, StormGate, Unread, SPECS,
 };
 use crate::collectors::registry_writer::{
     self, plan_with_writers, reverted_event_id, writer_event_id, Attempt, AttributionRetry, Commit,
@@ -105,11 +105,14 @@ impl Collector for RegistryWatchCollector {
                 None
             }
         };
-        // The persisted baseline: event ids derive from it, so a restart that
+        // The committed baseline: event ids derive from it, so a restart that
         // reloads the same file regenerates the same ids for the same changes.
-        let mut last_saved: Option<Vec<u8>> = previous
+        // It moves on even if the file could not be written; ids derived from
+        // the stale file would repeat when a state returns.
+        let mut committed: Option<Vec<u8>> = previous
             .as_ref()
             .and_then(|loaded| encode_baseline(loaded).ok());
+        let mut persisted = committed.is_some();
         let mut gate = StormGate::default();
         let mut scan_status = crate::telemetry::coverage::SourceCoverage::new(
             "WindowsRegistryCollector/snapshot".into(),
@@ -213,7 +216,7 @@ impl Collector for RegistryWatchCollector {
                     );
                 }
                 let unread = Unread::of(&current);
-                let next = match previous.as_ref() {
+                let mut next = match previous.as_ref() {
                     Some(prev) => match retain_unavailable(prev, current) {
                         Ok(next) => next,
                         Err(_) => {
@@ -227,7 +230,11 @@ impl Collector for RegistryWatchCollector {
                         current
                     }
                 };
-                let saved = match encode_baseline(&next) {
+                let saved = match encode_next_baseline(
+                    previous.as_ref(),
+                    committed.as_deref(),
+                    &mut next,
+                ) {
                     Ok(saved) => saved,
                     Err(_) => {
                         scan_status.set_failed(true);
@@ -284,7 +291,7 @@ impl Collector for RegistryWatchCollector {
                     continue;
                 }
                 writers.counters.add(&scratch);
-                let epoch = last_saved.clone().unwrap_or_default();
+                let baseline = committed.as_deref().unwrap_or_default();
                 let events = planned
                     .into_iter()
                     .map(|planned| {
@@ -296,7 +303,10 @@ impl Collector for RegistryWatchCollector {
                         let event_id = match (observed, planned.reverted_at) {
                             (Some((at, writer)), _) => writer_event_id(at, writer, &action, &data),
                             (None, Some(at)) => reverted_event_id(at, &action, &data),
-                            (None, None) => stable_event_id(&epoch, action.clone(), &data),
+                            // Never regenerated: the storm budget is gone after a
+                            // crash. A retried handoff keeps the built event.
+                            (None, None) if data.category == "storm" => uuid::Uuid::new_v4(),
+                            (None, None) => stable_event_id(baseline, action.clone(), &data),
                         };
                         if let Some(writer) = planned.writer.filter(|writer| writer.pid > 0) {
                             data.pid = Some(writer.pid);
@@ -361,7 +371,8 @@ impl Collector for RegistryWatchCollector {
                 warn!(evicted_users = next.evicted_users, "registry baseline capacity discarded inactive user hives; reloaded evicted hives establish a new silent baseline");
             }
             previous = Some(next);
-            if last_saved.as_ref() != Some(&saved) {
+            persisted &= committed.as_ref() == Some(&saved);
+            if !persisted {
                 let path = baseline_path.clone();
                 let bytes = saved.clone();
                 match tokio::task::spawn_blocking(move || {
@@ -369,12 +380,13 @@ impl Collector for RegistryWatchCollector {
                 })
                 .await
                 {
-                    Ok(Ok(())) => last_saved = Some(saved),
+                    Ok(Ok(())) => persisted = true,
                     _ => {
                         warn!("registry baseline persistence failed; restart coverage is degraded")
                     }
                 }
             }
+            committed = Some(saved);
         }
     }
 }
