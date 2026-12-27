@@ -241,11 +241,85 @@ pub fn create_time(rec: &EtwRecord) -> Option<u64> {
         .filter(|t| i64::try_from(*t).is_ok_and(|t| t > 0))
 }
 
+/// Process starts of this stream by `ProcessSequenceNumber`, to name a parent
+/// that exited before its child's record was read.
+///
+/// The kernel numbers processes per boot and never twice (TRAPD#668: 6 001
+/// starts, one build), and a start record carries its own number and that of its
+/// parent. The number therefore names the generation without asking a live
+/// process and without relying on a complete stream: after a lost record there
+/// is no entry, never the one of a previous owner of the PID. Records without the
+/// numbers (older Windows builds) resolve nothing here.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct SeenStarts {
+    /// PID and creation time; `None` once two processes came with one number.
+    by_sequence: HashMap<u64, Option<(i32, u64)>>,
+    order: VecDeque<u64>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl SeenStarts {
+    /// The oldest starts are forgotten first. A process that runs that long is
+    /// still there to be asked, unlike the short-lived ones this is for.
+    const CAPACITY: usize = 8192;
+
+    fn sequence(rec: &EtwRecord, name: &str) -> Option<u64> {
+        if rec.raw(&[name])?.len() != 8 {
+            return None;
+        }
+        rec.int(&[name]).filter(|n| *n > 0)
+    }
+
+    /// Takes note of a process start.
+    pub fn note(&mut self, rec: &EtwRecord) {
+        if rec.provider != KERNEL_PROCESS || rec.id != 1 {
+            return;
+        }
+        let pid = rec
+            .int(&["ProcessID", "ProcessId"])
+            .and_then(|p| i32::try_from(p).ok());
+        let (Some(pid), Some(start), Some(sequence)) = (
+            pid,
+            create_time(rec),
+            Self::sequence(rec, "ProcessSequenceNumber"),
+        ) else {
+            return;
+        };
+        if let Some(known) = self.by_sequence.get_mut(&sequence) {
+            if *known != Some((pid, start)) {
+                *known = None;
+            }
+            return;
+        }
+        if self.order.len() >= Self::CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_sequence.remove(&oldest);
+            }
+        }
+        self.order.push_back(sequence);
+        self.by_sequence.insert(sequence, Some((pid, start)));
+    }
+
+    /// Creation time of the parent a start record names, if its own start was
+    /// seen. Number and PID must agree and the parent must be the older one.
+    pub fn parent_start(&self, rec: &EtwRecord) -> Option<u64> {
+        let sequence = Self::sequence(rec, "ParentProcessSequenceNumber")?;
+        let (pid, start) = (*self.by_sequence.get(&sequence)?)?;
+        if rec.int(PARENT_PID) != u64::try_from(pid).ok() {
+            return None;
+        }
+        crate::telemetry::identity::parent_generation_before_child(create_time(rec), Some(start))
+    }
+}
+
 /// The image path a Kernel-Process start record carries itself, if any.
 pub fn start_image_name(rec: &EtwRecord) -> Option<String> {
     rec.str(&["ImageName", "ImageFileName"])
         .filter(|image| !image.is_empty())
 }
+
+const PARENT_PID: &[&str] = &["ParentProcessID", "ParentId", "ParentProcessId"];
 
 /// The started image as the kernel names it, with its drive letter.
 pub fn start_image(rec: &EtwRecord, devices: &DeviceMap) -> Option<String> {
@@ -263,7 +337,7 @@ pub fn process_start(
     }
     let pid = i32::try_from(rec.int(&["ProcessID", "ProcessId"])?).ok()?;
     let ppid = rec
-        .int(&["ParentProcessID", "ParentId", "ParentProcessId"])
+        .int(PARENT_PID)
         .and_then(|p| i32::try_from(p).ok())
         .unwrap_or(0);
     let image = start_image(rec, devices).unwrap_or_default();
@@ -1798,6 +1872,95 @@ mod tests {
             image_load(&load, &devices()).unwrap(),
             (9, "C:\\Users\\a\\AppData\\x.dll".to_string())
         );
+    }
+
+    fn numbered_start(pid: u64, start: u64, seq: u64, ppid: u64, parent_seq: u64) -> EtwRecord {
+        rec(
+            KERNEL_PROCESS,
+            1,
+            &[
+                ("ProcessID", int(pid, 4)),
+                ("ProcessSequenceNumber", int(seq, 8)),
+                ("CreateTime", int(start, 8)),
+                ("ParentProcessID", int(ppid, 4)),
+                ("ParentProcessSequenceNumber", int(parent_seq, 8)),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_parent_that_is_gone_is_named_by_its_own_start_record() {
+        let mut seen = SeenStarts::default();
+        seen.note(&numbered_start(40, CREATED, 900, 8, 100));
+        let child = numbered_start(50, CREATED + 70, 901, 40, 900);
+        assert_eq!(seen.parent_start(&child), Some(CREATED));
+        // PID 40 has a new owner before the child's record is read. The number
+        // still says which of the two it was.
+        seen.note(&numbered_start(40, CREATED + 90, 902, 8, 100));
+        assert_eq!(seen.parent_start(&child), Some(CREATED));
+        let next = numbered_start(51, CREATED + 95, 903, 40, 902);
+        assert_eq!(seen.parent_start(&next), Some(CREATED + 90));
+    }
+
+    #[test]
+    fn an_unproven_parent_stays_unknown() {
+        let mut seen = SeenStarts::default();
+        seen.note(&numbered_start(40, CREATED, 900, 8, 100));
+        let child = |start, ppid, parent_seq| numbered_start(50, start, 901, ppid, parent_seq);
+        // The start record of the real parent was lost; only the previous
+        // owner of its PID is known.
+        assert_eq!(seen.parent_start(&child(CREATED + 70, 40, 899)), None);
+        assert_eq!(seen.parent_start(&child(CREATED + 70, 41, 900)), None);
+        assert_eq!(seen.parent_start(&child(CREATED, 40, 900)), None);
+        assert_eq!(seen.parent_start(&child(CREATED - 1, 40, 900)), None);
+        assert_eq!(seen.parent_start(&child(CREATED + 70, 40, 0)), None);
+        // An older build without the numbers, on either side.
+        let bare = |pid, start, ppid| {
+            rec(
+                KERNEL_PROCESS,
+                1,
+                &[
+                    ("ProcessID", int(pid, 4)),
+                    ("CreateTime", int(start, 8)),
+                    ("ParentProcessID", int(ppid, 4)),
+                ],
+            )
+        };
+        assert_eq!(seen.parent_start(&bare(50, CREATED + 70, 40)), None);
+        let mut old = SeenStarts::default();
+        old.note(&bare(40, CREATED, 8));
+        assert_eq!(old.parent_start(&child(CREATED + 70, 40, 900)), None);
+        // A stop is not a start.
+        let mut stop = numbered_start(40, CREATED, 900, 8, 100);
+        stop.id = 2;
+        old.note(&stop);
+        assert_eq!(old.parent_start(&child(CREATED + 70, 40, 900)), None);
+    }
+
+    #[test]
+    fn a_number_that_names_two_processes_names_none() {
+        let mut seen = SeenStarts::default();
+        seen.note(&numbered_start(40, CREATED, 900, 8, 100));
+        seen.note(&numbered_start(40, CREATED, 900, 8, 100));
+        let child = numbered_start(50, CREATED + 70, 901, 40, 900);
+        assert_eq!(seen.parent_start(&child), Some(CREATED));
+        seen.note(&numbered_start(40, CREATED + 5, 900, 8, 100));
+        seen.note(&numbered_start(40, CREATED, 900, 8, 100));
+        assert_eq!(seen.parent_start(&child), None);
+    }
+
+    #[test]
+    fn seen_starts_are_bounded_and_keep_the_newest() {
+        let mut seen = SeenStarts::default();
+        let last = SeenStarts::CAPACITY as u64 + 10;
+        for n in 1..=last {
+            seen.note(&numbered_start(n, CREATED + n, n, 4, 0));
+        }
+        assert_eq!(seen.by_sequence.len(), SeenStarts::CAPACITY);
+        assert_eq!(seen.order.len(), SeenStarts::CAPACITY);
+        let child = |parent| numbered_start(99_999, CREATED + last + 1, last + 1, parent, parent);
+        assert_eq!(seen.parent_start(&child(1)), None);
+        assert_eq!(seen.parent_start(&child(last)), Some(CREATED + last));
     }
 
     const CREATED: u64 = 134_420_217_057_556_179;

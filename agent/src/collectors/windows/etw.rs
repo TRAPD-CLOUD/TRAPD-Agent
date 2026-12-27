@@ -1152,6 +1152,8 @@ struct DecodeState {
     driver_signatures: HashMap<String, &'static str>,
     /// pid → image path, so a network/DNS event can name its process.
     proc_images: HashMap<i32, (String, u64)>,
+    /// Recent process starts, to name a parent that has exited by now.
+    starts: etw_map::SeenStarts,
     /// Per-connection byte totals (Kernel-Network send/receive).
     flows: etw_map::NetFlows,
     /// DNS server per recent query (DNS-Client "query sent" events).
@@ -1172,6 +1174,7 @@ impl DecodeState {
             amsi_seen: etw_map::RecentSet::new(60_000, 4096),
             pipes_seen: etw_map::RecentSet::new(60_000, 4096),
             proc_images: HashMap::new(),
+            starts: etw_map::SeenStarts::default(),
             flows: etw_map::NetFlows::default(),
             dns_servers: etw_map::DnsServerHints::default(),
         }
@@ -1207,6 +1210,7 @@ impl DecodeState {
                         .and_then(|p| i32::try_from(p).ok())
                         .unwrap_or(0);
                     let event_start = etw_map::create_time(rec);
+                    self.starts.note(rec);
                     let live_start = crate::telemetry::identity::process_start_time(pid);
                     let late = if event_start.is_some() && event_start == live_start {
                         let enrich = self.enrich_process(pid);
@@ -1231,11 +1235,15 @@ impl DecodeState {
                         if data.exe.is_empty() {
                             warn_unnamed_start(rec);
                         }
+                        // A parent that still runs is asked. One that is gone
+                        // (records arrive about a second late) is named by its
+                        // own start record.
                         data.parent_start_time =
                             crate::telemetry::identity::parent_generation_before_child(
                                 data.process_start_time,
                                 crate::telemetry::identity::process_start_time(data.ppid),
-                            );
+                            )
+                            .or_else(|| self.starts.parent_start(rec));
                         // Only the cached image of the very generation that created
                         // this child: a reused PID must not lend its predecessor's
                         // image to a different parent.
