@@ -1457,6 +1457,21 @@ fn fork_data(
     }
 }
 
+/// Remember who forked the child, for the `/proc` poller: by its next poll the
+/// child may have been adopted. Nothing without a proven child identity.
+fn note_creator(fork: &ForkData) {
+    if let Some(start) = fork.process_start_time {
+        crate::telemetry::generation::forked_by(
+            fork.child_pid,
+            start,
+            crate::telemetry::generation::Creator {
+                pid: fork.parent_pid,
+                start_time: fork.parent_start_time,
+            },
+        );
+    }
+}
+
 /// `dirfd` arguments of a path record and the time of the call, which follow
 /// the program file (16 bytes) after the start time at `fixed`. `None` for the
 /// shorter record of an older eBPF object.
@@ -2142,6 +2157,7 @@ impl EbpfSyscallCollector {
                                            .record_process(ev.child_pid as i32, cstr(&ev.child_comm));
                                        let tail = item.get(std::mem::size_of::<RawForkEvent>()..);
                                        let fork = fork_data(&ev, tail, super::recent_exec::start_ticks);
+                                       note_creator(&fork);
                                        watch_encryption!(Some(file_encryption::Record::Fork {
                                            child: file_encryption::Key { pid: fork.child_pid, start: fork.process_start_time? },
                                            parent: file_encryption::Key { pid: fork.parent_pid, start: fork.parent_start_time? },
@@ -2695,6 +2711,30 @@ mod fork_tests {
         assert!(first.is_some() && second.is_some() && first != second);
         // A third process in the tick of the second: the key would name both.
         assert_eq!(start(800_100 * TICK + 5), None);
+    }
+
+    #[test]
+    fn the_creator_is_remembered_for_processes_only() {
+        use crate::telemetry::generation::{creator, Creator};
+        let start_ticks = crate::collectors::linux::recent_exec::start_ticks;
+        let fork = |pid, kind| {
+            let t = tail(900_000 * TICK, 600_000 * TICK, kind);
+            let fork = fork_data(&raw(3_900_003, pid), Some(&t), start_ticks);
+            note_creator(&fork);
+            fork
+        };
+        let child = fork(3_900_004, FORK_KIND_PROCESS);
+        assert!(child.parent_start_time.is_some());
+        assert_eq!(
+            creator(3_900_004, child.process_start_time.unwrap()),
+            Some(Creator {
+                pid: 3_900_003,
+                start_time: child.parent_start_time,
+            })
+        );
+        fork(3_900_005, FORK_KIND_THREAD);
+        let ticks = child.process_start_time.unwrap();
+        assert_eq!(creator(3_900_005, ticks), None);
     }
 
     #[test]

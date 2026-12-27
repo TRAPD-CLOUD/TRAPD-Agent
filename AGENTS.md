@@ -995,7 +995,10 @@ into `stands_alone` and its test.
 ```
 
 `parent_pid` is the process that called fork. With `CLONE_PARENT`, or once the
-creator exited, `/proc` and the poller's `create` name another parent.
+creator exited, `/proc` names another parent. The poller's `create` of a process
+whose fork record was read names the creator too (`telemetry::generation::creator`),
+so `fork` and `create` of one process agree. `exec` and `snapshot` name the parent
+at that moment, which can be the process that adopted an orphan.
 **Folding (`TRAPD_FOLD_FORKS=1` in `agent.env`, off by default,
 `pipeline::reduce::fork`).** A fork is held for up to 3 s. If the same process
 (PID and known start time) execs before it does anything else, and the exec names
