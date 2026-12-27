@@ -25,8 +25,13 @@ use aya_ebpf::{
 ///
 /// Slots 14 and 15: `inode.i_mode`, `inode.i_uid`. Slot 16: 1 once both and
 /// the slots 3 to 5 are set (see [`current_image_setuid_root`]).
+///
+/// Slots 17 to 21 lead from the task to the mount of its root directory (see
+/// [`current_root_mount_into`]): `task_struct.fs`, `fs->root.mnt`,
+/// `fs->root.dentry`, `vfsmount.mnt_root`, and the distance from the `vfsmount`
+/// in a `mount` to `mount.mnt_id`. Slot 22: 1 once all five are set.
 #[map]
-static TASK_LAYOUT: Array<u32> = Array::with_max_entries(17, 0);
+static TASK_LAYOUT: Array<u32> = Array::with_max_entries(23, 0);
 
 /// Bound the agent enforces too; anything larger is treated as unset.
 const MAX_TASK_OFFSET: u32 = 16384;
@@ -307,6 +312,44 @@ pub(crate) unsafe fn current_image_into(out: *mut u8) {
     if aya_ebpf::helpers::gen::bpf_probe_read_kernel(dev as *mut core::ffi::c_void, 4, src) != 0 {
         core::ptr::write_unaligned(dev as *mut u64, 0);
         core::ptr::write_unaligned(ino as *mut u64, 0);
+    }
+}
+
+/// The root directory is not the top of a mount: a chroot. `INSIDE` in
+/// agent/src/collectors/linux/mount_view.rs.
+const ROOT_INSIDE: u64 = u64::MAX;
+
+/// What an absolute path of the current thread starts from, in 8 bytes at
+/// `out`, native-endian: the id of the mount whose top its root directory is,
+/// [`ROOT_INSIDE`] when it is the top of none, 0 when unknown. The mount alone
+/// decides, whatever namespace the process is in. Five reads of kernel memory;
+/// for the stack see [`current_image_into`].
+///
+/// # Safety
+/// `out` must point to 8 writable bytes of a reserved ring-buffer record.
+#[inline(never)]
+pub(crate) unsafe fn current_root_mount_into(out: *mut u8) {
+    let slot = out as *mut u64;
+    core::ptr::write_unaligned(slot, 0);
+    if TASK_LAYOUT.get(22).copied() != Some(1) {
+        return;
+    }
+    let fs = step(out, bpf_get_current_task(), slot_offset(17));
+    let mnt = step(out, fs, slot_offset(18));
+    let dentry = step(out, fs, slot_offset(19));
+    let top = step(out, mnt, slot_offset(20));
+    core::ptr::write_unaligned(slot, 0);
+    if dentry == 0 || top == 0 {
+        return;
+    }
+    if dentry != top {
+        core::ptr::write_unaligned(slot, ROOT_INSIDE);
+        return;
+    }
+    // The id is 32 bits: read it into the low half of the zeroed slot.
+    let src = mnt.wrapping_add(slot_offset(21)) as *const core::ffi::c_void;
+    if aya_ebpf::helpers::gen::bpf_probe_read_kernel(slot as *mut core::ffi::c_void, 4, src) != 0 {
+        core::ptr::write_unaligned(slot, 0);
     }
 }
 

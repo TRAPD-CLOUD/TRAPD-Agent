@@ -14,7 +14,14 @@
 //! only names a writer whose operation matches the change, whose stamp is
 //! fresh relative to the notification, and which is the only such stamp. A
 //! failed attempt next to a real change therefore makes the change ambiguous
-//! (no actor) instead of attributing it to the wrong process.
+//! (no actor) instead of attributing it to the wrong process. The same holds
+//! for a writer whose path could not be placed (relative, or of another mount
+//! view): [`record_unplaced`](FileActors::record_unplaced) keeps its file name,
+//! and a change of a file of that name stays without an actor. So does an open
+//! that the kernel refused.
+//!
+//! Stamps of one process are one candidate when its start time is known; a
+//! repeated stamp then extends the newest one instead of using up a slot.
 //!
 //! Bounds: at most [`MAX_PATHS`] paths with [`MAX_STAMPS_PER_PATH`] stamps
 //! each, every stamp valid for [`WINDOW`]; the earliest stamped path is evicted
@@ -55,9 +62,24 @@ struct PathStamps {
 }
 
 struct Stamp {
+    /// First and last time the actor was seen doing `op`, with nobody else in
+    /// between. Different only for a proven process generation.
+    first: Instant,
     seen: Instant,
     op: Option<WriteOp>,
     actor: Arc<ProcessLineage>,
+}
+
+/// When writers without a known place touched a file of one name, per
+/// [`WriteOp`]: first and last time, restarted after [`WINDOW`] of silence.
+type UnplacedTimes = [Option<(Instant, Instant)>; 3];
+
+/// Whether two lineages are one process beyond doubt.
+fn same_process(a: &ProcessLineage, b: &ProcessLineage) -> bool {
+    a.process_start_time.is_some()
+        && a.pid == b.pid
+        && a.process_start_time == b.process_start_time
+        && (a.uid, a.gid, &a.comm) == (b.uid, b.gid, &b.comm)
 }
 
 pub struct FileActors {
@@ -74,6 +96,10 @@ pub struct FileActors {
     /// Newest stamp time among evicted paths: a window reaching back past it
     /// may have lost a candidate for any path, so it stays undecided.
     evicted_until: Option<Instant>,
+    /// File name -> writers whose full path is unknown; at most [`MAX_PATHS`].
+    unplaced: HashMap<String, UnplacedTimes>,
+    /// When a name was last forgotten to stay within that bound.
+    unplaced_lost: Option<Instant>,
 }
 
 impl Default for FileActors {
@@ -105,6 +131,8 @@ impl FileActors {
             rejected_long: 0,
             evicted: 0,
             evicted_until: None,
+            unplaced: HashMap::new(),
+            unplaced_lost: None,
         }
     }
 
@@ -134,12 +162,23 @@ impl FileActors {
         self.expire(now);
         let key = self.key(path);
         let stamp = Stamp {
+            first: now,
             seen: now,
             op,
             actor,
         };
         match self.by_path.get_mut(&key) {
             Some(entry) => {
+                if let Some(newest) = entry.stamps.back_mut() {
+                    if op.is_some()
+                        && newest.op == op
+                        && now.saturating_duration_since(newest.seen) <= WINDOW
+                        && same_process(&newest.actor, &stamp.actor)
+                    {
+                        newest.seen = now;
+                        return;
+                    }
+                }
                 entry.stamps.push_back(stamp);
                 if entry.stamps.len() > MAX_STAMPS_PER_PATH {
                     if let Some(dropped) = entry.stamps.pop_front() {
@@ -178,6 +217,45 @@ impl FileActors {
         }
     }
 
+    /// A writer did `op` on a file called `name`, but which file that is could
+    /// not be told. Until it is forgotten nobody else is named for a file of
+    /// that name.
+    pub fn record_unplaced(&mut self, name: &str, op: WriteOp, now: Instant) {
+        if !self.unplaced.contains_key(name) && self.unplaced.len() >= MAX_PATHS {
+            self.unplaced.retain(|_, times| {
+                times
+                    .iter()
+                    .flatten()
+                    .any(|(_, last)| now.saturating_duration_since(*last) <= WINDOW)
+            });
+            if self.unplaced.len() >= MAX_PATHS {
+                self.unplaced.clear();
+                self.unplaced_lost = Some(now);
+            }
+        }
+        let time = &mut self.unplaced.entry(name.to_string()).or_default()[op as usize];
+        *time = match *time {
+            Some((first, last)) if now.saturating_duration_since(last) <= WINDOW => {
+                Some((first, now))
+            }
+            _ => Some((now, now)),
+        };
+    }
+
+    /// Whether a writer without a known place may have done one of `ops` on
+    /// `path` between `from` and `until`.
+    fn maybe_unplaced(&self, path: &str, ops: &[WriteOp], from: Instant, until: Instant) -> bool {
+        if self.unplaced_lost.is_some_and(|t| t >= from) {
+            return true;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.unplaced.get(name).is_some_and(|times| {
+            ops.iter()
+                .filter_map(|op| times[*op as usize])
+                .any(|(first, last)| last >= from && first <= until)
+        })
+    }
+
     fn expire(&mut self, now: Instant) {
         while let Some(front) = self.order.front() {
             match self.by_path.get(front) {
@@ -205,7 +283,8 @@ impl FileActors {
 
     /// The one process stamped on `path` with one of `ops` between `from`
     /// and `until`. `None` when there is no such stamp or more than one
-    /// process qualifies, or when a stamp inside the window was dropped.
+    /// process qualifies, when a stamp inside the window was dropped, or when a
+    /// writer without a known place touched a file of that name.
     pub fn attribute(
         &self,
         path: &str,
@@ -213,7 +292,9 @@ impl FileActors {
         from: Instant,
         until: Instant,
     ) -> Option<ProcessLineage> {
-        if self.evicted_until.is_some_and(|t| t >= from) {
+        if self.evicted_until.is_some_and(|t| t >= from)
+            || self.maybe_unplaced(path, ops, from, until)
+        {
             return None;
         }
         let entry = self.by_path.get(&self.key(path))?;
@@ -222,13 +303,20 @@ impl FileActors {
         }
         let mut found: Option<&ProcessLineage> = None;
         for s in &entry.stamps {
-            if s.seen < from || s.seen > until || !s.op.is_some_and(|op| ops.contains(&op)) {
+            if s.seen < from || s.first > until || !s.op.is_some_and(|op| ops.contains(&op)) {
                 continue;
             }
-            // Two stamps are never merged: without a verified process
-            // generation a recycled pid with the same uid and comm would
-            // look like the same writer.
-            if found.replace(&s.actor).is_some() {
+            // Active before and after the window: whether also inside is lost.
+            if s.first < from && s.seen > until {
+                return None;
+            }
+            // Two stamps are one writer only with a verified process
+            // generation: a recycled pid with the same uid and comm would
+            // otherwise look like the same writer.
+            if found
+                .replace(&s.actor)
+                .is_some_and(|earlier| !same_process(earlier, &s.actor))
+            {
                 return None;
             }
         }
@@ -260,6 +348,13 @@ pub fn record(path: &str, actor: Arc<ProcessLineage>) {
 pub fn record_op(path: &str, op: WriteOp, actor: Arc<ProcessLineage>) {
     if let Ok(mut g) = global().lock() {
         g.record_op(path, Some(op), actor, Instant::now());
+    }
+}
+
+/// See [`FileActors::record_unplaced`].
+pub fn record_unplaced(name: &str, op: WriteOp) {
+    if let Ok(mut g) = global().lock() {
+        g.record_unplaced(name, op, Instant::now());
     }
 }
 
@@ -351,7 +446,9 @@ mod tests {
         assert_eq!(c.attribute(p, &[Open], s(5_000), s(5_200)).unwrap().pid, 2);
         // A second stamp in the window, even with the same pid (which may be
         // recycled), makes it ambiguous.
-        c.record_op(p, Some(Open), actor(2), s(5_110));
+        let mut unproven = (*actor(2)).clone();
+        unproven.process_start_time = None;
+        c.record_op(p, Some(Open), Arc::new(unproven), s(5_110));
         assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
         // A stamp of another kind does not explain the change.
         let q = "/etc/cron.d/other";
@@ -369,6 +466,72 @@ mod tests {
         assert!(c
             .attribute(w, &[Open, Unlink, Rename], s(5_000), s(5_200))
             .is_none());
+    }
+
+    #[test]
+    fn a_proven_process_that_writes_again_stays_the_one_writer() {
+        use WriteOp::*;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_millis(n);
+        for i in 0..50 {
+            c.record_op("/etc/crontab", Some(Open), actor(1), s(100 + i * 10));
+        }
+        assert_eq!(c.by_path["/etc/crontab"].stamps.len(), 1);
+        let named = |c: &FileActors, from, until| {
+            c.attribute("/etc/crontab", &[Open, Rename], s(from), s(until))
+                .map(|a| a.pid)
+        };
+        assert_eq!(named(&c, 0, 1_000), Some(1));
+        // It opened and renamed: still one process.
+        c.record_op("/etc/crontab", Some(Rename), actor(1), s(700));
+        assert_eq!(named(&c, 0, 1_000), Some(1));
+        // Seen before and after this window, but not provably inside it.
+        assert_eq!(named(&c, 200, 210), None);
+        // Another process, or the same pid as another generation, is another writer.
+        let mut reused = (*actor(1)).clone();
+        reused.process_start_time = Some(5);
+        c.record_op("/etc/crontab", Some(Open), Arc::new(reused), s(800));
+        assert_eq!(named(&c, 0, 1_000), None);
+        assert_eq!(named(&c, 750, 1_000), Some(1), "only the later owner");
+    }
+
+    #[test]
+    fn a_writer_without_a_known_place_leaves_its_file_name_undecided() {
+        use WriteOp::*;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_millis(n);
+        // `cd /etc; echo > passwd` next to somebody whose open of /etc/passwd
+        // was refused.
+        c.record_unplaced("passwd", Open, s(100));
+        c.record_op("/etc/passwd", Some(Open), actor(1), s(110));
+        c.record_op("/etc/shadow", Some(Open), actor(1), s(110));
+        c.record_op("/etc/passwd", Some(Unlink), actor(1), s(110));
+        assert!(c.attribute("/etc/passwd", &[Open], s(0), s(200)).is_none());
+        assert!(c.attribute("/etc/shadow", &[Open], s(0), s(200)).is_some());
+        assert!(c
+            .attribute("/etc/passwd", &[Unlink], s(0), s(200))
+            .is_some());
+        assert!(c
+            .attribute("/etc/passwd", &[Open], s(105), s(200))
+            .is_some());
+    }
+
+    #[test]
+    fn unplaced_names_are_bounded_and_a_loss_is_undecided() {
+        use WriteOp::Open;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        for i in 0..=MAX_PATHS {
+            c.record_unplaced(&format!("n{i}"), Open, t0);
+        }
+        assert!(c.unplaced.len() <= MAX_PATHS);
+        c.record_op("/a", Some(Open), actor(1), t0);
+        assert!(c.attribute("/a", &[Open], t0, t0).is_none());
+        let later = t0 + Duration::from_secs(1);
+        c.record_op("/a", Some(Open), actor(1), later);
+        assert!(c.attribute("/a", &[Open], later, later).is_some());
     }
 
     #[test]

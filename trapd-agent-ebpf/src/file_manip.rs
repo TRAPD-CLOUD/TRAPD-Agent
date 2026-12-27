@@ -36,6 +36,9 @@ pub struct FileUnlinkEvent {
     pub dirfd: [u8; 4],
     /// `bpf_ktime_get_ns()` at the call, native-endian. Appended.
     pub at_ns: [u8; 8],
+    /// Root directory of the caller (`task::current_root_mount_into`),
+    /// native-endian. Appended after `at_ns`.
+    pub root_mount: [u8; 8],
 }
 
 #[repr(C)]
@@ -65,6 +68,9 @@ pub struct FileRenameEvent {
     pub new_dirfd: [u8; 4],
     /// `bpf_ktime_get_ns()` at the call, native-endian. Appended.
     pub at_ns: [u8; 8],
+    /// Root directory of the caller (`task::current_root_mount_into`),
+    /// native-endian. Appended after `at_ns`.
+    pub root_mount: [u8; 8],
 }
 
 #[repr(C)]
@@ -234,6 +240,8 @@ pub(crate) fn unlink_enter(
     unsafe { crate::task::current_image_into(ev.exe_dev.as_mut_ptr()) };
     ev.dirfd = (dirfd as u32).to_ne_bytes();
     ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
+    // SAFETY: root_mount is 8 bytes of the record.
+    unsafe { crate::task::current_root_mount_into(ev.root_mount.as_mut_ptr()) };
     entry.submit(0);
     Ok(())
 }
@@ -299,6 +307,8 @@ pub(crate) fn rename_enter(
     ev.old_dirfd = (old_dirfd as u32).to_ne_bytes();
     ev.new_dirfd = (new_dirfd as u32).to_ne_bytes();
     ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
+    // SAFETY: root_mount is 8 bytes of the record.
+    unsafe { crate::task::current_root_mount_into(ev.root_mount.as_mut_ptr()) };
     entry.submit(0);
     Ok(())
 }
