@@ -13,6 +13,10 @@
 //! instead of naming the wrong one. What was sent before the second process
 //! existed names the first one and stays right.
 //!
+//! The table also keeps who forked a process. `/proc` names the parent of the
+//! moment, and once the creator exited that is the process that adopted the
+//! orphan: init, but also a `systemd --user` or a container shim.
+//!
 //! Only processes that a kernel record named are known here. A process that
 //! only `/proc` saw, or one whose predecessor left the table, is not noticed.
 
@@ -28,6 +32,16 @@ struct Seen {
     ns: u64,
     /// Another process had this PID in the same tick.
     ambiguous: bool,
+    /// Who forked it, from the kernel's fork record.
+    creator: Option<Creator>,
+}
+
+/// The process that forked another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Creator {
+    pub pid: i32,
+    /// Start time in ticks, `None` when it does not name one process.
+    pub start_time: Option<u64>,
 }
 
 #[derive(Default)]
@@ -60,8 +74,24 @@ impl Generations {
                 ticks,
                 ns,
                 ambiguous: false,
+                creator: None,
             },
         );
+    }
+
+    /// Only for the generation that is in the table: a fork record that comes
+    /// in after the PID has a new owner tells nothing about that one.
+    fn set_creator(&mut self, pid: i32, ticks: u64, creator: Creator) {
+        if let Some(seen) = self.by_pid.get_mut(&pid).filter(|s| s.ticks == ticks) {
+            seen.creator = Some(creator);
+        }
+    }
+
+    fn creator(&self, pid: i32, ticks: u64) -> Option<Creator> {
+        self.by_pid
+            .get(&pid)
+            .filter(|s| s.ticks == ticks && !s.ambiguous)?
+            .creator
     }
 
     fn is_ambiguous(&self, pid: i32, ticks: u64) -> bool {
@@ -88,6 +118,18 @@ pub fn from_kernel(pid: i32, ticks: u64, ns: u64) -> Option<u64> {
     let mut table = lock();
     table.observe(pid, ticks, ns);
     (!table.is_ambiguous(pid, ticks)).then_some(ticks)
+}
+
+/// Takes note of who forked the process `(pid, ticks)`, which [`from_kernel`]
+/// has reported before.
+pub fn forked_by(pid: i32, ticks: u64, creator: Creator) {
+    lock().set_creator(pid, ticks, creator);
+}
+
+/// Who forked the process `(pid, ticks)`. `None` when no fork record named it or
+/// when the key names two processes.
+pub fn creator(pid: i32, ticks: u64) -> Option<Creator> {
+    lock().creator(pid, ticks)
 }
 
 /// `ticks` read from `/proc`, unless two processes are known to share them.
@@ -117,6 +159,32 @@ mod tests {
         // The next owner of the PID is a clean one again.
         g.observe(7, 501, 501 * TICK);
         assert!(!g.is_ambiguous(7, 501));
+    }
+
+    #[test]
+    fn the_creator_belongs_to_one_generation() {
+        let by = |pid| Creator {
+            pid,
+            start_time: Some(400),
+        };
+        let mut g = Generations::default();
+        g.observe(7, 500, 500 * TICK);
+        assert_eq!(g.creator(7, 500), None, "no fork record yet");
+        g.set_creator(7, 500, by(3));
+        // An exec record of the same process keeps it.
+        g.observe(7, 500, 500 * TICK);
+        assert_eq!(g.creator(7, 500), Some(by(3)));
+        assert_eq!(g.creator(7, 501), None);
+        assert_eq!(g.creator(8, 500), None);
+        // The next owner of the PID does not inherit it, and a late record of
+        // the previous owner does not reach it.
+        g.observe(7, 600, 600 * TICK);
+        g.set_creator(7, 500, by(3));
+        assert_eq!((g.creator(7, 500), g.creator(7, 600)), (None, None));
+        // Two processes in one tick: either could be meant.
+        g.set_creator(7, 600, by(4));
+        g.observe(7, 600, 600 * TICK + 1);
+        assert_eq!(g.creator(7, 600), None);
     }
 
     #[test]

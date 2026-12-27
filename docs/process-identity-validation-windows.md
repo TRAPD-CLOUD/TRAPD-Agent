@@ -85,6 +85,24 @@ is independent of the values under test, and it also answers Fast Startup, where
 the right answer is not known in advance. `os_counter` and `os_boot_time` judge
 the two OS values the agent relies on separately.
 
+## Order and duration
+
+Run the phases in the order of the two tables below, `RecordHost` first and
+`RestoreHost` last. Nothing has been timed on a machine. The figures are the waits
+built into the script: an agent run takes at least 17 s (5 s after the ETW
+session is up, 12 s to settle) plus its start, for which the script allows 60 s.
+
+| Phase | Agent runs | At least |
+|---|---|---|
+| `StartTimes` | 1 | 1 min with the default `-ProcessCount` |
+| `PidReuse` | 1 | 1 min, at most 16 min: it starts processes until 3 PIDs were reused, for 15 min at most |
+| `SwitchOff` | 2 | 1 min |
+| `AgentRestart`, `TimeChange`, `UpdateRollback` | 3 each | 1 min each |
+| `Metadata` | 16 | 5 min |
+| `Restart`, `ColdStart`, `Hibernate`, `FastStartup` | 2 each | 1 min plus the restart |
+| `Standby` | 2 | 1 min plus the sleep, at least 1 min |
+| `SnapshotRestore` | 3 | 1 min plus checkpoint, restart and restore |
+
 ## Phases without interruption (VM is enough)
 
 | Phase | Covers |

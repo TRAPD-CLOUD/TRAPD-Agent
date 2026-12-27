@@ -663,12 +663,19 @@ exit time:
 - A stop waiting behind a held create (`pipeline::process_merge`) is attached
   only to the generation it names.
 
+`parent_start_time` of an ETW start is the creation time a live parent reads, else
+that of the parent's own start record, matched by `ParentProcessSequenceNumber`
+(`etw_map::SeenStarts`). Number and PID must agree and the parent must be older.
+Without the numbers (older builds), or when the parent's start record was lost or
+predates the agent, a parent that is gone stays unknown.
+
 User-space `module_load` events (DLLs) carry the start time of the loading
 process; driver loads belong to System (pid 4) and carry none. These name a
 process without a start time, so treat it as unknown identity: `process.create`
-derived from Security 4688 / Sysmon 1 (the records have only a PID), the PID of
-an AMSI or event-log record, ETW named-pipe and DNS events whose process was
-already gone, and registry changes without a proven writer.
+derived from Security 4688 / Sysmon 1 (the records have only a PID) that no sensor
+report completed, typically of a process that ended before the agent's ETW session
+started, the PID of an AMSI or event-log record, ETW named-pipe and DNS events
+whose process was already gone, and registry changes without a proven writer.
 
 **`boot_id`.** Windows has no boot UUID. By default the agent mints a random one
 per process and marks it `boot_id_scope = "agent_process"`. With
@@ -995,7 +1002,10 @@ into `stands_alone` and its test.
 ```
 
 `parent_pid` is the process that called fork. With `CLONE_PARENT`, or once the
-creator exited, `/proc` and the poller's `create` name another parent.
+creator exited, `/proc` names another parent. The poller's `create` of a process
+whose fork record was read names the creator too (`telemetry::generation::creator`),
+so `fork` and `create` of one process agree. `exec` and `snapshot` name the parent
+at that moment, which can be the process that adopted an orphan.
 **Folding (`TRAPD_FOLD_FORKS=1` in `agent.env`, off by default,
 `pipeline::reduce::fork`).** A fork is held for up to 3 s. If the same process
 (PID and known start time) execs before it does anything else, and the exec names

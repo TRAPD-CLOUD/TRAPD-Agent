@@ -21,6 +21,7 @@ use crate::schema::{
     AgentEvent, DetectionData, EventAction, EventClass, EventData, MemoryAnomalyData,
     ProcessCreateData, ProcessTerminateData, Severity,
 };
+use crate::telemetry::generation::{self, Creator};
 use crate::telemetry::identity::{parent_generation_before_child, process_start_time};
 use crate::telemetry::metrics::{metrics, CollectorMode};
 use crate::telemetry::{Enrichment, EnrichmentError};
@@ -117,6 +118,29 @@ fn diff_processes(
     diff.created.sort_unstable();
     diff.terminated.sort_unstable_by_key(|(pid, _)| *pid);
     diff
+}
+
+/// Name the parent of a new process: who created it, when the kernel's fork
+/// record said so. `ppid` from `/proc` is the parent at the time of the poll,
+/// which is another process once the creator exited; a `create` with that one
+/// contradicts the `fork` event of the same process.
+///
+/// Without a fork record the parent from `/proc` stays, and its generation is
+/// bound only when it provably predates the child (its PID may have been
+/// recycled).
+fn name_parent(
+    info: &mut ProcessCreateData,
+    creator: Option<Creator>,
+    current: &HashMap<i32, ProcessCreateData>,
+) {
+    if let Some(creator) = creator {
+        info.ppid = creator.pid;
+        info.parent_start_time = creator.start_time;
+        return;
+    }
+    info.parent_start_time = current.get(&info.ppid).and_then(|parent| {
+        parent_generation_before_child(info.process_start_time, parent.process_start_time)
+    });
 }
 
 /// The payload for a process that is gone: its own start time as last polled,
@@ -432,15 +456,13 @@ impl Collector for ProcessCollector {
             // New processes
             for pid in diff.created {
                 if let Some(info) = current.get(&pid) {
-                    // Bind the parent's generation only when it provably
-                    // predates this child (the PID may have been recycled).
                     let mut info = info.clone();
-                    info.parent_start_time = current.get(&info.ppid).and_then(|parent| {
-                        parent_generation_before_child(
-                            info.process_start_time,
-                            parent.process_start_time,
-                        )
-                    });
+                    // Asked now and not during the poll: the fork record comes
+                    // through another channel and may just have been read.
+                    let creator = info
+                        .process_start_time
+                        .and_then(|start| generation::creator(pid, start));
+                    name_parent(&mut info, creator, &current);
                     let info = &info;
                     let event = AgentEvent::new(
                         agent_id.clone(),
@@ -640,6 +662,33 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn a_create_names_the_creator_and_not_the_process_that_adopted_the_child() {
+        // Forked by 60, which exited; 50 is a subreaper that took the child.
+        let current: HashMap<_, _> = [seen(50, "shim", Some(100)), seen(70, "child", Some(900))]
+            .into_iter()
+            .collect();
+        let named = |creator, ppid| {
+            let mut info = current[&70].clone();
+            info.ppid = ppid;
+            name_parent(&mut info, creator, &current);
+            (info.ppid, info.parent_start_time)
+        };
+        let creator = |start_time| {
+            Some(Creator {
+                pid: 60,
+                start_time,
+            })
+        };
+        assert_eq!(named(creator(Some(900)), 50), (60, Some(900)));
+        assert_eq!(named(creator(Some(880)), 1), (60, Some(880)));
+        // The start time of the adopter is never lent to the creator.
+        assert_eq!(named(creator(None), 50), (60, None));
+        // No fork record: what /proc says, bound as before.
+        assert_eq!(named(None, 50), (50, Some(100)));
+        assert_eq!(named(None, 60), (60, None));
     }
 
     #[test]
