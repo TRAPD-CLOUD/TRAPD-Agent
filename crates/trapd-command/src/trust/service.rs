@@ -20,9 +20,10 @@ use trapd_sig::policy_trust::{
 use trapd_sig::{RootSet, SignedEnvelope};
 use uuid::Uuid;
 
+use super::control_keys::{self, ControlKeysReport};
 use super::protocol::{
-    Answer, CommandOutcome, ConfigOutcome, OpenCommand, RecoveryChallenge, RecoveryGrant, Request,
-    Response, Status, TrustReport, MAX_RECOVERY_BYTES,
+    Answer, CommandOutcome, ConfigOutcome, ControlDelegationOutcome, OpenCommand,
+    RecoveryChallenge, RecoveryGrant, Request, Response, Status, TrustReport, MAX_RECOVERY_BYTES,
 };
 use super::record::{
     AcceptedPolicy, Consumed, ConsumedKind, ConsumedState, LegacyConfig, PolicyConflict,
@@ -42,6 +43,8 @@ pub struct Keys {
     pub agent_id: String,
     pub v1: VerifyingKey,
     pub v2: Option<Arc<trapd_sig::Verifier>>,
+    /// Which control keys `v2` trusts, and why.
+    pub control: ControlKeysReport,
 }
 
 /// A config whose signature and recipient were checked.
@@ -137,6 +140,7 @@ pub struct TrustService<A: Authority, C: Clock> {
     legacy: LegacyFiles,
     pub(super) store: RecordStore,
     loaded: Option<Loaded>,
+    control: Option<ControlKeysReport>,
 }
 
 impl<A: Authority, C: Clock> TrustService<A, C> {
@@ -148,6 +152,7 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
             legacy,
             store: RecordStore::open(dir)?,
             loaded: None,
+            control: None,
         })
     }
 
@@ -162,7 +167,9 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
     }
 
     fn decide(&mut self, request: Request) -> Result<Answer> {
+        self.control = None;
         let keys = self.authority.keys()?;
+        self.control = Some(keys.control.clone());
         self.load(&keys.agent_id)?;
         Ok(match request {
             Request::Status {} => Answer::Done,
@@ -200,6 +207,9 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
             Request::Recover { message } => self.recover(&keys, message)?,
             Request::OpenRecoveries {} => {
                 Answer::OpenRecoveries(self.open_entries(ConsumedKind::Recovery)?)
+            }
+            Request::ControlDelegation { envelope } => {
+                Answer::ControlDelegation(self.accept_control_delegation(&keys.agent_id, envelope)?)
             }
         })
     }
@@ -265,6 +275,7 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
             }),
             time,
             boot_ms,
+            control_keys: self.control.clone(),
         })
     }
 
@@ -539,6 +550,55 @@ impl<A: Authority, C: Clock> TrustService<A, C> {
             .time
             .adopt(anchor, statement.server_time, &self.clock);
         Ok(())
+    }
+
+    // ── Control keys (B-0020 §3-§5) ─────────────────────────────────────────
+
+    /// No control key takes part in this: only the pinned installation root
+    /// decides, so it also works with an expired or a damaged delegation.
+    fn accept_control_delegation(
+        &mut self,
+        agent_id: &str,
+        envelope: Value,
+    ) -> Result<ControlDelegationOutcome> {
+        let refused = |reason: &str| {
+            Ok(ControlDelegationOutcome::Refused {
+                reason: reason.into(),
+            })
+        };
+        let Some(root) = self.authority.installation_root()? else {
+            return refused("installation_root_missing");
+        };
+        let now = self.view()?.effective;
+        let Some(installation) = self
+            .loaded()?
+            .record
+            .statement()
+            .map(|s| s.installation_id.clone())
+        else {
+            // Only an accepted statement pins the installation. It also proves
+            // that the backend signs v2, which a delegation makes mandatory.
+            return refused("policy_statement_required");
+        };
+        let Ok(envelope) = serde_json::from_value::<SignedEnvelope>(envelope) else {
+            return refused("malformed");
+        };
+        let stored = self.store.control_keys(agent_id, Some(&root));
+        let admitted = control_keys::verify(&envelope, &root, &installation, now)
+            .and_then(|offered| Ok((control_keys::admit(&stored, &offered)?, offered)));
+        Ok(match admitted {
+            Err(refusal) => return refused(refusal.code()),
+            Ok((true, offered)) => {
+                self.store
+                    .commit_control_keys(agent_id, &envelope, &offered)?;
+                self.control = Some(self.authority.keys()?.control);
+                ControlDelegationOutcome::Accepted {}
+            }
+            Ok((false, offered)) => {
+                self.store.commit_control_floor(agent_id, &offered)?;
+                ControlDelegationOutcome::AlreadyInForce {}
+            }
+        })
     }
 
     // ── Recovery (contract §7) ──────────────────────────────────────────────

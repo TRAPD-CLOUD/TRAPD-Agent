@@ -25,8 +25,7 @@ pub mod process_mitigation;
 pub mod signals;
 pub mod stop;
 pub mod stop_marker;
-// Windows: runtime integrity recheck + health watchdog (SCM recovery handles process death).
-#[cfg(any(target_os = "windows", test))]
+// Health watchdog; on Windows also the runtime integrity recheck (SCM recovery handles process death).
 pub mod runtime_guard;
 // Linux watchdog subprocess; Windows uses SCM recovery plus runtime_guard.
 #[cfg(target_os = "linux")]

@@ -2,13 +2,14 @@ use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use inotify::{EventMask, Inotify, WatchMask};
 use tokio::sync::mpsc::Sender;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::collectors::fs_heuristics::{self as heur, CheckThrottle, Coalescer, MassModification};
+use crate::collectors::supervisor::{supervise, RestartPolicy};
 use crate::collectors::Collector;
 use crate::config::AgentConfig;
 use crate::schema::{
@@ -74,86 +75,147 @@ impl Collector for FilesystemCollector {
         hostname: String,
     ) -> Result<()> {
         let (fs_tx, mut fs_rx) = tokio::sync::mpsc::channel::<AgentEvent>(512);
-
-        // Honeytoken FIM (issue #32, point 1): watch every deployed bait file for
-        // tamper (content/attribute change) on a dedicated inotify instance, so a
-        // read-then-modify against a token is caught even if the eBPF gate missed
-        // it. Deletion/rename tamper is covered with full lineage by the eBPF
-        // unlink/rename honeytoken gates, so this layer deliberately alerts only
-        // on MODIFY/ATTRIB — that also sidesteps a false positive when the agent
-        // itself revokes (deletes) a token.
-        let mut workers = tokio::task::JoinSet::new();
-        let tok_tx = fs_tx.clone();
-        let aid = agent_id.clone();
-        let host = hostname.clone();
-        workers.spawn_blocking(move || run_token_fim(tok_tx, aid, host));
-        let fim_paths = self
-            .cfg
-            .read()
-            .map(|cfg| cfg.fim_paths.clone())
-            .unwrap_or_default();
-        let realtime_tx = fs_tx.clone();
-        let aid = agent_id.clone();
-        let host = hostname.clone();
-        workers.spawn_blocking(move || run_sync(realtime_tx, aid, host, fim_paths));
-        let mut fim = super::fim::FimCollector::new(Arc::clone(&self.cfg));
-        // Nested collector: registered here, since it bypasses supervise().
-        crate::telemetry::detectors::started("FimCollector");
-        let periodic = fim.run(fs_tx, agent_id, hostname);
-        tokio::pin!(periodic);
-        let mut periodic_active = true;
+        // Each sensor is supervised on its own: one that fails is started again
+        // and the others go on. Dropping the set stops the supervisors, dropping
+        // `fs_rx` ends the threads.
+        let mut sensors = tokio::task::JoinSet::new();
+        macro_rules! start {
+            ($sensor:expr) => {
+                sensors.spawn(supervise(
+                    $sensor,
+                    fs_tx.clone(),
+                    agent_id.clone(),
+                    hostname.clone(),
+                    RestartPolicy::default(),
+                    true,
+                ))
+            };
+        }
+        start!(HoneytokenFileWatcher);
+        start!(RealtimeWatcher {
+            cfg: Arc::clone(&self.cfg),
+        });
+        start!(super::fim::FimCollector::new(Arc::clone(&self.cfg)));
+        drop(fs_tx);
         loop {
-            if !periodic_active && workers.is_empty() {
-                anyhow::bail!("all filesystem sensors stopped");
-            }
             tokio::select! {
-                _ = tx.closed() => break,
-                res = &mut periodic, if periodic_active => {
-                    if let Err(e) = res {
-                        crate::collectors::report_failure("FimCollector");
-                        warn!(error=%e, "periodic FIM exited");
-                    } else {
-                        crate::telemetry::detectors::finished("FimCollector");
-                    }
-                    periodic_active = false; // Disabled by configuration.
-                }
-                res = workers.join_next(), if !workers.is_empty() => {
-                    crate::collectors::report_failure("FilesystemWatcher");
-                    warn!(?res, "filesystem watcher exited");
-                }
+                _ = tx.closed() => return Ok(()),
                 ev = fs_rx.recv() => match ev {
                     Some(event) => { crate::pipeline::try_emit(&tx, event, "filesystem"); }
-                    None => break,
+                    None => anyhow::bail!("all filesystem sensors stopped"),
                 },
             }
         }
-        Ok(())
+    }
+}
+
+/// Honeytoken FIM (issue #32, point 1): watch every deployed bait file for
+/// tamper (content/attribute change) on a dedicated inotify instance, so a
+/// read-then-modify against a token is caught even if the eBPF gate missed
+/// it. Deletion/rename tamper is covered with full lineage by the eBPF
+/// unlink/rename honeytoken gates, so this layer deliberately alerts only
+/// on MODIFY/ATTRIB — that also sidesteps a false positive when the agent
+/// itself revokes (deletes) a token.
+struct HoneytokenFileWatcher;
+
+#[async_trait]
+impl Collector for HoneytokenFileWatcher {
+    fn name(&self) -> &'static str {
+        "HoneytokenFileWatcher"
+    }
+
+    async fn run(
+        &mut self,
+        tx: Sender<AgentEvent>,
+        agent_id: String,
+        hostname: String,
+    ) -> Result<()> {
+        tokio::task::spawn_blocking(move || run_token_fim(tx, agent_id, hostname)).await?
+    }
+}
+
+/// Real-time change notifications for the FIM paths and the detection roots.
+struct RealtimeWatcher {
+    cfg: Arc<RwLock<AgentConfig>>,
+}
+
+#[async_trait]
+impl Collector for RealtimeWatcher {
+    fn name(&self) -> &'static str {
+        "FilesystemWatcher"
+    }
+
+    async fn run(
+        &mut self,
+        tx: Sender<AgentEvent>,
+        agent_id: String,
+        hostname: String,
+    ) -> Result<()> {
+        let cfg = Arc::clone(&self.cfg);
+        tokio::task::spawn_blocking(move || run_sync(tx, agent_id, hostname, &cfg)).await?
     }
 }
 
 // ── Sync thread ───────────────────────────────────────────────────────────────
 
+fn configured_fim_paths(cfg: &RwLock<AgentConfig>) -> Vec<String> {
+    cfg.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .fim_paths
+        .clone()
+}
+
+/// Why [`watch_roots`] ended without an error.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchEnd {
+    PipelineClosed,
+    PathsChanged,
+}
+
 fn run_sync(
     tx: tokio::sync::mpsc::Sender<AgentEvent>,
     agent_id: String,
     hostname: String,
-    fim_paths: Vec<String>,
-) {
+    cfg: &RwLock<AgentConfig>,
+) -> Result<()> {
+    loop {
+        let paths = configured_fim_paths(cfg);
+        match watch_roots(&tx, &agent_id, &hostname, &paths, cfg)? {
+            WatchEnd::PipelineClosed => return Ok(()),
+            WatchEnd::PathsChanged => info!("fim_paths changed: arming the new watch roots"),
+        }
+    }
+}
+
+/// Watch `fim_paths` and the fixed roots until the pipeline closes or `cfg`
+/// names other paths.
+fn watch_roots(
+    tx: &tokio::sync::mpsc::Sender<AgentEvent>,
+    agent_id: &str,
+    hostname: &str,
+    fim_paths: &[String],
+    cfg: &RwLock<AgentConfig>,
+) -> Result<WatchEnd> {
     let mut inotify = match Inotify::init() {
         Ok(i) => i,
         Err(e) => {
             crate::telemetry::coverage::set_collector_failed("FilesystemCollector/inotify", true);
-            warn!("FilesystemCollector: inotify init failed: {e}");
-            return;
+            return Err(e).context("inotify init failed");
         }
     };
+    for mark in ["inotify", "inotify-roots"] {
+        crate::telemetry::coverage::set_collector_failed(
+            &format!("FilesystemCollector/{mark}"),
+            false,
+        );
+    }
 
     let mut wd_map: std::collections::HashMap<inotify::WatchDescriptor, String> =
         std::collections::HashMap::new();
 
     // FIM configuration governs both periodic hashing and real-time
     // notifications; the remaining roots exist only for their named detections.
-    let mut all_paths = fim_paths;
+    let mut all_paths = fim_paths.to_vec();
     all_paths.extend(
         RANSOM_WATCH_PATHS
             .iter()
@@ -201,13 +263,22 @@ fn run_sync(
     let mut coalescer = Coalescer::default();
     let mut pending = PendingChanges::default();
 
+    let mut last_config_check = Instant::now();
     let mut buf = [0u8; 4096];
     loop {
         if tx.is_closed() {
-            return;
+            return Ok(WatchEnd::PipelineClosed);
         }
-        if pending.flush(Instant::now(), |ev| send(&tx, ev)) {
-            return;
+        if pending.flush(Instant::now(), |ev| send(tx, ev)) {
+            return Ok(WatchEnd::PipelineClosed);
+        }
+        if last_config_check.elapsed() >= CONFIG_CHECK {
+            last_config_check = Instant::now();
+            if configured_fim_paths(cfg) != fim_paths {
+                // Send what still waits for its writer.
+                pending.flush(Instant::now() + ATTRIBUTION_WAIT, |ev| send(tx, ev));
+                return Ok(WatchEnd::PathsChanged);
+            }
         }
         let timeout = pending.wait_ms(Instant::now()).unwrap_or(IDLE_WAIT_MS);
         if !super::agent_protect::wait_readable_for(&inotify, timeout) {
@@ -221,8 +292,7 @@ fn run_sync(
                     "FilesystemCollector/inotify",
                     true,
                 );
-                warn!("FilesystemCollector: inotify read error: {e}");
-                break;
+                return Err(e).context("inotify read error");
             }
         };
 
@@ -269,10 +339,10 @@ fn run_sync(
                     "modify"
                 };
                 if send(
-                    &tx,
+                    tx,
                     AgentEvent::new(
-                        agent_id.clone(),
-                        hostname.clone(),
+                        agent_id.to_string(),
+                        hostname.to_string(),
                         EventClass::Filesystem,
                         EventAction::AgentTamper,
                         Severity::Critical,
@@ -282,7 +352,7 @@ fn run_sync(
                         }),
                     ),
                 ) {
-                    return;
+                    return Ok(WatchEnd::PipelineClosed);
                 }
             }
 
@@ -300,11 +370,11 @@ fn run_sync(
                     if let Some(entropy) = heur::file_entropy(&path) {
                         if entropy >= heur::ENTROPY_THRESHOLD
                             && send(
-                                &tx,
-                                heur::high_entropy_event(&agent_id, &hostname, &path, entropy),
+                                tx,
+                                heur::high_entropy_event(agent_id, hostname, &path, entropy),
                             )
                         {
-                            return;
+                            return Ok(WatchEnd::PipelineClosed);
                         }
                     }
                 }
@@ -317,10 +387,10 @@ fn run_sync(
                 if user_data && !is_shared_scratch_path(&path) {
                     if let Some(rate) = mod_window.record(&path, now) {
                         if send(
-                            &tx,
-                            heur::high_write_rate_event(&agent_id, &hostname, rate as u64),
+                            tx,
+                            heur::high_write_rate_event(agent_id, hostname, rate as u64),
                         ) {
-                            return;
+                            return Ok(WatchEnd::PipelineClosed);
                         }
                     }
                 }
@@ -330,22 +400,19 @@ fn run_sync(
             if (mask.contains(EventMask::MOVED_TO) || mask.contains(EventMask::CREATE))
                 && heur::has_ransom_extension(&path)
                 && send(
-                    &tx,
-                    heur::suspicious_extension_event(&agent_id, &hostname, &path),
+                    tx,
+                    heur::suspicious_extension_event(agent_id, hostname, &path),
                 )
             {
-                return;
+                return Ok(WatchEnd::PipelineClosed);
             }
 
             // ── Ransomware: backup directory deletion ─────────────────────────
             if (mask.contains(EventMask::DELETE) || mask.contains(EventMask::MOVED_FROM))
                 && is_backup_path(&path)
-                && send(
-                    &tx,
-                    heur::backup_deletion_event(&agent_id, &hostname, &path),
-                )
+                && send(tx, heur::backup_deletion_event(agent_id, hostname, &path))
             {
-                return;
+                return Ok(WatchEnd::PipelineClosed);
             }
 
             // ── YARA: scan newly-created files (feature `yara`) ───────────────
@@ -353,17 +420,17 @@ fn run_sync(
             if mask.contains(EventMask::CREATE) {
                 if let Some((sev, data)) = yara_scanner.scan_file(&path) {
                     if send(
-                        &tx,
+                        tx,
                         AgentEvent::new(
-                            agent_id.clone(),
-                            hostname.clone(),
+                            agent_id.to_string(),
+                            hostname.to_string(),
                             EventClass::Detection,
                             EventAction::Detected,
                             sev,
                             EventData::Detection(Box::new(data)),
                         ),
                     ) {
-                        return;
+                        return Ok(WatchEnd::PipelineClosed);
                     }
                 }
             }
@@ -383,8 +450,8 @@ fn run_sync(
                     _ => unreachable!("mask_to_action only returns filesystem actions"),
                 };
                 let event = AgentEvent::new(
-                    agent_id.clone(),
-                    hostname.clone(),
+                    agent_id.to_string(),
+                    hostname.to_string(),
                     EventClass::Filesystem,
                     action,
                     Severity::Info,
@@ -402,8 +469,8 @@ fn run_sync(
                         content_kind: None,
                     }),
                 );
-                if pending.push(event, Instant::now(), |ev| send(&tx, ev)) {
-                    return;
+                if pending.push(event, Instant::now(), |ev| send(tx, ev)) {
+                    return Ok(WatchEnd::PipelineClosed);
                 }
             }
         }
@@ -415,6 +482,10 @@ fn run_sync(
 /// Poll timeout with nothing awaiting attribution (the protect loop's rescan
 /// cadence; only used to notice a closed channel).
 const IDLE_WAIT_MS: i32 = 5_000;
+
+/// How often the watched paths are compared with the config, at most (an idle
+/// loop does it every [`IDLE_WAIT_MS`]).
+const CONFIG_CHECK: Duration = Duration::from_secs(1);
 
 /// How long a change notification waits for the eBPF sensor's record of its
 /// writer. Both see the same syscall, but on different threads: the ring
@@ -751,15 +822,19 @@ fn current_token_paths() -> Vec<String> {
 /// or has its attributes changed. Runs on its own thread for the agent's
 /// lifetime, reconciling the watch set from the register every
 /// [`TOKEN_FIM_RELOAD_SECS`].
-fn run_token_fim(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, hostname: String) {
+fn run_token_fim(
+    tx: tokio::sync::mpsc::Sender<AgentEvent>,
+    agent_id: String,
+    hostname: String,
+) -> Result<()> {
     let mut inotify = match Inotify::init() {
         Ok(i) => i,
         Err(e) => {
             crate::telemetry::coverage::set_collector_failed("FilesystemCollector/token-FIM", true);
-            warn!("FilesystemCollector: token-FIM inotify init failed: {e}");
-            return;
+            return Err(e).context("inotify init failed");
         }
     };
+    crate::telemetry::coverage::set_collector_failed("FilesystemCollector/token-FIM", false);
 
     // wd → token path, and the set of paths currently watched (for reconcile).
     let mut wd_map: std::collections::HashMap<inotify::WatchDescriptor, String> =
@@ -772,7 +847,7 @@ fn run_token_fim(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, ho
     let mut buf = [0u8; 4096];
     loop {
         if tx.is_closed() {
-            return;
+            return Ok(());
         }
         // ── Reconcile the watch set from the register ────────────────────────
         if last_reload.elapsed() >= Duration::from_secs(TOKEN_FIM_RELOAD_SECS) {
@@ -878,7 +953,7 @@ fn run_token_fim(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, ho
                             })),
                         ),
                     ) {
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -888,8 +963,7 @@ fn run_token_fim(tx: tokio::sync::mpsc::Sender<AgentEvent>, agent_id: String, ho
                     "FilesystemCollector/token-FIM",
                     true,
                 );
-                warn!("FilesystemCollector: token-FIM read error: {e}");
-                return;
+                return Err(e).context("inotify read error");
             }
         }
 
@@ -958,6 +1032,53 @@ fn mask_to_action(mask: EventMask) -> Option<EventAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watch_is_armed_again_when_the_configured_paths_change() {
+        let cfg = Arc::new(RwLock::new(AgentConfig {
+            fim_paths: Vec::new(),
+            ..AgentConfig::default()
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let watch = |paths: Vec<String>, cfg: Arc<RwLock<AgentConfig>>| {
+            let tx = tx.clone();
+            std::thread::spawn(move || watch_roots(&tx, "a", "h", &paths, &cfg).unwrap())
+        };
+        let first = watch(Vec::new(), Arc::clone(&cfg));
+        std::thread::sleep(Duration::from_millis(100));
+        cfg.write().unwrap().fim_paths = vec!["/etc/trapd-test-missing".into()];
+        assert_eq!(first.join().unwrap(), WatchEnd::PathsChanged);
+        let second = watch(configured_fim_paths(&cfg), cfg);
+        rx.close();
+        assert_eq!(second.join().unwrap(), WatchEnd::PipelineClosed);
+    }
+
+    /// The supervised sensors and their threads end with the collector, so a
+    /// restarted one never runs next to its predecessor.
+    #[tokio::test]
+    async fn a_cancelled_collector_leaves_no_sensor_behind() {
+        let cfg = Arc::new(RwLock::new(AgentConfig {
+            fim_enabled: false,
+            fim_paths: Vec::new(),
+            ..AgentConfig::default()
+        }));
+        let mut collector = FilesystemCollector::new(Arc::clone(&cfg));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let task = tokio::spawn(async move { collector.run(tx, "a".into(), "h".into()).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!task.is_finished());
+        task.abort();
+        let gone = async {
+            while rx.recv().await.is_some() {}
+            // Every sensor holds the config.
+            while Arc::strong_count(&cfg) > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), gone)
+            .await
+            .expect("a sensor outlived the collector");
+    }
 
     fn change(path: &str) -> AgentEvent {
         AgentEvent::new(

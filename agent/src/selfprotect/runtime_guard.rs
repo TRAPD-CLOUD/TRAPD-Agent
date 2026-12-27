@@ -1,7 +1,7 @@
-//! Runtime self-protection for the Windows service (the Linux agent has a
-//! watchdog subprocess; Windows relies on SCM recovery for process death).
+//! Runtime self-protection inside the running agent. Process death is handled
+//! elsewhere: SCM recovery on Windows, the watchdog subprocess on Linux.
 //!
-//! * [`BinaryIntegrityMonitor`] re-hashes the executable periodically and
+//! * [`BinaryIntegrityMonitor`] (Windows only) re-hashes the executable periodically and
 //!   raises a detection when it no longer matches the recorded baseline. It
 //!   only reports: stopping the sensor on a mismatch would hand an attacker a
 //!   one-file way to disable it, and the next start fails closed anyway
@@ -10,7 +10,7 @@
 //!   (`telemetry::liveness`) through coverage, so a wedged collector or
 //!   consumer is visible to the console.
 
-// Compiled on Linux only so the pure logic is unit-tested there.
+// Linux runs the health watchdog only; the rest is unit-tested there.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::time::{Duration, Instant};

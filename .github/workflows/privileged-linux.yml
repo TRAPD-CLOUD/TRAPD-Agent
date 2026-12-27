@@ -1,0 +1,96 @@
+name: Privileged Linux
+# Acceptance tests that need root, eBPF, a namespace of their own or a real
+# systemd, and that the `ebpf` job of ci.yml does not run. They take too long
+# for every pull request and depend on the runner's kernel, so they run once a
+# week and on demand: before a release, or for a change to a Linux sensor.
+#
+# Which test runs where: scripts/ignored-tests.txt.
+on:
+  schedule:
+    - cron: '43 2 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privileged-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # As in ci.yml (scripts/test-workflow-pins.py).
+  CI_TOOLCHAIN: "1.100.1"
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.CI_TOOLCHAIN }}
+      - name: Install pinned nightly toolchain + rust-src (eBPF build)
+        working-directory: trapd-agent-ebpf
+        run: |
+          rustup show active-toolchain
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@7798e8ee46eeeed4ee36147331e6e758adb40222 # v1.31.0
+      - name: Install prebuilt bpf-linker
+        run: cargo binstall --no-confirm --version 0.11.0 bpf-linker
+      # The everyday programs the ransomware lab must leave alone.
+      - name: Install the programs the lab runs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            age git-crypt gocryptfs iptables nftables zip
+      - name: Build
+        run: |
+          cargo xtask build-ebpf --release
+          cargo build --release --locked --manifest-path agent/Cargo.toml
+          cargo test --locked -p trapd-agent --bin trapd-agent --no-run
+
+      # Every step below runs even if an earlier one failed: a week is too long
+      # to wait for the second failure.
+      - name: Tests with eBPF (ransomware lab, exec and privilege sensors)
+        if: ${{ !cancelled() }}
+        run: agent/tests/native_linux_privileged.sh ebpf
+      - name: Exec sensor behind a mount namespace
+        if: ${{ !cancelled() }}
+        run: agent/tests/native_linux_privileged.sh mount-namespace
+      - name: Indicator blocks with nft and iptables
+        if: ${{ !cancelled() }}
+        run: agent/tests/native_linux_privileged.sh network-namespace
+      - name: Rootkit views of the live host
+        if: ${{ !cancelled() }}
+        run: agent/tests/native_linux_privileged.sh live-host
+      - name: Process identity
+        if: ${{ !cancelled() }}
+        # 3 means "incomplete": the checks across a reboot cannot run here and
+        # stay open in the result. A wrong value is 1 and fails the step.
+        run: |
+          status=0
+          sudo agent/tests/native_linux_identity.sh target/release/trapd-agent \
+            target/bpfel-unknown-none/release/trapd-agent-exec identity.json || status=$?
+          [[ $status == 0 || $status == 3 ]]
+      - name: Agent and guard under attack (systemd container)
+        if: ${{ !cancelled() }}
+        env:
+          TRAPD_ADVERSARIAL_OK: "1"
+        run: bash agent/tests/adversarial/run-linux-container.sh target/release/trapd-agent
+      - name: Unit repair during an update (systemd container)
+        if: ${{ !cancelled() }}
+        run: bash deploy/test-unit-repair-systemd.sh target/release/trapd-agent
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: process-identity
+          path: identity.json
+          retention-days: 30
+          if-no-files-found: warn

@@ -61,6 +61,13 @@ pub fn render(report: &TelemetryReport, now_unix_ms: u64) -> String {
         "  Userspace drops: {}",
         thousands(m.collector_events_dropped_total)
     );
+    if m.security_events_dropped_total > 0 {
+        let _ = writeln!(
+            out,
+            "  Overloaded: {} of them were security events, not noise",
+            thousands(m.security_events_dropped_total)
+        );
+    }
     if m.collector_failures_total > 0 {
         let _ = writeln!(out, "  Collector failures: {}", m.collector_failures_total);
     }

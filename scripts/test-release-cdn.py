@@ -92,6 +92,7 @@ class ReleaseCdn(unittest.TestCase):
             "trapd-agent-exec": b"ebpf",
             "trapd-update.sh": b"#!/bin/sh\n",
             "sbom-trapd-agent.cdx.json": b"{}",
+            "release-windows-msi.bundle.json": b"{}",
             "release-linux.json": b'{"payload":"{}","signature":""}',
             "release-updater.json": b'{"payload":"{}","signature":""}',
             "release-statements.ndjson": b'{"payload":"{}","signature":""}\n',
@@ -177,12 +178,12 @@ class ReleaseCdn(unittest.TestCase):
 
     def test_v2_bundles_go_after_artifacts_and_before_v1_statements(self):
         names = ["release-linux.bundle.json", "release-updater.bundle.json", "release-windows.bundle.json",
-                 "release-verifier.json"]
+                 "release-windows-msi.bundle.json", "release-verifier.json"]
         for name in names:
             (self.assets / name).write_bytes(b"{}")
         self.publish()
         keys = [p["key"].removeprefix(f"agent/releases/{TAG}/") for p in self.puts()]
-        self.assertEqual(sorted(keys[-8:-4]), sorted(names))
+        self.assertEqual(sorted(keys[-9:-4]), sorted(names))
         self.assertEqual(keys[-4:-1], ["release-statements.ndjson", "release-linux.json", "release-updater.json"])
 
     def test_partial_v2_bundle_set_uploads_nothing(self):
@@ -226,6 +227,22 @@ class ReleaseCdn(unittest.TestCase):
         (self.bucket / f"agent/releases/{TAG}/SHA256SUMS").unlink()
         self.assertNotEqual(self.run_cdn("set-channel", "stable", TAG).returncode, 0)
         self.assertFalse((self.bucket / "agent/channels/stable.json").exists())
+
+    def test_stable_needs_the_msi_bundle_after_the_last_release_without_one(self):
+        # The console's Windows installer refuses a release without it, except
+        # 0.7.16, whose MSI it pins; a rollback to 0.7.16 must stay possible.
+        (self.assets / "release-windows-msi.bundle.json").unlink()
+        for tag in (TAG, "v0.7.17", "v0.7.16"):
+            result = self.run_cdn("publish", tag, str(self.assets))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for tag in (TAG, "v0.7.17"):
+            with self.subTest(tag=tag):
+                result = self.run_cdn("set-channel", "stable", tag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("release-windows-msi.bundle.json", result.stderr)
+                self.assertFalse((self.bucket / "agent/channels/stable.json").exists())
+        self.assertEqual(self.run_cdn("set-channel", "beta", TAG).returncode, 0)
+        self.assertEqual(self.run_cdn("set-channel", "stable", "v0.7.16").returncode, 0)
 
     def test_set_channel_requires_distribution_id(self):
         self.publish()

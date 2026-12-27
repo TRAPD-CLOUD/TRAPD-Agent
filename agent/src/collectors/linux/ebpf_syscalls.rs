@@ -1028,9 +1028,7 @@ fn spawn_privilege_check(
                     sev,
                     EventData::PrivilegeChange(data),
                 );
-                if tx.try_send(event).is_err() {
-                    metrics().event_dropped(DropReason::UserspaceChannelFull);
-                }
+                crate::pipeline::try_emit(&tx, event, "privilege_change");
             }
             Verdict::NotEscalated | Verdict::Unprovable => {
                 if verdict == Verdict::Unprovable {
@@ -1518,6 +1516,22 @@ impl Collector for EbpfSyscallCollector {
         agent_id: String,
         hostname: String,
     ) -> Result<()> {
+        self.run_ebpf(tx, agent_id, hostname)
+            .await
+            .map_err(super::host_limits::ebpf_error)
+    }
+}
+
+impl EbpfSyscallCollector {
+    /// One attachment. Everything it creates ends with the returned future:
+    /// programs, links and maps with `bpf` and the maps taken out of it, the
+    /// tasks with `coverage_guard`, the encryption worker with its feed.
+    async fn run_ebpf(
+        &mut self,
+        tx: Sender<AgentEvent>,
+        agent_id: String,
+        hostname: String,
+    ) -> Result<()> {
         let mut coverage_guard = HoneytokenCoverageGuard::default();
         let path = self
             .ebpf_path
@@ -1553,13 +1567,8 @@ impl Collector for EbpfSyscallCollector {
                     .with_context(|| format!("'{}' is not a TracePoint", $name))?;
                 prog.load()
                     .with_context(|| format!("BPF verifier rejected '{}'", $name))?;
-                if let Err(e) = prog.attach($cat, $name) {
-                    let e = anyhow::Error::from(e)
-                        .context(format!("failed to attach {}/{}", $cat, $name));
-                    // Names the perf policy (with its remedy) when it is the cause.
-                    super::perf_sysctl::report_attach_failure(&e);
-                    return Err(e);
-                }
+                prog.attach($cat, $name)
+                    .with_context(|| format!("failed to attach {}/{}", $cat, $name))?;
             }};
         }
 

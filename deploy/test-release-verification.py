@@ -520,6 +520,33 @@ class ReleaseVerificationV2(Harness):
                 self.assertNotEqual(self.run_script(name).returncode, 0)
                 self.assert_untouched()
 
+    def test_msi_statement_checks_with_the_console_installer_arguments(self):
+        # Same signer call as release.yml, same verifier call as the console's
+        # install.ps1 (os "windows-msi": no agent takes it as a self-update).
+        name = "trapd-agent-windows-x86_64.msi"
+        msi, bundle = self.assets / name, self.assets / "release-windows-msi.bundle.json"
+        msi.write_bytes(b"msi bytes")
+        bundle.write_bytes(subprocess.check_output(
+            [XTASK, "sign-release", "--v2", "--delegation", str(self.delegation), "--version", "9.8.7", "--os", "windows-msi",
+             "--arch", "x86_64", "--tag", "v9.8.7", "--asset-name", name, "--file", str(msi)],
+            env=dict(os.environ, RELEASE_SIGNING_KEY_V2=self.release_key)))
+
+        def verify(target=bundle, **expect):
+            want = {"version": "9.8.7", "os": "windows-msi", "arch": "x86_64", "asset-name": name, **expect}
+            result = subprocess.run(
+                [VERIFIER, "--bundle", str(target), "--root-set-fallback", str(self.host / "etc/trapd-release/root-set.json"),
+                 *[part for key, value in want.items() for part in (f"--expect-{key}", value)], "--artifact", str(msi)],
+                capture_output=True, text=True)
+            return result.returncode, json.loads(result.stdout)
+
+        code, report = verify()
+        self.assertEqual((code, report["result"], report["artifact_verified"]), (0, "ok", True))
+        self.assertEqual(verify(os="windows")[0], 11)
+        self.assertEqual(verify(version="9.8.8")[0], 11)
+        self.assertEqual(verify(self.assets / "release-linux.bundle.json")[0], 11)
+        msi.write_bytes(b"MSI bytes")
+        self.assertEqual(verify()[0], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

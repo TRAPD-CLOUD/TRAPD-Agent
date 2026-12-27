@@ -1,0 +1,246 @@
+{
+  "agent_id": "agent_00000000-0000-4000-8000-000000000001",
+  "hostname": "host.example",
+  "agent_version": "0.0.0",
+  "timestamp": "2026-09-21T14:13:20.123456789Z",
+  "metrics": {
+    "cpu_usage_pct": 12.5,
+    "cpu_logical_cores": 4,
+    "memory_total_mb": 8000,
+    "memory_used_mb": 4000,
+    "memory_used_pct": 50.0,
+    "swap_total_mb": 2000,
+    "swap_used_mb": 0,
+    "disk_total_mb": 100000,
+    "disk_used_mb": 25000,
+    "disk_used_pct": 25.0,
+    "load_avg": [
+      0.5,
+      0.25,
+      0.125
+    ],
+    "uptime_secs": 86400,
+    "process_count": 200,
+    "agent_cpu_pct": 0.5,
+    "agent_rss_mb": 80,
+    "last_guard_capacity_sample": {
+      "captured_at_unix_ms": 1790000000000,
+      "pid": 4242,
+      "dropped_total": 17
+    }
+  },
+  "agent_uptime_seconds": 3600,
+  "agent_last_restart": "2026-09-21T13:13:20.123456789+00:00",
+  "previous_shutdown": "unclean",
+  "host_shutdown": true,
+  "sig_envelope": 2,
+  "sig_hybrid": true,
+  "process_identity": {
+    "start_time_unit": "clock_ticks",
+    "ticks_per_second": 100,
+    "boot_id_scope": "host_boot",
+    "time_namespace": "host"
+  },
+  "pipeline": {
+    "boot_id": "f66d55df-4d2f-42a0-a2dd-41b2e5fa9b1f",
+    "run_id": "0b0e3c8e-6f0e-4d36-9c55-0d8d7f0c2a11",
+    "produced": 1000,
+    "produced_by_class": {
+      "filesystem": 300,
+      "process": 700
+    },
+    "spooled": 990,
+    "sent": 985,
+    "acked": 980,
+    "dropped_total": 10,
+    "dropped_by_reason": {
+      "kernel_ringbuffer_full": 10
+    },
+    "security_dropped": 6,
+    "filtered_by_reason": {
+      "noisy:tmp:create": 3
+    },
+    "priority_evicted": 1,
+    "local_mirror_misses_total": 2,
+    "siem_delivery_misses_total": 3,
+    "state_capacity_drops_total": 17,
+    "replayed_from_disk": 4,
+    "durability_lost": true,
+    "spool_reserve_state": "in_use",
+    "spool_reserve_consumed": 2,
+    "retried": 5,
+    "queued": 10,
+    "queued_bytes": 4096,
+    "oldest_queued_age_ms": 1500,
+    "detections_suppressed": 7,
+    "detections_suppressed_bytes": 2048
+  },
+  "coverage": {
+    "process_sensor": "polling+eventlog_4688",
+    "etw_session": true,
+    "etw_process_provider": true,
+    "etw_network_provider": true,
+    "etw_dns_provider": false,
+    "etw_driver_load": true,
+    "etw_pipe_provider": false,
+    "etw_amsi_provider": true,
+    "amsi_content_capture": false,
+    "etw_events_lost": 4,
+    "sensor_gaps": 1,
+    "audit_process_creation": true,
+    "audit_command_line": true,
+    "audit_registry": false,
+    "audit_user_account_management": true,
+    "audit_security_group_management": true,
+    "registry_sensor": "notify",
+    "registry_notify_keys": 40,
+    "registry_notify_fallbacks": {
+      "key_missing": 2
+    },
+    "registry_writer_sensor": "etw",
+    "registry_writer_counters": {
+      "events_seen": 900,
+      "rate_limited": 3
+    },
+    "process_access_sensor": "shed",
+    "process_access_counters": {
+      "events_lost": 12,
+      "events_seen": 95000
+    },
+    "process_access_loudest": "C:\\Temp\\x.exe (pid 1234, 90000 of 95000 events)",
+    "api_integrity_counters": {
+      "access_denied": 3,
+      "processes": 40
+    },
+    "eventlog_channels": {
+      "Application": true,
+      "Microsoft-Windows-PowerShell/Operational": true,
+      "Microsoft-Windows-Sysmon/Operational": true,
+      "Microsoft-Windows-WMI-Activity/Operational": true,
+      "Security": false,
+      "System": true
+    },
+    "security_eventlog_active": false,
+    "sysmon_eventlog_active": true,
+    "audit_file_system": true,
+    "decoy_detection": "kernel",
+    "decoy_audit_armed": 5,
+    "decoy_audit_unavailable": 1,
+    "ebpf_honeytoken_programs": {
+      "raw_syscalls/sys_enter": true,
+      "sys_enter_openat": true
+    },
+    "ebpf_honeytoken_inode": true,
+    "exec_argv_from_image": true,
+    "exec_cmdline_missing": 58,
+    "ebpf_sensitive_file_read": true,
+    "ebpf_telemetry_programs": {
+      "module/module_load": false
+    },
+    "ioc_block_rules": {
+      "enforced": 7,
+      "monitor_only": 2
+    },
+    "failed_collectors": [
+      "LogCollector/source-retry",
+      "log:/var/log/x"
+    ],
+    "stalled_components": [
+      "NetworkCollector"
+    ],
+    "binary_integrity": true
+  },
+  "detectors": {
+    "catalog_version": 2,
+    "build": "0.0.0",
+    "detectors": [
+      {
+        "id": "eventlog:Security",
+        "capability": "authentication",
+        "state": "disabled_fault",
+        "cause": "read_failed",
+        "counters": {
+          "faults": 2,
+          "starts": 1
+        }
+      }
+    ],
+    "capabilities": {
+      "authentication": {
+        "state": "unavailable",
+        "affected_detectors": [
+          "eventlog:Security"
+        ]
+      }
+    }
+  },
+  "shadow_hits": {
+    "rule_a": 3
+  },
+  "platform_posture": {
+    "snapshot": {
+      "platform": "linux",
+      "taken_at": "2026-09-21T14:12:20.123456789Z",
+      "settings": {
+        "lockdown": {
+          "value": "unreadable",
+          "secure": null
+        },
+        "secure_boot": {
+          "value": "on",
+          "secure": true
+        }
+      }
+    },
+    "boot_id": "f66d55df-4d2f-42a0-a2dd-41b2e5fa9b1f"
+  },
+  "validation": {
+    "catalog_version": 6,
+    "last_run_at": "2026-09-21T14:11:20.123456789Z",
+    "last_run_id": "00000000-0000-4000-8000-000000000002"
+  },
+  "policy_statement": 1,
+  "trust_state": {
+    "control_epoch": 1,
+    "revision": 9,
+    "content_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "membership_epoch": 2,
+    "trust_generation": 1,
+    "counter": 0,
+    "conflict": {
+      "control_epoch": 1,
+      "revision": 9,
+      "content_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "local_prevention": {
+    "classes": [
+      {
+        "actions": {
+          "isolate_host": "none",
+          "kill_process": "none"
+        },
+        "class": "ransomware",
+        "revision": 3
+      },
+      {
+        "actions": {},
+        "class": "credential_dump",
+        "revision": 1
+      }
+    ],
+    "exceptions": true,
+    "v": 1
+  },
+  "time_nonce": "0123456789abcdef0123456789abcdef",
+  "control_keys": {
+    "source": "delegated",
+    "epoch": 2,
+    "key_ids": [
+      "k1-cccccccccccccccccccccccccccccccc"
+    ],
+    "root_key_ids": [
+      "k1-dddddddddddddddddddddddddddddddd"
+    ]
+  }
+}

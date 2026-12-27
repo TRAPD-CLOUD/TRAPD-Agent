@@ -1373,3 +1373,113 @@ fn protected_directories_themselves_are_sensitive() {
     }
     assert!(!super::is_security_sensitive_path("/home/u/.sshx"));
 }
+
+/// The front of the queue is all program starts once the bulk events there are
+/// gone. The noise behind them must still go first, however far back it is.
+#[test]
+fn spool_finds_bulk_events_behind_a_long_run_of_security_events() {
+    let mut s = Spool::in_memory(6_000);
+    let execs: Vec<u64> = (0..3_000).map(|_| s.push(dummy_event()).unwrap()).collect();
+    for _ in 0..10_000 {
+        s.push(fork_event()).unwrap();
+    }
+    assert!(s.len() <= 6_000 && s.len() > 5_800, "{}", s.len());
+    assert!(execs.iter().all(|seq| s.contains_seq(*seq)));
+    assert_eq!(s.dropped_total(), 13_000 - s.len() as u64);
+}
+
+fn exec_of(exe: &str, n: usize) -> AgentEvent {
+    let mut event = exec_event_with_cmdline(8);
+    if let EventData::ProcessExec(e) = &mut event.data {
+        e.exe = exe.to_string();
+        e.cmdline = format!("{exe} {n}");
+    }
+    event
+}
+
+/// Neither bulk nor a finding: a flood of one program may not push out what
+/// others did, and the queue still ends with the newest events.
+#[test]
+fn a_flood_of_one_program_evicts_itself() {
+    let mut s = Spool::in_memory(2_000);
+    let before = s.push(exec_of("/tmp/payload", 0)).unwrap();
+    let mut last = 0;
+    for i in 0..5_000 {
+        last = s.push(exec_of("/usr/bin/echo", i)).unwrap();
+    }
+    let after = s.push(exec_of("/tmp/payload", 1)).unwrap();
+    assert_eq!(s.len(), 2_000);
+    for seq in [before, last, after] {
+        assert!(s.contains_seq(seq));
+    }
+}
+
+#[test]
+fn without_a_flood_the_oldest_event_goes() {
+    let mut s = Spool::in_memory(100);
+    let first = s.push(exec_of("/usr/bin/p0", 0)).unwrap();
+    let second = s.push(exec_of("/usr/bin/p1", 0)).unwrap();
+    for i in 2..101 {
+        s.push(exec_of(&format!("/usr/bin/p{i}"), 0)).unwrap();
+    }
+    assert!(!s.contains_seq(first));
+    assert!(s.contains_seq(second));
+}
+
+/// What counts as noise must be known again after a restart.
+#[test]
+fn eviction_after_a_restart_still_spares_security_events() {
+    let dir = std::env::temp_dir().join(format!("trapd_evict_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("queue.journal");
+    {
+        let mut s = Spool::durable_at(path.clone(), 100);
+        s.push(exec_of("/tmp/payload", 0)).unwrap();
+        for _ in 0..99 {
+            s.push(fork_event()).unwrap();
+        }
+        s.checkpoint();
+    }
+    let mut s = Spool::durable_at(path, 100);
+    assert_eq!(s.len(), 100);
+    for i in 0..300 {
+        s.push(exec_of("/usr/bin/echo", i)).unwrap();
+    }
+    let first = s.peek_batch(1).remove(0);
+    assert!(matches!(&first.event.data, EventData::ProcessExec(e) if e.exe == "/tmp/payload"));
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_write_to_a_protected_place_is_not_bulk() {
+    let open = |path: &str, flags: u64| {
+        let mut event = bulk_open_event(None);
+        if let EventData::FileOpen(o) = &mut event.data {
+            o.path = path.to_string();
+            o.flags = flags;
+        }
+        event
+    };
+    for path in ["/etc/cron.d/x", "/root/.ssh/authorized_keys", "/etc/shadow"] {
+        assert_eq!(
+            super::lane(&open(path, 0x241)),
+            super::Lane::Evidence,
+            "{path}"
+        );
+        // Every `ls` reads /etc/passwd.
+        assert!(super::is_bulk(&open(path, 0)), "{path}");
+    }
+    for path in ["/tmp/x", "foo.o"] {
+        assert!(super::is_bulk(&open(path, 0x241)), "{path}");
+    }
+}
+
+#[test]
+fn paths_that_cannot_be_resolved_are_activity_not_evidence() {
+    use crate::schema::IntegrityStatus;
+    let lane = |path| super::lane(&fs_event(path, IntegrityStatus::NotChecked));
+    assert_eq!(lane("evil.service"), super::Lane::Activity);
+    assert_eq!(lane("/etc/cron.d/x"), super::Lane::Evidence);
+    assert_eq!(lane("/tmp/x"), super::Lane::Bulk);
+}

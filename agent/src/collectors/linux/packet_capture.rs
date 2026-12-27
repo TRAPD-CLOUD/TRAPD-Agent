@@ -69,7 +69,8 @@ impl Collector for PacketCaptureCollector {
         hostname: String,
     ) -> Result<()> {
         let sock = open_packet_socket()
-            .context("AF_PACKET socket (needs CAP_NET_RAW) — passive DNS/TLS capture disabled")?;
+            .context("AF_PACKET socket (needs CAP_NET_RAW) — passive DNS/TLS capture disabled")
+            .map_err(super::host_limits::socket_error)?;
         let async_fd = AsyncFd::new(sock).context("AsyncFd for packet socket")?;
         info!("Passive DNS/TLS capture attached (AF_PACKET)");
 

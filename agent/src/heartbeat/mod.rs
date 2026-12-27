@@ -11,6 +11,8 @@
 //! same shape.
 
 pub mod echo;
+#[cfg(test)]
+mod golden_tests;
 pub mod lifecycle;
 pub mod process_identity;
 pub mod suspend;
@@ -94,6 +96,11 @@ struct HeartbeatPayload {
     /// Asks for a signed time (`signed_time` in the response); single use.
     #[serde(skip_serializing_if = "Option::is_none")]
     time_nonce: Option<String>,
+    /// Which command keys this agent trusts now, durably (B-0020). It is the
+    /// acknowledgement of a rotation; a non-empty `root_key_ids` also says that
+    /// the agent reads `control_delegation` in the response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_keys: Option<trapd_command::trust::control_keys::ControlKeysReport>,
 }
 
 fn local_prevention() -> serde_json::Value {
@@ -148,6 +155,11 @@ struct PipelineCounters {
     /// Events discarded, all reasons.
     dropped_total: u64,
     dropped_by_reason: BTreeMap<String, u64>,
+    /// Subset of `dropped_total`: events that were not bulk telemetry and were
+    /// lost because the channel or the queue was full. Above zero the agent
+    /// was overloaded beyond what it can shed as noise, and an attack in that
+    /// time can be missing. Additive; older backends ignore it.
+    security_dropped: u64,
     /// Generic file events withheld on purpose (noise class or repeat inside
     /// the coalescing window), keyed `reason:class:action`. Not loss. Also
     /// holds the numbered events withheld on purpose, see
@@ -194,6 +206,7 @@ impl PipelineCounters {
             acked: s.transport_events_acknowledged_total,
             dropped_total: s.collector_events_dropped_total,
             dropped_by_reason: s.collector_events_dropped_by_reason.clone(),
+            security_dropped: s.security_events_dropped_total,
             filtered_by_reason: s.fs_events_filtered_by_reason.clone(),
             priority_evicted: s.spool_priority_evicted_total,
             local_mirror_misses_total: s.local_mirror_misses_total,
@@ -454,6 +467,7 @@ impl Heartbeat {
             trust_state: trust.report,
             local_prevention: local_prevention(),
             time_nonce: trust.time_nonce,
+            control_keys: trust.control_keys,
         };
         let bearer = self.tokens.current().await;
         match self
@@ -467,13 +481,20 @@ impl Heartbeat {
             Ok(resp) if resp.status().is_success() => {
                 debug!("Heartbeat sent successfully");
                 crate::update::confirm_healthy();
-                if self.echo.is_some() || payload.time_nonce.is_some() {
+                let delegable = payload
+                    .control_keys
+                    .as_ref()
+                    .is_some_and(|c| !c.root_key_ids.is_empty());
+                if self.echo.is_some() || payload.time_nonce.is_some() || delegable {
                     // Bounded read: an oversized (or chunked) body is abandoned, not buffered.
                     if let Ok(body) =
                         crate::http::bounded_body(resp, echo::MAX_RESPONSE_BYTES).await
                     {
                         if payload.time_nonce.is_some() {
                             crate::trust::accept_signed_time(&body);
+                        }
+                        if delegable {
+                            crate::trust::accept_control_delegation(&body);
                         }
                         if let Some(echo) = &self.echo {
                             echo.handle(&body);
@@ -766,6 +787,7 @@ mod tests {
                 trust_state: None,
                 local_prevention: local_prevention(),
                 time_nonce: None,
+                control_keys: None,
             })
             .unwrap()
         }
@@ -810,6 +832,7 @@ mod tests {
             "sent",
             "acked",
             "dropped_total",
+            "security_dropped",
             "replayed_from_disk",
             "queued",
         ] {

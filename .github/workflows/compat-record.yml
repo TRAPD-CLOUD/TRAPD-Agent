@@ -1,0 +1,95 @@
+name: Compatibility recording
+# Records the events of an already published release on GitHub-hosted runners,
+# for review and acceptance as reference data in the backend repository
+# (deploy/RELEASE-RUNBOOK.md, "Compatibility proof"). Needed when a supported
+# release has no recording for a platform, or none for a newer scenario: the
+# gate reports both as untested, and then no later release gets a proof.
+#
+# Only a recorder: it publishes nothing, promotes nothing and holds no secret.
+# The binaries are the published ones, checked against their signed statements.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release to record (vX.Y.Z)"
+        required: true
+        type: string
+      runner_tag:
+        description: "Release that provides the scenarios (empty: the same). Releases before 0.8.0 need a newer one"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify the published binaries
+        env:
+          PINNED_PUBKEY: ${{ vars.TRAPD_HOSTED_RELEASE_PUBKEY }}
+          TAG: ${{ inputs.tag }}
+          RUNNER_TAG: ${{ inputs.runner_tag || inputs.tag }}
+        run: |
+          scripts/compat-fetch.sh "${TAG}" binaries/agent
+          scripts/compat-fetch.sh "${RUNNER_TAG}" binaries/runner
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-binaries
+          path: binaries
+          retention-days: 1
+          if-no-files-found: error
+
+  linux:
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compat-binaries
+          path: binaries
+      - name: Record
+        run: |
+          chmod 0755 binaries/*/trapd-agent-linux-x86_64
+          bash agent/tests/compat_events_linux.sh binaries/agent/trapd-agent-linux-x86_64 \
+            binaries/agent/trapd-agent-exec compat-events-linux.json binaries/runner/trapd-agent-linux-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-events-linux
+          path: compat-events-linux.json
+          retention-days: 30
+          if-no-files-found: error
+
+  windows:
+    needs: fetch
+    # The same runner as in release.yml, so that reference and candidate are
+    # recorded on the same kind of machine.
+    runs-on: ${{ vars.COMPAT_WINDOWS_RUNNER || 'windows-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compat-binaries
+          path: binaries
+      - name: Record
+        shell: pwsh
+        run: ./agent/tests/compat_events_windows.ps1 -AgentExe binaries/agent/trapd-agent-windows-x86_64.exe -RunnerExe binaries/runner/trapd-agent-windows-x86_64.exe -Output compat-events-windows.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-events-windows
+          path: compat-events-windows.json
+          retention-days: 30
+          if-no-files-found: error

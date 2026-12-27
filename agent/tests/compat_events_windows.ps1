@@ -4,6 +4,7 @@
 #
 #   compat_events_windows.ps1 -AgentExe trapd-agent.exe -Output out.json [-RunnerExe newer.exe]
 #
+# Runs in release.yml and compat-record.yml on a GitHub-hosted runner.
 # NOT YET RUN on a Windows host (TRAPD-Agent#420): only parsed. The
 # scenario runner itself has not run on one either (docs/adr/0002). Points the
 # first run has to confirm: ETW process events carry the start time the runner
@@ -89,7 +90,11 @@ try {
 
     $artifact = Join-Path $dir 'artifact.json'
     $build = Start-Process python -ArgumentList "`"$builder`"", '--os', 'windows', '--version', $version, '--events', "`"$complete`"", '--results', "`"$results`"" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $artifact
-    if ($build.ExitCode -ne 0) { throw 'The recording is not a usable artifact.' }
+    if ($build.ExitCode -ne 0) {
+        Get-Content (Join-Path $dir 'run.log') | Write-Host
+        Get-Content $log -Tail 40 | Write-Host
+        throw 'The recording is not a usable artifact.'
+    }
     Move-Item -Force $artifact $Output
     Write-Host "recorded agent ${version}: $Output"
 } finally {

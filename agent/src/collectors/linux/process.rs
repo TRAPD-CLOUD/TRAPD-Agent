@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -47,20 +48,24 @@ struct ProcessDiff {
 
 pub struct ProcessCollector {
     initialized: bool,
-    known: HashMap<i32, KnownProcess>,
-    uid_to_user: HashMap<u32, String>,
+    /// Shared with the poll on the blocking pool, never moved out: `run()` can
+    /// end in the middle of one, and a restart that found this empty would
+    /// report every running process as new.
+    known: Arc<HashMap<i32, KnownProcess>>,
+    uid_to_user: Arc<HashMap<u32, String>>,
     /// Baseline of every SUID binary present on the host at agent start.  An
     /// exec of a SUID binary *not* in this set is suspicious (MITRE T1548.001).
-    suid_baseline: HashSet<PathBuf>,
+    /// Taken once: a restart must not accept what was planted since.
+    suid_baseline: Option<HashSet<PathBuf>>,
 }
 
 impl ProcessCollector {
     pub fn new() -> Self {
         Self {
             initialized: false,
-            known: HashMap::new(),
-            uid_to_user: load_passwd().unwrap_or_default(),
-            suid_baseline: HashSet::new(),
+            known: Arc::default(),
+            uid_to_user: Arc::new(load_passwd().unwrap_or_default()),
+            suid_baseline: None,
         }
     }
 }
@@ -372,7 +377,11 @@ impl Collector for ProcessCollector {
         agent_id: String,
         hostname: String,
     ) -> Result<()> {
-        self.suid_baseline = tokio::task::spawn_blocking(scan_suid_baseline).await?;
+        let suid_baseline = match self.suid_baseline.take() {
+            Some(baseline) => baseline,
+            None => tokio::task::spawn_blocking(scan_suid_baseline).await?,
+        };
+        let suid_baseline = self.suid_baseline.insert(suid_baseline);
         let mut ticker = interval(Duration::from_secs(3));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         metrics().add_collector_mode(CollectorMode::ProcPolling);
@@ -386,15 +395,10 @@ impl Collector for ProcessCollector {
         loop {
             ticker.tick().await;
 
-            let users = std::mem::take(&mut self.uid_to_user);
-            let known = std::mem::take(&mut self.known);
-            let (users, known, observed) = tokio::task::spawn_blocking(move || {
-                let observed = collect_processes(&users, &known);
-                (users, known, observed)
-            })
-            .await?;
-            self.uid_to_user = users;
-            self.known = known;
+            let users = Arc::clone(&self.uid_to_user);
+            let known = Arc::clone(&self.known);
+            let observed =
+                tokio::task::spawn_blocking(move || collect_processes(&users, &known)).await?;
             coverage.set_failed(observed.is_err());
             let current = match observed {
                 Ok(processes) => processes,
@@ -405,7 +409,7 @@ impl Collector for ProcessCollector {
             };
 
             if !self.initialized {
-                self.known = snapshot_known(&current);
+                self.known = Arc::new(snapshot_known(&current));
                 self.initialized = true;
                 // Parents that predate the agent never produced a create
                 // event; emit them once so the backend can resolve chains.
@@ -421,6 +425,9 @@ impl Collector for ProcessCollector {
             }
 
             let diff = diff_processes(&self.known, &current);
+            // Before reporting: if that panics, the restarted collector goes on
+            // with the next poll instead of failing on the same process again.
+            self.known = Arc::new(snapshot_known(&current));
 
             // New processes
             for pid in diff.created {
@@ -479,7 +486,7 @@ impl Collector for ProcessCollector {
                     // backdoor used for privilege escalation).
                     if !info.exe.is_empty() {
                         let exe_path = PathBuf::from(&info.exe);
-                        if is_suid_path(&exe_path) && !self.suid_baseline.contains(&exe_path) {
+                        if is_suid_path(&exe_path) && !suid_baseline.contains(&exe_path) {
                             let det = AgentEvent::new(
                                 agent_id.clone(),
                                 hostname.clone(),
@@ -529,8 +536,6 @@ impl Collector for ProcessCollector {
                     return Ok(());
                 }
             }
-
-            self.known = snapshot_known(&current);
         }
     }
 }
@@ -565,6 +570,55 @@ fn snapshot_known(current: &HashMap<i32, ProcessCreateData>) -> HashMap<i32, Kno
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A supervised collector is run again after a failure: the processes it
+    /// knew are not new then, and the SUID baseline is not taken again.
+    #[tokio::test]
+    async fn a_second_run_reports_no_known_process_as_new() {
+        let mut collector = ProcessCollector::new();
+        // Known from the start, so the scan of the host is not repeated here.
+        collector.suid_baseline = Some(HashSet::from([PathBuf::from("/marker")]));
+        let own = std::process::id() as i32;
+        /// Run until `pid` is reported; the pids reported by then.
+        async fn run_until(collector: &mut ProcessCollector, pid: i32) -> Vec<i32> {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(8192);
+            let mut reported = Vec::new();
+            let seen = async {
+                while let Some(event) = rx.recv().await {
+                    if let EventData::ProcessCreate(p) = &event.data {
+                        reported.push(p.pid);
+                        if p.pid == pid {
+                            return;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = seen => {}
+                end = collector.run(tx, "a".into(), "h".into()) => panic!("ended: {end:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(90)) => panic!("{pid} not reported"),
+            }
+            reported
+        }
+        run_until(&mut collector, own).await;
+
+        // This run ends while its first poll is on the blocking pool.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8192);
+        let run = collector.run(tx, "a".into(), "h".into());
+        let _ = tokio::time::timeout(Duration::ZERO, run).await;
+        assert!(collector.known.contains_key(&own));
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("120")
+            .spawn()
+            .unwrap();
+        let reported = run_until(&mut collector, child.id() as i32).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!reported.contains(&own), "a known process was reported");
+        let baseline = collector.suid_baseline.unwrap();
+        assert!(baseline.contains(Path::new("/marker")));
+    }
 
     fn known(pid: i32, name: &str, start_time: Option<u64>) -> (i32, KnownProcess) {
         (

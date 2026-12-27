@@ -98,10 +98,7 @@ pub async fn start(
     } else {
         Verifier::without_replay_store(&command_pubkey_path(), agent_id.to_string())
     } {
-        Ok(v) => Some(Arc::new(match crate::sigv2::get() {
-            Some(v2) => v.with_v2(v2),
-            None => v,
-        })),
+        Ok(v) => Some(Arc::new(v.with_live_v2(crate::sigv2::get))),
         Err(e) => {
             warn!(error = %e, "command verifier unavailable — backend commands will not be processed");
             None

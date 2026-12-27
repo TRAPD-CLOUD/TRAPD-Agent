@@ -14,6 +14,7 @@ use trapd_sig::{
 };
 use uuid::Uuid;
 
+use super::control_keys::{self, ControlKeysReport, KeySource, Stored};
 use super::protocol::*;
 use super::record::*;
 use super::service::*;
@@ -88,17 +89,36 @@ fn signer(seed: u8, hybrid: bool) -> CompositeSigner {
 struct FakeHost {
     agent: String,
     root: Option<RootSet>,
+    trust_dir: PathBuf,
 }
 
 impl Authority for FakeHost {
     fn keys(&self) -> anyhow::Result<Keys> {
+        let pinned = signer(1, false)
+            .trusted_key([Context::Command, Context::Config, Context::Time], None)
+            .unwrap();
+        let mut control = ControlKeysReport::default();
+        // As the agent's own `sigv2` does it.
+        let trusted = match control_keys::load(&self.trust_dir, &self.agent, self.root.as_ref()) {
+            Stored::None => vec![pinned],
+            Stored::Active(c) => {
+                control.source = KeySource::Delegated;
+                control.epoch = c.floor().epoch;
+                c.verifying_keys()
+            }
+            Stored::Damaged { floor, .. } => {
+                control.source = KeySource::Damaged;
+                control.epoch = floor.map_or(0, |f| f.epoch);
+                Vec::new()
+            }
+        };
         let mut trust = TrustStore::new();
-        trust.insert(
-            signer(1, false)
-                .trusted_key([Context::Command, Context::Config, Context::Time], None)
-                .unwrap(),
-        );
+        for key in trusted {
+            control.key_ids.push(key.key_id().to_string());
+            trust.insert(key);
+        }
         Ok(Keys {
+            control,
             agent_id: self.agent.clone(),
             v1: ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
             v2: Some(Arc::new(Verifier::new(
@@ -173,6 +193,7 @@ impl Host {
             FakeHost {
                 agent: agent.into(),
                 root: self.installation_root.clone(),
+                trust_dir: self.trust(),
             },
             self.clock.clone(),
         )
@@ -1739,4 +1760,397 @@ fn the_record_is_private() {
     }
     assert!(!path.to_string_lossy().contains(AGENT));
     let _: PolicyStatement = host.stored().statement().unwrap().clone();
+}
+
+// ── Control keys ────────────────────────────────────────────────────────────
+
+mod rotation {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    use trapd_sig::{DelegatedKey, Delegation, PublicKeyPart, Role, SlhDsaSigner};
+
+    const DAY: i64 = 86_400;
+
+    fn parts(s: &CompositeSigner) -> Vec<(SigAlg, Vec<u8>)> {
+        let k = s.trusted_key([Context::Audit], None).unwrap();
+        k.algorithms()
+            .map(|a| (a, k.public_key(a).unwrap().to_vec()))
+            .collect()
+    }
+
+    fn root(seed: u8) -> CompositeSigner {
+        let s = [seed; 24];
+        CompositeSigner::new(vec![
+            Box::new(SlhDsaSigner::from_seeds(&s, &s, &s)),
+            Box::new(Ed25519Signer::from_seed(&[seed; 32])),
+        ])
+        .unwrap()
+    }
+
+    /// The installation root of these tests.
+    const ROOT: u8 = 5;
+
+    /// What one delegation says. Keys are signer seeds.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct D {
+        root: u8,
+        cell: &'static str,
+        epoch: u64,
+        keys: Vec<(u8, bool)>,
+        role: &'static str,
+        from: i64,
+        days: i64,
+        release_floor: u64,
+    }
+
+    fn d(epoch: u64, keys: &[u8]) -> D {
+        D {
+            root: ROOT,
+            cell: INST,
+            epoch,
+            keys: keys.iter().map(|k| (*k, false)).collect(),
+            role: "control",
+            from: T0,
+            days: 30,
+            release_floor: 0,
+        }
+    }
+
+    /// Signed once each: SLH-DSA signatures are slow.
+    fn signed(d: &D) -> Value {
+        static CACHE: LazyLock<Mutex<HashMap<D, Value>>> = LazyLock::new(Mutex::default);
+        if let Some(v) = CACHE.lock().unwrap().get(d) {
+            return v.clone();
+        }
+        let role = match d.role {
+            "control" => Role::Control,
+            _ => Role::Maintenance,
+        };
+        let to = d.from + d.days * DAY;
+        let payload = Delegation {
+            cell: Some(d.cell.into()),
+            epoch: d.epoch,
+            release_policy_epoch: d.release_floor,
+            keys: d
+                .keys
+                .iter()
+                .map(|(seed, hybrid)| DelegatedKey {
+                    role,
+                    parts: parts(&signer(*seed, *hybrid))
+                        .iter()
+                        .map(|(a, k)| PublicKeyPart::new(*a, k))
+                        .collect(),
+                    not_after: to,
+                })
+                .collect(),
+        };
+        let env = root(d.root)
+            .sign(
+                Context::Delegation,
+                Scope::global(),
+                d.from,
+                Some(to),
+                &payload,
+            )
+            .unwrap();
+        let v = serde_json::to_value(env).unwrap();
+        CACHE.lock().unwrap().insert(d.clone(), v.clone());
+        v
+    }
+
+    fn rooted() -> Host {
+        let mut host = Host::new();
+        host.installation_root = Some(RootSet::from_keys(vec![parts(&root(ROOT))]).unwrap());
+        host
+    }
+
+    fn deliver(s: &mut Service, envelope: Value) -> ControlDelegationOutcome {
+        match s.handle(Request::ControlDelegation { envelope }).answer {
+            Answer::ControlDelegation(o) => o,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn accept(s: &mut Service, d: &D) {
+        assert_eq!(
+            deliver(s, signed(d)),
+            ControlDelegationOutcome::Accepted {},
+            "epoch {}",
+            d.epoch
+        );
+    }
+
+    fn refuse(s: &mut Service, d: &D, want: &str) {
+        assert_eq!(
+            deliver(s, signed(d)),
+            ControlDelegationOutcome::Refused {
+                reason: want.into()
+            }
+        );
+    }
+
+    fn report(s: &mut Service) -> ControlKeysReport {
+        let status = s.handle(Request::Status {}).status.unwrap();
+        status.control_keys.unwrap()
+    }
+
+    fn id(seed: u8) -> String {
+        signer(seed, false).key_id().to_string()
+    }
+
+    /// Whether a command signed with this key runs now.
+    fn commands(s: &mut Service, seed: u8) -> bool {
+        let now = s.handle(Request::Status {}).status.unwrap().time.effective;
+        let wire = Cmd::new(now, "list_directory", Some(binding(S1))).wire_by(seed);
+        let request = Request::Command {
+            wire: Box::new(wire),
+            last_try: true,
+        };
+        matches!(command(s, request), CommandOutcome::Execute { .. })
+    }
+
+    #[test]
+    fn a_rotation_adds_the_next_key_and_then_retires_the_old_one() {
+        let host = rooted();
+        let mut s = strict(&host);
+        assert_eq!(report(&mut s).source, KeySource::Pinned);
+        assert!(commands(&mut s, 1) && !commands(&mut s, 2));
+
+        accept(&mut s, &d(1, &[1, 2]));
+        assert!(commands(&mut s, 1) && commands(&mut s, 2), "overlap");
+        let r = report(&mut s);
+        assert_eq!((r.source, r.epoch), (KeySource::Delegated, 1));
+        assert!(r.key_ids.contains(&id(1)) && r.key_ids.contains(&id(2)));
+        assert_eq!(
+            deliver(&mut s, signed(&d(1, &[1, 2]))),
+            ControlDelegationOutcome::AlreadyInForce {}
+        );
+
+        accept(&mut s, &d(2, &[2]));
+        assert!(!commands(&mut s, 1), "retired");
+        assert!(commands(&mut s, 2));
+        // Durable, not a matter of this process.
+        drop(s);
+        let mut s = host.open();
+        assert!(!commands(&mut s, 1) && commands(&mut s, 2));
+        assert_eq!(report(&mut s).epoch, 2);
+    }
+
+    #[test]
+    fn an_older_or_conflicting_delegation_changes_nothing() {
+        let host = rooted();
+        let mut s = strict(&host);
+        accept(&mut s, &d(2, &[2]));
+        // The replayed delegation that still lists the retired key.
+        refuse(&mut s, &d(1, &[1, 2]), "control_delegation_stale");
+        // A second copy of the backup asked for the same epoch (B-0020 §4a).
+        refuse(&mut s, &d(2, &[3]), "trust_conflict");
+        assert!(!commands(&mut s, 1) && commands(&mut s, 2) && !commands(&mut s, 3));
+        assert_eq!(report(&mut s).epoch, 2);
+    }
+
+    #[test]
+    fn only_the_installation_root_can_delegate() {
+        let host = rooted();
+        let mut s = strict(&host);
+        // The vendor's root, or any other one, is not pinned here.
+        let foreign = D {
+            root: 9,
+            ..d(1, &[2])
+        };
+        refuse(&mut s, &foreign, "unknown_key");
+        // The current control key cannot name its successor, whatever id it claims.
+        let mut forged = signed(&d(1, &[2]));
+        let own: SignedEnvelope = signer(1, false)
+            .sign(
+                Context::Delegation,
+                Scope::global(),
+                T0,
+                Some(T0 + DAY),
+                &json!({}),
+            )
+            .unwrap();
+        assert!(matches!(
+            deliver(&mut s, serde_json::to_value(&own).unwrap()),
+            ControlDelegationOutcome::Refused { .. }
+        ));
+        // Neither root signature may be missing.
+        forged["sigs"].as_array_mut().unwrap().pop();
+        assert!(matches!(
+            deliver(&mut s, forged),
+            ControlDelegationOutcome::Refused { .. }
+        ));
+        assert!(commands(&mut s, 1) && !commands(&mut s, 2));
+        assert_eq!(report(&mut s).source, KeySource::Pinned);
+    }
+
+    #[test]
+    fn a_delegation_is_bound_to_the_installation_its_role_and_ninety_days() {
+        let host = rooted();
+        let mut s = strict(&host);
+        let other_installation = D {
+            cell: "7c1d2e3f-1111-4222-8333-944455556666",
+            ..d(1, &[2])
+        };
+        refuse(&mut s, &other_installation, "scope_mismatch");
+        let invalid = "control_delegation_invalid";
+        let long = D {
+            days: 91,
+            ..d(1, &[2])
+        };
+        refuse(&mut s, &long, invalid);
+        let maintenance = D {
+            role: "maintenance",
+            ..d(1, &[2])
+        };
+        refuse(&mut s, &maintenance, invalid);
+        refuse(&mut s, &d(0, &[2]), invalid);
+        refuse(&mut s, &d(1, &[2, 3, 4]), invalid);
+        let release = D {
+            release_floor: 1,
+            ..d(1, &[2])
+        };
+        refuse(&mut s, &release, invalid);
+        let over = D {
+            from: T0 - 40 * DAY,
+            ..d(1, &[2])
+        };
+        refuse(&mut s, &over, "expired");
+        assert_eq!(report(&mut s).source, KeySource::Pinned);
+    }
+
+    #[test]
+    fn a_host_without_a_root_or_a_policy_statement_keeps_its_pinned_key() {
+        let host = Host::new();
+        let mut s = strict(&host);
+        refuse(&mut s, &d(1, &[2]), "installation_root_missing");
+        assert!(commands(&mut s, 1));
+        let host = rooted();
+        let mut s = host.open();
+        refuse(&mut s, &d(1, &[2]), "policy_statement_required");
+        assert_eq!(report(&mut s).source, KeySource::Pinned);
+    }
+
+    #[test]
+    fn an_expired_delegation_stops_control_but_not_the_next_delegation() {
+        let host = rooted();
+        let mut s = strict(&host);
+        accept(&mut s, &d(1, &[2]));
+        host.clock.pass(31 * DAY);
+        assert!(!commands(&mut s, 2));
+        assert!(!commands(&mut s, 1), "no way back to the key file");
+        let next = D {
+            from: T0 + 31 * DAY,
+            ..d(2, &[3])
+        };
+        accept(&mut s, &next);
+        assert!(commands(&mut s, 3));
+    }
+
+    #[test]
+    fn a_failed_commit_is_not_reported_and_a_crash_between_the_files_heals() {
+        let host = rooted();
+        let mut s = strict(&host);
+        accept(&mut s, &d(1, &[1, 2]));
+        // Nothing was written: no acknowledgement, the old state counts.
+        s.store.replace = |_, _| anyhow::bail!("disk full");
+        assert!(matches!(
+            s.handle(Request::ControlDelegation {
+                envelope: signed(&d(2, &[2]))
+            })
+            .answer,
+            Answer::Failed(_)
+        ));
+        assert_eq!(report(&mut s).epoch, 1);
+        assert!(commands_need_disk(&mut s));
+        drop(s);
+
+        // The delegation is durable, its floor is not, and nobody was told.
+        let mut s = host.open();
+        s.store.replace = |path, bytes| {
+            anyhow::ensure!(!path.to_string_lossy().ends_with(".floor"), "power loss");
+            std::fs::write(path, bytes)?;
+            Ok(())
+        };
+        assert!(matches!(
+            s.handle(Request::ControlDelegation {
+                envelope: signed(&d(2, &[2]))
+            })
+            .answer,
+            Answer::Failed(_)
+        ));
+        drop(s);
+        let mut s = host.open();
+        assert_eq!(report(&mut s).epoch, 2, "acknowledged after the restart");
+        assert!(!commands(&mut s, 1) && commands(&mut s, 2));
+        refuse(&mut s, &d(1, &[1, 2]), "control_delegation_stale");
+        // The redelivery completes the floor.
+        assert_eq!(
+            deliver(&mut s, signed(&d(2, &[2]))),
+            ControlDelegationOutcome::AlreadyInForce {}
+        );
+        let floor = std::fs::read_to_string(control_keys::floor_path(&host.trust(), AGENT));
+        assert!(floor.unwrap().contains("\"epoch\":2"));
+    }
+
+    /// With a failing disk no command is consumed, whoever signed it.
+    fn commands_need_disk(s: &mut Service) -> bool {
+        let r = Cmd::new(T0, "list_directory", Some(binding(S1))).request();
+        matches!(s.handle(r).answer, Answer::Failed(_))
+    }
+
+    #[test]
+    fn damaged_state_trusts_no_key_and_is_repaired_by_a_redelivery() {
+        let host = rooted();
+        let mut s = strict(&host);
+        accept(&mut s, &d(2, &[2]));
+        let delegation = control_keys::delegation_path(&host.trust(), AGENT);
+        let floor = control_keys::floor_path(&host.trust(), AGENT);
+        let old = serde_json::to_vec(&signed(&d(1, &[1, 2]))).unwrap();
+        for damage in [Some(&b"{"[..]), Some(&old), None] {
+            match damage {
+                Some(bytes) => std::fs::write(&delegation, bytes).unwrap(),
+                None => std::fs::remove_file(&delegation).unwrap(),
+            }
+            let r = report(&mut s);
+            assert_eq!((r.source, r.epoch), (KeySource::Damaged, 2));
+            assert!(!commands(&mut s, 1), "never back to the key file");
+            assert!(!commands(&mut s, 2));
+            refuse(&mut s, &d(1, &[1, 2]), "control_delegation_stale");
+            // No new ceremony: the current delegation is enough.
+            accept(&mut s, &d(2, &[2]));
+            assert!(commands(&mut s, 2));
+        }
+        // The delegation proves its own epoch, so a lost floor costs nothing.
+        std::fs::write(&floor, "{").unwrap();
+        assert!(commands(&mut s, 2));
+        // Without both, nothing proves what is newest: an administrator decides.
+        std::fs::write(&delegation, "{").unwrap();
+        assert!(!commands(&mut s, 1) && !commands(&mut s, 2));
+        refuse(&mut s, &d(2, &[2]), "control_delegation_state_damaged");
+        std::fs::remove_file(&delegation).unwrap();
+        std::fs::remove_file(&floor).unwrap();
+        assert_eq!(report(&mut s).source, KeySource::Pinned);
+        accept(&mut s, &d(2, &[2]));
+    }
+
+    #[test]
+    fn a_hybrid_key_is_known_under_both_ids_and_state_belongs_to_one_agent() {
+        let host = rooted();
+        let mut s = strict(&host);
+        let hybrid = D {
+            keys: vec![(2, true)],
+            ..d(1, &[])
+        };
+        accept(&mut s, &hybrid);
+        let ids = report(&mut s).key_ids;
+        assert!(ids.contains(&signer(2, true).key_id().to_string()) && ids.contains(&id(2)));
+        assert!(commands(&mut s, 2));
+        drop(s);
+        // Another identity on this host starts from its own enrolment.
+        let mut other = host.open_as("agent_other").unwrap();
+        assert_eq!(report(&mut other).source, KeySource::Pinned);
+        assert_eq!(store::identities(&host.trust()).unwrap(), 2);
+    }
 }

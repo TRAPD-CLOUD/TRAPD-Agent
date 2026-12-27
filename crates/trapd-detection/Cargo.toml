@@ -26,5 +26,10 @@ yara-rust = { version = "0.28", package = "yara", optional = true, default-featu
 ] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+[dev-dependencies]
+# Reads the agent source as tokens (sensor_policy_rule_scan.rs). Test only, and
+# already in the lock file through every derive macro.
+proc-macro2 = "1"
+
 [features]
 yara = ["dep:yara-rust"]

@@ -1,0 +1,37 @@
+name: Channel distance
+# Fails when the stable channel falls too far behind beta, and lists what the
+# current beta lacks for a promotion. Reads only; it never promotes anything.
+# Limits: scripts/channel_distance.py (proposed defaults) or the repository
+# variables CHANNEL_MAX_VERSIONS and CHANNEL_MAX_DAYS.
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+  # From release.yml after each beta, as a warning only.
+  workflow_call:
+    inputs:
+      warn_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare stable with beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL_MAX_VERSIONS: ${{ vars.CHANNEL_MAX_VERSIONS }}
+          CHANNEL_MAX_DAYS: ${{ vars.CHANNEL_MAX_DAYS }}
+          WARN_ONLY: ${{ inputs.warn_only || false }}
+        run: |
+          extra=()
+          if [ "${WARN_ONLY}" = "true" ]; then extra+=(--warn-only); fi
+          python3 scripts/channel_distance.py "${extra[@]}"

@@ -185,9 +185,19 @@ const RESERVE_REARM_INTERVAL: Duration = Duration::from_secs(300);
 /// size, so re-arming itself cannot push the disk back to full.
 const RESERVE_REARM_HEADROOM: u64 = 2;
 
-/// How far from the front [`Spool::enforce_caps`] looks for a bulk entry to
-/// evict before falling back to the oldest entry.
-const BULK_EVICTION_SCAN: usize = 1024;
+/// Taking one entry out of the middle of the index moves all entries before or
+/// behind it. Up to this distance from the front that is cheap; behind it
+/// [`Spool::evict`] takes several at once ([`EVICTION_CHUNK`]).
+const EVICTION_NEAR: usize = 1024;
+
+/// Most entries evicted in one pass over the index, and the part of the queue
+/// (one in so many) that may go at most.
+const EVICTION_CHUNK: usize = 1024;
+const EVICTION_PART: usize = 64;
+
+/// A source that holds more than one in so many of the queued events is a
+/// flood and pays for the room itself; below that the oldest event goes.
+const FLOOD_PART: u64 = 4;
 
 /// A queued event and its delivery state.
 #[derive(Debug, Clone)]
@@ -250,6 +260,8 @@ struct IndexEntry {
     len: u32,
     attempts: u32,
     flags: u8,
+    /// See [`super::fairness::source`]; set by [`Spool::index_event`].
+    source: u8,
     /// Index into `Spool::provenances`, or [`NO_PROVENANCE`].
     prov: u16,
 }
@@ -327,6 +339,41 @@ struct JournalFile {
     len: Option<u64>,
 }
 
+/// Which entries [`Spool::evict`] takes.
+#[derive(Clone, Copy)]
+enum Victim {
+    Bulk,
+    Source(u8),
+    Any,
+}
+
+impl Victim {
+    fn is(self, entry: &IndexEntry) -> bool {
+        match self {
+            Self::Bulk => entry.has(F_BULK),
+            Self::Source(source) => entry.source == source,
+            Self::Any => true,
+        }
+    }
+}
+
+/// Where [`Spool::evict`] left off: no entry below the sequence number is of
+/// the kind. Entries are only ever added at the end, so this stays true, and
+/// no eviction walks the same entries twice.
+struct Searched {
+    bulk: u64,
+    source: Box<[u64; super::fairness::BUCKETS]>,
+}
+
+impl Default for Searched {
+    fn default() -> Self {
+        Self {
+            bulk: 0,
+            source: Box::new([0; super::fairness::BUCKETS]),
+        }
+    }
+}
+
 /// Why an entry leaves the queue.
 #[derive(Clone, Copy)]
 enum Exit {
@@ -385,6 +432,10 @@ pub struct Spool {
     /// Byte budget the free-space floor currently allows.
     disk_cap: u64,
     bytes: u64,
+    /// Queued events and queued bulk events per source, see [`Victim`].
+    shares: super::fairness::Shares,
+    bulk_entries: usize,
+    searched: Searched,
     /// Totals over `Segment::held`/`held_bytes`. Held bytes count against
     /// the byte budget and are evicted first.
     held_records: u64,
@@ -461,6 +512,9 @@ impl Spool {
             segment_target: SEGMENT_TARGET_BYTES,
             disk_cap: u64::MAX,
             bytes: 0,
+            shares: super::fairness::Shares::default(),
+            bulk_entries: 0,
+            searched: Searched::default(),
             held_records: 0,
             held_bytes: 0,
             provenances: vec![journal::Provenance::current()],
@@ -762,6 +816,7 @@ impl Spool {
                         len: item.len,
                         attempts,
                         flags: flags_for(&rec.event),
+                        source: 0,
                         prov: NO_PROVENANCE,
                     },
                     rec.event,
@@ -935,6 +990,7 @@ impl Spool {
                     len: item.len,
                     attempts: rec.attempts,
                     flags: flags_for(&rec.event),
+                    source: 0,
                     prov: NO_PROVENANCE,
                 },
                 rec.event,
@@ -1032,6 +1088,9 @@ impl Spool {
     /// Record the side information of a new index entry.
     #[allow(unused_variables)]
     fn index_event(&mut self, entry: &mut IndexEntry, event: &AgentEvent, receipt: bool) {
+        entry.source = super::fairness::source(event);
+        self.shares.add(entry.source, 1);
+        self.bulk_entries += usize::from(entry.has(F_BULK));
         if entry.has(F_VALIDATION) {
             self.validation.insert(entry.seq, event.event_id);
         }
@@ -1206,6 +1265,7 @@ impl Spool {
             len,
             attempts: 0,
             flags: flags_for(&record.event),
+            source: 0,
             prov: 0,
         };
         #[cfg(any(windows, test))]
@@ -1295,6 +1355,7 @@ impl Spool {
     fn enforce_caps(&mut self) {
         let mut evicted = 0u64;
         let mut priority_evicted = 0u64;
+        let mut security_evicted = 0u64;
         let mut floor_evicted = 0u64;
         // Records a newer build left behind go first, under their own reason
         // (B-0027 D3): this build cannot deliver them anyway.
@@ -1306,34 +1367,27 @@ impl Spool {
             if !over_total && !over_volatile {
                 break;
             }
-            if over_total && self.index.len() <= self.max_events && byte_cap < self.max_bytes {
-                floor_evicted += 1;
-            }
+            let over_floor =
+                over_total && self.index.len() <= self.max_events && byte_cap < self.max_bytes;
             // Volatile entries are a suffix of the index.
             let start = if over_total {
                 0
             } else {
                 self.index.len() - self.volatile.len()
             };
-            // Shed the oldest bulk entry first (see `pipeline::is_bulk`), so a
-            // local noise flood evicts its own file/fork telemetry rather
-            // than the exec and persistence events hidden inside it. The scan
-            // is bounded so a queue without bulk entries costs O(window) per
-            // eviction, not O(len); beyond the window the oldest entry goes.
-            let victim = self
-                .index
-                .range(start..)
-                .take(BULK_EVICTION_SCAN)
-                .position(|e| e.has(F_BULK))
-                .map_or(start, |p| start + p);
-            let Some(old) = self.index.remove(victim) else {
+            let gone = self.evict(start);
+            if gone.is_empty() {
                 break;
-            };
-            if old.has(F_PRIORITY) {
-                priority_evicted += 1;
             }
-            self.release(old, Exit::Evicted);
-            evicted += 1;
+            if over_floor {
+                floor_evicted += gone.len() as u64;
+            }
+            for old in gone {
+                priority_evicted += u64::from(old.has(F_PRIORITY));
+                security_evicted += u64::from(!old.has(F_BULK));
+                evicted += 1;
+                self.release(old, Exit::Evicted);
+            }
         }
         if priority_evicted > 0 {
             metrics().spool_priority_evicted(priority_evicted);
@@ -1342,12 +1396,14 @@ impl Spool {
             self.dropped_total += evicted;
             self.floor_evictions += floor_evicted;
             metrics().events_dropped(DropReason::PersistentQueueFull, evicted);
+            metrics().security_events_dropped(security_evicted);
             // Log the first overflow and then every thousandth, so a sustained
             // outage does not itself become a log flood.
             if self.dropped_total - evicted == 0 || self.dropped_total % 1_000 < evicted {
                 warn!(
                     dropped_total = self.dropped_total,
                     priority_evicted,
+                    security_evicted,
                     floor_evictions = self.floor_evictions,
                     max_events = self.max_events,
                     max_bytes = self.max_bytes,
@@ -1357,6 +1413,61 @@ impl Spool {
             }
             self.after_removals();
         }
+    }
+
+    /// Take the next victims out of `index[start..]`: the oldest bulk event
+    /// (see `pipeline::is_bulk`), so that noise evicts its own telemetry rather
+    /// than the exec and persistence events hidden inside it. Without bulk
+    /// events the oldest one of a source that floods the queue goes, and without
+    /// a flood the oldest of all. Neither protects a kind of event for good: a
+    /// storm of findings is a source like any other (ADR 0001).
+    fn evict(&mut self, start: usize) -> Vec<IndexEntry> {
+        let (largest, held) = self.shares.largest();
+        let kinds = [
+            (self.bulk_entries > 0).then_some(Victim::Bulk),
+            (held * FLOOD_PART > self.index.len() as u64).then_some(Victim::Source(largest)),
+            Some(Victim::Any),
+        ];
+        for victim in kinds.into_iter().flatten() {
+            let searched = match victim {
+                Victim::Bulk => self.searched.bulk,
+                Victim::Source(source) => self.searched.source[usize::from(source)],
+                Victim::Any => 0,
+            };
+            let from = self.index.partition_point(|e| e.seq < searched);
+            let first = from.max(start);
+            let found = self
+                .index
+                .range(first..)
+                .position(|e| victim.is(e))
+                .map(|at| first + at);
+            // Everything before `found` was looked at, unless `start` skipped it.
+            if from >= start {
+                let next = found.map_or(self.next_seq, |at| self.index[at].seq);
+                match victim {
+                    Victim::Bulk => self.searched.bulk = next,
+                    Victim::Source(source) => self.searched.source[usize::from(source)] = next,
+                    Victim::Any => {}
+                }
+            }
+            let Some(at) = found else { continue };
+            if at < EVICTION_NEAR || self.index.len() - at < EVICTION_NEAR {
+                return self.index.remove(at).into_iter().collect();
+            }
+            // A few more than needed, so that the pass pays for itself.
+            let most = EVICTION_CHUNK.min(self.index.len() / EVICTION_PART).max(1);
+            let first_seq = self.index[at].seq;
+            let mut gone = Vec::with_capacity(most);
+            self.index.retain(|e| {
+                let take = gone.len() < most && e.seq >= first_seq && victim.is(e);
+                if take {
+                    gone.push(*e);
+                }
+                !take
+            });
+            return gone;
+        }
+        Vec::new()
     }
 
     /// Give up held records, oldest segment first, while the queue plus the
@@ -1403,6 +1514,8 @@ impl Spool {
 
     /// Forget an entry that already left `index`.
     fn release(&mut self, e: IndexEntry, exit: Exit) {
+        self.shares.remove(e.source, 1);
+        self.bulk_entries -= usize::from(e.has(F_BULK));
         if e.has(F_VALIDATION) {
             if let Some(id) = self.validation.remove(&e.seq) {
                 match exit {

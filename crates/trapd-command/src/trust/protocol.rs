@@ -11,7 +11,7 @@ use serde_json::Value;
 use trapd_sig::policy_trust::{RecoveryAction, RecoveryPurpose};
 use uuid::Uuid;
 
-use super::{record::PolicyConflict, time::TimeView};
+use super::{control_keys::ControlKeysReport, record::PolicyConflict, time::TimeView};
 use crate::commands::WireCommand;
 
 /// A config response is at most 4 MiB on the wire.
@@ -54,6 +54,10 @@ pub enum Request {
     },
     /// Recoveries that were consumed and not closed with `Finish`.
     OpenRecoveries {},
+    /// Control keys delegated by the installation root, unparsed.
+    ControlDelegation {
+        envelope: Value,
+    },
 }
 
 /// What the heartbeat reports (contract §6).
@@ -77,6 +81,8 @@ pub struct Status {
     pub time: TimeView,
     /// Monotonic clock at which `time` was taken.
     pub boot_ms: u64,
+    #[serde(default)]
+    pub control_keys: Option<ControlKeysReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +92,17 @@ pub enum ConfigOutcome {
     Accepted {},
     /// Exactly the committed config again.
     AlreadyApplied {},
+    Refused {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ControlDelegationOutcome {
+    /// Durable: exactly the delegated keys count from now on.
+    Accepted {},
+    AlreadyInForce {},
     Refused {
         reason: String,
     },
@@ -149,6 +166,7 @@ pub enum Answer {
         reason: String,
     },
     OpenRecoveries(Vec<OpenCommand>),
+    ControlDelegation(ControlDelegationOutcome),
     /// Nothing was decided or changed. For the local log only.
     Failed(String),
 }

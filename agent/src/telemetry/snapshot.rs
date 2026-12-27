@@ -106,6 +106,15 @@ pub(crate) struct GuardCapacitySample {
 }
 
 impl GuardCapacitySample {
+    #[cfg(test)]
+    pub(crate) fn example() -> Self {
+        Self {
+            captured_at_unix_ms: 1_790_000_000_000,
+            pid: 4_242,
+            dropped_total: 17,
+        }
+    }
+
     pub(crate) fn read(state_dir: &Path) -> Option<Self> {
         let report = TelemetryReport::read(&state_dir.join("guard-telemetry.json")).ok()?;
         Some(Self {

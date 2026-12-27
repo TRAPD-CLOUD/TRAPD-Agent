@@ -16,7 +16,7 @@ use crate::trust::Decided;
 
 use crate::prevention::{
     command_pubkey_path,
-    commands::{load_verifying_key, verify_canonical},
+    commands::{load_verifying_key, verify_canonical, V2},
 };
 
 pub mod logs;
@@ -747,7 +747,7 @@ pub struct ConfigVerifier {
     watermark: Option<IssuedAtStore>,
     /// Envelope-v2 verifier; `None` refuses v2 configs. Its policy decides
     /// whether v1 is still accepted.
-    v2: Option<std::sync::Arc<trapd_sig::Verifier>>,
+    v2: V2,
 }
 
 impl ConfigVerifier {
@@ -764,7 +764,7 @@ impl ConfigVerifier {
             key,
             agent_id,
             watermark,
-            v2: None,
+            v2: V2::None,
         })
     }
 
@@ -775,19 +775,27 @@ impl ConfigVerifier {
             key: load_verifying_key(pubkey_path)?,
             agent_id,
             watermark: None,
-            v2: None,
+            v2: V2::None,
         })
     }
 
     /// Also accept envelope-v2 configs, verified by `v2`.
+    #[cfg(test)]
     pub fn with_v2(mut self, v2: std::sync::Arc<trapd_sig::Verifier>) -> Self {
-        self.v2 = Some(v2);
+        self.v2 = V2::Fixed(v2);
+        self
+    }
+
+    /// Also accept envelope-v2 configs, verified by what `v2` returns when one
+    /// arrives.
+    pub fn with_live_v2(mut self, v2: fn() -> Option<std::sync::Arc<trapd_sig::Verifier>>) -> Self {
+        self.v2 = V2::Live(v2);
         self
     }
 
     /// Signature check only (v1 or v2). No state is touched.
     fn authenticate(&self, wire: &WireConfig) -> std::result::Result<OpenedConfig, String> {
-        open_wire(&self.key, self.v2.as_deref(), wire, Utc::now())
+        open_wire(&self.key, self.v2.current().as_deref(), wire, Utc::now())
     }
 
     /// The config of a response the trust record has just committed, or
@@ -795,7 +803,7 @@ impl ConfigVerifier {
     /// is part of the signed message, not of the config, and counts either way.
     fn committed(&self, wire: &WireConfig) -> std::result::Result<ConfigEnvelope, String> {
         let now = crate::trust::now().effective;
-        let opened = open_wire(&self.key, self.v2.as_deref(), wire, now)?;
+        let opened = open_wire(&self.key, self.v2.current().as_deref(), wire, now)?;
         request_epoch(&opened, wire);
         Ok(opened.envelope)
     }
@@ -1288,10 +1296,7 @@ impl ConfigPuller {
         } else {
             ConfigVerifier::without_watermark(&command_pubkey_path(), agent_id.to_string())
         } {
-            Ok(v) => Some(match crate::sigv2::get() {
-                Some(v2) => v.with_v2(v2),
-                None => v,
-            }),
+            Ok(v) => Some(v.with_live_v2(crate::sigv2::get)),
             Err(e) => {
                 warn!(
                     error = %e,
@@ -1724,6 +1729,55 @@ mod signed_config_tests {
         assert!(read_replay_state(&w).unwrap().is_some());
         assert!(applied_revision().is_some());
         let _ = std::fs::remove_file(&w);
+    }
+
+    /// Vectors shared with the console, which writes these bytes itself, and
+    /// signed by `trapd-signer`; see `crates/trapd-command/tests/signed_messages.rs`.
+    #[test]
+    fn the_config_vectors_of_the_backend_verify_in_both_formats() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../crates/trapd-command/tests/signed-messages/vectors.json"
+        ))
+        .unwrap();
+        let now = DateTime::from_timestamp(v["now"].as_i64().unwrap(), 0).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(v["keys"]["current"]["ed25519"].as_str().unwrap())
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&raw.clone().try_into().unwrap()).unwrap();
+        let mut trust = trapd_sig::TrustStore::new();
+        trust.insert(
+            trapd_sig::TrustedKey::new(
+                vec![(trapd_sig::SigAlg::Ed25519, raw)],
+                [trapd_sig::Context::Config],
+                None,
+            )
+            .unwrap(),
+        );
+        let v2 = trapd_sig::Verifier::new(
+            trust,
+            trapd_sig::VerifierPolicy::production_default(),
+            trapd_sig::Identity {
+                agent_id: v["agent_id"].as_str().unwrap().into(),
+                project_id: v["project_id"].as_str().map(Into::into),
+                ..Default::default()
+            },
+        );
+        let configs = v["configs"].as_array().unwrap();
+        assert_eq!(configs.len(), 2);
+        for c in configs {
+            let v1 = serde_json::json!({"envelope": c["envelope"], "signature": c["v1_signature"]});
+            for wire in [&v1, &c["v2"]] {
+                let wire: WireConfig = serde_json::from_value(wire.clone()).unwrap();
+                let opened = open_wire(&key, Some(&v2), &wire, now)
+                    .unwrap_or_else(|e| panic!("{}: {e}", c["name"]));
+                assert_eq!(
+                    serde_json::to_string(&opened.envelope).unwrap(),
+                    c["canonical"].as_str().unwrap(),
+                    "{}",
+                    c["name"]
+                );
+            }
+        }
     }
 
     fn make_signed(key: &SigningKey, agent_id: &str, issued_at: DateTime<Utc>) -> SignedConfig {

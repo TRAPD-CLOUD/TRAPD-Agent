@@ -23,6 +23,14 @@
 //! backend signs its control messages hybrid. The Ed25519-only key stays
 //! trusted until the control epoch is reached.
 //!
+//! **Delegated control keys (B-0020).** Once the trust service accepted a
+//! control key delegation of the installation root, its keys replace
+//! `command_signing.pub` and `command_signing.mldsa65.pub`: those files are not
+//! read for v2 any more and legacy v1, which only knows that file, is refused.
+//! A stored delegation that cannot be used leaves *no* control key; releases
+//! and maintenance are not affected. The consumers ask [`get`] for every
+//! message, so a rotation takes effect without a restart ([`refresh`]).
+//!
 //! **Control epoch (phase 5.3).** [`trapd_sig::CONTROL_HYBRID_EPOCH`] makes
 //! the agent refuse Ed25519-only and legacy v1 control messages
 //! ([`VerifierPolicy::hybrid_control`]). It is only stored after a
@@ -45,18 +53,31 @@
 //! (`require_tenant_and_cell` stays off). Enrollment must return tenant id and
 //! cell before a policy may require them.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context as _, Result};
 use tracing::{error, info, warn};
+use trapd_command::trust::control_keys::{self, ControlKeysReport, KeySource, Stored};
 use trapd_sig::{
     admit_policy, Context, EpochStore, Identity, SigAlg, SignedEnvelope, TrustStore, TrustedKey,
-    Verifier, VerifierPolicy, CONTROL_CONTEXTS, CONTROL_HYBRID_EPOCH,
+    Verifier, VerifierPolicy, CONTROL_HYBRID_EPOCH,
 };
 
-static VERIFIER: OnceLock<Arc<Verifier>> = OnceLock::new();
-static HYBRID_READY: OnceLock<bool> = OnceLock::new();
+static INSTALLED: RwLock<Option<Built>> = RwLock::new(None);
+
+/// A verifier and what it was built from.
+#[derive(Clone)]
+pub(crate) struct Built {
+    pub verifier: Arc<Verifier>,
+    /// Hybrid keys are trusted for every control context.
+    pub hybrid: bool,
+    pub control: ControlKeysReport,
+}
+
+fn installed() -> Option<Built> {
+    INSTALLED.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
 
 /// The policy epochs live in the tamper-protected trust state
 /// (`update::trust_state`), not in the agent-writable state dir: a
@@ -79,7 +100,7 @@ const CONTROL_KEY_CONTEXTS: [Context; 4] = [
 /// True when the installed verifier trusts hybrid keys for every control
 /// context (reported as `sig_hybrid` in the heartbeat).
 pub fn hybrid_ready() -> bool {
-    get().is_some() && HYBRID_READY.get().copied().unwrap_or(false)
+    installed().is_some_and(|b| b.hybrid)
 }
 
 /// An authenticated config asked for control epoch `requested`.
@@ -151,37 +172,54 @@ pub(crate) fn raise_control_epoch(
 
 /// The process-wide v2 verifier, once [`init`] succeeded.
 pub fn get() -> Option<Arc<Verifier>> {
-    VERIFIER.get().cloned()
+    installed().map(|b| b.verifier)
+}
+
+/// The control keys the installed verifier trusts.
+pub fn control_keys() -> Option<ControlKeysReport> {
+    installed().map(|b| b.control)
 }
 
 /// Build and install the verifier for this enrolled agent. Idempotent: later
 /// calls return the first instance. Returns `None` (v2 refused, v1 handled as
 /// before) when the command key itself is missing.
 pub fn init(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
-    if let Some(v) = VERIFIER.get() {
-        return Some(Arc::clone(v));
+    if let Some(v) = get() {
+        return Some(v);
     }
-    let v = build_for(agent_id, project_id)?;
-    Some(Arc::clone(VERIFIER.get_or_init(|| v)))
+    let built = build_for(agent_id, project_id)?;
+    let mut slot = INSTALLED.write().unwrap_or_else(|p| p.into_inner());
+    Some(Arc::clone(&slot.get_or_insert(built).verifier))
 }
 
-fn build_for(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
-    match build(
-        agent_id,
-        project_id,
-        &crate::prevention::command_pubkey_path(),
-        &crate::update::release_key_dir(),
-        &EpochFiles::open(),
-    ) {
-        Ok((v, hybrid)) => {
-            let _ = HYBRID_READY.set(hybrid);
+/// Install the control keys the trust service has now, if they differ from the
+/// ones in use. Does nothing before [`init`]. When the new verifier cannot be
+/// built the previous one stays; the trust service, which decides on every
+/// command and config again, does not depend on it.
+pub fn refresh(now: &ControlKeysReport) {
+    if installed().is_none_or(|b| b.control == *now) {
+        return;
+    }
+    let Some(creds) = crate::enrollment::load_persisted_blocking() else {
+        return;
+    };
+    if let Some(built) = build_for(&creds.agent_id, &creds.project_id) {
+        info!(epoch = built.control.epoch, key_ids = ?built.control.key_ids, "control keys changed");
+        *INSTALLED.write().unwrap_or_else(|p| p.into_inner()) = Some(built);
+    }
+}
+
+fn build_for(agent_id: &str, project_id: &str) -> Option<Built> {
+    match build_from_pins(agent_id, project_id) {
+        Ok(b) => {
             info!(
-                hybrid,
-                epoch = v.policy().epoch,
-                legacy_v1 = v.policy().accept_legacy_v1,
+                hybrid = b.hybrid,
+                epoch = b.verifier.policy().epoch,
+                legacy_v1 = b.verifier.policy().accept_legacy_v1,
+                control_keys = ?b.control.source,
                 "envelope-v2 verifier ready"
             );
-            Some(Arc::new(v))
+            Some(b)
         }
         Err(e) => {
             warn!(error = %e, "envelope-v2 verifier unavailable — v2 signed objects will be refused");
@@ -199,21 +237,31 @@ fn build_for(agent_id: &str, project_id: &str) -> Option<Arc<Verifier>> {
 pub fn get_or_init_persisted() -> Option<Arc<Verifier>> {
     get().or_else(|| {
         let creds = crate::enrollment::load_persisted_blocking()?;
-        build_for(&creds.agent_id, &creds.project_id)
+        build_for(&creds.agent_id, &creds.project_id).map(|b| b.verifier)
     })
 }
 
-/// A verifier from the keys pinned right now, for the trust service: it must
-/// not depend on what this process installed at its start.
-pub(crate) fn build_from_pins(agent_id: &str, project_id: &str) -> Result<Verifier> {
-    build(
+/// A verifier from the keys pinned or delegated right now, for the trust
+/// service: it must not depend on what this process installed at its start.
+pub(crate) fn build_from_pins(agent_id: &str, project_id: &str) -> Result<Built> {
+    let root = crate::trust::installation_root();
+    let stored = control_keys::load(
+        &crate::update::trust_state::trust_state_dir(),
+        agent_id,
+        root.as_ref(),
+    );
+    build_with(
         agent_id,
         project_id,
         &crate::prevention::command_pubkey_path(),
         &crate::update::release_key_dir(),
         &EpochFiles::open(),
+        &stored,
     )
-    .map(|(verifier, _)| verifier)
+    .map(|mut b| {
+        b.control.root_key_ids = root.map(|r| r.key_ids().to_vec()).unwrap_or_default();
+        b
+    })
 }
 
 fn read_ed25519(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -230,6 +278,8 @@ fn read_raw_key(path: &Path, alg: SigAlg) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Without a delegation.
+#[cfg(test)]
 pub(crate) fn build(
     agent_id: &str,
     project_id: &str,
@@ -237,93 +287,165 @@ pub(crate) fn build(
     release_dir: &Path,
     epochs: &EpochFiles,
 ) -> Result<(Verifier, bool)> {
+    build_with(
+        agent_id,
+        project_id,
+        command_key,
+        release_dir,
+        epochs,
+        &Stored::None,
+    )
+    .map(|b| (Verifier::clone(&b.verifier), b.hybrid))
+}
+
+fn trusted(parts: Vec<(SigAlg, Vec<u8>)>, contexts: &[Context]) -> Result<TrustedKey> {
+    TrustedKey::new(parts, contexts.iter().copied(), None)
+        .map_err(|e| anyhow::anyhow!("trusted key: {e}"))
+}
+
+/// The ML-DSA half next to an Ed25519 pin. A malformed or unpaired file only
+/// disables hybrid.
+fn hybrid_pin(
+    path: &Path,
+    ed: Option<&Vec<u8>>,
+    contexts: &[Context],
+) -> Result<Option<TrustedKey>> {
+    let ml = match read_raw_key(path, SigAlg::MlDsa65) {
+        Ok(Some(ml)) => ml,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            warn!(error = %e, "ignoring malformed hybrid key");
+            return Ok(None);
+        }
+    };
+    let Some(ed) = ed else {
+        warn!(path = %path.display(), "hybrid key without its Ed25519 half — ignored");
+        return Ok(None);
+    };
+    trusted(
+        vec![(SigAlg::Ed25519, ed.clone()), (SigAlg::MlDsa65, ml)],
+        contexts,
+    )
+    .map(Some)
+}
+
+/// The control keys of the enrolment files; whether they are a hybrid pair.
+fn pinned_control(command_key: &Path) -> Result<(Vec<TrustedKey>, bool)> {
     let command = read_ed25519(command_key)?
         .with_context(|| format!("command key {} missing", command_key.display()))?;
-    let mut keys: Vec<(Vec<u8>, Vec<Context>)> = vec![(command, CONTROL_KEY_CONTEXTS.to_vec())];
-    let optional: [(PathBuf, Context); 2] = [
-        (release_dir.join("release_signing.pub"), Context::Release),
-        (
-            release_dir.join("maintenance_signing.pub"),
-            Context::Maintenance,
-        ),
-    ];
-    for (path, ctx) in optional {
-        match read_ed25519(&path) {
-            Ok(Some(pk)) => keys.push((pk, vec![ctx])),
+    let pair = hybrid_pin(
+        &command_key.with_file_name(COMMAND_MLDSA),
+        Some(&command),
+        &CONTROL_KEY_CONTEXTS,
+    )?;
+    let mut keys = vec![trusted(
+        vec![(SigAlg::Ed25519, command)],
+        &CONTROL_KEY_CONTEXTS,
+    )?];
+    let hybrid = pair.is_some();
+    keys.extend(pair);
+    Ok((keys, hybrid))
+}
+
+pub(crate) fn build_with(
+    agent_id: &str,
+    project_id: &str,
+    command_key: &Path,
+    release_dir: &Path,
+    epochs: &EpochFiles,
+    stored: &Stored,
+) -> Result<Built> {
+    let mut control = ControlKeysReport::default();
+    let (mut control_keys, control_hybrid) = match stored {
+        Stored::None => pinned_control(command_key)?,
+        Stored::Active(delegated) => {
+            control.source = KeySource::Delegated;
+            control.epoch = delegated.floor().epoch;
+            let hybrid = delegated
+                .keys()
+                .iter()
+                .all(|k| k.public_key(SigAlg::MlDsa65).is_some());
+            (delegated.verifying_keys(), hybrid)
+        }
+        Stored::Damaged { floor, reason } => {
+            error!(%reason, "control key delegation unusable — no command or config is accepted until it is delivered again");
+            control.source = KeySource::Damaged;
+            control.epoch = floor.as_ref().map_or(0, |f| f.epoch);
+            (Vec::new(), false)
+        }
+    };
+
+    // The same key in two roles would merge trust domains.
+    let mut role_keys: Vec<(Vec<u8>, Context)> = Vec::new();
+    for (file, ctx) in [
+        ("release_signing.pub", Context::Release),
+        ("maintenance_signing.pub", Context::Maintenance),
+    ] {
+        match read_ed25519(&release_dir.join(file)) {
+            Ok(Some(pk)) => {
+                if role_keys.iter().any(|(other, _)| *other == pk) {
+                    anyhow::bail!("the same Ed25519 key is pinned for two roles");
+                }
+                role_keys.push((pk, ctx));
+            }
             Ok(None) => {}
             // A malformed optional key only disables that context.
             Err(e) => warn!(error = %e, "ignoring malformed key for envelope v2"),
         }
     }
-
-    let mut trust = TrustStore::new();
-    for (i, (pk, contexts)) in keys.iter().enumerate() {
-        // The same key in two roles would merge trust domains; refuse that
-        // configuration instead of silently widening one key's contexts.
-        if keys[..i].iter().any(|(other, _)| other == pk) {
+    let before = control_keys.len();
+    control_keys.retain(|k| {
+        role_keys
+            .iter()
+            .all(|(pk, _)| k.public_key(SigAlg::Ed25519) != Some(pk.as_slice()))
+    });
+    if control_keys.len() != before {
+        if matches!(stored, Stored::None) {
             anyhow::bail!("the same Ed25519 key is pinned for two roles");
         }
-        trust.insert(
-            TrustedKey::new(
-                vec![(SigAlg::Ed25519, pk.clone())],
-                contexts.iter().copied(),
-                None,
-            )
-            .map_err(|e| anyhow::anyhow!("trusted key: {e}"))?,
-        );
+        // Not an error for the whole verifier: that would also refuse the next
+        // delegation, the only thing that can correct this one.
+        error!("a delegated control key is already pinned for another role — ignored");
     }
 
-    // Hybrid halves: one ML-DSA-65 key per role, paired with that role's
-    // Ed25519 key. A malformed or unpaired file only disables hybrid.
-    /// (ML-DSA pin path, paired Ed25519 key, contexts the pair signs)
-    type HybridPair<'a> = (PathBuf, Option<&'a Vec<u8>>, Vec<Context>);
-    let hybrid_pairs: [HybridPair<'_>; 2] = [
-        (
-            command_key.with_file_name(COMMAND_MLDSA),
-            Some(&keys[0].0),
-            CONTROL_KEY_CONTEXTS.to_vec(),
-        ),
-        (
-            release_dir.join(MAINTENANCE_MLDSA),
-            keys.iter()
-                .find(|(_, c)| c == &[Context::Maintenance])
-                .map(|(pk, _)| pk),
-            vec![Context::Maintenance],
-        ),
-    ];
-    let mut hybrid_contexts = Vec::new();
-    for (path, ed, contexts) in hybrid_pairs {
-        let ml = match read_raw_key(&path, SigAlg::MlDsa65) {
-            Ok(Some(ml)) => ml,
-            Ok(None) => continue,
-            Err(e) => {
-                warn!(error = %e, "ignoring malformed hybrid key");
-                continue;
-            }
-        };
-        let Some(ed) = ed else {
-            warn!(path = %path.display(), "hybrid key without its Ed25519 half — ignored");
-            continue;
-        };
-        trust.insert(
-            TrustedKey::new(
-                vec![(SigAlg::Ed25519, ed.clone()), (SigAlg::MlDsa65, ml)],
-                contexts.iter().copied(),
-                None,
-            )
-            .map_err(|e| anyhow::anyhow!("trusted hybrid key: {e}"))?,
-        );
-        hybrid_contexts.extend(contexts);
-    }
-    let hybrid = CONTROL_CONTEXTS.iter().all(|c| hybrid_contexts.contains(c));
+    let maintenance = hybrid_pin(
+        &release_dir.join(MAINTENANCE_MLDSA),
+        role_keys
+            .iter()
+            .find(|(_, c)| *c == Context::Maintenance)
+            .map(|(pk, _)| pk),
+        &[Context::Maintenance],
+    )?;
+    let hybrid = control_hybrid && maintenance.is_some();
 
-    let policy = admitted_policy(epochs, hybrid);
+    let mut trust = TrustStore::new();
+    for key in control_keys {
+        control.key_ids.push(key.key_id().to_string());
+        trust.insert(key);
+    }
+    control.key_ids.sort_unstable();
+    for (pk, ctx) in role_keys {
+        trust.insert(trusted(vec![(SigAlg::Ed25519, pk)], &[ctx])?);
+    }
+    if let Some(pair) = maintenance {
+        trust.insert(pair);
+    }
+
+    let mut policy = admitted_policy(epochs, hybrid);
+    if !matches!(stored, Stored::None) {
+        // v1 knows only the replaced key file.
+        policy.accept_legacy_v1 = false;
+    }
     let identity = Identity {
         agent_id: agent_id.to_string(),
         project_id: Some(project_id.to_string()),
         ..Identity::default()
     };
-    Ok((Verifier::new(trust, policy, identity), hybrid))
+    Ok(Built {
+        verifier: Arc::new(Verifier::new(trust, policy, identity)),
+        hybrid,
+        control,
+    })
 }
 
 /// The two separate floors the verifier policy is derived from, both in the
@@ -380,6 +502,7 @@ fn admitted_policy(epochs: &EpochFiles, hybrid: bool) -> VerifierPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use trapd_sig::{CompositeSigner, Ed25519Signer, MemoryEpochStore, MlDsaSigner, Scope};
 
     fn ep(policy: u64, control: u64) -> EpochFiles {
@@ -669,5 +792,145 @@ mod tests {
         let (v, _) = build("a1", "p1", &d.join("command_signing.pub"), &d, &ep(0, 0)).unwrap();
         assert_eq!(v.policy(), &VerifierPolicy::production_default());
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    // ── Delegated control keys (B-0020) ─────────────────────────────────────
+
+    const INSTALLATION: &str = "0b9f6a52-6f0e-4a58-9c65-0f1d7f1f2a10";
+
+    /// `keys` delegated by an installation root, as the trust service stores it.
+    fn delegated(keys: &[&CompositeSigner]) -> Stored {
+        use trapd_sig::{
+            DelegatedKey, Delegation, PartSigner, PublicKeyPart, Role, RootSet, SlhDsaSigner,
+        };
+        let parts = |s: &CompositeSigner| -> Vec<(SigAlg, Vec<u8>)> {
+            let k = s.trusted_key([Context::Command], None).unwrap();
+            k.algorithms()
+                .map(|a| (a, k.public_key(a).unwrap().to_vec()))
+                .collect()
+        };
+        let s = [9u8; 24];
+        let root_parts: Vec<Box<dyn PartSigner>> = vec![
+            Box::new(SlhDsaSigner::from_seeds(&s, &s, &s)),
+            Box::new(Ed25519Signer::from_seed(&[9; 32])),
+        ];
+        let root = CompositeSigner::new(root_parts).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let env = root
+            .sign(
+                Context::Delegation,
+                Scope::global(),
+                now,
+                Some(now + 3600),
+                &Delegation {
+                    cell: Some(INSTALLATION.into()),
+                    epoch: 4,
+                    release_policy_epoch: 0,
+                    keys: keys
+                        .iter()
+                        .map(|k| DelegatedKey {
+                            role: Role::Control,
+                            parts: parts(k)
+                                .iter()
+                                .map(|(a, pk)| PublicKeyPart::new(*a, pk))
+                                .collect(),
+                            not_after: now + 3600,
+                        })
+                        .collect(),
+                },
+            )
+            .unwrap();
+        let set = RootSet::from_keys(vec![parts(&root)]).unwrap();
+        Stored::Active(control_keys::verify(&env, &set, INSTALLATION, now).unwrap())
+    }
+
+    /// A host enrolled with key 1; 3 is its maintenance key.
+    fn enrolled(tag: &str) -> PathBuf {
+        let d = dir(tag);
+        write_key(&d.join("command_signing.pub"), &signer(1));
+        write_key(&d.join("maintenance_signing.pub"), &signer(3));
+        d
+    }
+
+    fn built(d: &Path, stored: &Stored) -> Built {
+        let command = d.join("command_signing.pub");
+        build_with("a1", "p1", &command, d, &ep(0, 0), stored).unwrap()
+    }
+
+    fn trusts(b: &Built, key: &CompositeSigner, context: Context) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let scope = Scope::agent("p1", "a1");
+        let env = key
+            .sign(context, scope, now, Some(now + 60), &serde_json::json!({}))
+            .unwrap();
+        b.verifier.verify(&env, context, now).is_ok()
+    }
+
+    #[test]
+    fn a_delegation_replaces_the_key_file_and_nothing_else() {
+        let d = enrolled("delegated");
+        let b = built(&d, &delegated(&[&signer(7)]));
+        for c in CONTROL_KEY_CONTEXTS {
+            assert!(trusts(&b, &signer(7), c), "{c}");
+            assert!(!trusts(&b, &signer(1), c), "the key file still counts: {c}");
+        }
+        assert!(!trusts(&b, &signer(7), Context::Maintenance));
+        assert!(!trusts(&b, &signer(7), Context::Release));
+        assert!(trusts(&b, &signer(3), Context::Maintenance));
+        // v1 is verified with the replaced file, so it is over.
+        assert!(!b.verifier.policy().accept_legacy_v1);
+        assert_eq!(
+            (b.control.source, b.control.epoch),
+            (KeySource::Delegated, 4)
+        );
+        assert_eq!(b.control.key_ids, [signer(7).key_id()]);
+        // A manipulated or missing file has no effect (B-0020, exit criteria).
+        write_key(&d.join("command_signing.pub"), &signer(8));
+        assert!(!trusts(
+            &built(&d, &delegated(&[&signer(7)])),
+            &signer(8),
+            Context::Command
+        ));
+        std::fs::remove_file(d.join("command_signing.pub")).unwrap();
+        assert!(trusts(
+            &built(&d, &delegated(&[&signer(7)])),
+            &signer(7),
+            Context::Command
+        ));
+    }
+
+    #[test]
+    fn a_damaged_delegation_leaves_no_control_key_but_keeps_maintenance() {
+        let d = enrolled("damaged");
+        let damaged = Stored::Damaged {
+            floor: None,
+            reason: "test".into(),
+        };
+        let b = built(&d, &damaged);
+        assert!(!trusts(&b, &signer(1), Context::Command));
+        assert!(!b.verifier.policy().accept_legacy_v1);
+        assert!(trusts(&b, &signer(3), Context::Maintenance));
+        assert_eq!(b.control.source, KeySource::Damaged);
+        assert!(b.control.key_ids.is_empty());
+    }
+
+    #[test]
+    fn a_delegated_key_of_another_role_is_ignored_without_losing_the_verifier() {
+        let d = enrolled("role-clash");
+        let b = built(&d, &delegated(&[&signer(3), &signer(7)]));
+        assert!(!trusts(&b, &signer(3), Context::Command));
+        assert!(trusts(&b, &signer(3), Context::Maintenance));
+        assert!(trusts(&b, &signer(7), Context::Command));
+        assert_eq!(b.control.key_ids, [signer(7).key_id()]);
+    }
+
+    #[test]
+    fn without_a_delegation_the_key_file_and_v1_count_as_before() {
+        let d = enrolled("pinned");
+        let b = built(&d, &Stored::None);
+        assert!(trusts(&b, &signer(1), Context::Command));
+        assert!(b.verifier.policy().accept_legacy_v1);
+        assert_eq!((b.control.source, b.control.epoch), (KeySource::Pinned, 0));
+        assert_eq!(b.control.key_ids, [signer(1).key_id()]);
     }
 }

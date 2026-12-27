@@ -72,6 +72,26 @@ impl Default for LogCollector {
     }
 }
 
+/// What one `run()` started. A task handle that is only dropped leaves its task
+/// running, and a restarted collector would then read every source twice.
+struct Running {
+    sources: HashMap<String, tokio::task::JoinHandle<()>>,
+    flush: tokio::task::JoinHandle<()>,
+    store: Arc<Mutex<CheckpointStore>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        for source in self.sources.values() {
+            source.abort();
+        }
+        self.flush.abort();
+        if let Ok(mut s) = self.store.lock() {
+            s.flush(Duration::ZERO, true);
+        }
+    }
+}
+
 #[async_trait]
 impl Collector for LogCollector {
     fn name(&self) -> &'static str {
@@ -101,7 +121,12 @@ impl Collector for LogCollector {
         // Supervisor: signed-config updates can add/remove sources without
         // restarting the agent. File tails themselves never exit; journal/
         // syslog tasks that die are retried after SOURCE_COOLDOWN.
-        let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut running = Running {
+            sources: HashMap::new(),
+            flush: flush_task,
+            store: Arc::clone(&store),
+        };
+        let tasks = &mut running.sources;
         let mut cooldown: HashMap<String, Instant> = HashMap::new();
         let mut retry_coverage = SourceCoverage::new("LogCollector/source-retry".into());
         info!("LogCollector starting");
@@ -182,13 +207,6 @@ impl Collector for LogCollector {
             }
         }
 
-        for h in tasks.into_values() {
-            h.abort();
-        }
-        flush_task.abort();
-        if let Ok(mut s) = store.lock() {
-            s.flush(Duration::ZERO, true);
-        }
         Ok(())
     }
 }
@@ -672,6 +690,33 @@ impl SourceFramer {
 mod tests {
     use super::*;
     use crate::schema::{EventAction, EventClass, EventData};
+
+    /// A source task that outlived its collector would report every line a
+    /// second time next to the restarted one.
+    #[tokio::test]
+    async fn the_sources_end_with_the_collector() {
+        let path =
+            std::env::temp_dir().join(format!("trapd_log_owner_{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "one line\n").unwrap();
+        let cfg = AgentConfig {
+            logs_enabled: true,
+            logs: vec![
+                LogSourceConfig::file("owner-test", &path.to_string_lossy(), "raw")
+                    .read_from_beginning(),
+            ],
+            ..AgentConfig::default()
+        };
+        let mut collector = LogCollector::new(Arc::new(std::sync::RwLock::new(cfg)));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(async move { collector.run(tx, "a".into(), "h".into()).await });
+        let line = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(line.unwrap().is_some());
+        task.abort();
+        // `None` only once every sender is gone.
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(end.expect("a source task is still running").is_none());
+        let _ = std::fs::remove_file(path);
+    }
 
     #[tokio::test]
     async fn iis_resume_restores_custom_fields_at_the_checkpoint() {

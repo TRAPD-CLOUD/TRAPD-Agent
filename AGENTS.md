@@ -34,6 +34,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - `agent/src/collectors/logs/`: shared log collector — `LogSource → Reader → Framing → Parser → Normalizer → Canonical Event`. File (inode/rotation/truncation/glob), systemd journal, syslog UDP/unix. Parsers for syslog, json, nginx, apache, postgresql, mysql, docker, sshd, sudo, auditd. Checkpoints at `<state>/log_offsets.json`.
 - `agent/src/rootkit/`: cross-view rootkit and host-manipulation detection — `hidden_process.rs` (`/proc` listing vs. direct `/proc/<pid>` vs. `kill(pid,0)` liveness vs. eBPF PIDs), `hidden_socket.rs` (`/proc/net/*` vs. `sock_diag` netlink vs. eBPF binds), `hidden_file.rs` (libc `readdir` vs. raw `getdents64` vs. directory `st_nlink` vs. names harvested from eBPF writes/unlinks/renames, `/proc/<pid>/fd` and `/proc/<pid>/maps`), `hidden_mount.rs` (`/proc/mounts` vs. `/proc/self/mountinfo` vs. `/proc/self/mountstats`, plus file-level mounts that shadow a system file), `hidden_login.rs` (`/var/run/utmp` vs. login sessions rebuilt from `/proc`), `modules.rs` (`/proc/modules` vs. `/sys/module` vs. eBPF module loads vs. `/lib/modules/<release>`), `binaries.rs` (on-disk digest vs. the distribution package database, over a `PATH`-resolved tool set), `kernel_view.rs` (bounded registry of eBPF sightings), `mod.rs` (finding model, corroboration, `diagnostics rootkit`). Driven by `collectors/linux/rootkit.rs`.
 - `agent/src/forensics/`: response forensics (issue #32, point 5) — `session.rs` (login/TTY/container/namespace/cgroup context from `/proc`), `snapshot.rs` (point-in-time process capture for the freeze response), `recorder.rs` (bounded flight recorder of recent pid-bearing telemetry + remote-IP correlation).
+- `agent/src/collectors/supervisor.rs`: both runtimes run every collector through `supervise()`. An error or a panic of `run()` marks the collector failed and runs it again on the same value, with a backoff that doubles up to a cap. So state that must survive a failure stays in `self` (never moved out across an `.await`), and what `run()` starts must end when it is dropped. An error marked `Permanent` (missing capability, kernel without eBPF; `linux/host_limits.rs` decides) is logged once and not retried. `Ok(())` means switched off or closed pipeline, never a failure. Linux FIM and memscan follow the signed config while running; FIM drops its baseline when it is switched off, so what changed meanwhile is not reported.
 - `agent/src/selfprotect/maintenance.rs`: maintenance tokens (phase 08 WP4). Ed25519 token (`base64url(payload).base64url(sig)`, domain-separated, agent-bound, purpose `stop|upgrade|uninstall`, <= 1 h, 128-bit nonce) verified offline against the dedicated `maintenance_signing.pub` (release key dir: `/etc/trapd-release` on Linux, `config\` on Windows). Single use via atomic `create_new` records in `<state>/maintenance/consumed/`; uses are reported to `POST /api/v1/agents/:id/maintenance-token/consume` and retried until acknowledged. CLI: `trapd-agent maintenance --purpose stop --token-file <path>` (token from a file only, never argv/env). `authorize_from_file` is the entry point for the MSI uninstall custom action. Windows: the service DACL denies Administrators `SERVICE_STOP`, so the `maintenance` verb only pre-checks the token (read-only), drops it into `<state>/maintenance/requests/` (add-only for Administrators) and sends the user-defined control 128; the SYSTEM service re-verifies, claims the nonce and stops itself (`StopSource::MaintenanceToken`). Windows MSI uninstall requires `msiexec /x ... MAINTENANCE_TOKEN_FILE=<path>` (deferred CA `RequireUninstallToken` -> `trapd-agent.exe uninstall-gate`, Return=check, only for REMOVE=ALL outside a major upgrade; only devices that are not enrolled are not gated: an enrolled device without `maintenance_signing.pub` is denied, fail closed; the consumption is reported to the backend synchronously, <= 5 s, before the uninstall continues). Planned stops (MSI upgrade/uninstall, signed self-update incl. its rollback, Linux maintenance stop) write a <= 5 min single-use marker `<state>/maintenance/authorized_stop.json` (`selfprotect/stop_marker.rs`); the agent consumes it on stop and sends informational `selfprotect.service_stop_authorized` instead of the high `selfprotect.service_stop_requested`. On Windows the service-side token stop reports `selfprotect.service_stop_authorized` directly from `StopSource::MaintenanceToken` (no marker). `trapd-agent stop-marker` is SYSTEM/root only. On Linux the deb's postinst runs `stop-marker upgrade` right before it restarts the service for a package upgrade; the backend accepts the claim only if a higher version follows.
 - `agent/src/selfprotect/acl_policy.rs` / `acl_guard.rs`: self-protection WP2/WP3. `acl_policy` (portable, unit-tested) holds the expected SDDL for the service (`SERVICE_DACL_SDDL`, legacy variant), the service and agent registry keys, the directories and the add-only request dir, an SDDL reader and the drift comparison, plus the findings `selfprotect.service_acl_changed` and `selfprotect.service_registry_changed` (high, T1562.001). `acl_guard` (Windows) checks and re-applies them at start and every 10 min, watches `Services\trapd-agent` and its `Security` subkey with `RegNotifyChangeKeyValue`, and implements the MSI verbs `acl apply` / `acl legacy`. `TRAPD_LEGACY_ACLS=1` (MSI) installs the previous ACLs and writes `HKLM\SOFTWARE\TRAPD\Agent\LegacyAcls=1`, which switches the DACL drift check off. Every descriptor carries an `OWNER RIGHTS` ACE (objects created by SYSTEM are owned by Administrators, whose implicit WRITE_DAC would otherwise defeat the DACL). Detection, not prevention: take-ownership / SeDebugPrivilege still bypass.
 - `agent/src/collectors/registry_watch.rs` + `registry_notify.rs` + `registry_writer.rs` (pure) and `windows/{regwatch,regnotify,regwriter}.rs`: Windows registry persistence sensor. `registry_watch` holds the watch table (`SPECS`: Run keys, services, IFEO, Winlogon, AppInit, Defender, per-user COM servers, UAC shell handlers, scheduled tasks), snapshot, diff, persisted baseline and the per-category storm budget (40 events / 60 s, the rest as one `storm` summary); `registry_notify` wakes the 10 s poll early through `RegNotifyChangeKeyValue`. `registry_writer` + `windows/regwriter.rs` add the writing process and short-lived values from an own ETW session `TRAPD-Agent-Registry` on Microsoft-Windows-Kernel-Registry (keywords SetValueKey, DeleteValueKey, CreateKey, OpenKey) plus Kernel-Process starts/stops for writers that exit early. The callback parses the raw payload, follows key objects to names (at most 8192, cleared when full or when the session loses events) and keeps only writes to watched values; those wait in a queue of at most 2048, limited to 20/s (burst 200), and each poll reconciles them with the diff (`plan_with_writers`). The session stops itself after 5000 lost events and is retried after 15 minutes. Switch: `registry_writer_etw_enabled` in the signed config (and `etw_enabled`). State and counters: coverage `registry_writer_sensor` (`etw|off|unavailable|shed`) and `registry_writer_counters`. Event ids, field names and keyword masks are checked against the published manifest only; behaviour and CPU cost are **not verified on a Windows host**, see the module notes in `registry_writer.rs`.
@@ -57,6 +58,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 - Test agent: `cargo test --manifest-path agent/Cargo.toml`
 - Clippy: `cargo clippy --manifest-path agent/Cargo.toml -- -D warnings`
 - Build eBPF programs: `cargo xtask build-ebpf --release`
+- `#[ignore]`d tests: every one is listed in `scripts/ignored-tests.txt` with the place where it runs (`python3 scripts/test-ignored-tests.py`). The privileged ones run weekly in `privileged-linux.yml`, by hand with `agent/tests/native_linux_privileged.sh LANE`.
 - eBPF prerequisites: `bpf-linker`, pinned nightly toolchain from `trapd-agent-ebpf/rust-toolchain.toml`, `rust-src`.
 
 ## Runtime Modes
@@ -141,16 +143,48 @@ prefix cannot drive an unbounded allocation during recovery.
 
 The durable spool retains at most 16,384 events and 16 MiB of serialized
 payload. Operators can lower either ceiling with `TRAPD_SPOOL_MAX` or
-`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest bulk** event (see
-`pipeline::is_bulk`: plain file opens, DNS/TLS metadata, fork/exit and file
-create/modify/delete/rename outside `pipeline::is_security_sensitive_path`) is
-evicted first, looking at most 1024 entries from the front; otherwise the
-oldest event goes. Either way it is counted as `persistent_queue_full`: during
-an outage an operator investigating a live incident needs the last few minutes,
-and refusing new events would blind the agent for the rest of the outage. The
-same `is_bulk` classification keeps `RESERVED_CRITICAL_SLOTS` of the collector
-channel free for non-bulk events, so local load noise (issue #335) is shed
-before exec, persistence and credential events.
+`TRAPD_SPOOL_MAX_BYTES`. On overflow the **oldest bulk** event goes first
+(`pipeline::is_bulk`), wherever it is in the queue. Without bulk events, a source
+that holds more than a quarter of the queue gives up its oldest event
+(`pipeline/fairness.rs`: the program and user of an event, the rule of a finding,
+the directory of a file change), and without such a flood the oldest event goes.
+It is counted as `persistent_queue_full`: during an outage an operator
+investigating a live incident needs the last few minutes, and refusing new events
+would blind the agent for the rest of the outage. No class of events is protected
+for good, see `docs/adr/0001-spool-disk-overflow.md`.
+
+### Lanes: what survives overload
+
+The collector channel holds 64 events. `pipeline::try_emit` never blocks a sensor;
+what finds no slot waits in `pipeline/overflow.rs`, on Linux and Windows, in one
+queue per `pipeline::Lane`, each bounded in bytes:
+
+| Lane | Events | Bytes |
+|---|---|---|
+| `Evidence` | findings, prevention, tampering, honeytokens, watched files, writes to protected paths, privileges gained | 4 MiB |
+| `Activity` | program starts, connections, permissions, paths that cannot be resolved | 8 MiB |
+| `Bulk` | `is_bulk`: other file events, forks | 8 MiB |
+
+- The consumer takes evidence first, then the channel, then activity, then bulk.
+  Activity and bulk keep four of the 32 places of a batch each.
+- A full lane drops from the source that holds most of it, so a flood displaces
+  itself and not the attack hidden in it. A flood by the same program and user as
+  the attack is the same source and is not told apart.
+- Order holds within the activity lane, exits included. Between lanes, and against
+  collectors that use `Sender::send`, it does not: use the time and the process
+  start time of an event, not its position.
+- Captured DNS and TLS never wait, and exits only behind a waiting start.
+- New sensors send with `try_emit`, not `try_send`, which bypasses the lanes.
+
+Dropped events count as `userspace_channel_full`. `security_dropped` in the
+heartbeat's `pipeline` block (`security_events_dropped_total` in the diagnostics
+report) counts those of all full-queue drops that were **not** bulk: above zero the
+agent was overloaded beyond the noise it can shed, and an attack may be missing.
+What the kernel's ring buffers lose is `kernel_ringbuffer_full`; nobody knows what
+that was, so it is not in `security_dropped`.
+
+The gate is `pipeline/attack_load.rs`: the chain of issue #335 inside ten times the
+load the consumer takes. It runs with the normal tests.
 
 A full disk or read-only mount does not stop the agent: the journal is marked
 degraded, collection continues in memory, and the lost durability is logged and
@@ -256,7 +290,7 @@ accepted:
 - Request body: `HeartbeatPayload`.
 - Cadence: `heartbeat_interval_secs` (default 30, floored at 5); the first beat happens immediately at startup.
 - Any non-2xx is logged and ignored by the agent.
-- `detectors` (ADR B-0030 D4, `agent/src/telemetry/detectors.rs`, always present): `catalog_version`, `build`, `detectors[]` (`id`, `capability`, `state` = `enabled|disabled_by_policy|disabled_fault|throttled|shed`, optional `cause`, `counters` `starts`/`faults`) and `capabilities{}` (`state` = `running|degraded|unavailable|disabled_by_policy`, `affected_detectors`). Built from collector lifecycle (supervisor/spawn macro/SensorSupervisor), the live config through `POLICY_GATES`/`FEATURE_GATES` (a new switch that silences a still-running loop goes there), coverage sensor labels, failed event-log channels and eBPF programs, failed and stalled components. Tests fail when a production `impl Collector` is missing from `capability_of` or its `run()` is called outside the registration points. Additive; the backend schema strips it until it reads it. No applied policy revision yet (#612 has no agent-side revision).
+- `detectors` (ADR B-0030 D4, `agent/src/telemetry/detectors.rs`, always present): `catalog_version`, `build`, `detectors[]` (`id`, `capability`, `state` = `enabled|disabled_by_policy|disabled_fault|throttled|shed`, optional `cause`, `counters` `starts`/`faults`) and `capabilities{}` (`state` = `running|degraded|unavailable|disabled_by_policy`, `affected_detectors`). Built from collector lifecycle (`supervise()`/SensorSupervisor), the live config through `POLICY_GATES`/`FEATURE_GATES` (a new switch that silences a still-running loop goes there), coverage sensor labels, failed event-log channels and eBPF programs, failed and stalled components. Tests fail when a production `impl Collector` is missing from `capability_of` or its `run()` is called outside the registration points. Additive; the backend schema strips it until it reads it. No applied policy revision yet (#612 has no agent-side revision).
 - Response (optional JSON, at most 32 KiB): `signed_time`, an envelope in context `trapd/time/v1` that answers the `time_nonce` of this very request. A command that waits for a newer signed time triggers an extra heartbeat, at most every 4 seconds. On Linux a maintenance command, which is another process, asks for it with the empty file `<state>/time_wanted`; the agent looks every 5 seconds and removes it.
 
 ### `GET /api/v1/agents/{agent_id}/config`
@@ -281,6 +315,12 @@ accepted:
 - Response body: JSON array of `SignedCommand`.
 - Poll cadence: `command_poll_interval_secs`, minimum 2 seconds.
 - Every command must verify against raw 32-byte Ed25519 public key `<config>/command_signing.pub`.
+- Control key rotation (B-0020): a delegation of the *installation* root
+  (`crates/trapd-command/src/trust/control_keys.rs`, `control-keys-<id>.{json,floor}`
+  in the trust dir) replaces that file for good and ends v1. It arrives as
+  `control_delegation` in the heartbeat response; the heartbeat field `control_keys`
+  acknowledges it and must name only what is stored durably. Damaged state trusts no
+  control key; it never falls back to the file.
 - Signature input is canonical JSON serialization of `CommandEnvelope`.
 - Accepted command nonces are stored in `<state>/command_nonces.json`; replayed nonces are rejected. With a policy trust record the nonces live there instead.
 

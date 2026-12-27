@@ -373,6 +373,7 @@ pub(super) async fn run_agent(
     let spool_tamper = spool.take_integrity_finding();
     let ring_buffer: Arc<Mutex<Spool>> = Arc::new(Mutex::new(spool));
     let (tx, mut rx) = create_pipeline();
+    let overflow = pipeline::overflow::enable(&tx);
     // The journal was altered while the agent was down (see `spool_seal`).
     if let Some(finding) = spool_tamper {
         pipeline::emit_startup_finding(
@@ -619,7 +620,9 @@ pub(super) async fn run_agent(
     let prev_tx = prev_event_tx.clone();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     crate::telemetry::liveness::expect("pipeline_consumer", std::time::Duration::from_secs(180));
+    let overflow_for_consumer = Arc::clone(&overflow);
     let mut consumer = tokio::spawn(async move {
+        let overflow = overflow_for_consumer;
         let mut checkpoints = crate::detection::CheckpointTracker::default();
         let mut shutting_down = false;
         let mut batch = Vec::with_capacity(crate::pipeline::MAX_BATCH);
@@ -654,7 +657,7 @@ pub(super) async fn run_agent(
                         .await;
                     }
                 }
-                more = crate::pipeline::next_batch(&mut rx, &mut batch) => {
+                more = crate::pipeline::next_batch_with(&mut rx, Some(&overflow), &mut batch) => {
                     if !more {
                         let mut rest = merger.flush_all(std::time::Instant::now());
                         logical.annotate(&mut rest);
@@ -871,7 +874,17 @@ pub(super) async fn run_agent(
         warn!("event consumer did not drain before shutdown deadline");
     }
     mirror.drain().await;
+    // Under load events can still wait; they were accepted, so keep them.
+    let waiting = crate::observe_batch(
+        overflow.take_all(),
+        &mut crate::detection::CheckpointTracker::default(),
+        None,
+        crate::PreventionTee::All,
+    );
     if let Ok(mut spool) = ring_buffer.lock() {
+        for event in waiting.fresh {
+            let _ = spool.push(event);
+        }
         spool.checkpoint();
     }
     crate::heartbeat::lifecycle::mark_clean_shutdown();

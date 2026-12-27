@@ -431,3 +431,18 @@ it has merged by then, because both touch `open_at` and `checkpoint`.
   per platform (servers vs. laptops) through signed policy later rather than
   env?
 - Encryption of the spool at rest (separate ADR).
+
+## Addendum 2026-12-26: eviction by source
+
+"Oldest bulk event first" looked at 1024 entries from the front only. After a
+while under load those were all security events, and the oldest of them went
+although thousands of bulk events waited behind (TRAPD-Agent#335). The spool now
+finds the oldest bulk event wherever it is. Without bulk events it takes the
+oldest event of a source that holds more than a quarter of the queue, otherwise
+the oldest event.
+
+How this answers the three objections above: a storm of findings is a source like
+any other, so fresh program starts and connections are not evicted by it, only
+fresh bulk events once no older ones are left (1), and it displaces itself (2); the search never walks an entry twice, and evictions far from the front are
+done up to 1024 at a time, at most 1/64 of the queue, which is what the shorter
+search had been for (3).

@@ -24,13 +24,15 @@ use tokio::sync::mpsc;
 
 use super::{next_batch_with, overflow, try_emit, Spool, CHANNEL_CAPACITY, MAX_BATCH};
 use crate::schema::{
-    AgentEvent, EventAction, EventClass, EventData, ExecEventData, FileOpenData, Severity,
+    AgentEvent, EventAction, EventClass, EventData, ExecEventData, FileOpenData, NetworkSocketData,
+    Severity,
 };
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Process,
     File,
+    Connection,
 }
 
 fn event(kind: Kind, i: u64) -> AgentEvent {
@@ -58,6 +60,25 @@ fn event(kind: Kind, i: u64) -> AgentEvent {
                 cwd: "/home/alice/build".into(),
                 ..Default::default()
             })),
+        ),
+        Kind::Connection => AgentEvent::new(
+            "agent-burst".to_string(),
+            "burst-host".to_string(),
+            EventClass::Network,
+            EventAction::Connection,
+            Severity::Info,
+            EventData::NetworkSocket(NetworkSocketData {
+                pid: 4_000,
+                uid: 1_000,
+                gid: 1_000,
+                username: "alice".into(),
+                comm: "client".into(),
+                op: "connect".into(),
+                family: "ipv4".into(),
+                addr: "127.0.0.1".into(),
+                port: (i % 60_000) as u16,
+                process_start_time: Some(77),
+            }),
         ),
         Kind::File => AgentEvent::new(
             "agent-burst".to_string(),
@@ -399,7 +420,7 @@ fn burst_measurement_table() {
 }
 
 /// A large copy as seen on the lab VM on 2026-12-24: about 13 000 file events
-/// within a second. Run it alone: the overflow is process-wide.
+/// within a second.
 #[test]
 #[ignore = "measurement; run with --release -- --ignored --exact --nocapture"]
 fn file_burst_with_and_without_overflow() {
@@ -415,5 +436,21 @@ fn file_burst_with_and_without_overflow() {
             with_overflow,
         );
         println!("overflow={with_overflow}: {out:?}");
+    }
+}
+
+/// TRAPD#941: 212 of 1 000 connections were lost at 2 400 a second, none at 441.
+#[test]
+#[ignore = "measurement; run with -- --ignored --exact --nocapture"]
+fn connections_per_second() {
+    for per_sec in [441, 2_400, 10_000] {
+        let out = run_with(
+            Kind::Connection,
+            Load::Rate { per_sec, secs: 1 },
+            CHANNEL_CAPACITY,
+            true,
+            true,
+        );
+        println!("{per_sec}/s: {} lost, {out:?}", out.dropped);
     }
 }

@@ -180,6 +180,10 @@ jobs:
             '.release_id == $tag and .version == $v and .manifest_sha256 == $m
              and .proof.status == "compatible" and .proof.candidate == $v' <<<"${payload}" >/dev/null \
             || { echo "::error::compatibility attestation does not match ${TAG} - promotion blocked"; exit 1; }
+          # The backend refuses a proof older than 30 days, but it is asked last,
+          # after the stable pointer has moved.
+          jq -e '(.issued_at | type) == "number" and .issued_at <= now + 300 and now - .issued_at <= 30 * 86400' <<<"${payload}" >/dev/null \
+            || { echo "::error::the compatibility proof of ${TAG} is older than 30 days - promotion blocked, cut a new version"; exit 1; }
           echo "compatibility attestation for ${TAG} verifies."
 
       - name: Configure AWS credentials (OIDC)

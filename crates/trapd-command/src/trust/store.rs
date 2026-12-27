@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use trapd_platform::paths::{bounded_regular_bytes, write_atomic};
+use trapd_sig::{RootSet, SignedEnvelope};
 
+use super::control_keys::{self, ControlKeys};
 use super::record::{Consumed, ConsumedKind, ConsumedState, LegacyConfig, TrustRecord};
 use crate::commands::NonceRecord;
 
@@ -30,11 +32,14 @@ pub struct LegacyFiles {
     pub command_nonces: PathBuf,
 }
 
-/// File name of the record of `agent_id`; hashed because the id is input.
-fn file_name(agent_id: &str) -> String {
+/// Names the files of `agent_id`; hashed because the id is input.
+pub(super) fn identity_hash(agent_id: &str) -> String {
     let digest = Sha256::digest(agent_id.as_bytes());
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{PREFIX}{hex}.json")
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn file_name(agent_id: &str) -> String {
+    format!("{PREFIX}{}.json", identity_hash(agent_id))
 }
 
 pub fn record_path(dir: &Path, agent_id: &str) -> PathBuf {
@@ -102,10 +107,11 @@ impl RecordStore {
         // Temp files of a writer that was killed before its rename.
         for entry in std::fs::read_dir(dir).context("cannot list the trust directory")? {
             let entry = entry.context("cannot list the trust directory")?;
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!(".{PREFIX}"))
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if [PREFIX, control_keys::PREFIX]
+                .iter()
+                .any(|p| name.starts_with(&format!(".{p}")))
             {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -150,6 +156,41 @@ impl RecordStore {
         );
         (self.replace)(&record_path(&self.dir, &record.agent_id), &bytes)
             .context("cannot commit the trust record")
+    }
+
+    pub fn control_keys(&self, agent_id: &str, root: Option<&RootSet>) -> control_keys::Stored {
+        control_keys::load(&self.dir, agent_id, root)
+    }
+
+    /// Make a verified and admitted delegation durable, then its floor. If only
+    /// the first write happens, the new delegation is in force and the floor
+    /// follows with the next delivery.
+    pub fn commit_control_keys(
+        &self,
+        agent_id: &str,
+        delegation: &SignedEnvelope,
+        keys: &ControlKeys,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(delegation)?;
+        ensure!(
+            bytes.len() <= control_keys::MAX_BYTES,
+            "control key delegation exceeds its size limit"
+        );
+        (self.replace)(&control_keys::delegation_path(&self.dir, agent_id), &bytes)
+            .context("cannot commit the control key delegation")?;
+        self.commit_control_floor(agent_id, keys)
+    }
+
+    /// No-op when it is up to date.
+    pub fn commit_control_floor(&self, agent_id: &str, keys: &ControlKeys) -> Result<()> {
+        if control_keys::floor_is_current(&self.dir, agent_id, keys) {
+            return Ok(());
+        }
+        (self.replace)(
+            &control_keys::floor_path(&self.dir, agent_id),
+            &serde_json::to_vec(keys.floor())?,
+        )
+        .context("cannot commit the control key floor")
     }
 }
 

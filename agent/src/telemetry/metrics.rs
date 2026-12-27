@@ -128,6 +128,7 @@ pub struct Metrics {
     collector_events_received: AtomicU64,
     collector_first_event_unix_ms: AtomicU64,
     collector_events_dropped: AtomicU64,
+    security_events_dropped: AtomicU64,
     drops_by_reason: [AtomicU64; DropReason::COUNT],
     collector_failures: AtomicU64,
     collector_mode: AtomicU64,
@@ -201,6 +202,7 @@ impl Metrics {
             collector_events_received: AtomicU64::new(0),
             collector_first_event_unix_ms: AtomicU64::new(0),
             collector_events_dropped: AtomicU64::new(0),
+            security_events_dropped: AtomicU64::new(0),
             drops_by_reason: [Self::ZERO; DropReason::COUNT],
             collector_failures: AtomicU64::new(0),
             collector_mode: AtomicU64::new(0),
@@ -254,9 +256,14 @@ impl Metrics {
         self.ebpf_events_received.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn ebpf_events_lost(&self) -> u64 {
+        self.ebpf_events_lost.load(Ordering::Relaxed)
+    }
+
     /// Absolute kernel-drop total, as read from the eBPF `DROPPED` map.
     ///
-    /// The map counters are monotonic since agent start, so this is a `set`
+    /// The total is monotonic since agent start, so this is a `set`
     /// rather than an `add`; the delta is also folded into the per-reason drop
     /// breakdown under [`DropReason::KernelRingbufferFull`].
     pub fn set_ebpf_events_lost(&self, total: u64) {
@@ -305,6 +312,13 @@ impl Metrics {
         self.collector_events_dropped
             .fetch_add(n, Ordering::Relaxed);
         self.drops_by_reason[reason.index()].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Of the events counted by [`Self::event_dropped`], those that are not
+    /// bulk telemetry ([`crate::pipeline::is_bulk`]): the difference between
+    /// losing noise under load and being blind to an attack in it.
+    pub fn security_events_dropped(&self, n: u64) {
+        self.security_events_dropped.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn drops_for(&self, reason: DropReason) -> u64 {
@@ -594,6 +608,7 @@ impl Metrics {
             ),
             collector_events_dropped_total: self.collector_events_dropped.load(Ordering::Relaxed),
             collector_events_dropped_by_reason: drops,
+            security_events_dropped_total: self.security_events_dropped.load(Ordering::Relaxed),
             collector_failures_total: self.collector_failures.load(Ordering::Relaxed),
             collector_mode: self.collector_mode().as_str().to_string(),
             enrichment_attempts_total: self.enrichment_attempts.load(Ordering::Relaxed),
@@ -657,6 +672,7 @@ impl Metrics {
         self.collector_first_event_unix_ms
             .store(0, Ordering::Relaxed);
         self.collector_events_dropped.store(0, Ordering::Relaxed);
+        self.security_events_dropped.store(0, Ordering::Relaxed);
         for c in &self.drops_by_reason {
             c.store(0, Ordering::Relaxed);
         }
@@ -789,6 +805,10 @@ pub struct MetricsSnapshot {
     pub collector_events_dropped_total: u64,
     #[serde(default)]
     pub collector_events_dropped_by_reason: BTreeMap<String, u64>,
+    /// Subset of `collector_events_dropped_total` lost to a full channel or
+    /// queue that was not bulk telemetry.
+    #[serde(default)]
+    pub security_events_dropped_total: u64,
     pub collector_failures_total: u64,
     pub collector_mode: String,
     pub enrichment_attempts_total: u64,

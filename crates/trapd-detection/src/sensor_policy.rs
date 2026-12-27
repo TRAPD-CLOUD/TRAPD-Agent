@@ -468,6 +468,10 @@ pub fn classify(event: &mut AgentEvent) -> Disposition {
 }
 
 #[cfg(test)]
+#[path = "sensor_policy_rule_scan.rs"]
+mod rule_scan;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use trapd_schema::{EventAction, EventClass};
@@ -783,6 +787,78 @@ mod tests {
         assert_eq!(entry.base, Severity::High);
         assert_eq!(entry.mode, DetectionMode::Alert);
         assert_eq!(entry.technique, "T1562.001");
+    }
+
+    /// The backend honours the mode stamped here: `signal` on a tamper rule its
+    /// catalog declares as an alert silences that rule.
+    #[test]
+    fn service_and_memory_tampering_alerts() {
+        for (rule, confidence, expected) in [
+            ("selfprotect.process_injection", 90, Severity::High),
+            ("selfprotect.service_acl_changed", 90, Severity::High),
+            ("selfprotect.service_registry_changed", 90, Severity::High),
+            ("selfprotect.service_start_type_changed", 85, Severity::High),
+            (
+                "selfprotect.service_terminated_while_down",
+                75,
+                Severity::High,
+            ),
+            // An operator clearing the spool by hand looks the same.
+            ("selfprotect.spool_tampered", 80, Severity::Medium),
+        ] {
+            let mut e = finding(rule, confidence, Severity::High);
+            assert_eq!(classify(&mut e), Disposition::Forward);
+            assert_eq!(mode(&e), Some(DetectionMode::Alert), "{rule}");
+            assert_eq!(e.severity, expected, "{rule}");
+        }
+    }
+
+    /// Ordinary administration raises these, so they stay context:
+    /// - `service_stopped_while_down`: every orderly stop leaves the record,
+    ///   an authorized maintenance stop and an MSI repair included. A stop
+    ///   nobody authorized already alerts as `service_stop_requested`.
+    /// - `driver_installed_while_down`: the read-back starts at the previous
+    ///   agent start, so it lists every driver Windows Update or a new device
+    ///   installed since, also while the agent ran.
+    /// - `service_installed_while_down`: the same for services.
+    /// - `service_stop_authorized`: a claim only the backend can verify.
+    #[test]
+    fn findings_of_ordinary_administration_stay_signals() {
+        for (rule, emitted, base) in [
+            (
+                "selfprotect.service_stopped_while_down",
+                Severity::High,
+                Severity::Medium,
+            ),
+            (
+                "selfprotect.driver_installed_while_down",
+                Severity::High,
+                Severity::High,
+            ),
+            (
+                "selfprotect.service_installed_while_down",
+                Severity::Low,
+                Severity::Low,
+            ),
+            (
+                "selfprotect.service_stop_authorized",
+                Severity::Info,
+                Severity::Info,
+            ),
+        ] {
+            let mut e = finding(rule, 100, emitted);
+            assert_eq!(classify(&mut e), Disposition::Forward);
+            assert_eq!(mode(&e), Some(DetectionMode::Signal), "{rule}");
+            assert!(e.severity <= Severity::Low, "{rule}");
+            let EventData::Detection(d) = &e.data else {
+                unreachable!()
+            };
+            assert_eq!(d.base_severity, Some(base), "{rule}");
+            assert!(
+                !d.severity_reasons.contains(&"signal:uncatalogued".into()),
+                "{rule}"
+            );
+        }
     }
 
     #[test]

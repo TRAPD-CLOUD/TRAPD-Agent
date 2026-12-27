@@ -25,7 +25,7 @@ use trapd_schema::{AgentEvent, DetectionData, EventAction, EventClass, EventData
 pub const RULE_ID: &str = "agent.liveness_echo";
 /// Upper bound for a heartbeat response body that is even looked at. A hybrid
 /// signed time (Ed25519 + ML-DSA-65) alone is about 5 KiB.
-pub const MAX_RESPONSE_BYTES: usize = 32 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// A repeated challenge is answered again only after this long...
 const RESEND_AFTER: Duration = Duration::from_secs(120);
