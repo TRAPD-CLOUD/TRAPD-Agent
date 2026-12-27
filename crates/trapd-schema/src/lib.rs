@@ -750,6 +750,10 @@ pub struct UserLogonData {
     /// connection, whose descendants are the session's processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
+    /// Start time of `pid`, see [`ProcessCreateData::process_start_time`].
+    /// Present only when that process provably wrote the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1888,6 +1892,12 @@ pub struct LogEventData {
     pub proc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,
+    /// Start time of `pid`, see [`ProcessCreateData::process_start_time`].
+    /// Set only where the operating system attests the PID and the process
+    /// provably held it when the record was written: AMSI scans and PowerShell
+    /// script blocks on Windows. Absent for a PID taken from log text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

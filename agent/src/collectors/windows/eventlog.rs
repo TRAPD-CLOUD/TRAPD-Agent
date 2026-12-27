@@ -526,6 +526,15 @@ fn script_block_events(
     if !capture || !is_4104 || !has_text {
         return Vec::new();
     }
+    // The provider runs in the PowerShell process, and Windows stamps its PID on
+    // the record. Whoever holds the PID now wrote it only if already running then.
+    use crate::collectors::etw_map::{filetime_ticks, same_process_generation};
+    let mut block = data.clone();
+    block.process_start_time = block.pid.and_then(|pid| {
+        let written = filetime_ticks(block.log_timestamp?)?;
+        let live = crate::telemetry::identity::process_start_time(pid);
+        live.filter(|_| same_process_generation(live, live, written))
+    });
     native_provenance(
         AgentEvent::new(
             agent_id.into(),
@@ -533,7 +542,7 @@ fn script_block_events(
             EventClass::Log,
             EventAction::Log,
             Severity::Info,
-            EventData::Log(Box::new(data.clone())),
+            EventData::Log(Box::new(block)),
         ),
         data,
     )
@@ -993,6 +1002,30 @@ mod tests {
         assert!(
             matches!(&evs[0].data, EventData::Log(l) if l.fields["ScriptBlockText"] == "Write-Output hello")
         );
+    }
+
+    #[test]
+    fn a_script_block_names_its_process_only_when_it_ran_by_then() {
+        let start = |written: &str| {
+            let xml = format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>\
+<Provider Name='Microsoft-Windows-PowerShell'/><EventID>4104</EventID>\
+<TimeCreated SystemTime='{written}'/><EventRecordID>9</EventRecordID>\
+<Execution ProcessID='{}' ThreadID='1'/><Computer>H</Computer></System><EventData>\
+<Data Name='ScriptBlockText'>Write-Output hello</Data></EventData></Event>",
+                std::process::id()
+            );
+            let (_, data, _) = parse(&xml, windows_native::POWERSHELL_CHANNEL).unwrap();
+            match &script_block_events(&data, "a", "h", true)[0].data {
+                EventData::Log(l) => l.process_start_time,
+                other => panic!("log expected: {other:?}"),
+            }
+        };
+        let own = crate::telemetry::identity::process_start_time(std::process::id() as i32);
+        assert!(own.is_some());
+        assert_eq!(start(&chrono::Utc::now().to_rfc3339()), own);
+        // Written before this process started: an earlier holder of the PID.
+        assert_eq!(start("2026-01-01T00:00:00Z"), None);
     }
 
     #[test]

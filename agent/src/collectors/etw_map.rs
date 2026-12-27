@@ -105,6 +105,17 @@ impl EtwRecord {
     }
 }
 
+/// FILETIME ticks of a wall-clock time, to compare it with a creation time.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn filetime_ticks(time: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    let nanos = i64::from(time.timestamp_subsec_nanos());
+    time.timestamp()
+        .checked_mul(10_000_000)?
+        .checked_add(nanos / 100)?
+        .checked_add(116_444_736_000_000_000)
+        .filter(|ticks| *ticks > 0)
+}
+
 /// ETW session uses system-time ticks (FILETIME), never QPC ticks.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn filetime_timestamp(ticks: i64) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -310,6 +321,202 @@ impl SeenStarts {
             return None;
         }
         crate::telemetry::identity::parent_generation_before_child(create_time(rec), Some(start))
+    }
+}
+
+/// The generation behind the PID of an ETW record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Owner {
+    /// Creation time of the process that held the PID at the record's time.
+    Known(u64),
+    /// The process has exited, and its stop record, which will tell, has not
+    /// been read yet.
+    Exiting,
+    Unknown,
+}
+
+/// Life spans of exited processes, from their stop records.
+///
+/// A stop record names the creation time of the process and is written before
+/// its PID is released. A PID has one holder at a time, so every record between
+/// the two times belongs to that process, however many other records were lost.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct EndedProcesses {
+    /// PID, creation time and time of the stop record, oldest stop first.
+    spans: VecDeque<(i32, u64, u64)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl EndedProcesses {
+    /// Records are read about a second late, so only recent stops matter.
+    const CAPACITY: usize = 1024;
+    /// Stops of several CPUs may be this much out of order. A larger step back
+    /// is a clock that was set back, after which old spans could match again.
+    const DISORDER_TICKS: u64 = 5 * 10_000_000;
+
+    /// Takes note of a process stop that names its creation time.
+    pub fn note(&mut self, rec: &EtwRecord) {
+        if rec.provider != KERNEL_PROCESS || rec.id != 2 {
+            return;
+        }
+        let pid = rec
+            .int(&["ProcessID", "ProcessId"])
+            .and_then(|p| i32::try_from(p).ok());
+        let (Some(pid), Some(start), Ok(end)) =
+            (pid, create_time(rec), u64::try_from(rec.timestamp))
+        else {
+            return;
+        };
+        if self
+            .spans
+            .back()
+            .is_some_and(|(_, _, last)| end + Self::DISORDER_TICKS < *last)
+        {
+            self.spans.clear();
+        }
+        if end < start {
+            return;
+        }
+        if self.spans.len() >= Self::CAPACITY {
+            self.spans.pop_front();
+        }
+        self.spans.push_back((pid, start, end));
+    }
+
+    /// Creation time of the exited process that held `pid` at `observed`.
+    /// `None` when no span covers that moment, or two different ones do.
+    pub fn holder(&self, pid: i32, observed: i64) -> Option<u64> {
+        let observed = u64::try_from(observed).ok()?;
+        let mut starts = self
+            .spans
+            .iter()
+            .filter(|(p, start, end)| *p == pid && (*start..=*end).contains(&observed))
+            .map(|(_, start, _)| *start);
+        let start = starts.next()?;
+        starts.all(|other| other == start).then_some(start)
+    }
+
+    /// Who held `pid` at `observed`: `live` is the creation time the PID reads
+    /// now, `started` that of its last start record.
+    ///
+    /// The start record alone names nobody. It only tells that the process was
+    /// short-lived enough for its stop record to be worth waiting for.
+    pub fn owner(&self, pid: i32, observed: i64, live: Option<u64>, started: Option<u64>) -> Owner {
+        if let Some(start) = live.filter(|_| same_process_generation(live, live, observed)) {
+            return Owner::Known(start);
+        }
+        if let Some(start) = self.holder(pid, observed) {
+            return Owner::Known(start);
+        }
+        if started.is_some() && same_process_generation(started, started, observed) {
+            Owner::Exiting
+        } else {
+            Owner::Unknown
+        }
+    }
+}
+
+/// Events of exited processes that wait for the stop record of their process.
+///
+/// ETW hands records over once a second, so the stop is usually a few records
+/// behind. After [`Self::MAX_WAIT_MS`], or when too many wait, an event goes out
+/// without a start time. It is never dropped here.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct AwaitingStop<T> {
+    waiting: VecDeque<Waiting<T>>,
+}
+
+struct Waiting<T> {
+    pid: i32,
+    observed: i64,
+    since_ms: u64,
+    event: T,
+}
+
+impl<T> Default for AwaitingStop<T> {
+    fn default() -> Self {
+        Self {
+            waiting: VecDeque::new(),
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<T> AwaitingStop<T> {
+    const CAPACITY: usize = 512;
+    /// Two flush intervals of the session.
+    pub const MAX_WAIT_MS: u64 = 2_000;
+
+    /// Keeps `event` of `pid`, observed at the record time `observed`. Returns
+    /// the longest waiting one when there is no room.
+    #[must_use]
+    pub fn hold(&mut self, pid: i32, observed: i64, now_ms: u64, event: T) -> Option<T> {
+        let evicted = (self.waiting.len() >= Self::CAPACITY)
+            .then(|| self.waiting.pop_front())
+            .flatten();
+        self.waiting.push_back(Waiting {
+            pid,
+            observed,
+            since_ms: now_ms,
+            event,
+        });
+        evicted.map(|w| w.event)
+    }
+
+    /// The events of `pid` that `ended` can attribute now, in order, each with
+    /// the creation time of its process.
+    pub fn resolve(&mut self, pid: i32, ended: &EndedProcesses) -> Vec<(T, u64)> {
+        if !self.waiting.iter().any(|w| w.pid == pid) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for w in std::mem::take(&mut self.waiting) {
+            match (w.pid == pid)
+                .then(|| ended.holder(pid, w.observed))
+                .flatten()
+            {
+                Some(start) => out.push((w.event, start)),
+                None => self.waiting.push_back(w),
+            }
+        }
+        out
+    }
+
+    /// The events that have waited long enough.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<T> {
+        let due = self
+            .waiting
+            .iter()
+            .take_while(|w| now_ms.saturating_sub(w.since_ms) >= Self::MAX_WAIT_MS)
+            .count();
+        self.waiting.drain(..due).map(|w| w.event).collect()
+    }
+
+    /// Everything that still waits, for the end of the session.
+    pub fn drain(&mut self) -> Vec<T> {
+        self.waiting.drain(..).map(|w| w.event).collect()
+    }
+}
+
+/// Names the generation of the process an event already is about.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn set_start_time(data: &mut crate::schema::EventData, pid: i32, start: u64) {
+    use crate::schema::EventData;
+    match data {
+        EventData::NetworkConnection(d) if d.pid == Some(pid) => d.process_start_time = Some(start),
+        EventData::DnsResolution(d) => {
+            d.pid = Some(pid);
+            d.process_start_time = Some(start);
+        }
+        EventData::Filesystem(d) => {
+            if let Some(actor) = d.actor.as_mut().filter(|a| a.pid == pid) {
+                actor.process_start_time = Some(start);
+            }
+        }
+        EventData::Log(d) if d.pid == Some(pid) => d.process_start_time = Some(start),
+        _ => {}
     }
 }
 
@@ -797,6 +1004,7 @@ pub fn amsi_scan(rec: &EtwRecord, capture: bool) -> Option<AmsiScan> {
             log_severity: Some(if flagged { "warning" } else { "info" }.into()),
             proc: Some(app_name).filter(|a| !a.is_empty()),
             pid: i32::try_from(rec.header_pid).ok().filter(|p| *p > 0),
+            process_start_time: None,
             uid: None,
             username: None,
             log_host: None,
@@ -1272,8 +1480,9 @@ impl NetFlows {
     }
 
     /// Fold a Kernel-Network send (10/26), receive (11/27) or disconnect
-    /// (13/29) record in. Returns the `closed` record on disconnect.
-    pub fn observe(&mut self, rec: &EtwRecord) -> Option<NetworkConnectionData> {
+    /// (13/29) record in. Returns the `closed` record on disconnect, with the
+    /// record time at which its process opened the flow.
+    pub fn observe(&mut self, rec: &EtwRecord) -> Option<(NetworkConnectionData, i64)> {
         if rec.provider != KERNEL_NETWORK {
             return None;
         }
@@ -1299,7 +1508,8 @@ impl NetFlows {
         }
         let flow = self.flows.remove(&key)?;
         self.order.retain(|k| k != &key);
-        Some(flow.finish("closed", rec.timestamp))
+        let opened = flow.first_ts;
+        Some((flow.finish("closed", rec.timestamp), opened))
     }
 }
 
@@ -1978,6 +2188,152 @@ mod tests {
         r
     }
 
+    fn stop_of(pid: u64, start: u64, end: u64) -> EtwRecord {
+        let mut r = rec(
+            KERNEL_PROCESS,
+            2,
+            &[("ProcessID", int(pid, 4)), ("CreateTime", int(start, 8))],
+        );
+        r.timestamp = end as i64;
+        r
+    }
+
+    #[test]
+    fn a_record_between_start_and_stop_belongs_to_the_exited_process() {
+        let mut ended = EndedProcesses::default();
+        // One PID, two processes; the start records of neither were seen.
+        ended.note(&stop_of(77, 1_000, 2_000));
+        ended.note(&stop_of(77, 3_000, 4_000));
+        for (at, holder) in [
+            (999, None),
+            (1_000, Some(1_000)),
+            (1_500, Some(1_000)),
+            (2_000, Some(1_000)),
+            (2_500, None),
+            (3_500, Some(3_000)),
+            (4_001, None),
+            (-1, None),
+        ] {
+            assert_eq!(ended.holder(77, at), holder, "at {at}");
+        }
+        assert_eq!(ended.holder(78, 1_500), None, "another PID");
+    }
+
+    #[test]
+    fn a_stop_without_usable_times_names_nobody() {
+        let mut ended = EndedProcesses::default();
+        let mut bare = rec(KERNEL_PROCESS, 2, &[("ProcessID", int(77, 4))]);
+        bare.timestamp = 2_000;
+        ended.note(&bare);
+        ended.note(&stop_of(77, 0, 2_000));
+        ended.note(&stop_of(77, 1_000, 900));
+        let mut start = stop_of(77, 1_000, 2_000);
+        start.id = 1;
+        ended.note(&start);
+        assert_eq!(ended.holder(77, 950), None);
+        assert_eq!(ended.holder(77, 1_500), None);
+    }
+
+    #[test]
+    fn overlapping_spans_and_a_clock_set_back_leave_the_holder_unknown() {
+        const S: u64 = 10_000_000;
+        let mut ended = EndedProcesses::default();
+        ended.note(&stop_of(77, 100 * S, 110 * S));
+        ended.note(&stop_of(77, 105 * S, 112 * S));
+        assert_eq!(ended.holder(77, (106 * S) as i64), None, "two candidates");
+        assert_eq!(ended.holder(77, (101 * S) as i64), Some(100 * S));
+        // A minute back: times of before and after no longer compare.
+        ended.note(&stop_of(5, 50 * S, 52 * S));
+        assert_eq!(ended.holder(77, (101 * S) as i64), None);
+        assert_eq!(ended.holder(5, (51 * S) as i64), Some(50 * S));
+    }
+
+    #[test]
+    fn ended_processes_are_bounded() {
+        let mut ended = EndedProcesses::default();
+        for i in 1..=(EndedProcesses::CAPACITY as u64 + 1) {
+            ended.note(&stop_of(i, i, i + 10));
+        }
+        assert_eq!(ended.spans.len(), EndedProcesses::CAPACITY);
+        assert_eq!(ended.holder(1, 5), None, "oldest forgotten");
+        assert_eq!(ended.holder(2, 5), Some(2));
+    }
+
+    #[test]
+    fn the_owner_of_a_record_is_live_proven_or_unknown() {
+        let mut ended = EndedProcesses::default();
+        let owner = |ended: &EndedProcesses, live, started| ended.owner(77, 1_500, live, started);
+        // Still running, and it ran when the record was written.
+        assert_eq!(owner(&ended, Some(1_000), None), Owner::Known(1_000));
+        // Gone, or the PID already has a new holder: the start record alone
+        // proves nothing (records can be lost), it is worth a wait.
+        assert_eq!(owner(&ended, None, Some(1_000)), Owner::Exiting);
+        assert_eq!(owner(&ended, Some(1_800), Some(1_000)), Owner::Exiting);
+        // Nothing to wait for: never seen starting, or only the next holder.
+        assert_eq!(owner(&ended, None, None), Owner::Unknown);
+        assert_eq!(owner(&ended, Some(1_800), Some(1_800)), Owner::Unknown);
+        ended.note(&stop_of(77, 1_000, 1_600));
+        assert_eq!(owner(&ended, None, None), Owner::Known(1_000));
+        assert_eq!(owner(&ended, Some(1_800), Some(1_800)), Owner::Known(1_000));
+    }
+
+    #[test]
+    fn a_waiting_event_gets_the_start_of_its_own_process() {
+        let mut ended = EndedProcesses::default();
+        let mut waiting = AwaitingStop::default();
+        assert!(waiting.hold(77, 1_500, 0, "connect").is_none());
+        assert!(waiting.hold(78, 1_500, 0, "other").is_none());
+        assert!(waiting.hold(77, 2_500, 0, "next holder").is_none());
+        assert!(waiting.resolve(77, &ended).is_empty(), "no stop yet");
+        ended.note(&stop_of(77, 1_000, 2_000));
+        assert_eq!(waiting.resolve(77, &ended), [("connect", 1_000)]);
+        // The others go out unattributed, in order, once they waited enough.
+        let limit = AwaitingStop::<&str>::MAX_WAIT_MS;
+        assert!(waiting.expire(limit - 1).is_empty());
+        assert_eq!(waiting.expire(limit), ["other", "next holder"]);
+        assert!(waiting.drain().is_empty());
+    }
+
+    #[test]
+    fn waiting_events_are_bounded_and_none_is_lost() {
+        let mut waiting = AwaitingStop::default();
+        let n = AwaitingStop::<usize>::CAPACITY + 3;
+        let mut out: Vec<usize> = (0..n).filter_map(|i| waiting.hold(1, 1, 0, i)).collect();
+        assert_eq!(out, [0, 1, 2]);
+        out.extend(waiting.drain());
+        assert_eq!(out, (0..n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_start_time_is_set_on_the_named_process_only() {
+        use crate::schema::EventData;
+        let connection = |pid| {
+            let mut d = network_connection(&net_rec(12, 0, false), None).unwrap();
+            d.pid = pid;
+            EventData::NetworkConnection(d)
+        };
+        let start =
+            |data: EventData| serde_json::to_value(data).unwrap()["process_start_time"].as_u64();
+        let mut own = connection(Some(77));
+        set_start_time(&mut own, 77, CREATED);
+        assert_eq!(start(own), Some(CREATED));
+        for pid in [Some(78), None] {
+            let mut other = connection(pid);
+            set_start_time(&mut other, 77, CREATED);
+            assert_eq!(start(other), None);
+        }
+    }
+
+    #[test]
+    fn filetime_ticks_invert_filetime_timestamp() {
+        let time = filetime_timestamp(CREATED as i64).unwrap();
+        assert_eq!(filetime_ticks(time), Some(CREATED as i64));
+        assert_eq!(
+            filetime_ticks(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+            None
+        );
+    }
+
     /// Issue #410: start and stop name the same generation.
     #[test]
     fn a_stop_carries_the_start_time_of_its_start_event() {
@@ -2576,7 +2932,8 @@ mod tests {
         assert!(f.observe(&net_rec(11, 4000, false)).is_none());
         let mut close = net_rec(13, 0, false);
         close.timestamp += 25_000_000;
-        let c = f.observe(&close).unwrap();
+        let (c, opened) = f.observe(&close).unwrap();
+        assert_eq!(opened, connect.timestamp);
         assert_eq!((c.bytes_sent, c.bytes_recv), (Some(150), Some(4000)));
         assert_eq!((c.state.as_str(), c.duration_ms), ("closed", Some(2500)));
         assert_eq!((c.dst_addr.as_str(), c.dst_port), ("93.184.216.34", 443));
