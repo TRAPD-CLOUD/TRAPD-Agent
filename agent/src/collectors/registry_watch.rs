@@ -349,6 +349,9 @@ pub struct Snapshot {
     pub omitted_users: usize,
     /// Inactive retained baselines discarded by this poll; not persisted.
     pub evicted_users: usize,
+    /// Names this occurrence of the state, see [`encode_next_baseline`].
+    /// `None` in baselines of agents that did not write it yet.
+    pub epoch: Option<uuid::Uuid>,
 }
 
 /// One bounded captured poll awaiting pipeline confirmation. The captured
@@ -416,6 +419,9 @@ const BASELINE_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 struct SavedBaseline {
     version: u32,
+    /// Absent in files of older agents, which load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<uuid::Uuid>,
     users: BTreeSet<String>,
     unavailable: BTreeSet<String>,
     entries: Vec<SavedEntry>,
@@ -540,6 +546,7 @@ pub fn encode_baseline(snapshot: &Snapshot) -> anyhow::Result<Vec<u8>> {
     validate_snapshot(snapshot)?;
     let saved = SavedBaseline {
         version: BASELINE_VERSION,
+        epoch: snapshot.epoch,
         users: snapshot.users.clone(),
         unavailable: snapshot.unavailable.clone(),
         entries: snapshot
@@ -572,6 +579,29 @@ pub fn encode_baseline(snapshot: &Snapshot) -> anyhow::Result<Vec<u8>> {
     Ok(output.0)
 }
 
+/// Encodes the baseline that follows `committed` and names its epoch.
+///
+/// An unchanged state keeps its epoch, so the bytes stay equal and nothing is
+/// written. A changed one gets a new random epoch: a state that returns (a
+/// service start type flipping between two values) must not have the bytes it
+/// had before, because [`stable_event_id`] derives from them. Random rather
+/// than counted, so that a lost baseline or a restored machine image does not
+/// repeat old epochs either.
+#[cfg(any(windows, test))]
+pub fn encode_next_baseline(
+    previous: Option<&Snapshot>,
+    committed: Option<&[u8]>,
+    next: &mut Snapshot,
+) -> anyhow::Result<Vec<u8>> {
+    next.epoch = previous.and_then(|previous| previous.epoch);
+    let unchanged = encode_baseline(next)?;
+    if committed == Some(unchanged.as_slice()) {
+        return Ok(unchanged);
+    }
+    next.epoch = Some(uuid::Uuid::new_v4());
+    encode_baseline(next)
+}
+
 pub fn decode_baseline(bytes: &[u8]) -> anyhow::Result<Snapshot> {
     anyhow::ensure!(
         bytes.len() <= MAX_BASELINE_BYTES,
@@ -588,6 +618,7 @@ pub fn decode_baseline(bytes: &[u8]) -> anyhow::Result<Snapshot> {
         "too many registry entries"
     );
     let mut snapshot = Snapshot {
+        epoch: saved.epoch,
         users: saved.users,
         unavailable: saved.unavailable,
         ..Snapshot::default()
@@ -1356,9 +1387,12 @@ pub fn storm_event(category: &str, suppressed: u32) -> RegistryEventData {
 /// UUIDs would make those look like new events to the backend, repeating
 /// detections and automatic responses. The id therefore derives from the
 /// persisted baseline the change was computed against plus the change itself:
-/// a regenerated change repeats its id, while a later recurrence (a value
-/// flipping back and forth) is computed against a different baseline and gets
-/// a new one.
+/// a regenerated change repeats its id. A later recurrence (a value flipping
+/// back and forth) gets a new one, because every changed baseline carries an
+/// epoch of its own ([`encode_next_baseline`]).
+///
+/// Not for storm summaries: they do not come from the baseline, and the same
+/// count can recur while it stays unchanged.
 #[cfg(any(windows, test))]
 pub fn stable_event_id(
     baseline: &[u8],
@@ -1535,6 +1569,64 @@ pub mod tests {
             .map(|(action, data)| stable_event_id(&baseline, action.clone(), data))
             .collect();
         assert_ne!(first, other_ids);
+    }
+
+    #[test]
+    fn a_state_that_returns_gives_new_event_ids_but_a_crash_repeats_them() {
+        const BITS: &str = r"SYSTEM\CurrentControlSet\Services\BITS";
+        let state = |start: &str| {
+            let mut reg = FakeReg::default();
+            reg.set(RegRoot::LocalMachine, BITS, "Start", start);
+            snapshot(&reg, SPECS)
+        };
+        let id = |previous: &Snapshot, committed: &[u8], next: &Snapshot| {
+            let events = plan_events(previous, next, &mut StormGate::default(), Instant::now());
+            assert_eq!(events.len(), 1);
+            stable_event_id(committed, events[0].0.clone(), &events[0].1)
+        };
+        let mut previous = state("3");
+        let mut committed = encode_next_baseline(None, None, &mut previous).unwrap();
+        let mut seen = BTreeSet::new();
+        for start in ["2", "3", "2", "3", "2", "3"] {
+            let mut next = state(start);
+            let event = id(&previous, &committed, &next);
+            assert!(seen.insert(event), "the change to {start} reused an id");
+            // Crash before the new baseline is written: the next run loads
+            // the committed one and regenerates the same event.
+            let reloaded = decode_baseline(&committed).unwrap();
+            assert_eq!(encode_baseline(&reloaded).unwrap(), committed);
+            assert_eq!(event, id(&reloaded, &committed, &next));
+
+            let saved = encode_next_baseline(Some(&previous), Some(&committed), &mut next).unwrap();
+            assert_ne!(saved, committed);
+            // A poll without a change keeps the epoch: nothing to write.
+            let mut idle = state(start);
+            assert_eq!(
+                encode_next_baseline(Some(&next), Some(&saved), &mut idle).unwrap(),
+                saved
+            );
+            (previous, committed) = (next, saved);
+        }
+    }
+
+    #[test]
+    fn a_baseline_without_an_epoch_loads_and_gets_one_with_the_next_change() {
+        let mut reg = FakeReg::default();
+        user_run(&mut reg, "Updater", "a.exe");
+        let old_file = encode_baseline(&snapshot(&reg, SPECS)).unwrap();
+        assert!(!String::from_utf8_lossy(&old_file).contains("epoch"));
+        let loaded = decode_baseline(&old_file).unwrap();
+        // An idle poll after the update leaves the file as it is.
+        let mut idle = snapshot(&reg, SPECS);
+        assert_eq!(
+            encode_next_baseline(Some(&loaded), Some(&old_file), &mut idle).unwrap(),
+            old_file
+        );
+        user_run(&mut reg, "Updater", "b.exe");
+        let mut next = snapshot(&reg, SPECS);
+        let saved = encode_next_baseline(Some(&loaded), Some(&old_file), &mut next).unwrap();
+        assert!(next.epoch.is_some());
+        assert_eq!(decode_baseline(&saved).unwrap().epoch, next.epoch);
     }
 
     #[test]
