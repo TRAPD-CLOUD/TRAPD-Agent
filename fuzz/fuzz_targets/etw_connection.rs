@@ -7,6 +7,12 @@ use trapd_schema as schema;
 
 mod telemetry {
     pub use trapd_schema::{limits, Enrichment, EnrichmentError};
+    /// `etw_map` names it for process starts, which this target does not decode.
+    pub mod identity {
+        pub fn parent_generation_before_child(_: Option<u64>, _: Option<u64>) -> Option<u64> {
+            None
+        }
+    }
 }
 #[allow(dead_code)]
 #[path = "../../agent/src/collectors/etw_map.rs"]
