@@ -159,13 +159,13 @@ covered by the script and remains for detection on the server.
 
 - `ProcessSequenceNumber`: only its presence in the manifest is recorded, not
   that it is unique per boot. It stays an optional attribute.
-- The installed service. After the phases pass, install the MSI, set
-  `TRAPD_PERSISTED_BOOT_ID=1` in `agent.env`, restart the service twice and
-  compare `boot_id` in `C:\ProgramData\TRAPD\state\telemetry.json`. Check with a
+- The installed service. After the phases pass, install the MSI, restart the service
+  twice and compare `boot_id` in `C:\ProgramData\TRAPD\state\telemetry.json`. Check with a
   standard user that `boot_identity.json` can be neither read nor replaced.
 - The polling fallback without ETW: its start times are unit-tested only.
 
 ## After a complete pass
 
-Attach the result files to TRAPD#668 and TRAPD#669. Once the owner closes #669,
-set `ENABLED_BY_DEFAULT` to `true` in `agent/src/telemetry/boot_session.rs`.
+Attach the result files to TRAPD#668 and TRAPD#669. The owner closed #669 and set
+the method as the default on 2026-12-28 without the phases on hardware (standby,
+hibernate, Fast Startup). They stay unmeasured until someone runs them.

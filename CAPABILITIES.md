@@ -276,7 +276,7 @@ acknowledged, still queued, or dropped with a named, counted reason.
 |------------|--------|-------|
 | Stable `event_id` across retry / recovery / restart | ✅ | assigned once; backend dedupes idempotently (at-least-once) |
 | Provenance (`boot_id`, `sequence_number`, monotonic clock) | ✅ | a sequence gap is direct evidence of loss; ordering survives NTP steps |
-| PID-reuse-safe process identity | ✅ | `(boot_id, pid, start_time)`; the `/proc` poller reports a recycled PID as terminate+create instead of missing both. Windows: `process.terminate` carries the creation FILETIME; ETW network, pipe, DNS and AMSI events of a process that is already gone take it from the stop record; `boot_id` is per agent process unless `TRAPD_PERSISTED_BOOT_ID=1` (opt-in until validated, `docs/process-identity-validation-windows.md`) |
+| PID-reuse-safe process identity | ✅ | `(boot_id, pid, start_time)`; the `/proc` poller reports a recycled PID as terminate+create instead of missing both. Windows: `process.terminate` carries the creation FILETIME; ETW network, pipe, DNS and AMSI events of a process that is already gone take it from the stop record; `boot_id` is kept per boot; standby, hibernate and Fast Startup are not validated (`docs/process-identity-validation-windows.md`), `TRAPD_PERSISTED_BOOT_ID=0` switches it off |
 | Checksummed, crash-safe persistent queue | ✅ | CRC-32 per record, length validated before allocation, `0600`/`0700`, atomic compaction |
 | Torn tail vs. corruption distinguished | ✅ | interrupted append is expected; a checksum mismatch escalates to `recovery_required` |
 | Partial / duplicate / out-of-order acknowledgement | ✅ | unconfirmed events stay queued — silence is not consent |
