@@ -437,8 +437,11 @@ impl Collector for ProcessCollector {
                 self.initialized = true;
                 // Parents that predate the agent never produced a create
                 // event; emit them once so the backend can resolve chains.
-                let baseline =
-                    build_baseline(baseline_candidates(&current), MAX_BASELINE_PROCESSES);
+                let baseline = build_baseline(
+                    baseline_candidates(&current),
+                    MAX_BASELINE_PROCESSES,
+                    process_start_time(std::process::id() as i32),
+                );
                 let report =
                     emit_baseline(&tx, &agent_id, &hostname, baseline, EMIT_BATCH, EMIT_PAUSE)
                         .await;
