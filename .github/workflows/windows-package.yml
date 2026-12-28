@@ -160,6 +160,8 @@ jobs:
       - name: Build MSI (generic)
         run: ./deploy/windows/build-msi.ps1 -AgentExe target/x86_64-pc-windows-msvc/release/trapd-agent.exe
       - name: Install MSI and verify telemetry and lifecycle
+        # Below the limit of the job, so that a hang still uploads its evidence.
+        timeout-minutes: 12
         run: ./deploy/windows/test-msi.ps1 -Msi dist/trapd-agent-windows-x86_64.msi -AgentExe target/x86_64-pc-windows-msvc/release/trapd-agent.exe
       - name: Upload acceptance evidence
         if: always()
