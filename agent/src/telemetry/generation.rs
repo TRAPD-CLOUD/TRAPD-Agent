@@ -94,6 +94,13 @@ impl Generations {
             .creator
     }
 
+    fn last_start(&self, pid: i32) -> Option<u64> {
+        self.by_pid
+            .get(&pid)
+            .filter(|s| !s.ambiguous)
+            .map(|s| s.ticks)
+    }
+
     fn is_ambiguous(&self, pid: i32, ticks: u64) -> bool {
         self.by_pid
             .get(&pid)
@@ -132,6 +139,13 @@ pub fn creator(pid: i32, ticks: u64) -> Option<Creator> {
     lock().creator(pid, ticks)
 }
 
+/// Start time of the last process the kernel reported under `pid`, which may
+/// have ended since. `None` when no record named one or when its start time names
+/// two processes. The caller has to know that this process is the one it means.
+pub fn last_start(pid: i32) -> Option<u64> {
+    lock().last_start(pid)
+}
+
 /// `ticks` read from `/proc`, unless two processes are known to share them.
 pub fn unambiguous(pid: i32, ticks: u64) -> Option<u64> {
     (!lock().is_ambiguous(pid, ticks)).then_some(ticks)
@@ -142,6 +156,21 @@ mod tests {
     use super::*;
 
     const TICK: u64 = 10_000_000;
+
+    #[test]
+    fn the_last_start_outlives_the_process_and_is_never_a_guess() {
+        let mut table = Generations::default();
+        assert_eq!(table.last_start(7), None);
+        table.observe(7, 100, 1_000_000_001);
+        assert_eq!(table.last_start(7), Some(100));
+        // The PID went to another process; a late record of the first is no news.
+        table.observe(7, 300, 3_000_000_001);
+        table.observe(7, 100, 1_000_000_001);
+        assert_eq!(table.last_start(7), Some(300));
+        // A second process in the same tick: the start time names neither.
+        table.observe(7, 300, 3_000_000_002);
+        assert_eq!(table.last_start(7), None);
+    }
 
     #[test]
     fn a_second_process_in_the_same_tick_makes_the_identity_unknown() {
