@@ -1,5 +1,6 @@
 //! Persisted native Windows records supplement live ETW without querying exited processes.
 use crate::schema::*;
+use crate::telemetry::boot_session::Boots;
 
 // The channel names live in `telemetry::coverage` (it reports their status), so
 // that `telemetry` does not depend on `collectors`.
@@ -84,6 +85,29 @@ fn account(user: &str, domain: &str) -> String {
     }
 }
 
+/// Date an event to its log record. A cursor survives a restart, so the record
+/// can be of an earlier boot; `boots` tells. Unknown leaves it in the running one.
+pub fn date_to_record(
+    event: &mut AgentEvent,
+    written: chrono::DateTime<chrono::Utc>,
+    boots: Option<&Boots>,
+) {
+    event.timestamp = written;
+    if let (Some(boot_id), Some(origin)) = (
+        boots.and_then(|b| b.earlier(written)),
+        event.origin.as_mut(),
+    ) {
+        origin.of_earlier_boot(boot_id);
+    }
+}
+
+pub fn boots() -> Option<&'static Boots> {
+    #[cfg(windows)]
+    return crate::telemetry::boot_session::boots();
+    #[cfg(not(windows))]
+    None
+}
+
 /// Only documented provider/channel combinations can produce structured records.
 /// No live process query: historic PIDs may already belong to another process.
 pub fn normalize(log: &LogEventData, agent: &str, host: &str) -> Option<AgentEvent> {
@@ -96,7 +120,7 @@ pub fn normalize(log: &LogEventData, agent: &str, host: &str) -> Option<AgentEve
     let make = |class, action, severity, data| {
         let mut event = AgentEvent::new(agent.into(), host.into(), class, action, severity, data)
             .with_source(&format!("windows_eventlog:{}:{id}", log.source_path));
-        event.timestamp = log.log_timestamp?;
+        date_to_record(&mut event, log.log_timestamp?, boots());
         Some(event)
     };
     if (security && id == 4688) || (sysmon && id == 1) {
@@ -436,7 +460,7 @@ impl PendingRecord {
         )
         .with_source(&source);
         if let Some(time) = observed {
-            raw.timestamp = time;
+            date_to_record(&mut raw, time, boots());
         }
         preflight(&raw)?;
         Ok(Self { raw, normalized })
@@ -537,6 +561,46 @@ async fn emit_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_of_an_earlier_boot_joins_no_process_of_this_one() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(1_798_424_357 + s, 0).unwrap();
+        let dated = |written, boots: Option<&Boots>| {
+            let mut event = AgentEvent::new(
+                "a".into(),
+                "h".into(),
+                EventClass::Log,
+                EventAction::Log,
+                Severity::Info,
+                EventData::Log(Box::new(log("Security", "p", 4688, &[]))),
+            );
+            let own = event.origin.clone().unwrap();
+            date_to_record(&mut event, written, boots);
+            assert_eq!(event.timestamp, written);
+            (own, event.origin.unwrap())
+        };
+        let boots = Boots {
+            started: (at(0), at(0)),
+            before: Some(("before".into(), at(-60))),
+        };
+        // Written in this boot, or nobody knows: unchanged.
+        for (written, boots) in [(at(0), Some(&boots)), (at(-1), None)] {
+            let (own, origin) = dated(written, boots);
+            assert_eq!(origin, own);
+        }
+        let (_, origin) = dated(at(-1), Some(&boots));
+        assert_eq!(origin.boot_id, "before");
+        assert_eq!(origin.boot_id_scope, None);
+        // Of a boot that nobody can name.
+        let (own, origin) = dated(at(-61), Some(&boots));
+        assert_ne!(origin.boot_id, own.boot_id);
+        assert_eq!(origin.boot_id_scope.as_deref(), Some("agent_process"));
+        assert_eq!(
+            (origin.run_id, origin.sequence_number),
+            (own.run_id, own.sequence_number)
+        );
+    }
+
     fn log(channel: &str, provider: &str, id: u32, fields: &[(&str, &str)]) -> LogEventData {
         let mut fields: serde_json::Map<String, serde_json::Value> = fields
             .iter()

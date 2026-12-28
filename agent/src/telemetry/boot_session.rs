@@ -23,6 +23,10 @@
 //! * The file is protected by the state directory (only SYSTEM can write it on
 //!   an installed agent), is read bounded and never through a link.
 //!
+//! The boot before is kept next to it, for log records that were written in it
+//! and are read after the restart. Only the boot directly before counts: the
+//! agent may have missed others.
+//!
 //! Decision and file handling are platform-neutral and tested everywhere; only
 //! [`current_boot`] talks to Windows.
 
@@ -95,6 +99,15 @@ struct Record {
     version: u32,
     boot_id: Uuid,
     boot: OsBoot,
+    /// The boot the agent ran in before. Files of older agents have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Earlier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Earlier {
+    boot_id: Uuid,
+    boot: OsBoot,
 }
 
 impl Record {
@@ -117,6 +130,18 @@ fn known_id(stored: Option<&Record>, now: &OsBoot) -> Option<Uuid> {
     stored
         .filter(|record| record.boot.same_boot(now))
         .map(|record| record.boot_id)
+}
+
+/// The boot directly before `now`: its UUID and its start as FILETIME.
+pub fn boot_before(dir: &Path, now: Option<OsBoot>) -> Option<(String, u64)> {
+    let now = now?;
+    let before = Record::load(dir)
+        .filter(|r| r.boot.same_boot(&now))?
+        .previous?;
+    (!before.boot_id.is_nil()
+        && before.boot.counter.checked_add(1) == Some(now.counter)
+        && before.boot.started < now.started)
+        .then(|| (before.boot_id.to_string(), before.boot.started))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +200,10 @@ fn mint(dir: &Path, now: OsBoot) -> Option<Uuid> {
         version: VERSION,
         boot_id: Uuid::new_v4(),
         boot: now,
+        previous: Record::load(dir).map(|r| Earlier {
+            boot_id: r.boot_id,
+            boot: r.boot,
+        }),
     };
     let bytes = serde_json::to_vec(&record).ok()?;
     let mut failure = None;
@@ -188,6 +217,61 @@ fn mint(dir: &Path, now: OsBoot) -> Option<Uuid> {
         return None;
     }
     Some(record.boot_id)
+}
+
+/// The running boot and the one before, on the clock log records are written
+/// with. `None` when Windows does not say when it booted.
+///
+/// A clock set during the boot leaves two candidates, the start as first dated
+/// and as it is dated now. A record from between them can be of either boot.
+#[cfg(windows)]
+pub fn boots() -> Option<&'static Boots> {
+    static BOOTS: std::sync::OnceLock<Option<Boots>> = std::sync::OnceLock::new();
+    BOOTS
+        .get_or_init(|| {
+            let (dated_now, bias) = boot_time()?;
+            // Without a persisted identity events name no host boot either.
+            let before = super::identity::boot_id_is_host_boot()
+                .then(|| boot_before(crate::paths::state_dir(), current_boot()))
+                .flatten();
+            let first_dated = dated_now.wrapping_sub(bias);
+            Some(Boots {
+                started: (
+                    filetime_utc(dated_now.min(first_dated))?,
+                    filetime_utc(dated_now.max(first_dated))?,
+                ),
+                before: before.and_then(|(id, started)| {
+                    Some((id, filetime_utc(i64::try_from(started).ok()?)?))
+                }),
+            })
+        })
+        .as_ref()
+}
+
+/// Tells which boot a log record was written in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Boots {
+    /// Earliest and latest possible start of the running boot.
+    pub started: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+    /// Identity and start of the boot directly before.
+    pub before: Option<(String, chrono::DateTime<chrono::Utc>)>,
+}
+
+impl Boots {
+    /// `None` for a record of the running boot, else the identity of the boot it
+    /// was written in as far as it is known.
+    pub fn earlier(&self, written: chrono::DateTime<chrono::Utc>) -> Option<Option<&str>> {
+        (written < self.started.1).then(|| {
+            let (id, started) = self.before.as_ref()?;
+            (*started <= written && written < self.started.0).then_some(id.as_str())
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+fn filetime_utc(ticks: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let unix = ticks.checked_sub(116_444_736_000_000_000)?;
+    chrono::DateTime::from_timestamp_micros(unix.div_euclid(10))
 }
 
 /// Prefetcher boot counter, also the marker of `selfprotect::posture::clock`.
@@ -207,6 +291,13 @@ pub fn boot_counter() -> Option<u32> {
 /// differently, the comparison fails and only continuity is lost.
 #[cfg(windows)]
 fn boot_started() -> Option<u64> {
+    let (dated_now, bias) = boot_time()?;
+    u64::try_from(dated_now.wrapping_sub(bias)).ok()
+}
+
+/// Boot start time as Windows dates it now, and the clock changes in it.
+#[cfg(windows)]
+fn boot_time() -> Option<(i64, i64)> {
     use windows_sys::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemTimeOfDayInformation,
     };
@@ -237,7 +328,7 @@ fn boot_started() -> Option<u64> {
     if status < 0 || returned < size {
         return None;
     }
-    u64::try_from(info.boot_time.wrapping_sub(info.boot_time_bias as i64)).ok()
+    Some((info.boot_time, info.boot_time_bias as i64))
 }
 
 #[cfg(windows)]
@@ -270,6 +361,55 @@ mod tests {
 
     fn boot(counter: u32, started: u64) -> Option<OsBoot> {
         OsBoot::new(Some(counter), Some(started))
+    }
+
+    #[test]
+    fn only_the_boot_directly_before_is_remembered() {
+        let dir = TempDir::new();
+        let first = mint_in(dir.path(), boot(22, T)).unwrap();
+        assert_eq!(boot_before(dir.path(), boot(22, T)), None);
+        let next = boot(23, T + 9_000_000_000);
+        mint_in(dir.path(), next).unwrap();
+        let before = Some((first, T));
+        assert_eq!(boot_before(dir.path(), next), before);
+        // An agent restart within the boot changes nothing.
+        mint_in(dir.path(), next).unwrap();
+        assert_eq!(boot_before(dir.path(), next), before);
+        // The file is of another boot, or the agent did not see the one before.
+        assert_eq!(boot_before(dir.path(), boot(24, T + 18_000_000_000)), None);
+        let later = boot(26, T + 27_000_000_000);
+        mint_in(dir.path(), later).unwrap();
+        assert_eq!(boot_before(dir.path(), later), None);
+        assert_eq!(boot_before(dir.path(), None), None);
+    }
+
+    #[test]
+    fn a_record_is_of_the_boot_it_was_written_in() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(1_798_424_000 + s, 0).unwrap();
+        let mut boots = Boots {
+            started: (at(100), at(100)),
+            before: Some(("b".into(), at(0))),
+        };
+        assert_eq!(boots.earlier(at(100)), None);
+        assert_eq!(boots.earlier(at(99)), Some(Some("b")));
+        assert_eq!(boots.earlier(at(0)), Some(Some("b")));
+        assert_eq!(boots.earlier(at(-1)), Some(None));
+        // The clock was set after the start: neither boot is claimed.
+        boots.started.1 = at(110);
+        assert_eq!(boots.earlier(at(99)), Some(Some("b")));
+        assert_eq!(boots.earlier(at(105)), Some(None));
+        assert_eq!(boots.earlier(at(110)), None);
+        boots.started.1 = at(100);
+        boots.before = None;
+        assert_eq!(boots.earlier(at(99)), Some(None));
+        assert_eq!(boots.earlier(at(101)), None);
+    }
+
+    #[test]
+    fn a_filetime_becomes_the_same_moment() {
+        let at = filetime_utc(134_428_979_625_265_546).unwrap();
+        assert_eq!(at.to_rfc3339(), "2026-12-28T02:19:22.526554+00:00");
+        assert!(filetime_utc(i64::MIN).is_none());
     }
 
     fn mint_in(dir: &Path, now: Option<OsBoot>) -> Option<String> {
@@ -353,6 +493,7 @@ mod tests {
             version: VERSION,
             boot_id: old,
             boot: boot(22, T).unwrap(),
+            previous: None,
         };
         let with = |f: fn(&mut Record)| {
             let mut r = valid.clone();
