@@ -867,6 +867,7 @@ fn test_log_event_canonical_shape() {
             log_severity: None,
             proc: Some("nginx".into()),
             pid: None,
+            process_start_time: None,
             uid: None,
             username: None,
             log_host: None,
@@ -894,6 +895,37 @@ fn test_log_event_canonical_shape() {
     // Untagged EventData must not steal this as FileEventData {path}.
     let back: AgentEvent = serde_json::from_value(json).unwrap();
     assert!(matches!(back.data, EventData::Log(_)));
+}
+#[test]
+fn logon_and_log_start_times_are_additive() {
+    let logon = serde_json::json!({"username": "alice", "success": true, "pid": 4711});
+    let log = serde_json::json!({
+        "source": "amsi", "source_type": "windows_etw", "source_path": "p", "parser": "etw_amsi",
+        "message": "m", "category": "application", "pid": 4711
+    });
+    for (class, action, data) in [("user", "logon", logon), ("log", "log", log)] {
+        let round_trip = |data: &serde_json::Value| {
+            let event = serde_json::json!({
+                "event_id": "9f0c1c52-5f0e-4b3a-9a53-0d6a5b1c2d3e", "agent_id": "a",
+                "hostname": "h", "timestamp": "2026-12-27T00:00:00Z",
+                "class": class, "action": action, "severity": "info", "data": data
+            });
+            let event: AgentEvent = serde_json::from_value(event).unwrap();
+            assert!(matches!(
+                (&event.data, class),
+                (EventData::UserLogon(_), "user") | (EventData::Log(_), "log")
+            ));
+            serde_json::to_value(&event).unwrap()["data"].clone()
+        };
+        // Written by an older agent: stays unknown, not zero.
+        assert!(round_trip(&data).get("process_start_time").is_none());
+        let mut named = data;
+        named["process_start_time"] = 134_100_000_000_000_001u64.into();
+        assert_eq!(
+            round_trip(&named)["process_start_time"],
+            134_100_000_000_000_001u64
+        );
+    }
 }
 #[test]
 fn windows_authentication_log_keeps_fields_after_queue_round_trip() {

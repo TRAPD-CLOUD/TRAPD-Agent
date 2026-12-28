@@ -263,6 +263,8 @@ struct JournalRecord {
     identifier: String,
     /// `_PID`: set by journald from the writer's credentials, not by the writer.
     pid: Option<i32>,
+    /// When the writer sent the record, on the monotonic clock of this boot.
+    sent_ns: Option<u64>,
     message: String,
     cursor: Option<String>,
 }
@@ -294,9 +296,48 @@ fn parse_journal_record(line: &str) -> Option<JournalRecord> {
     Some(JournalRecord {
         identifier: ident.to_string(),
         pid,
+        sent_ns: sent_monotonic_ns(&v, crate::telemetry::identity::boot_id()),
         message,
         cursor,
     })
+}
+
+/// When the writer sent a journal record, on `CLOCK_MONOTONIC` of the boot
+/// `boot_id`. `None` for a record of another boot or without the timestamps.
+///
+/// journald stamps the arrival on both clocks. The kernel stamped the sending
+/// (`_SOURCE_REALTIME_TIMESTAMP`) on the wall clock only, so the time the record
+/// spent on the way is taken off the arrival. The writer cannot set any of these
+/// fields.
+fn sent_monotonic_ns(record: &serde_json::Value, boot_id: &str) -> Option<u64> {
+    let text = |name| record.get(name).and_then(serde_json::Value::as_str);
+    let micros = |name| text(name)?.parse::<u64>().ok();
+    // journald writes the boot id without dashes.
+    if !text("_BOOT_ID")?
+        .bytes()
+        .eq(boot_id.bytes().filter(|b| *b != b'-'))
+    {
+        return None;
+    }
+    let on_the_way =
+        micros("__REALTIME_TIMESTAMP")?.checked_sub(micros("_SOURCE_REALTIME_TIMESTAMP")?)?;
+    micros("__MONOTONIC_TIMESTAMP")?
+        .checked_sub(on_the_way)?
+        .checked_mul(1_000)
+}
+
+/// Start time of the process that wrote a record at `sent_ns`, given the start
+/// time `start` its PID reads now.
+///
+/// A PID has one holder at a time. If the present one had started by the time
+/// the record was sent, it is the writer; a later start is a reused PID. The
+/// whole start tick has to lie before the record. Start times also count the
+/// time a host was suspended, the record's clock does not: after a suspend the
+/// writer can stay unknown, never become the wrong one.
+fn writer_start(start: Option<u64>, sent_ns: Option<u64>, ticks_per_second: u64) -> Option<u64> {
+    let tick_ns = 1_000_000_000u64.checked_div(ticks_per_second)?;
+    let start = start.filter(|start| *start > 0)?;
+    (start.checked_add(1)?.checked_mul(tick_ns)? <= sent_ns?).then_some(start)
 }
 
 /// Result of reading one bounded line.
@@ -442,7 +483,13 @@ async fn follow_journal_once(
             agent_id.into(),
             hostname.into(),
         ) {
-            let event = with_reporter(event, &rec.identifier, rec.pid);
+            let event = with_reporter(event, &rec.identifier, rec.pid, |pid| {
+                writer_start(
+                    crate::telemetry::identity::process_start_time(pid),
+                    rec.sent_ns,
+                    trapd_platform::procstart::start_time_units_per_second()?,
+                )
+            });
             if tx.send(event).await.is_err() {
                 return Ok(true);
             }
@@ -481,7 +528,10 @@ fn split_syslog_line(line: &str) -> Option<(&str, &str)> {
 fn parse_auth_line(line: &str, agent_id: String, hostname: String) -> Option<AgentEvent> {
     let (program, message) = split_syslog_line(line)?;
     let event = parse_auth_message(program, message, agent_id, hostname)?;
-    Some(with_reporter(event, program, syslog_tag_pid(line)))
+    // The PID is text of the writer here, so no process is named by it.
+    Some(with_reporter(event, program, syslog_tag_pid(line), |_| {
+        None
+    }))
 }
 
 /// The pid in the `<program>[<pid>]` tag of a syslog file line.
@@ -494,10 +544,17 @@ fn syslog_tag_pid(line: &str) -> Option<i32> {
 
 /// Put the reporting sshd's pid on a logon. The session's shell descends from
 /// that process, which is what ties a session to the address it came from.
-fn with_reporter(mut event: AgentEvent, program: &str, pid: Option<i32>) -> AgentEvent {
+/// `start_time` is asked for the start time of that very process.
+fn with_reporter(
+    mut event: AgentEvent,
+    program: &str,
+    pid: Option<i32>,
+    start_time: impl FnOnce(i32) -> Option<u64>,
+) -> AgentEvent {
     if is_sshd(program) {
         if let EventData::UserLogon(logon) = &mut event.data {
             logon.pid = pid;
+            logon.process_start_time = pid.and_then(start_time);
         }
     }
     event
@@ -862,7 +919,7 @@ mod tests {
         let ev = parse_auth_message(&rec.identifier, &rec.message, "a".into(), "h".into())
             .expect("event");
         assert_eq!(
-            logon(with_reporter(ev, &rec.identifier, rec.pid)).pid,
+            logon(with_reporter(ev, &rec.identifier, rec.pid, |_| None)).pid,
             Some(4711)
         );
         let odd = r#"{"_UID":"0","_PID":"-3","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"x"}"#;
@@ -873,6 +930,100 @@ mod tests {
             logon(parse_auth_line(file, "a".into(), "h".into()).expect("event")).pid,
             Some(42)
         );
+    }
+
+    /// A record as journald writes it, sent 5 ms before it arrived 90 s after
+    /// boot.
+    fn stamped(pid: u32, boot: &str) -> String {
+        format!(
+            r#"{{"_UID":"0","_PID":"{pid}","_BOOT_ID":"{boot}","_SOURCE_REALTIME_TIMESTAMP":"1798390621704000","__REALTIME_TIMESTAMP":"1798390621709000","__MONOTONIC_TIMESTAMP":"90000000","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted publickey for alice from 203.0.113.5 port 5000 ssh2"}}"#
+        )
+    }
+
+    #[test]
+    fn a_record_is_dated_to_its_sending_on_the_clock_of_its_boot() {
+        const BOOT: &str = "d4704d41-f03a-4365-bae9-827a29c3938e";
+        let v = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+        let good = v(&stamped(7, "d4704d41f03a4365bae9827a29c3938e"));
+        assert_eq!(sent_monotonic_ns(&good, BOOT), Some(89_995_000_000));
+
+        // A journal read on after a reboot: the clock started over.
+        let other = v(&stamped(7, "00004d41f03a4365bae9827a29c3938e"));
+        assert_eq!(sent_monotonic_ns(&other, BOOT), None);
+        for field in [
+            "_BOOT_ID",
+            "_SOURCE_REALTIME_TIMESTAMP",
+            "__REALTIME_TIMESTAMP",
+            "__MONOTONIC_TIMESTAMP",
+        ] {
+            let mut missing = good.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_eq!(sent_monotonic_ns(&missing, BOOT), None, "{field}");
+        }
+        // The wall clock was set back on the way: no duration to take off.
+        let mut stepped = good.clone();
+        stepped["__REALTIME_TIMESTAMP"] = "1798390621703999".into();
+        assert_eq!(sent_monotonic_ns(&stepped, BOOT), None);
+    }
+
+    #[test]
+    fn only_a_process_older_than_the_record_wrote_it() {
+        let sent = Some(89_995_000_000);
+        assert_eq!(writer_start(Some(8_000), sent, 100), Some(8_000));
+        // Tick 8 998 ends at 89.99 s, tick 8 999 at 90 s: after the record.
+        assert_eq!(writer_start(Some(8_998), sent, 100), Some(8_998));
+        assert_eq!(writer_start(Some(8_999), sent, 100), None);
+        assert_eq!(writer_start(Some(9_500), sent, 100), None, "PID reused");
+        assert_eq!(writer_start(None, sent, 100), None, "process gone");
+        assert_eq!(writer_start(Some(0), sent, 100), None);
+        assert_eq!(writer_start(Some(8_000), None, 100), None);
+        assert_eq!(writer_start(Some(8_000), sent, 0), None);
+        assert_eq!(writer_start(Some(u64::MAX), sent, 100), None);
+    }
+
+    #[test]
+    fn a_logon_from_the_journal_names_the_generation_of_its_sshd() {
+        // This process stands in for the sshd; the record arrives "now".
+        let pid = std::process::id();
+        let start = crate::telemetry::identity::process_start_time(pid as i32);
+        assert!(start.is_some());
+        let hz = trapd_platform::procstart::start_time_units_per_second().unwrap();
+        let boot = crate::telemetry::identity::boot_id().replace('-', "");
+        let rec = parse_journal_record(&stamped(pid, &boot)).expect("record");
+        assert_eq!(rec.sent_ns, Some(89_995_000_000));
+        let event = |start_time: Option<u64>| {
+            let ev = parse_auth_message(&rec.identifier, &rec.message, "a".into(), "h".into());
+            logon(with_reporter(
+                ev.expect("event"),
+                &rec.identifier,
+                rec.pid,
+                |_| start_time,
+            ))
+        };
+        let after = start.map(|s| (s + 2) * (1_000_000_000 / hz));
+        assert_eq!(
+            event(writer_start(start, after, hz)).process_start_time,
+            start
+        );
+        let before = start.map(|s| s * (1_000_000_000 / hz));
+        let unknown = event(writer_start(start, before, hz));
+        assert_eq!(
+            (unknown.pid, unknown.process_start_time),
+            (Some(pid as i32), None)
+        );
+        let json = serde_json::to_value(&unknown).unwrap();
+        assert!(json.get("process_start_time").is_none());
+    }
+
+    #[test]
+    fn a_pid_from_log_text_names_no_generation() {
+        let line = format!(
+            "2026-06-05T12:00:00+00:00 victim sshd[{}]: Accepted publickey for bob from 10.0.0.2 port 2222 ssh2",
+            std::process::id()
+        );
+        let d = logon(parse_auth_line(&line, "a".into(), "h".into()).expect("event"));
+        assert!(d.pid.is_some());
+        assert_eq!(d.process_start_time, None);
     }
 
     fn logon(ev: AgentEvent) -> UserLogonData {

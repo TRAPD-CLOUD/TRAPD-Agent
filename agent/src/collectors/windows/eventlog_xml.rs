@@ -177,6 +177,7 @@ pub(crate) fn parse(
         ),
         proc,
         pid,
+        process_start_time: None,
         uid: None,
         username: auth.as_ref().map(|a| a.username.clone()),
         log_host: Some(text("Computer").into()),

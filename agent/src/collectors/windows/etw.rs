@@ -235,6 +235,11 @@ impl Collector for EtwCollector {
             tokio::select! {
                 n = rec_rx.recv_many(&mut batch, DECODE_BATCH) => if n == 0 { break },
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    for event in state.expired() {
+                        if tx.send(event).await.is_err() {
+                            return Ok(());
+                        }
+                    }
                     if trace_thread.is_finished() { break; }
                     continue;
                 }
@@ -259,6 +264,11 @@ impl Collector for EtwCollector {
                 if tx.send(event).await.is_err() {
                     return Ok(());
                 }
+            }
+        }
+        for event in state.awaiting_stop.drain() {
+            if tx.send(event).await.is_err() {
+                return Ok(());
             }
         }
         // The session stopped: either we are shutting down, or something (a
@@ -600,10 +610,12 @@ fn map_batch<'a>(
     agent_id: &str,
     hostname: &str,
 ) -> Vec<AgentEvent> {
-    records
+    let mut events: Vec<AgentEvent> = records
         .into_iter()
         .flat_map(|rec| state.map(rec, agent_id, hostname))
-        .collect()
+        .collect();
+    events.extend(state.expired());
+    events
 }
 
 /// `(provider GUID, any-keyword mask, required)`. A session does not start
@@ -1154,6 +1166,10 @@ struct DecodeState {
     proc_images: HashMap<i32, (String, u64)>,
     /// Recent process starts, to name a parent that has exited by now.
     starts: etw_map::SeenStarts,
+    /// Life spans of exited processes, to name the one behind a record that is
+    /// read after its process is gone.
+    ended: etw_map::EndedProcesses,
+    awaiting_stop: etw_map::AwaitingStop<AgentEvent>,
     /// Per-connection byte totals (Kernel-Network send/receive).
     flows: etw_map::NetFlows,
     /// DNS server per recent query (DNS-Client "query sent" events).
@@ -1175,13 +1191,50 @@ impl DecodeState {
             pipes_seen: etw_map::RecentSet::new(60_000, 4096),
             proc_images: HashMap::new(),
             starts: etw_map::SeenStarts::default(),
+            ended: etw_map::EndedProcesses::default(),
+            awaiting_stop: etw_map::AwaitingStop::default(),
             flows: etw_map::NetFlows::default(),
             dns_servers: etw_map::DnsServerHints::default(),
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Who held `pid` when a record of the time `observed` was written.
+    fn owner(&self, pid: i32, observed: i64) -> etw_map::Owner {
+        self.ended.owner(
+            pid,
+            observed,
+            crate::telemetry::identity::process_start_time(pid),
+            self.proc_images.get(&pid).map(|(_, start)| *start),
+        )
+    }
+
+    /// Waiting events whose stop record did not come in time.
+    fn expired(&mut self) -> Vec<AgentEvent> {
+        self.awaiting_stop.expire(self.now_ms())
+    }
+
     fn map(&mut self, rec: &EtwRecord, agent_id: &str, hostname: &str) -> Vec<AgentEvent> {
         let mut out = Vec::new();
+        if rec.provider == etw_map::KERNEL_PROCESS && rec.id == 2 {
+            self.ended.note(rec);
+            // Before the terminate event of the same process.
+            if let Some(pid) = rec
+                .int(&["ProcessID", "ProcessId"])
+                .and_then(|p| i32::try_from(p).ok())
+            {
+                for (mut event, start) in self.awaiting_stop.resolve(pid, &self.ended) {
+                    etw_map::set_start_time(&mut event.data, pid, start);
+                    out.push(event);
+                }
+            }
+        }
+        // Set when the last event of this record waits for the stop record of
+        // its process: PID and the time at which it acted.
+        let mut exiting: Option<(i32, i64)> = None;
         let mut emit = |class, action, data| {
             out.push(AgentEvent::new(
                 agent_id.to_string(),
@@ -1359,37 +1412,38 @@ impl DecodeState {
             p if p == etw_map::KERNEL_NETWORK => {
                 // Send/receive/disconnect only fold into a tracked flow; the
                 // disconnect yields the `closed` record with the byte totals.
-                if let Some(closed) = self.flows.observe(rec) {
+                if let Some((mut closed, opened)) = self.flows.observe(rec) {
+                    // The process was unknown when it opened the flow.
+                    if let (Some(pid), None) = (closed.pid, closed.process_start_time) {
+                        match self.owner(pid, opened) {
+                            etw_map::Owner::Known(start) => closed.process_start_time = Some(start),
+                            etw_map::Owner::Exiting => exiting = Some((pid, opened)),
+                            etw_map::Owner::Unknown => {}
+                        }
+                    }
                     emit(
                         EventClass::Network,
                         EventAction::Connection,
                         EventData::NetworkConnection(closed),
                     );
                 }
-                let pid = rec.int(&["PID"]).and_then(|p| i32::try_from(p).ok());
-                let process = pid
-                    .and_then(|p| {
-                        self.proc_images.get(&p).filter(|(_, start)| {
-                            etw_map::same_process_generation(
-                                Some(*start),
-                                crate::telemetry::identity::process_start_time(p),
-                                rec.timestamp,
-                            )
-                        })
-                    })
-                    .map(|(e, _)| e.rsplit('\\').next().unwrap_or(e).to_string());
-                if let Some(mut data) = etw_map::network_connection(rec, process) {
+                if let Some(mut data) = etw_map::network_connection(rec, None) {
                     // A live creation time must precede this ETW record. A PID
                     // recycled while the record waited cannot authorize action.
-                    data.process_start_time = data.pid.and_then(|pid| {
-                        crate::telemetry::identity::process_start_time(pid).filter(|start| {
-                            etw_map::same_process_generation(
-                                Some(*start),
-                                Some(*start),
-                                rec.timestamp,
-                            )
-                        })
-                    });
+                    if let Some(pid) = data.pid {
+                        match self.owner(pid, rec.timestamp) {
+                            etw_map::Owner::Known(start) => {
+                                data.process_start_time = Some(start);
+                                data.process = self
+                                    .proc_images
+                                    .get(&pid)
+                                    .filter(|(_, started)| *started == start)
+                                    .map(|(e, _)| e.rsplit('\\').next().unwrap_or(e).to_string());
+                            }
+                            etw_map::Owner::Exiting => exiting = Some((pid, rec.timestamp)),
+                            etw_map::Owner::Unknown => {}
+                        }
+                    }
                     if let Some(snapshot) = self.flows.open(&data, rec.timestamp) {
                         emit(
                             EventClass::Network,
@@ -1406,7 +1460,8 @@ impl DecodeState {
             }
             p if p == etw_map::KERNEL_FILE => {
                 if let Some((pid, path)) = etw_map::pipe_create(rec) {
-                    if let Some(data) = self.pipe_event(rec.timestamp, pid, path) {
+                    if let Some((data, waits)) = self.pipe_event(rec.timestamp, pid, path) {
+                        exiting = waits.map(|pid| (pid, rec.timestamp));
                         emit(
                             EventClass::Filesystem,
                             EventAction::Create,
@@ -1417,7 +1472,7 @@ impl DecodeState {
             }
             p if p == etw_map::AMSI => {
                 let capture = AMSI_CAPTURE.load(std::sync::atomic::Ordering::Acquire);
-                if let Some(scan) = etw_map::amsi_scan(rec, capture) {
+                if let Some(mut scan) = etw_map::amsi_scan(rec, capture) {
                     let now_ms = self.started.elapsed().as_millis() as u64;
                     let key = scan.content_sha256.clone().unwrap_or_else(|| {
                         format!(
@@ -1442,6 +1497,15 @@ impl DecodeState {
                         crate::telemetry::metrics::metrics()
                             .event_dropped(crate::telemetry::DropReason::RateLimitApplied);
                     } else {
+                        if let Some(pid) = scan.data.pid {
+                            match self.owner(pid, rec.timestamp) {
+                                etw_map::Owner::Known(start) => {
+                                    scan.data.process_start_time = Some(start)
+                                }
+                                etw_map::Owner::Exiting => exiting = Some((pid, rec.timestamp)),
+                                etw_map::Owner::Unknown => {}
+                            }
+                        }
                         emit(
                             EventClass::Log,
                             EventAction::Log,
@@ -1453,7 +1517,9 @@ impl DecodeState {
             p if p == etw_map::DNS_CLIENT => {
                 self.dns_servers.note(rec);
                 if let Some((pid, mut data)) = etw_map::dns_query(rec) {
-                    self.attribute_dns(rec.timestamp, pid, &mut data);
+                    exiting = self
+                        .attribute_dns(rec.timestamp, pid, &mut data)
+                        .map(|pid| (pid, rec.timestamp));
                     let qtype = rec.int(&["QueryType"]).unwrap_or(0);
                     if let Some(server) = self.dns_servers.take(&data.qname, qtype, rec.timestamp) {
                         data.server_addr = server;
@@ -1467,6 +1533,12 @@ impl DecodeState {
                 }
             }
             _ => {}
+        }
+        if let Some((pid, observed)) = exiting {
+            if let Some(event) = out.pop() {
+                let now = self.now_ms();
+                out.extend(self.awaiting_stop.hold(pid, observed, now, event));
+            }
         }
         out
     }
@@ -1522,13 +1594,14 @@ impl DecodeState {
     /// Pipe names are never allow-listed (a Cobalt Strike profile can imitate
     /// any browser's pipe names), so volume is bounded by per-(pid, name)
     /// deduplication and a token bucket; both refusals are counted as
-    /// `rate_limit_applied`.
+    /// `rate_limit_applied`. Also returns the PID when its process has exited
+    /// and its stop record is still to come.
     fn pipe_event(
         &mut self,
         observed: i64,
         pid: u32,
         path: String,
-    ) -> Option<crate::schema::FilesystemEventData> {
+    ) -> Option<(crate::schema::FilesystemEventData, Option<i32>)> {
         let now_ms = self.started.elapsed().as_millis() as u64;
         let limited = !self.pipes_seen.first_seen((pid, path.clone()), now_ms)
             || !self.pipe_gate.allow(now_ms);
@@ -1540,9 +1613,16 @@ impl DecodeState {
         let pid = i32::try_from(pid).ok().filter(|p| *p > 0);
         // Same generation rule as network events: a recycled PID never lends
         // its image to a pipe it did not open.
+        let mut exiting = None;
         let actor = pid.map(|pid| {
-            let start = crate::telemetry::identity::process_start_time(pid)
-                .filter(|s| etw_map::same_process_generation(Some(*s), Some(*s), observed));
+            let start = match self.owner(pid, observed) {
+                etw_map::Owner::Known(start) => Some(start),
+                etw_map::Owner::Exiting => {
+                    exiting = Some(pid);
+                    None
+                }
+                etw_map::Owner::Unknown => None,
+            };
             let exe = start.and_then(|s| {
                 self.proc_images
                     .get(&pid)
@@ -1564,7 +1644,7 @@ impl DecodeState {
                 ancestors: Vec::new(),
             }
         });
-        Some(crate::schema::FilesystemEventData {
+        let data = crate::schema::FilesystemEventData {
             path,
             operation: crate::schema::FilesystemOperation::Created,
             source: crate::schema::FilesystemSource::Realtime,
@@ -1578,29 +1658,28 @@ impl DecodeState {
             actor,
             change_summary: None,
             content_kind: None,
-        })
+        };
+        Some((data, exiting))
     }
 
     /// Names the process behind a DNS-Client event. The DNS-Client library runs
     /// in the requesting process, so the event's logging PID is the requester
     /// (or the Dnscache service host). Attribution is dropped when the PID's
-    /// live creation time does not precede the record (PID reuse).
+    /// creation time is not proven for the time of the record (PID reuse).
+    /// Returns the PID when its process has exited and its stop record is
+    /// still to come.
     fn attribute_dns(
         &mut self,
         observed: i64,
         pid: u32,
         data: &mut crate::schema::DnsResolutionData,
-    ) {
-        let Ok(pid) = i32::try_from(pid) else { return };
-        if pid <= 0 {
-            return;
-        }
-        let Some(start) = crate::telemetry::identity::process_start_time(pid) else {
-            return;
+    ) -> Option<i32> {
+        let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+        let start = match self.owner(pid, observed) {
+            etw_map::Owner::Known(start) => start,
+            etw_map::Owner::Exiting => return Some(pid),
+            etw_map::Owner::Unknown => return None,
         };
-        if !etw_map::same_process_generation(Some(start), Some(start), observed) {
-            return;
-        }
         let known = self
             .proc_images
             .get(&pid)
@@ -1611,11 +1690,15 @@ impl DecodeState {
             // A throwaway table: its handle is released on return.
             let mut sys = System::new();
             sys.refresh_process_specifics(spid, ProcessRefreshKind::new());
-            sys.process(spid).map(|p| p.name().to_string())
+            let name = sys.process(spid).map(|p| p.name().to_string());
+            // An exited process has no name to ask for; whoever holds its PID
+            // now must not lend one.
+            name.filter(|_| crate::telemetry::identity::process_start_time(pid) == Some(start))
         });
         data.pid = Some(pid);
         data.process = name.filter(|n| !n.is_empty());
         data.process_start_time = Some(start);
+        None
     }
 
     /// The image hash of a process that was gone before [`Self::enrich_process`]

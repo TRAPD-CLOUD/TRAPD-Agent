@@ -60,6 +60,7 @@ pub fn to_event(
         log_severity: parsed.severity,
         proc: parsed.proc,
         pid: parsed.pid,
+        process_start_time: None,
         uid: parsed.uid,
         username: parsed.username,
         log_host: parsed.host,

@@ -444,6 +444,7 @@ mod tests {
             proc: Some(provider.into()),
             pid: None,
             log_host: None,
+            process_start_time: None,
             uid: None,
             username: None,
             fields: map,

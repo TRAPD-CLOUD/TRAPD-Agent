@@ -601,6 +601,13 @@ The other eBPF events carry the start time of their acting process the same way:
 `module_load`. `fork` names both sides, see `ForkData`. Without the kernel's BTF,
 with an older eBPF object, or for two processes in one tick the field is absent.
 
+`user` / `logon` and `logon_failed` read from the journal carry the start time of the
+sshd that wrote the record. journald attests the PID, the kernel stamped when the
+record was sent, and whoever holds the PID now is the writer only if its start tick
+ended before that. The field is absent when that sshd is gone, after a suspend that
+the two clocks count differently, for a record of an earlier boot, and always when
+the logon was read from an auth log file, where the PID is text.
+
 These events name a process but carry no start time: `dns_response` (the packet is
 matched to a PID after the fact), the ancestors of a honeytoken alert, and `log`,
 whose PID is a claim of whoever wrote the record. Treat their process as unknown
@@ -670,13 +677,25 @@ that of the parent's own start record, matched by `ParentProcessSequenceNumber`
 Without the numbers (older builds), or when the parent's start record was lost or
 predates the agent, a parent that is gone stays unknown.
 
+ETW network, named-pipe, DNS and AMSI records are read up to about a second late, so
+a short-lived process is often gone by then. Their start time is the creation time
+the PID reads now, if it is not younger than the record. Otherwise it comes from the
+stop record of the PID (`etw_map::EndedProcesses`): that names the creation time and
+is written before the PID is released, so a record between the two times belongs to
+that process, whatever else was lost. An event whose process started in this session
+and is gone waits up to 2 s for the stop record (`etw_map::AwaitingStop`, at most
+512), then goes out without a start time. A start record alone is no proof.
+
+A PowerShell script block (4104) carries the start time of the process Windows names
+in the record while that process still runs and is not younger than the record.
+
 User-space `module_load` events (DLLs) carry the start time of the loading
 process; driver loads belong to System (pid 4) and carry none. These name a
 process without a start time, so treat it as unknown identity: `process.create`
 derived from Security 4688 / Sysmon 1 (the records have only a PID) that no sensor
 report completed, typically of a process that ended before the agent's ETW session
-started, the PID of an AMSI or event-log record, ETW named-pipe and DNS events
-whose process was already gone, and registry changes without a proven writer.
+started, the PID of any other event-log record, ETW events whose process was gone
+and whose stop record never came, and registry changes without a proven writer.
 
 **`boot_id`.** Windows has no boot UUID. By default the agent mints a random one
 per process and marks it `boot_id_scope = "agent_process"`. With
@@ -852,7 +871,9 @@ recognised.
   "src_addr": "string, optional",
   "src_port": "u16, optional",
   "auth_method": "string, optional",
-  "success": "bool"
+  "success": "bool",
+  "pid": "i32, optional (Linux: the sshd that reported the logon)",
+  "process_start_time": "u64, optional (start time of pid; journal records only)"
 }
 ```
 
@@ -1412,6 +1433,7 @@ untagged `EventData` cannot collide with the legacy `{path}` FileEvent payload.
   "log_severity": "string, optional (emerg..debug)",
   "proc": "string, optional",
   "pid": "i32, optional",
+  "process_start_time": "u64, optional (AMSI and PowerShell script blocks only; see process identity)",
   "uid": "u32, optional",
   "username": "string, optional",
   "log_host": "string, optional",

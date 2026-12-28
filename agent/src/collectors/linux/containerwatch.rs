@@ -178,6 +178,7 @@ pub fn to_event(agent_id: &str, hostname: &str, root: &Path, l: &Lifecycle) -> A
             log_severity: None,
             proc: None,
             pid: l.init_pid,
+            process_start_time: None,
             uid: None,
             username: None,
             log_host: None,

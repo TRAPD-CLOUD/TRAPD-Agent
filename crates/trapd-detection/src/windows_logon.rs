@@ -190,6 +190,7 @@ pub fn normalize(event_id: u32, fields: &Fields) -> Option<UserLogonData> {
         process_name: opt("ProcessName"),
         // A Windows session does not descend from the process that logged it.
         pid: None,
+        process_start_time: None,
     })
 }
 
