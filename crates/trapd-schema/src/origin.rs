@@ -55,4 +55,17 @@ impl EventOrigin {
             source: None,
         }
     }
+
+    /// The event is about something that happened before the running boot, for
+    /// example a log record written before a restart and read after it. Its PIDs
+    /// belong to that earlier boot, whose identity is not known. All such events
+    /// of an agent run share one identity, marked as covering no host boot. So
+    /// they join no process of the running boot, which would be another one.
+    pub fn of_earlier_boot(&mut self) {
+        static EARLIER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        self.boot_id = EARLIER
+            .get_or_init(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+        self.boot_id_scope = Some(BOOT_SCOPE_AGENT_PROCESS.to_string());
+    }
 }

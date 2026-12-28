@@ -190,6 +190,28 @@ fn mint(dir: &Path, now: OsBoot) -> Option<Uuid> {
     Some(record.boot_id)
 }
 
+/// Start of the running boot on the clock its records are written with, or
+/// `None` when Windows does not say.
+///
+/// A clock set during the boot leaves two candidates, the start as first dated
+/// and as it is dated now. The later one counts: a record of this boot can then
+/// lose its boot, but one of the boot before is never taken for this one.
+#[cfg(windows)]
+pub fn boot_start() -> Option<chrono::DateTime<chrono::Utc>> {
+    static START: std::sync::OnceLock<Option<chrono::DateTime<chrono::Utc>>> =
+        std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        let (dated_now, bias) = boot_time()?;
+        filetime_utc(dated_now.max(dated_now.wrapping_sub(bias)))
+    })
+}
+
+#[cfg(any(windows, test))]
+fn filetime_utc(ticks: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let unix = ticks.checked_sub(116_444_736_000_000_000)?;
+    chrono::DateTime::from_timestamp_micros(unix.div_euclid(10))
+}
+
 /// Prefetcher boot counter, also the marker of `selfprotect::posture::clock`.
 #[cfg(windows)]
 pub fn boot_counter() -> Option<u32> {
@@ -207,6 +229,13 @@ pub fn boot_counter() -> Option<u32> {
 /// differently, the comparison fails and only continuity is lost.
 #[cfg(windows)]
 fn boot_started() -> Option<u64> {
+    let (dated_now, bias) = boot_time()?;
+    u64::try_from(dated_now.wrapping_sub(bias)).ok()
+}
+
+/// Boot start time as Windows dates it now, and the clock changes in it.
+#[cfg(windows)]
+fn boot_time() -> Option<(i64, i64)> {
     use windows_sys::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemTimeOfDayInformation,
     };
@@ -237,7 +266,7 @@ fn boot_started() -> Option<u64> {
     if status < 0 || returned < size {
         return None;
     }
-    u64::try_from(info.boot_time.wrapping_sub(info.boot_time_bias as i64)).ok()
+    Some((info.boot_time, info.boot_time_bias as i64))
 }
 
 #[cfg(windows)]
@@ -270,6 +299,13 @@ mod tests {
 
     fn boot(counter: u32, started: u64) -> Option<OsBoot> {
         OsBoot::new(Some(counter), Some(started))
+    }
+
+    #[test]
+    fn a_filetime_becomes_the_same_moment() {
+        let at = filetime_utc(134_428_979_625_265_546).unwrap();
+        assert_eq!(at.to_rfc3339(), "2026-12-28T02:19:22.526554+00:00");
+        assert!(filetime_utc(i64::MIN).is_none());
     }
 
     fn mint_in(dir: &Path, now: Option<OsBoot>) -> Option<String> {
