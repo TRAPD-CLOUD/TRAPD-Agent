@@ -39,6 +39,8 @@ pub struct FileUnlinkEvent {
     /// Root directory of the caller (`task::current_root_mount_into`),
     /// native-endian. Appended after `at_ns`.
     pub root_mount: [u8; 8],
+    /// Where a relative path starts (`task::start_of_path`). Appended.
+    pub start: crate::task::StartDir,
 }
 
 #[repr(C)]
@@ -71,6 +73,9 @@ pub struct FileRenameEvent {
     /// Root directory of the caller (`task::current_root_mount_into`),
     /// native-endian. Appended after `at_ns`.
     pub root_mount: [u8; 8],
+    /// Where relative paths start (`task::start_of_path`). Appended.
+    pub old_start: crate::task::StartDir,
+    pub new_start: crate::task::StartDir,
 }
 
 #[repr(C)]
@@ -242,6 +247,8 @@ pub(crate) fn unlink_enter(
     ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     // SAFETY: root_mount is 8 bytes of the record.
     unsafe { crate::task::current_root_mount_into(ev.root_mount.as_mut_ptr()) };
+    // SAFETY: start is part of the record.
+    unsafe { crate::task::start_of_path(&mut ev.start, &ev.path, dirfd) };
     entry.submit(0);
     Ok(())
 }
@@ -309,6 +316,11 @@ pub(crate) fn rename_enter(
     ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     // SAFETY: root_mount is 8 bytes of the record.
     unsafe { crate::task::current_root_mount_into(ev.root_mount.as_mut_ptr()) };
+    // SAFETY: both are part of the record.
+    unsafe {
+        crate::task::start_of_path(&mut ev.old_start, &ev.old_path, old_dirfd);
+        crate::task::start_of_path(&mut ev.new_start, &ev.new_path, new_dirfd);
+    }
     entry.submit(0);
     Ok(())
 }

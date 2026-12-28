@@ -285,9 +285,13 @@ impl FileActors {
     /// and `until`. `None` when there is no such stamp or more than one
     /// process qualifies, when a stamp inside the window was dropped, or when a
     /// writer without a known place touched a file of that name.
+    ///
+    /// `entry` is a second key of the same file: writers that used a relative
+    /// path are stamped by directory and name. Both keys count together.
     pub fn attribute(
         &self,
         path: &str,
+        entry: Option<&str>,
         ops: &[WriteOp],
         from: Instant,
         until: Instant,
@@ -297,12 +301,17 @@ impl FileActors {
         {
             return None;
         }
-        let entry = self.by_path.get(&self.key(path))?;
-        if entry.truncated.is_some_and(|t| t >= from) {
+        let known = || {
+            [Some(path), entry]
+                .into_iter()
+                .flatten()
+                .filter_map(|key| self.by_path.get(&self.key(key)))
+        };
+        if known().any(|stamps| stamps.truncated.is_some_and(|t| t >= from)) {
             return None;
         }
         let mut found: Option<&ProcessLineage> = None;
-        for s in &entry.stamps {
+        for s in known().flat_map(|stamps| &stamps.stamps) {
             if s.seen < from || s.first > until || !s.op.is_some_and(|op| ops.contains(&op)) {
                 continue;
             }
@@ -361,11 +370,15 @@ pub fn record_unplaced(name: &str, op: WriteOp) {
 /// See [`FileActors::attribute`].
 pub fn attribute(
     path: &str,
+    entry: Option<&str>,
     ops: &[WriteOp],
     from: Instant,
     until: Instant,
 ) -> Option<ProcessLineage> {
-    global().lock().ok()?.attribute(path, ops, from, until)
+    global()
+        .lock()
+        .ok()?
+        .attribute(path, entry, ops, from, until)
 }
 
 /// The process the kernel saw write `path` within [`WINDOW`], if any.
@@ -441,30 +454,37 @@ mod tests {
         let p = "/etc/cron.d/job";
         // An old writer outside the window is ignored.
         c.record_op(p, Some(Open), actor(1), t0);
-        assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
+        assert!(c.attribute(p, None, &[Open], s(5_000), s(5_200)).is_none());
         c.record_op(p, Some(Open), actor(2), s(5_100));
-        assert_eq!(c.attribute(p, &[Open], s(5_000), s(5_200)).unwrap().pid, 2);
+        assert_eq!(
+            c.attribute(p, None, &[Open], s(5_000), s(5_200))
+                .unwrap()
+                .pid,
+            2
+        );
         // A second stamp in the window, even with the same pid (which may be
         // recycled), makes it ambiguous.
         let mut unproven = (*actor(2)).clone();
         unproven.process_start_time = None;
         c.record_op(p, Some(Open), Arc::new(unproven), s(5_110));
-        assert!(c.attribute(p, &[Open], s(5_000), s(5_200)).is_none());
+        assert!(c.attribute(p, None, &[Open], s(5_000), s(5_200)).is_none());
         // A stamp of another kind does not explain the change.
         let q = "/etc/cron.d/other";
         c.record_op(q, Some(Unlink), actor(4), s(5_100));
         assert!(c
-            .attribute(q, &[Open, Rename], s(5_000), s(5_200))
+            .attribute(q, None, &[Open, Rename], s(5_000), s(5_200))
             .is_none());
         assert_eq!(
-            c.attribute(q, &[Unlink], s(5_000), s(5_200)).unwrap().pid,
+            c.attribute(q, None, &[Unlink], s(5_000), s(5_200))
+                .unwrap()
+                .pid,
             4
         );
         // Windows stamps carry no kind and never satisfy `attribute`.
         let w = "/w";
         c.record(w, actor(5), s(5_100));
         assert!(c
-            .attribute(w, &[Open, Unlink, Rename], s(5_000), s(5_200))
+            .attribute(w, None, &[Open, Unlink, Rename], s(5_000), s(5_200))
             .is_none());
     }
 
@@ -479,7 +499,7 @@ mod tests {
         }
         assert_eq!(c.by_path["/etc/crontab"].stamps.len(), 1);
         let named = |c: &FileActors, from, until| {
-            c.attribute("/etc/crontab", &[Open, Rename], s(from), s(until))
+            c.attribute("/etc/crontab", None, &[Open, Rename], s(from), s(until))
                 .map(|a| a.pid)
         };
         assert_eq!(named(&c, 0, 1_000), Some(1));
@@ -508,14 +528,37 @@ mod tests {
         c.record_op("/etc/passwd", Some(Open), actor(1), s(110));
         c.record_op("/etc/shadow", Some(Open), actor(1), s(110));
         c.record_op("/etc/passwd", Some(Unlink), actor(1), s(110));
-        assert!(c.attribute("/etc/passwd", &[Open], s(0), s(200)).is_none());
-        assert!(c.attribute("/etc/shadow", &[Open], s(0), s(200)).is_some());
         assert!(c
-            .attribute("/etc/passwd", &[Unlink], s(0), s(200))
+            .attribute("/etc/passwd", None, &[Open], s(0), s(200))
+            .is_none());
+        assert!(c
+            .attribute("/etc/shadow", None, &[Open], s(0), s(200))
             .is_some());
         assert!(c
-            .attribute("/etc/passwd", &[Open], s(105), s(200))
+            .attribute("/etc/passwd", None, &[Unlink], s(0), s(200))
             .is_some());
+        assert!(c
+            .attribute("/etc/passwd", None, &[Open], s(105), s(200))
+            .is_some());
+    }
+
+    #[test]
+    fn a_path_and_a_directory_entry_are_one_file() {
+        use WriteOp::Open;
+        let mut c = FileActors::new(false);
+        let t0 = Instant::now();
+        let (path, entry) = ("/etc/x", "800001:c:7/x");
+        let named =
+            |c: &FileActors, entry| c.attribute(path, entry, &[Open], t0, t0).map(|a| a.pid);
+        c.record_op(entry, Some(Open), actor(1), t0);
+        assert_eq!(named(&c, Some(entry)), Some(1));
+        assert_eq!(named(&c, None), None);
+        assert_eq!(named(&c, Some("800001:c:8/x")), None, "a later directory");
+        // The same process by its full path, then another one.
+        c.record_op(path, Some(Open), actor(1), t0);
+        assert_eq!(named(&c, Some(entry)), Some(1));
+        c.record_op(path, Some(Open), actor(2), t0);
+        assert_eq!(named(&c, Some(entry)), None);
     }
 
     #[test]
@@ -528,10 +571,10 @@ mod tests {
         }
         assert!(c.unplaced.len() <= MAX_PATHS);
         c.record_op("/a", Some(Open), actor(1), t0);
-        assert!(c.attribute("/a", &[Open], t0, t0).is_none());
+        assert!(c.attribute("/a", None, &[Open], t0, t0).is_none());
         let later = t0 + Duration::from_secs(1);
         c.record_op("/a", Some(Open), actor(1), later);
-        assert!(c.attribute("/a", &[Open], later, later).is_some());
+        assert!(c.attribute("/a", None, &[Open], later, later).is_some());
     }
 
     #[test]
@@ -557,9 +600,12 @@ mod tests {
         for i in 0..MAX_STAMPS_PER_PATH as u64 {
             c.record_op("/p", Some(Open), actor(2), s(20 + i));
         }
-        assert!(c.attribute("/p", &[Open], s(0), s(200)).is_none());
+        assert!(c.attribute("/p", None, &[Open], s(0), s(200)).is_none());
         // A window entirely after the dropped stamp is decided normally.
-        assert_eq!(c.attribute("/p", &[Open], s(23), s(23)).unwrap().pid, 2);
+        assert_eq!(
+            c.attribute("/p", None, &[Open], s(23), s(23)).unwrap().pid,
+            2
+        );
     }
 
     #[test]
@@ -573,9 +619,13 @@ mod tests {
             c.record_op(&format!("/f/{i}"), Some(Open), actor(9), s(20));
         }
         c.record_op("/target", Some(Open), actor(2), s(30));
-        assert!(c.attribute("/target", &[Open], s(0), s(200)).is_none());
+        assert!(c
+            .attribute("/target", None, &[Open], s(0), s(200))
+            .is_none());
         assert_eq!(
-            c.attribute("/target", &[Open], s(25), s(200)).unwrap().pid,
+            c.attribute("/target", None, &[Open], s(25), s(200))
+                .unwrap()
+                .pid,
             2
         );
     }

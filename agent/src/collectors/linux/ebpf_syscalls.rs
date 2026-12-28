@@ -89,6 +89,7 @@ use crate::collectors::linux::ebpf_drops::DropMonitor;
 use crate::collectors::linux::file_encryption;
 use crate::collectors::linux::mount_view::{MountViews, RootMount};
 use crate::collectors::linux::privilege_change;
+use crate::collectors::linux::watched_dirs::{self, StartDir};
 use crate::collectors::linux::writer_image;
 use crate::collectors::Collector;
 use crate::config::AgentConfig;
@@ -774,14 +775,15 @@ struct Writer<'a> {
 /// Remember the process that entered `op` on `path`, so the inotify collector
 /// can name it on the change notification that follows (inotify itself carries
 /// no writer). Only for a path that names the same file here (see
-/// [`super::mount_view`]). A relative path starts from a directory the event
-/// does not carry; reading it from `/proc` afterwards could name a file the
-/// process never touched. What cannot be placed is remembered by its file name,
-/// so that nobody else is named in its stead.
+/// [`super::mount_view`]). A relative path is kept by the directory it ends in
+/// and the name there, if the kernel said where it started. What cannot be
+/// placed is remembered by its file name, so that nobody else is named in its
+/// stead.
 fn stamp_writer(
     views: &mut MountViews,
     op: crate::detection::file_actor::WriteOp,
     path: &str,
+    start: Option<StartDir>,
     writer: &Writer,
 ) {
     use crate::detection::file_actor;
@@ -790,9 +792,13 @@ fn stamp_writer(
     if path.len() >= PATH_LEN - 1 {
         return;
     }
-    let placed = plain_absolute(path).filter(|path| {
-        views.leads_to_same_file(writer.root, writer.pid, writer.process_start_time, path)
-    });
+    let placed = if path.starts_with('/') {
+        plain_absolute(path).filter(|path| {
+            views.leads_to_same_file(writer.root, writer.pid, writer.process_start_time, path)
+        })
+    } else {
+        start.and_then(|start| Some(entry_of(views, start, path)?.into()))
+    };
     let Some(path) = placed else {
         if let Some(name) = file_name(path) {
             file_actor::record_unplaced(name, op);
@@ -814,6 +820,23 @@ fn stamp_writer(
             ancestors: Vec::new(),
         }),
     );
+}
+
+/// The key of the file that the relative `path` names from `start`.
+fn entry_of(views: &mut MountViews, start: StartDir, path: &str) -> Option<String> {
+    let absolute = format!("/{path}");
+    let plain = plain_absolute(&absolute)?;
+    let (below, name) = plain.rsplit_once('/')?;
+    if !views.shows_entry(start.mount, name) {
+        return None;
+    }
+    if below.is_empty() {
+        return Some(start.dir.entry(name));
+    }
+    let (from, to, dir) = watched_dirs::end_of(start.dir, &below[1..])?;
+    views
+        .leads_on(start.mount, &from, &to)
+        .then(|| dir.entry(name))
 }
 
 /// Last component of `path` that names something.
@@ -1538,6 +1561,12 @@ fn root_after<const N: usize>(bytes: &[u8], fixed: usize) -> RootMount {
     super::mount_view::root_at(bytes, fixed + 8 + 16 + 4 * N + 8)
 }
 
+/// Where the `index`-th path of a record starts, which follows [`root_after`].
+fn start_after<const N: usize>(bytes: &[u8], fixed: usize, index: usize) -> Option<StartDir> {
+    let at = fixed + 8 + 16 + 4 * N + 8 + 8;
+    watched_dirs::start_at(bytes, at + index * watched_dirs::START_LEN)
+}
+
 /// A path that fills the buffer may be cut off and name another file.
 fn whole_path(path: &str) -> Option<String> {
     (!path.is_empty() && path.len() < PATH_LEN - 1).then(|| path.to_string())
@@ -2149,7 +2178,7 @@ impl EbpfSyscallCollector {
                                                at,
                                            })
                                        });
-                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), &Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start_time_after(ev.pid, &item, FILE_OPEN_FIXED), root: root_after::<1>(&item, FILE_OPEN_FIXED) });
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), start_after::<1>(&item, FILE_OPEN_FIXED, 0), &Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start_time_after(ev.pid, &item, FILE_OPEN_FIXED), root: root_after::<1>(&item, FILE_OPEN_FIXED) });
                                        let path = cstr(&ev.filename).to_string();
                                        let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
                                        if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
@@ -2244,7 +2273,7 @@ impl EbpfSyscallCollector {
                                                dirfd,
                                            })
                                        });
-                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), &Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()), root: root_after::<1>(&item, std::mem::size_of::<RawFileUnlinkEvent>()) });
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), start_after::<1>(&item, std::mem::size_of::<RawFileUnlinkEvent>(), 0), &Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()), root: root_after::<1>(&item, std::mem::size_of::<RawFileUnlinkEvent>()) });
                                        record_rotated_log_unlink(&ev, &item);
                                        let path = cstr(&ev.path).to_string();
                                        let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
@@ -2280,8 +2309,8 @@ impl EbpfSyscallCollector {
                                            })
                                        });
                                        let writer = Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start, root: root_after::<2>(&item, std::mem::size_of::<RawFileRenameEvent>()) };
-                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), &writer);
-                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), &writer);
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), start_after::<2>(&item, std::mem::size_of::<RawFileRenameEvent>(), 0), &writer);
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), start_after::<2>(&item, std::mem::size_of::<RawFileRenameEvent>(), 1), &writer);
                                        emit!(EventClass::Filesystem, EventAction::Rename, Severity::Info, EventData::FileRename(FileRenameData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,

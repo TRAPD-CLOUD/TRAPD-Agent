@@ -144,6 +144,54 @@ fn enable_root(bpf: &mut Ebpf) -> bool {
         && layout.set(22, 1, 0).is_ok()
 }
 
+/// From a task to the directory a relative path starts from: the current one
+/// or an open descriptor.
+const START: [Field; 17] = [
+    field("task_struct", "fs", FieldType::Pointer),
+    field("fs_struct", "pwd", FieldType::Struct("path")),
+    field("path", "mnt", FieldType::Pointer),
+    field("path", "dentry", FieldType::Pointer),
+    field("dentry", "d_inode", FieldType::Pointer),
+    field("inode", "i_sb", FieldType::Pointer),
+    field("inode", "i_ino", FieldType::Int(8)),
+    field("inode", "i_generation", FieldType::Int(4)),
+    field("super_block", "s_magic", FieldType::Int(8)),
+    field("super_block", "s_dev", FieldType::Int(4)),
+    field("mount", "mnt_id", FieldType::Int(4)),
+    field("task_struct", "files", FieldType::Pointer),
+    field("files_struct", "fdt", FieldType::Pointer),
+    field("fdtable", "max_fds", FieldType::Int(4)),
+    field("fdtable", "fd", FieldType::Pointer),
+    field("file", "f_path", FieldType::Struct("path")),
+    field("mount", "mnt", FieldType::Struct("vfsmount")),
+];
+
+/// `START_LAYOUT` slots 0 to 15: the offsets of [`START`], the mount id counted
+/// from the `vfsmount` the kernel hands around.
+fn start_slots(offsets: [u32; 17]) -> Option<[u32; 16]> {
+    let mut slots: [u32; 16] = offsets[..16].try_into().ok()?;
+    slots[10] = slots[10].checked_sub(offsets[16])?;
+    Some(slots)
+}
+
+/// Let file events say where a relative path starts (see
+/// [`super::watched_dirs`]). An older object has no such map.
+fn enable_start_dir(bpf: &mut Ebpf) -> bool {
+    let Some(slots) = kernel_btf::running_offsets(&START).and_then(start_slots) else {
+        return false;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("START_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return false;
+    };
+    (0u32..)
+        .zip(slots)
+        .all(|(slot, offset)| layout.set(slot, offset, 0).is_ok())
+        && layout.set(16, 1, 0).is_ok()
+}
+
 /// The task id, which differs from `tgid` for a thread.
 const PID: [Field; 1] = [field("task_struct", "pid", FieldType::Int(4))];
 
@@ -209,6 +257,11 @@ pub fn enable_start_time(bpf: &mut Ebpf) -> bool {
             "root directory of writers not available: short-lived writers stay unnamed in file events"
         );
     }
+    if enabled && !enable_start_dir(bpf) {
+        tracing::warn!(
+            "start directory of relative paths not available: their writers stay unnamed"
+        );
+    }
     enabled
 }
 
@@ -241,6 +294,9 @@ mod tests {
             let root = kernel_btf::running_offsets(&ROOT).expect("root directory");
             let [fs, mnt, dentry, ..] = root_slots(root).expect("the id follows the vfsmount");
             assert!(fs != 0 && mnt != dentry);
+            let start = kernel_btf::running_offsets(&START).expect("start directory");
+            let slots = start_slots(start).expect("the id follows the vfsmount");
+            assert!(slots[0] == fs && slots[11] != 0 && slots[10] != 0);
         }
     }
 

@@ -4,8 +4,8 @@
 //!   systemd-run --pipe --wait -p ProtectSystem=strict -p ProtectHome=read-only \
 //!     -E TRAPD_EBPF_PATH=... <test binary> --ignored --nocapture file_writer_lab
 //!
-//! Everything it creates is below `/tmp/trapd-lab-<pid>` and
-//! `/etc/trapd-lab-<pid>`.
+//! Everything it creates is below `trapd-lab-<pid>` in `/tmp`, `/etc` and
+//! `/dev/shm`.
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -18,6 +18,9 @@ use crate::collectors::Collector;
 use crate::config::AgentConfig;
 use crate::schema::{AgentEvent, EventData, FilesystemOperation};
 
+/// Tens of thousands of events per run, and millions of opens in the cost test,
+/// which an agent installed on the same machine records too: not next to one that
+/// is in use.
 const CHANGES: usize = 50;
 const BURST: usize = 3000;
 
@@ -250,28 +253,135 @@ fn write_everything(dir: &str, etc: &str) -> Expected {
 
 /// What one open for writing costs with the kernel side attached. The agent
 /// skips its own records, so nothing else runs per open.
-fn open_cost() {
+fn open_cost(what: &str, path: &str) {
     const OPENS: u32 = 50_000;
     let mut best = Duration::MAX;
     for _ in 0..20 {
         let start = std::time::Instant::now();
         for _ in 0..OPENS {
-            let null = std::fs::OpenOptions::new().write(true).open("/dev/null");
+            let null = std::fs::OpenOptions::new().write(true).open(path);
             drop(null.unwrap());
         }
         best = best.min(start.elapsed() / OPENS);
     }
-    println!("one open for writing and close, best of 20 rounds: {best:?}");
+    println!("one open for writing and close, {what}, best of 20 rounds: {best:?}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs root, eBPF and a mount namespace apart from PID 1's"]
-async fn file_writer_lab_names_the_right_writer() {
+/// Processes that name files from a directory. Blocks.
+fn write_relative(bases: &[(&'static [&'static str; 13], String)]) -> Expected {
+    let mut expected = Expected::default();
+    let own = std::process::id() as i32;
+    let sh = |script: String| run(&["sh", "-c", &script]);
+    let prepared = |path: &str| std::fs::write(on_host(path), b"prepared").unwrap();
+    for (cases, dir) in bases {
+        let [redirect, remove, two, moved, python, chroot, middle, last, dots, private, other, bound, held] =
+            cases;
+        // The sensor watches new directories a moment after they appear.
+        sh(format!(
+            "cd {dir} && mkdir sub real jail before && ln -s real middle && echo x > source && \
+             mkdir -p $(seq -f 'tree-%g' 0 {}) && cp /usr/bin/tee jail/ && \
+             for l in $(ldd /usr/bin/tee | grep -o '/[^ ]*'); do mkdir -p jail$(dirname $l); cp $l jail$l; done",
+            CHANGES - 1
+        ));
+        for i in 0..CHANGES {
+            for name in ["tree-{i}/f", "bound-{i}", "held-{i}", "other-{i}"] {
+                prepared(&format!("{dir}/{}", name.replace("{i}", &i.to_string())));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        for i in 0..CHANGES {
+            let pid = sh(format!("cd {dir} && echo x > redirect-{i}"));
+            expected.change(redirect, &format!("{dir}/redirect-{i}"), false, pid);
+            let pid = run(&["rm", "-r", &format!("{dir}/tree-{i}")]);
+            expected.change(remove, &format!("{dir}/tree-{i}/f"), true, pid);
+            expected.change(remove, &format!("{dir}/tree-{i}"), true, pid);
+            let pid = sh(format!("cd {dir} && exec cp source ./sub/two-{i}"));
+            expected.change(two, &format!("{dir}/sub/two-{i}"), false, pid);
+            let script = format!(
+                "import os; d = os.open('{dir}/sub', os.O_RDONLY); \
+                 os.close(os.open('fd-{i}', os.O_CREAT | os.O_WRONLY, dir_fd=d)); \
+                 os.rename('fd-{i}', 'fd-new-{i}', src_dir_fd=d, dst_dir_fd=d); \
+                 os.unlink('fd-new-{i}', dir_fd=d)"
+            );
+            let pid = run(&["python3", "-S", "-c", &script]);
+            for name in ["fd", "fd-new"] {
+                for deleted in [false, true] {
+                    expected.change(python, &format!("{dir}/sub/{name}-{i}"), deleted, pid);
+                }
+            }
+            // Its files are those of the host, whatever its root directory.
+            let script = format!("cd {dir}/jail && exec chroot . /tee inside-{i}");
+            let pid = sh(script);
+            expected.change(chroot, &format!("{dir}/jail/inside-{i}"), false, pid);
+            let pid = sh(format!("cd {dir} && echo x > middle/real-{i}"));
+            expected.change(middle, &format!("{dir}/real/real-{i}"), false, pid);
+            // Nobody sees `ln`; the shell only opens what the link leads to.
+            sh(format!(
+                "cd {dir} && ln -s source last-{i} && echo x > last-{i}"
+            ));
+            expected.change(last, &format!("{dir}/last-{i}"), false, own);
+            let pid = sh(format!("cd {dir}/sub && echo x > ../dots-{i}"));
+            expected.change(dots, &format!("{dir}/dots-{i}"), false, pid);
+            let script = format!("cd {dir} && exec tee private-{i}");
+            let pid = run(&["unshare", "-m", "sh", "-c", &script]);
+            expected.change(private, &format!("{dir}/private-{i}"), false, pid);
+        }
+        // The directory is renamed under a process that stands in it.
+        let pid = sh(format!(
+            "cd {dir}/before && mv {dir}/before {dir}/after && sleep 1 && i=0 && \
+             while [ $i -lt {CHANGES} ]; do echo x > in-$i; i=$((i+1)); sleep 0.02; done"
+        ));
+        for i in 0..CHANGES {
+            expected.change(moved, &format!("{dir}/after/in-{i}"), false, pid);
+        }
+        // This process changes the host's file through an old descriptor while
+        // others open something else by the same relative name.
+        let open = |name: &str| {
+            let path = on_host(&format!("{dir}/{name}"));
+            std::fs::OpenOptions::new().append(true).open(path).unwrap()
+        };
+        let files: Vec<_> = (0..CHANGES)
+            .map(|i| {
+                (
+                    i,
+                    ["other", "bound", "held"].map(|n| open(&format!("{n}-{i}"))),
+                )
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(3));
+        for (i, [mut other_file, mut bound_file, mut held_file]) in files {
+            use std::io::Write;
+            let script = format!("mount -t tmpfs none {dir} && cd {dir} && exec tee other-{i}");
+            run(&["unshare", "-m", "sh", "-c", &script]);
+            other_file.write_all(b"changed").unwrap();
+            expected.change(other, &format!("{dir}/other-{i}"), false, own);
+            let script = format!("cd {dir} && mount --bind source bound-{i} && exec tee bound-{i}");
+            run(&["unshare", "-m", "sh", "-c", &script]);
+            bound_file.write_all(b"changed").unwrap();
+            expected.change(bound, &format!("{dir}/bound-{i}"), false, own);
+            let script =
+                format!("cd {dir} && exec setpriv --reuid=65534 --clear-groups tee held-{i}");
+            let _ = host(&["sh", "-c", &script]).wait();
+            held_file.write_all(b"changed").unwrap();
+            expected.change(held, &format!("{dir}/held-{i}"), false, own);
+        }
+    }
+    expected
+}
+
+/// Run `work` in `dirs` next to both sensors, print who was named and check
+/// that nobody was named wrongly and the writers of `named` were named.
+async fn lab(
+    dirs: Vec<String>,
+    watched: Vec<String>,
+    named: &[&str],
+    work: impl FnOnce() -> Expected + Send + 'static,
+) {
     let ino = |ns: &str| std::fs::metadata(ns).unwrap().ino();
     assert_ne!(ino("/proc/self/ns/mnt"), ino("/proc/1/ns/mnt"));
-    let dir = format!("/tmp/trapd-lab-{}", std::process::id());
-    let etc = format!("/etc/trapd-lab-{}", std::process::id());
-    run(&["mkdir", "-m", "755", &dir, &etc]);
+    let mut args = vec!["mkdir", "-m", "755"];
+    args.extend(dirs.iter().map(String::as_str));
+    run(&args);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(262_144);
     let syscalls = tx.clone();
@@ -283,7 +393,7 @@ async fn file_writer_lab_names_the_right_writer() {
     });
     let cfg = Arc::new(RwLock::new(AgentConfig {
         fim_enabled: false,
-        fim_paths: vec![etc.clone()],
+        fim_paths: watched,
         ..AgentConfig::default()
     }));
     tokio::spawn(async move {
@@ -294,12 +404,8 @@ async fn file_writer_lab_names_the_right_writer() {
     });
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    let work = {
-        let (dir, etc) = (dir.clone(), etc.clone());
-        tokio::task::spawn_blocking(move || write_everything(&dir, &etc))
-    };
+    let mut work = tokio::task::spawn_blocking(work);
     let mut events = Vec::new();
-    let mut work = std::pin::pin!(work);
     let expected = loop {
         tokio::select! {
             done = &mut work => break done,
@@ -310,21 +416,34 @@ async fn file_writer_lab_names_the_right_writer() {
     while let Ok(Some(event)) = tokio::time::timeout_at(end, rx.recv()).await {
         events.push(event);
     }
-    run(&["rm", "-rf", &dir, &etc]);
+    let mut args = vec!["rm", "-rf"];
+    args.extend(dirs.iter().map(String::as_str));
+    run(&args);
 
     let expected = expected.unwrap();
     let tally = tally(&expected, &events);
-    println!("{:<45} {:>6} {:>6} {:>6}", "case", "right", "none", "wrong");
+    println!("{:<50} {:>6} {:>6} {:>6}", "case", "right", "none", "wrong");
     for case in &expected.order {
         let [right, none, wrong] = tally.get(case).copied().unwrap_or_default();
-        println!("{case:<45} {right:>6} {none:>6} {wrong:>6}");
+        println!("{case:<50} {right:>6} {none:>6} {wrong:>6}");
     }
     for case in &expected.order {
         let [right, none, wrong] = tally.get(case).copied().unwrap_or_default();
         assert!(right + none > 0, "{case}: no event");
         assert_eq!(wrong, 0, "{case}");
     }
-    for case in [
+    for case in named {
+        let [right, none, _] = tally[case];
+        assert!(right * 100 >= (right + none) * 95, "{case}: {none} unnamed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root, eBPF and a mount namespace apart from PID 1's"]
+async fn file_writer_lab_names_the_right_writer() {
+    let dir = format!("/tmp/trapd-lab-{}", std::process::id());
+    let etc = format!("/etc/trapd-lab-{}", std::process::id());
+    let named = [
         "tee",
         "cp",
         "cp in /etc",
@@ -334,10 +453,56 @@ async fn file_writer_lab_names_the_right_writer() {
         "sh redirect",
         "path with /./",
         "long-running shell",
-    ] {
-        let [right, none, _] = tally[case];
-        assert!(right * 100 >= (right + none) * 95, "{case}: {none} unnamed");
-    }
+    ];
+    lab(
+        vec![dir.clone(), etc.clone()],
+        vec![etc.clone()],
+        &named,
+        move || write_everything(&dir, &etc),
+    )
+    .await;
+}
+
+macro_rules! relative_cases {
+    ($on:literal) => {
+        [
+            concat!("cd, sh redirect", $on),
+            concat!("rm -r", $on),
+            concat!("cd, cp to ./sub/x", $on),
+            concat!("directory renamed under the writer", $on),
+            concat!("create, rename, unlink by descriptor", $on),
+            concat!("chroot, relative", $on),
+            concat!("symbolic link on the way", $on),
+            concat!("symbolic link created, then written", $on),
+            concat!("../x", $on),
+            concat!("same file from a private namespace", $on),
+            concat!("other file: tmpfs over the directory", $on),
+            concat!("other file: bind mount over the name", $on),
+            concat!("refused relative open, old descriptor", $on),
+        ]
+    };
+}
+/// The first ones are to be named.
+const RELATIVE_NAMED: usize = 6;
+const ON_ETC: [&str; 13] = relative_cases!(" (/etc)");
+const ON_TMPFS: [&str; 13] = relative_cases!(" (tmpfs)");
+
+/// ext4 or XFS below `/etc`, tmpfs below `/dev/shm`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs root, eBPF and a mount namespace apart from PID 1's"]
+async fn file_writer_lab_names_writers_of_relative_paths() {
+    let etc = format!("/etc/trapd-lab-{}", std::process::id());
+    let shm = format!("/dev/shm/trapd-lab-{}", std::process::id());
+    let dirs = vec![etc.clone(), shm.clone()];
+    let named: Vec<_> = [ON_ETC, ON_TMPFS]
+        .iter()
+        .flat_map(|cases| &cases[..RELATIVE_NAMED])
+        .copied()
+        .collect();
+    lab(dirs.clone(), dirs, &named, move || {
+        write_relative(&[(&ON_ETC, etc), (&ON_TMPFS, shm)])
+    })
+    .await;
 }
 
 /// Measures only. With the object of an earlier version it shows the cost
@@ -356,7 +521,9 @@ async fn cost_of_naming_a_writer() {
     tokio::time::sleep(Duration::from_secs(4)).await;
     tokio::task::spawn_blocking(|| {
         use super::mount_view::{MountViews, RootMount};
-        open_cost();
+        std::env::set_current_dir("/dev").unwrap();
+        open_cost("full path", "/dev/null");
+        open_cost("relative path", "null");
         let start = std::time::Instant::now();
         let mut views = MountViews::new();
         println!("reading both mount tables: {:?}", start.elapsed());

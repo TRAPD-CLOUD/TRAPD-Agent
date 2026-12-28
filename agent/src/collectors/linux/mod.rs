@@ -33,4 +33,5 @@ mod mount_view;
 mod task_layout;
 mod tls_flow;
 pub mod tracepoint_layout;
+mod watched_dirs;
 mod writer_image;
