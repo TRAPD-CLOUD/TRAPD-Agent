@@ -326,8 +326,44 @@ fn sent_monotonic_ns(record: &serde_json::Value, boot_id: &str) -> Option<u64> {
         .checked_mul(1_000)
 }
 
+/// Start time of the process `pid` that wrote a record at `sent_ns`.
+///
+/// `journalctl` hands a record on about a quarter of a second late. A logon that
+/// runs one command, or is refused, is over by then and `/proc` has nothing, so
+/// the last process the kernel reported under this PID is asked next. It is the
+/// writer if it started before the record, because a later holder of the PID
+/// would have been reported after it.
+fn journal_writer_start(pid: i32, sent_ns: Option<u64>) -> Option<u64> {
+    let ticks_per_second = trapd_platform::procstart::start_time_units_per_second()?;
+    writer_start(
+        crate::telemetry::identity::process_start_time(pid),
+        sent_ns,
+        ticks_per_second,
+    )
+    .or_else(|| {
+        let known = crate::telemetry::generation::last_start(pid);
+        ended_writer_start(known, sent_ns, ticks_per_second)
+    })
+}
+
+/// [`writer_start`] for a process that is gone. It must also have started within
+/// [`ENDED_WRITER_AGE_SECS`]: should the kernel's report of a later holder be
+/// lost, all PIDs would have to go round in that time for a wrong answer.
+fn ended_writer_start(
+    start: Option<u64>,
+    sent_ns: Option<u64>,
+    ticks_per_second: u64,
+) -> Option<u64> {
+    let start = writer_start(start, sent_ns, ticks_per_second)?;
+    let age = (sent_ns? / 1_000_000_000).checked_sub(start / ticks_per_second)?;
+    (age <= ENDED_WRITER_AGE_SECS).then_some(start)
+}
+
+/// sshd ends a connection that has not logged on after 120 s (`LoginGraceTime`).
+const ENDED_WRITER_AGE_SECS: u64 = 150;
+
 /// Start time of the process that wrote a record at `sent_ns`, given the start
-/// time `start` its PID reads now.
+/// time `start` a process under its PID has.
 ///
 /// A PID has one holder at a time. If the present one had started by the time
 /// the record was sent, it is the writer; a later start is a reused PID. The
@@ -484,11 +520,7 @@ async fn follow_journal_once(
             hostname.into(),
         ) {
             let event = with_reporter(event, &rec.identifier, rec.pid, |pid| {
-                writer_start(
-                    crate::telemetry::identity::process_start_time(pid),
-                    rec.sent_ns,
-                    trapd_platform::procstart::start_time_units_per_second()?,
-                )
+                journal_writer_start(pid, rec.sent_ns)
             });
             if tx.send(event).await.is_err() {
                 return Ok(true);
@@ -979,6 +1011,32 @@ mod tests {
         assert_eq!(writer_start(Some(8_000), None, 100), None);
         assert_eq!(writer_start(Some(8_000), sent, 0), None);
         assert_eq!(writer_start(Some(u64::MAX), sent, 100), None);
+    }
+
+    #[test]
+    fn an_ended_process_wrote_the_record_only_if_it_started_shortly_before() {
+        let sent = Some(1_000_000_000_000);
+        assert_eq!(ended_writer_start(Some(99_990), sent, 100), Some(99_990));
+        assert_eq!(ended_writer_start(Some(85_000), sent, 100), Some(85_000));
+        assert_eq!(ended_writer_start(Some(84_899), sent, 100), None, "too old");
+        assert_eq!(ended_writer_start(Some(100_000), sent, 100), None, "later");
+        assert_eq!(ended_writer_start(None, sent, 100), None);
+        assert_eq!(ended_writer_start(Some(99_990), None, 100), None);
+        assert_eq!(ended_writer_start(Some(99_990), sent, 0), None);
+    }
+
+    #[test]
+    fn a_logon_that_is_over_keeps_the_start_the_kernel_reported() {
+        // No process can have this PID (above the kernel's PID_MAX_LIMIT).
+        let pid = 0x40_0001;
+        let hz = trapd_platform::procstart::start_time_units_per_second().unwrap();
+        let start = 5_000 * hz;
+        let sent = Some(5_001_000_000_000);
+        assert_eq!(journal_writer_start(pid, sent), None);
+        crate::telemetry::generation::from_kernel(pid, start, 5_000_000_000_001);
+        assert_eq!(journal_writer_start(pid, sent), Some(start));
+        assert_eq!(journal_writer_start(pid, Some(4_999_000_000_000)), None);
+        assert_eq!(journal_writer_start(pid, None), None);
     }
 
     #[test]
