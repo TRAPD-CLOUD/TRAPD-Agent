@@ -90,7 +90,20 @@ no BTF or the eBPF object is too old. The agent then has no kernel start time th
 | before 5.5, e.g. 4.18 (EL 8, glibc 2.28) | `real_start_time` instead of `start_boottime` | open |
 | 5.10 (Debian 11) | first long-term kernel with `start_boottime` and time namespaces | open |
 | 5.14 (EL 9) | vendor kernel with backports | open |
-| 6.x (Ubuntu 22.04 / 24.04, Debian 12) | current distributions | open |
+| 5.15.0-208 (Ubuntu 22.04) | long-term kernel of a supported distribution | `pass`, 2026-12-28 |
+| 6.8.0-1077-azure (Ubuntu 22.04) | current distribution | `pass`, 2026-12-28 |
+| 6.x of Ubuntu 24.04 and Debian 12 | current distributions | open |
+
+Both runs of 2026-12-28 used one lab VM (glibc 2.35, `CLK_TCK` 100, BTF) and an
+unsigned build of 0.8.8 with #484 and #485. An agent was installed and running
+beside the script, so they are not from a clean VM. Against that running agent,
+400 pairs of processes with one PID were forced on each kernel. No stored key of
+boot id, PID and start time named two programs:
+
+| Kernel | Pairs in one tick | Second process stored without a start time |
+|---|---|---|
+| 5.15.0-208 | 368 | 368 |
+| 6.8.0-1077-azure | 358 | 358 |
 
 Kernels 5.10 and EL 8's 4.18 have time namespaces but do not add the offset to
 the start times in `/proc`; 5.14 and 6.8 do. The agent measures this, so the
