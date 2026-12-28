@@ -56,9 +56,9 @@ const BOOT_TIME_TOLERANCE: u64 = 20_000_000;
 const EARLIEST_BOOT: u64 = 134_116_992_000_000_000;
 
 /// Whether the persisted identity is used when `TRAPD_PERSISTED_BOOT_ID` is not
-/// set. Off until TRAPD#669 has validated the method on hardware (standby,
-/// hibernate and Fast Startup are unmeasured); set it to `true` then.
-const ENABLED_BY_DEFAULT: bool = false;
+/// set. On by decision of the owner (2026-12-28), before the hardware validation
+/// of TRAPD#669: standby, hibernate and Fast Startup are unmeasured.
+const ENABLED_BY_DEFAULT: bool = true;
 
 /// `TRAPD_PERSISTED_BOOT_ID` as a decision; anything unclear is the default.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -642,12 +642,12 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_set() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("maybe")] {
-            assert!(!enabled(off), "{off:?}");
+    fn the_boot_is_kept_unless_switched_off() {
+        for off in ["0", " false ", "NO", "off"] {
+            assert!(!enabled(Some(off)), "{off}");
         }
-        for on in ["1", " true ", "YES", "on"] {
-            assert!(enabled(Some(on)), "{on}");
+        for on in [None, Some(""), Some("maybe"), Some("1"), Some("on")] {
+            assert!(enabled(on), "{on:?}");
         }
     }
 

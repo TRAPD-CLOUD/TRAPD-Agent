@@ -15,7 +15,7 @@ This repository contains the Linux TRAPD telemetry and response agent. Use this 
 ## Important Paths
 
 - `crates/trapd-platform/src/{lib.rs,paths/,procstart.rs,winacl.rs}`: filesystem layout, atomic/bounded file I/O, the process start-time stamp (`procstart`, re-exported as `telemetry::identity::process_start_time`) and Windows ACL helpers (`paths`, `winacl`; the agent aliases them at its crate root so `crate::paths` / `crate::winacl` still resolve).
-- `agent/src/telemetry/boot_session.rs`: persisted UUID per Windows boot (decision logic pure, opt-in with `TRAPD_PERSISTED_BOOT_ID=1`); see *Process identity on Windows*.
+- `agent/src/telemetry/boot_session.rs`: persisted UUID per Windows boot (decision logic pure, off with `TRAPD_PERSISTED_BOOT_ID=0`); see *Process identity on Windows*.
 - `crates/trapd-schema/src/lib.rs`: primary telemetry event envelope and event payload schemas.
 - `agent/src/enrollment/mod.rs`: first-run enrollment request/response and persisted credentials.
 - `agent/src/heartbeat/mod.rs`: heartbeat payload schema; `process_identity.rs`: unit and scope of the emitted process identities.
@@ -698,11 +698,11 @@ report completed, typically of a process that ended before the agent's ETW sessi
 started, the PID of any other event-log record, ETW events whose process was gone
 and whose stop record never came, and registry changes without a proven writer.
 
-**`boot_id`.** Windows has no boot UUID. By default the agent mints a random one
-per process and marks it `boot_id_scope = "agent_process"`. With
-`TRAPD_PERSISTED_BOOT_ID=1` (`agent.env`) it keeps one UUID per boot in
-`<state>/boot_identity.json` (`telemetry::boot_session`); `boot_id` then
-survives agent restart, update and rollback, and `boot_id_scope` is absent.
+**`boot_id`.** Windows has no boot UUID, so the agent keeps one UUID per boot in
+`<state>/boot_identity.json` (`telemetry::boot_session`); `boot_id` survives agent
+restart, update and rollback, and `boot_id_scope` is absent. With
+`TRAPD_PERSISTED_BOOT_ID=0` (`agent.env`) it mints a random one per process instead
+and marks it `boot_id_scope = "agent_process"`.
 
 - The record is valid for the running boot only when the prefetcher boot counter
   (`PrefetchParameters\BootId`) is equal *and* the boot start time agrees within
@@ -718,12 +718,9 @@ survives agent restart, update and rollback, and `boot_id_scope` is absent.
 - `monotonic_timestamp_ns` counts from the start of the agent process on
   Windows, so order by it only within one `run_id`.
 
-It is off by default because ADR B-0025 D2 makes the method binding only after
-TRAPD#669, and standby, hibernate and Fast Startup are unmeasured. After that
-validation, switch it on for everyone with
-`ENABLED_BY_DEFAULT = true` in `boot_session.rs`; `TRAPD_PERSISTED_BOOT_ID=0`
-then switches it off. Procedure:
-`docs/process-identity-validation-windows.md`.
+It is on by default by decision of the owner (2026-12-28), ahead of the hardware
+validation that ADR B-0025 D2 asks for: standby, hibernate and Fast Startup are
+unmeasured. Procedure for that: `docs/process-identity-validation-windows.md`.
 
 ### Partial enrichment
 
