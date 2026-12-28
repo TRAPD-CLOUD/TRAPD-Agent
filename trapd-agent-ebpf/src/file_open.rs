@@ -4,7 +4,7 @@ use aya_ebpf::{
         bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{kprobe, map, tracepoint},
-    maps::{Array, HashMap, RingBuf},
+    maps::{Array, HashMap, LruHashMap, RingBuf},
     programs::{ProbeContext, TracePointContext},
     EbpfContext,
 };
@@ -37,6 +37,9 @@ pub struct FileOpenEvent {
     pub dirfd: [u8; 4],
     /// `bpf_ktime_get_ns()` at the call, native-endian. Appended.
     pub at_ns: [u8; 8],
+    /// Root directory of the caller (`task::current_root_mount_into`),
+    /// native-endian. Appended after `at_ns`.
+    pub root_mount: [u8; 8],
 }
 
 // ── Honeytoken access kinds ─────────────────────────────────────────────────
@@ -196,6 +199,17 @@ pub struct FdToken {
 #[map]
 static HT_OPEN_PENDING: HashMap<u64, FdToken> = HashMap::<u64, FdToken>::with_max_entries(4096, 0);
 
+/// Path argument (user pointer) of the write open a thread is in, by
+/// `pid_tgid`; 0 for any other open. The entry of a thread is written in place:
+/// replacing it would cost more than the rest of the report.
+#[map]
+static WRITE_OPEN_PATHS: LruHashMap<u64, u64> = LruHashMap::with_max_entries(4096, 0);
+
+/// Paths of write opens the kernel refused. Such an open was reported at its
+/// entry like any other, but its process changed nothing.
+#[map]
+static REFUSED_OPENS: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
+
 /// Inode matches are candidates until the open syscall succeeds.
 #[map]
 static HT_INODE_PENDING: HashMap<u64, FdToken> = HashMap::<u64, FdToken>::with_max_entries(4096, 0);
@@ -314,6 +328,33 @@ fn stash_open_pending(path: &[u8; PATH_LEN], flags: u64) {
             crate::dropcount::record_drop(crate::dropcount::SLOT_HONEYTOKEN);
         }
     }
+}
+
+/// On the exit of an open: report the path of a write open that failed.
+#[inline(always)]
+fn report_refused_open(ctx: &TracePointContext) {
+    match unsafe { ctx.read_at::<i64>(crate::tp::sys(16)) } {
+        Ok(ret) if ret < 0 => {}
+        _ => return,
+    }
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let Some(current) = WRITE_OPEN_PATHS.get_ptr_mut(&pid_tgid) else {
+        return;
+    };
+    let uptr = unsafe { *current };
+    if uptr == 0 {
+        return;
+    }
+    unsafe { *current = 0 };
+    let Some(mut entry) = REFUSED_OPENS.reserve::<[u8; PATH_LEN]>(0) else {
+        crate::dropcount::record_drop(crate::dropcount::SLOT_FILE_OPEN);
+        return;
+    };
+    let path = unsafe { entry.assume_init_mut() };
+    if unsafe { bpf_probe_read_user_str_bytes(uptr as *const u8, path) }.is_err() {
+        path[0] = 0;
+    }
+    entry.submit(0);
 }
 
 /// Back half of the correlation: on the exit of a token `open`, bind the
@@ -467,6 +508,10 @@ pub(crate) fn open_enter(
 ) -> Result<(), i64> {
     let _ = HT_INODE_PENDING.remove(&bpf_get_current_pid_tgid());
     let _ = HT_OPEN_PENDING.remove(&bpf_get_current_pid_tgid());
+    let write_open = WRITE_OPEN_PATHS.get_ptr_mut(&bpf_get_current_pid_tgid());
+    if let Some(current) = write_open {
+        unsafe { *current = 0 };
+    }
     if filename_uptr == 0 {
         return Ok(());
     }
@@ -511,6 +556,13 @@ pub(crate) fn open_enter(
         return Ok(());
     }
 
+    match write_open {
+        Some(current) => unsafe { *current = filename_uptr },
+        None => {
+            let _ = WRITE_OPEN_PATHS.insert(&bpf_get_current_pid_tgid(), &filename_uptr, 0);
+        }
+    }
+
     let mut entry = match FILE_OPEN_EVENTS.reserve::<FileOpenEvent>(0) {
         Some(e) => e,
         None => {
@@ -531,6 +583,8 @@ pub(crate) fn open_enter(
     unsafe { crate::task::current_image_into(ev.exe_dev.as_mut_ptr()) };
     ev.dirfd = (dirfd as u32).to_ne_bytes();
     ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
+    // SAFETY: root_mount is 8 bytes of the record.
+    unsafe { crate::task::current_root_mount_into(ev.root_mount.as_mut_ptr()) };
 
     entry.submit(0);
     Ok(())
@@ -656,6 +710,7 @@ pub fn sys_enter_linkat(ctx: TracePointContext) -> u32 {
 ///   offset 16 │ i64  ret   (the new fd, or a negative errno)
 #[tracepoint]
 pub fn sys_exit_openat(ctx: TracePointContext) -> u32 {
+    report_refused_open(&ctx);
     resolve_open_exit(&ctx);
     0
 }
@@ -663,6 +718,7 @@ pub fn sys_exit_openat(ctx: TracePointContext) -> u32 {
 /// Tracepoint: syscalls/sys_exit_open (legacy open; best-effort attach).
 #[tracepoint]
 pub fn sys_exit_open(ctx: TracePointContext) -> u32 {
+    report_refused_open(&ctx);
     resolve_open_exit(&ctx);
     0
 }
@@ -670,6 +726,7 @@ pub fn sys_exit_open(ctx: TracePointContext) -> u32 {
 /// Tracepoint: syscalls/sys_exit_openat2 (kernel ≥ 5.6; best-effort attach).
 #[tracepoint]
 pub fn sys_exit_openat2(ctx: TracePointContext) -> u32 {
+    report_refused_open(&ctx);
     resolve_open_exit(&ctx);
     0
 }

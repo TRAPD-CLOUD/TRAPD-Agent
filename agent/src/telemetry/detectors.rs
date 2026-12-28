@@ -856,7 +856,8 @@ mod tests {
         let allowed = [
             "collectors/supervisor.rs",
             "collectors/windows/sensor_supervisor.rs",
-            // Compiled for tests only: the lab run needs the real sensor.
+            // Compiled for tests only: the lab runs need the real sensors.
+            "collectors/linux/file_writer_lab.rs",
             "prevention/engine/ransomware_lab_tests.rs",
             // This test's own pattern literal.
             "telemetry/detectors.rs",

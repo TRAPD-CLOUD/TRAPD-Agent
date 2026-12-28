@@ -102,6 +102,48 @@ fn enable_image_owner(bpf: &mut Ebpf) -> bool {
         && layout.set(16, 1, 0).is_ok()
 }
 
+/// From a task to the mount its root directory is the top of.
+const ROOT: [Field; 7] = [
+    field("task_struct", "fs", FieldType::Pointer),
+    field("fs_struct", "root", FieldType::Struct("path")),
+    field("path", "mnt", FieldType::Pointer),
+    field("path", "dentry", FieldType::Pointer),
+    field("vfsmount", "mnt_root", FieldType::Pointer),
+    field("mount", "mnt", FieldType::Struct("vfsmount")),
+    field("mount", "mnt_id", FieldType::Int(4)),
+];
+
+/// `TASK_LAYOUT` slots 17 to 21: `task_struct.fs`, `fs->root.mnt`,
+/// `fs->root.dentry`, `vfsmount.mnt_root`, and from the `vfsmount` within a
+/// `mount` to its id.
+fn root_slots([fs, root, mnt, dentry, top, inner, id]: [u32; 7]) -> Option<[u32; 5]> {
+    Some([
+        fs,
+        root.checked_add(mnt)?,
+        root.checked_add(dentry)?,
+        top,
+        id.checked_sub(inner)?,
+    ])
+}
+
+/// Let file events say which root directory their process has (see
+/// [`super::mount_view`]). An older object has no slots 17 to 22.
+fn enable_root(bpf: &mut Ebpf) -> bool {
+    let Some(slots) = kernel_btf::running_offsets(&ROOT).and_then(root_slots) else {
+        return false;
+    };
+    let Some(mut layout) = bpf
+        .map_mut("TASK_LAYOUT")
+        .and_then(|m| Array::<_, u32>::try_from(m).ok())
+    else {
+        return false;
+    };
+    (17u32..)
+        .zip(slots)
+        .all(|(slot, offset)| layout.set(slot, offset, 0).is_ok())
+        && layout.set(22, 1, 0).is_ok()
+}
+
 /// The task id, which differs from `tgid` for a thread.
 const PID: [Field; 1] = [field("task_struct", "pid", FieldType::Int(4))];
 
@@ -162,6 +204,11 @@ pub fn enable_start_time(bpf: &mut Ebpf) -> bool {
     if enabled && !(enable_image(bpf) && enable_image_owner(bpf)) {
         tracing::debug!("program file identity not available for eBPF events");
     }
+    if enabled && !enable_root(bpf) {
+        tracing::warn!(
+            "root directory of writers not available: short-lived writers stay unnamed in file events"
+        );
+    }
     enabled
 }
 
@@ -191,6 +238,9 @@ mod tests {
             kernel_btf::running_offsets(&IMAGE_OWNER).expect("inode mode and owner");
             let [pid] = kernel_btf::running_offsets(&PID).expect("pid");
             assert!(pid != 0 && pid != offsets[7]);
+            let root = kernel_btf::running_offsets(&ROOT).expect("root directory");
+            let [fs, mnt, dentry, ..] = root_slots(root).expect("the id follows the vfsmount");
+            assert!(fs != 0 && mnt != dentry);
         }
     }
 
