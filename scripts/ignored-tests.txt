@@ -21,6 +21,7 @@ ebpf agent/src/prevention/engine/ransomware_lab_tests.rs::ransomware_lab_attacks
 ebpf agent/src/prevention/engine/ransomware_lab_tests.rs::ransomware_lab_everyday_programs_survive
 mount-namespace agent/src/collectors/linux/ebpf_exec.rs::programs_of_the_host_are_hashed_after_their_exit
 mount-namespace agent/src/collectors/linux/file_writer_lab.rs::file_writer_lab_names_the_right_writer
+mount-namespace agent/src/collectors/linux/file_writer_lab.rs::file_writer_lab_names_writers_of_relative_paths
 network-namespace agent/src/prevention/engine/ioc_tests.rs::native_linux_ioc_blocks_are_lifted_by_nft_and_iptables
 live-host agent/src/rootkit/hidden_file.rs::a_freshly_created_file_is_found_in_its_listing
 live-host agent/src/rootkit/hidden_file.rs::both_enumerations_agree_on_a_real_directory

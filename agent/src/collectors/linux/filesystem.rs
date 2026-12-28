@@ -210,8 +210,7 @@ fn watch_roots(
         );
     }
 
-    let mut wd_map: std::collections::HashMap<inotify::WatchDescriptor, String> =
-        std::collections::HashMap::new();
+    let mut wd_map = WatchMap::new();
 
     // FIM configuration governs both periodic hashing and real-time
     // notifications; the remaining roots exist only for their named detections.
@@ -305,7 +304,7 @@ fn watch_roots(
             }
             if event.mask.contains(EventMask::IGNORED) {
                 if let Some(gone) = wd_map.remove(&event.wd) {
-                    trees.forget(&gone);
+                    trees.forget(&gone.path);
                 }
                 continue;
             }
@@ -314,9 +313,12 @@ fn watch_roots(
                 None => continue,
             };
             let path = match &event.name {
-                Some(name) => format!("{dir}/{}", name.to_string_lossy()),
-                None => dir.to_string(),
+                Some(name) => format!("{}/{}", dir.path, name.to_string_lossy()),
+                None => dir.path.clone(),
             };
+            let entry = event
+                .name
+                .and_then(|name| Some(dir.id?.entry(name.to_str()?)));
             let mask = event.mask;
             if mask.contains(EventMask::ISDIR) && mask.contains(EventMask::MOVED_FROM) {
                 trees.remove_subtree(&mut inotify, &mut wd_map, &path);
@@ -449,6 +451,13 @@ fn watch_roots(
                     EventAction::Delete => FilesystemOperation::Deleted,
                     _ => unreachable!("mask_to_action only returns filesystem actions"),
                 };
+                let changed = Changed {
+                    entry,
+                    // Opening a symbolic link for writing changes what it
+                    // leads to, not the link.
+                    link: operation == FilesystemOperation::Created
+                        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()),
+                };
                 let event = AgentEvent::new(
                     agent_id.to_string(),
                     hostname.to_string(),
@@ -469,7 +478,7 @@ fn watch_roots(
                         content_kind: None,
                     }),
                 );
-                if pending.push(event, Instant::now(), |ev| send(tx, ev)) {
+                if pending.push(event, changed, Instant::now(), |ev| send(tx, ev)) {
                     return Ok(WatchEnd::PipelineClosed);
                 }
             }
@@ -500,6 +509,15 @@ const WRITER_FRESHNESS: Duration = Duration::from_secs(2);
 /// Notifications held at most; beyond, the oldest is sent without waiting.
 const MAX_PENDING: usize = 1024;
 
+/// What a notification says about its file beyond the path.
+#[derive(Default)]
+struct Changed {
+    /// Directory and name, see [`super::watched_dirs`].
+    entry: Option<String>,
+    /// It is a symbolic link.
+    link: bool,
+}
+
 /// Change notifications awaiting their writer, in arrival order. Every
 /// notification is held for the full [`ATTRIBUTION_WAIT`], even when a stamp
 /// is already cached: that stamp could belong to an earlier writer while the
@@ -507,8 +525,8 @@ const MAX_PENDING: usize = 1024;
 /// shows whether the writer is unambiguous. FIFO, so per-path order is kept.
 #[derive(Default)]
 struct PendingChanges {
-    /// (notification read at, event)
-    queue: VecDeque<(Instant, AgentEvent)>,
+    /// (notification read at, event, its file)
+    queue: VecDeque<(Instant, AgentEvent, Changed)>,
 }
 
 impl PendingChanges {
@@ -516,19 +534,20 @@ impl PendingChanges {
     fn push(
         &mut self,
         event: AgentEvent,
+        changed: Changed,
         now: Instant,
         mut send: impl FnMut(AgentEvent) -> bool,
     ) -> bool {
         if self.queue.len() >= MAX_PENDING {
             // Sent before its window closed: the writer is not known to be
             // unique yet, so the notification leaves unattributed.
-            if let Some((_, oldest)) = self.queue.pop_front() {
+            if let Some((_, oldest, _)) = self.queue.pop_front() {
                 if send(oldest) {
                     return true;
                 }
             }
         }
-        self.queue.push_back((now, event));
+        self.queue.push_back((now, event, changed));
         self.flush(now, send)
     }
 
@@ -538,12 +557,12 @@ impl PendingChanges {
         while self
             .queue
             .front()
-            .is_some_and(|(seen, _)| *seen + ATTRIBUTION_WAIT <= now)
+            .is_some_and(|(seen, ..)| *seen + ATTRIBUTION_WAIT <= now)
         {
-            let Some((seen, mut event)) = self.queue.pop_front() else {
+            let Some((seen, mut event, changed)) = self.queue.pop_front() else {
                 break;
             };
-            attach_writer(&mut event, seen, now);
+            attach_writer(&mut event, &changed, seen, now);
             if send(event) {
                 return true;
             }
@@ -553,7 +572,7 @@ impl PendingChanges {
 
     /// Milliseconds until the front notification is due, if any.
     fn wait_ms(&self, now: Instant) -> Option<i32> {
-        let (seen, _) = self.queue.front()?;
+        let (seen, ..) = self.queue.front()?;
         let ms = (*seen + ATTRIBUTION_WAIT)
             .saturating_duration_since(now)
             .as_millis();
@@ -566,7 +585,7 @@ impl PendingChanges {
 /// what the kernel recorded with the access (pid, start time, ids and comm):
 /// nothing is read from `/proc` afterwards, because the pid may have been
 /// reused by then.
-fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
+fn attach_writer(event: &mut AgentEvent, changed: &Changed, seen: Instant, now: Instant) {
     use crate::detection::file_actor::WriteOp;
     let EventData::Filesystem(d) = &mut event.data else {
         return;
@@ -575,6 +594,7 @@ fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
         return;
     }
     let ops: &[WriteOp] = match d.operation {
+        FilesystemOperation::Created if changed.link => &[WriteOp::Rename],
         FilesystemOperation::Created | FilesystemOperation::Modified => {
             &[WriteOp::Open, WriteOp::Rename]
         }
@@ -582,7 +602,9 @@ fn attach_writer(event: &mut AgentEvent, seen: Instant, now: Instant) {
     };
     let from = seen.checked_sub(WRITER_FRESHNESS).unwrap_or(seen);
     let until = now.min(seen + ATTRIBUTION_WAIT);
-    if let Some(writer) = crate::detection::file_actor::attribute(&d.path, ops, from, until) {
+    let entry = changed.entry.as_deref();
+    if let Some(writer) = crate::detection::file_actor::attribute(&d.path, entry, ops, from, until)
+    {
         d.actor = Some(writer);
         d.actor_evidence = Some(FileActorEvidence::Kernel);
     }
@@ -651,6 +673,59 @@ const MAX_WATCHES_PER_ROOT: usize = 4096;
 /// memory when a user fills one directory with huge numbers of children.
 const MAX_ENTRIES_SCANNED_PER_TREE: usize = 65_536;
 
+/// A watched directory. While it is in a [`WatchMap`] it is also known to
+/// [`super::watched_dirs`].
+struct WatchedDir {
+    path: String,
+    /// `None` when the file system does not identify it.
+    id: Option<super::watched_dirs::DirId>,
+}
+
+impl WatchedDir {
+    fn new(path: String, id: Option<super::watched_dirs::DirId>) -> Self {
+        if let Some(id) = id {
+            super::watched_dirs::add(&path, id);
+        }
+        Self { path, id }
+    }
+}
+
+impl Drop for WatchedDir {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            super::watched_dirs::remove(&self.path, id);
+        }
+    }
+}
+
+type WatchMap = std::collections::HashMap<inotify::WatchDescriptor, WatchedDir>;
+
+/// Watch the directory at `path` and say which one that is. The watch goes to
+/// the opened directory, so both are about the same one even if `path` is being
+/// replaced.
+fn watch_dir(
+    inotify: &mut Inotify,
+    path: &str,
+) -> std::io::Result<(inotify::WatchDescriptor, Option<super::watched_dirs::DirId>)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path);
+    // Files are roots too, and a directory may refuse to be read.
+    let Some((dir, id)) = opened
+        .ok()
+        .and_then(|dir| super::watched_dirs::DirId::of(&dir).map(|id| (dir, id)))
+    else {
+        return Ok((inotify.watches().add(path, WATCH_MASK)?, None));
+    };
+    let wd = inotify
+        .watches()
+        .add(format!("/proc/self/fd/{}", dir.as_raw_fd()), WATCH_MASK)?;
+    Ok((wd, Some(id)))
+}
+
 /// Bounded recursive inotify watches, accounted per configured root.
 #[derive(Default)]
 struct WatchTrees {
@@ -683,22 +758,17 @@ impl WatchTrees {
     /// moved inodes without sending `IGNORED`, so without this the old paths
     /// would stay mapped and keep consuming the root's budget. If `dir` moved
     /// within a root, the matching `MOVED_TO` re-adds it at its new path.
-    fn remove_subtree(
-        &mut self,
-        inotify: &mut Inotify,
-        wd_map: &mut std::collections::HashMap<inotify::WatchDescriptor, String>,
-        dir: &str,
-    ) {
+    fn remove_subtree(&mut self, inotify: &mut Inotify, wd_map: &mut WatchMap, dir: &str) {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
         let gone: Vec<_> = wd_map
             .iter()
-            .filter(|(_, p)| p.as_str() == dir || p.starts_with(&prefix))
+            .filter(|(_, d)| d.path == dir || d.path.starts_with(&prefix))
             .map(|(wd, _)| wd.clone())
             .collect();
         for wd in gone {
-            if let Some(path) = wd_map.remove(&wd) {
+            if let Some(gone) = wd_map.remove(&wd) {
                 let _ = inotify.watches().remove(wd);
-                self.forget(&path);
+                self.forget(&gone.path);
             }
         }
     }
@@ -709,7 +779,7 @@ impl WatchTrees {
     fn add_tree(
         &mut self,
         inotify: &mut Inotify,
-        wd_map: &mut std::collections::HashMap<inotify::WatchDescriptor, String>,
+        wd_map: &mut WatchMap,
         dir: &str,
     ) -> std::io::Result<()> {
         let root = match self.root_of(dir) {
@@ -731,9 +801,14 @@ impl WatchTrees {
                 crate::telemetry::metrics::metrics().state_capacity_dropped(1);
                 break;
             }
-            match inotify.watches().add(&d, WATCH_MASK) {
-                Ok(wd) => {
-                    if wd_map.insert(wd, d.clone()).is_none() {
+            match watch_dir(inotify, &d) {
+                Ok((wd, id)) => {
+                    // The watch of a directory already watched under another
+                    // path: that entry goes first, or it would take the new
+                    // one's place in the register with it.
+                    let known = wd_map.remove(&wd).is_some();
+                    wd_map.insert(wd, WatchedDir::new(d.clone(), id));
+                    if !known {
                         *used += 1;
                     }
                 }
@@ -1155,8 +1230,8 @@ mod tests {
         // A cached stamp does not release `second` early: an in-flight record
         // of a different writer could still arrive.
         stamp(second, Open, 22);
-        assert!(!pending.push(change(first), t0, collect(&mut sent)));
-        assert!(!pending.push(change(second), t0, collect(&mut sent)));
+        assert!(!pending.push(change(first), Changed::default(), t0, collect(&mut sent)));
+        assert!(!pending.push(change(second), Changed::default(), t0, collect(&mut sent)));
         stamp(first, Open, 11);
         assert!(!pending.flush(t0 + Duration::from_millis(5), collect(&mut sent)));
         assert!(sent.is_empty());
@@ -1181,6 +1256,30 @@ mod tests {
     }
 
     #[test]
+    fn a_change_is_joined_by_directory_and_name_but_never_through_a_link() {
+        use crate::detection::file_actor::WriteOp::{Open, Rename};
+        let named = |changed: Changed, path: &str| {
+            let mut pending = PendingChanges::default();
+            let mut sent = Vec::new();
+            let t0 = Instant::now();
+            pending.push(change(path), changed, t0, collect(&mut sent));
+            pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
+            writer_of(&sent[0]).map(|(pid, _)| pid)
+        };
+        let changed = |link| Changed {
+            entry: Some("fe:1:2/t-entry".into()),
+            link,
+        };
+        stamp("fe:1:2/t-entry", Open, 31);
+        assert_eq!(named(changed(false), "/etc/t-entry"), Some(31));
+        assert_eq!(named(Changed::default(), "/etc/t-entry"), None);
+        // `ln -s y x; echo > x` writes y. Who created x was not seen.
+        assert_eq!(named(changed(true), "/etc/t-entry"), None);
+        stamp("fe:1:2/t-entry", Rename, 32);
+        assert_eq!(named(changed(true), "/etc/t-entry"), Some(32));
+    }
+
+    #[test]
     fn two_writers_in_the_window_leave_the_change_unattributed() {
         use crate::detection::file_actor::WriteOp::Open;
         let path = "/etc/t-two-writers";
@@ -1190,7 +1289,7 @@ mod tests {
         // An earlier writer is still cached when the current one's record
         // arrives during the wait: neither is named.
         stamp(path, Open, 1);
-        pending.push(change(path), t0, collect(&mut sent));
+        pending.push(change(path), Changed::default(), t0, collect(&mut sent));
         stamp(path, Open, 2);
         pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
         assert_eq!(sent.len(), 1);
@@ -1206,7 +1305,7 @@ mod tests {
         let t0 = Instant::now();
         // A (possibly failed) unlink attempt cannot be the writer of a create.
         stamp(path, Unlink, 7);
-        pending.push(change(path), t0, collect(&mut sent));
+        pending.push(change(path), Changed::default(), t0, collect(&mut sent));
         pending.flush(t0 + ATTRIBUTION_WAIT, collect(&mut sent));
         assert_eq!(writer_of(&sent[0]), None);
     }
@@ -1217,7 +1316,7 @@ mod tests {
         let mut pending = PendingChanges::default();
         let mut sent = Vec::new();
         let t0 = Instant::now();
-        pending.push(change(path), t0, collect(&mut sent));
+        pending.push(change(path), Changed::default(), t0, collect(&mut sent));
         pending.flush(
             t0 + ATTRIBUTION_WAIT - Duration::from_millis(1),
             collect(&mut sent),
@@ -1234,10 +1333,15 @@ mod tests {
         let mut sent = 0;
         let t0 = Instant::now();
         for i in 0..MAX_PENDING + 3 {
-            pending.push(change(&format!("/etc/t-bound-{i}")), t0, |_| {
-                sent += 1;
-                false
-            });
+            pending.push(
+                change(&format!("/etc/t-bound-{i}")),
+                Changed::default(),
+                t0,
+                |_| {
+                    sent += 1;
+                    false
+                },
+            );
         }
         assert_eq!(pending.queue.len(), MAX_PENDING);
         assert_eq!(sent, 3);
@@ -1270,7 +1374,7 @@ mod tests {
         // Moving a subtree away retires its watches and frees their slots.
         let alice = root.join("alice").to_string_lossy().into_owned();
         let nd = newdir.to_string_lossy().into_owned();
-        wd_map.retain(|_, p| *p != nd);
+        wd_map.retain(|_, d| d.path != nd);
         trees.remove_subtree(&mut inotify, &mut wd_map, &alice);
         assert_eq!(wd_map.len(), 1, "only the root stays watched");
         assert_eq!(trees.used[&root_s], 1);

@@ -353,6 +353,124 @@ pub(crate) unsafe fn current_root_mount_into(out: *mut u8) {
     }
 }
 
+/// Offsets [`start_dir_into`] follows, from the running kernel's BTF (`START`
+/// in agent/src/collectors/linux/task_layout.rs), and in slot 16 a 1 once all
+/// are set.
+#[map]
+static START_LAYOUT: Array<u32> = Array::with_max_entries(17, 0);
+const TASK_FS: u32 = 0;
+const FS_PWD: u32 = 1;
+const PATH_MNT: u32 = 2;
+const PATH_DENTRY: u32 = 3;
+const DENTRY_INODE: u32 = 4;
+const INODE_SB: u32 = 5;
+const INODE_INO: u32 = 6;
+const INODE_GENERATION: u32 = 7;
+const SB_MAGIC: u32 = 8;
+const SB_DEV: u32 = 9;
+/// From the `vfsmount` in a `mount` to `mount.mnt_id`.
+const MNT_ID: u32 = 10;
+const TASK_FILES: u32 = 11;
+const FILES_TABLE: u32 = 12;
+const TABLE_SIZE: u32 = 13;
+const TABLE_FILES: u32 = 14;
+const FILE_PATH: u32 = 15;
+const START_ACTIVE: u32 = 16;
+
+const AT_FDCWD: u32 = -100i32 as u32;
+
+/// The directory a relative path starts from, as it is during the call.
+/// `StartDir` in agent/src/collectors/linux/watched_dirs.rs.
+#[repr(C)]
+pub struct StartDir {
+    /// `mount.mnt_id` of the mount it was reached through; 0: nothing known.
+    pub mount: [u8; 8],
+    pub ino: [u8; 8],
+    /// `super_block.s_magic`: the kind of file system.
+    pub magic: [u8; 8],
+    /// Kernel `dev_t`.
+    pub dev: [u8; 4],
+    /// Tells directories apart that had the same inode number.
+    pub generation: [u8; 4],
+}
+
+#[inline(always)]
+fn start_offset(slot: u32) -> u64 {
+    match START_LAYOUT.get(slot) {
+        Some(&offset) if offset <= MAX_TASK_OFFSET => offset as u64,
+        _ => 0,
+    }
+}
+
+/// Read 4 bytes of kernel memory to `out`; whether that worked.
+#[inline(always)]
+unsafe fn read_u32(out: *mut u8, at: u64) -> bool {
+    let src = at as *const core::ffi::c_void;
+    aya_ebpf::helpers::gen::bpf_probe_read_kernel(out as *mut core::ffi::c_void, 4, src) == 0
+}
+
+/// Describe in `out` where `path` starts: at the directory `dirfd`, or at the
+/// current one for `AT_FDCWD`. All zero for an absolute path, which costs
+/// nothing more, and when anything on the way cannot be read. About ten reads
+/// of kernel memory otherwise; for the stack see [`current_image_into`].
+///
+/// # Safety
+/// `out` must point to a [`StartDir`] in a reserved ring-buffer record.
+#[inline(always)]
+pub(crate) unsafe fn start_of_path(out: *mut StartDir, path: &[u8; crate::PATH_LEN], dirfd: u64) {
+    let words = out as *mut u64;
+    for word in 0..4 {
+        core::ptr::write_unaligned(words.add(word), 0);
+    }
+    if path[0] != b'/' && path[0] != 0 {
+        start_dir_into(out as *mut u8, dirfd as u32);
+    }
+}
+
+#[inline(never)]
+unsafe fn start_dir_into(out: *mut u8, dirfd: u32) {
+    if START_LAYOUT.get(START_ACTIVE).copied() != Some(1) {
+        return;
+    }
+    // The first word holds each pointer on the way; it becomes the mount id
+    // last, so that a record cut short says "nothing known".
+    let task = bpf_get_current_task();
+    let path = if dirfd == AT_FDCWD {
+        let fs = step(out, task, start_offset(TASK_FS));
+        if fs == 0 { 0 } else { fs.wrapping_add(start_offset(FS_PWD)) }
+    } else {
+        let files = step(out, task, start_offset(TASK_FILES));
+        let table = step(out, files, start_offset(FILES_TABLE));
+        if table == 0 || !read_u32(out, table.wrapping_add(start_offset(TABLE_SIZE))) {
+            0
+        } else if dirfd >= core::ptr::read_unaligned(out as *const u32) {
+            0
+        } else {
+            let list = step(out, table, start_offset(TABLE_FILES));
+            let file = step(out, list, u64::from(dirfd) * 8);
+            if file == 0 { 0 } else { file.wrapping_add(start_offset(FILE_PATH)) }
+        }
+    };
+    let mnt = step(out, path, start_offset(PATH_MNT));
+    let dentry = step(out, path, start_offset(PATH_DENTRY));
+    let inode = step(out, dentry, start_offset(DENTRY_INODE));
+    let sb = step(out, inode, start_offset(INODE_SB));
+    core::ptr::write_unaligned(out as *mut u64, 0);
+    if mnt == 0 || sb == 0 {
+        return;
+    }
+    if step(out.add(8), inode, start_offset(INODE_INO)) != 0
+        && step(out.add(16), sb, start_offset(SB_MAGIC)) != 0
+        && read_u32(out.add(24), sb.wrapping_add(start_offset(SB_DEV)))
+        && read_u32(out.add(28), inode.wrapping_add(start_offset(INODE_GENERATION)))
+    {
+        // 32 bits, into the low half of the zeroed word.
+        if !read_u32(out, mnt.wrapping_add(start_offset(MNT_ID))) {
+            core::ptr::write_unaligned(out as *mut u64, 0);
+        }
+    }
+}
+
 /// [`current_start_ns`] as a call of its own. The path-syscall handlers are
 /// all inlined into one program whose frame is nearly full with path buffers;
 /// inlining the reads there as well exceeds the 512-byte stack.

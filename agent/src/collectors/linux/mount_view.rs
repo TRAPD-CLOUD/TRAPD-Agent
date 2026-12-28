@@ -18,8 +18,13 @@
 //! a chroot into a plain directory is the top of none. An older eBPF object or a
 //! kernel without BTF does not report it; then `/proc/<pid>` is asked, which
 //! answers for processes that still run.
+//!
+//! A relative path starts from a directory instead, which the kernel names
+//! together with the mount it was reached through ([`super::watched_dirs`]). Here
+//! only that mount counts: it must be one of the agent or of PID 1, and nothing
+//! may be mounted over what follows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
@@ -136,6 +141,14 @@ impl Table {
 
     /// File system and directory in it that `path` leads to.
     fn resolve(&self, path: &str) -> Option<(&str, String)> {
+        let mount = self.mount_of(path)?;
+        let rest = below(path, &mount.at)?;
+        let directory = format!("{}{rest}", mount.root.trim_end_matches('/'));
+        Some((&mount.dev, directory))
+    }
+
+    /// The mount that serves `path`.
+    fn mount_of(&self, path: &str) -> Option<&Mount> {
         let mut mount = self.mounts.iter().find(|m| m.id == self.root)?;
         // Each step goes to a mount on the last one; a table read while it
         // changed must not lead in a circle.
@@ -150,9 +163,7 @@ impl Table {
                 // The first one on the way hides what is mounted further down.
                 .min_by_key(|m| m.at.len());
             let Some(next) = next else {
-                let rest = below(path, &mount.at)?;
-                let directory = format!("{}{rest}", mount.root.trim_end_matches('/'));
-                return Some((&mount.dev, directory));
+                return Some(mount);
             };
             mount = next;
         }
@@ -160,37 +171,50 @@ impl Table {
     }
 }
 
-/// Every mount point of either table and whether both lead to the same
-/// directory there. Between a path and the next mount point above it there is
-/// no mount in either, so that one decides for the path.
-fn compare(a: &Table, b: &Table) -> HashMap<String, bool> {
-    let points = a.mounts.iter().chain(&b.mounts).map(|m| m.at.as_str());
-    let mut same = HashMap::new();
-    for point in points {
-        if !same.contains_key(point) {
-            let (left, right) = (a.resolve(point), b.resolve(point));
-            same.insert(point.to_owned(), left.is_some() && left == right);
-        }
-    }
-    same
+/// What the tables of the agent and of PID 1 say about one mount point.
+struct Point {
+    /// Both lead to the same directory.
+    same: bool,
+    /// Ids of the mounts that serve it.
+    own: Option<u64>,
+    host: Option<u64>,
 }
 
-/// Whether the tables behind `same` agree on `path`, which is absolute and has
-/// no empty, `.` or `..` component.
-fn agree_on(same: &HashMap<String, bool>, path: &str) -> bool {
-    if same.get("/") != Some(&true) {
-        return false;
-    }
-    let mut point = path;
-    loop {
-        if let Some(same) = same.get(if point.is_empty() { "/" } else { point }) {
-            return *same;
+/// Every mount point of either table. Between a path and the next mount point above it there is
+/// no mount in either, so that one decides for the path.
+fn compare(own: &Table, host: &Table) -> HashMap<String, Point> {
+    let points = own.mounts.iter().chain(&host.mounts).map(|m| m.at.as_str());
+    let mut compared = HashMap::new();
+    for point in points {
+        if !compared.contains_key(point) {
+            let (left, right) = (own.resolve(point), host.resolve(point));
+            let entry = Point {
+                same: left.is_some() && left == right,
+                own: own.mount_of(point).map(|m| m.id),
+                host: host.mount_of(point).map(|m| m.id),
+            };
+            compared.insert(point.to_owned(), entry);
         }
-        let Some((parent, _)) = point.rsplit_once('/') else {
-            return false;
-        };
-        point = parent;
     }
+    compared
+}
+
+/// The mount point that decides for `path`, which is absolute and has no empty,
+/// `.` or `..` component.
+fn point_of<'a>(points: &'a HashMap<String, Point>, path: &str) -> Option<&'a Point> {
+    let mut at = path;
+    loop {
+        if let Some(point) = points.get(if at.is_empty() { "/" } else { at }) {
+            return Some(point);
+        }
+        (at, _) = at.rsplit_once('/')?;
+    }
+}
+
+/// Whether the tables behind `points` agree on `path`.
+fn agree_on(points: &HashMap<String, Point>, path: &str) -> bool {
+    points.get("/").is_some_and(|root| root.same)
+        && point_of(points, path).is_some_and(|point| point.same)
 }
 
 /// One of the two processes compared: the agent or PID 1.
@@ -255,7 +279,11 @@ fn mount_id(path: &str) -> Option<u64> {
 pub(super) struct MountViews {
     own: Option<Side>,
     host: Option<Side>,
-    same: HashMap<String, bool>,
+    points: HashMap<String, Point>,
+    /// Ids of all mounts of the agent and of PID 1.
+    ids: HashSet<u64>,
+    /// Last components of their mount points.
+    covered: HashSet<String>,
 }
 
 impl MountViews {
@@ -263,7 +291,9 @@ impl MountViews {
         let mut views = Self {
             own: Side::open("/proc/self"),
             host: Side::open("/proc/1"),
-            same: HashMap::new(),
+            points: HashMap::new(),
+            ids: HashSet::new(),
+            covered: HashSet::new(),
         };
         views.read();
         views
@@ -272,10 +302,42 @@ impl MountViews {
     fn read(&mut self) {
         let own = self.own.as_mut().and_then(Side::read);
         let host = self.host.as_mut().and_then(Side::read);
-        self.same = match (own, host) {
-            (Some(own), Some(host)) => compare(&own, &host),
+        self.take(own.as_ref(), host.as_ref());
+    }
+
+    fn take(&mut self, own: Option<&Table>, host: Option<&Table>) {
+        let mounts = || own.into_iter().chain(host).flat_map(|table| &table.mounts);
+        self.ids = mounts().map(|m| m.id).collect();
+        self.covered = mounts()
+            .filter_map(|m| Some(m.at.rsplit_once('/')?.1.to_owned()))
+            .collect();
+        self.points = match (own, host) {
+            (Some(own), Some(host)) => compare(own, host),
             _ => HashMap::new(),
         };
+    }
+
+    /// Whether the entry `name` of a directory reached through `mount` is what
+    /// the directory itself holds under that name. Not known for a mount of
+    /// another namespace, and refused for every name that anything is mounted
+    /// on anywhere.
+    pub(super) fn shows_entry(&mut self, mount: u64, name: &str) -> bool {
+        self.refresh();
+        self.ids.contains(&mount) && !self.covered.contains(name)
+    }
+
+    /// Whether a process that reached the directory the agent calls `from`
+    /// through `mount` gets from there to the one the agent finds at `to`,
+    /// which is below it.
+    pub(super) fn leads_on(&mut self, mount: u64, from: &str, to: &str) -> bool {
+        self.refresh();
+        let Some(point) = point_of(&self.points, from) else {
+            return false;
+        };
+        point.own == Some(mount)
+            || (point.host == Some(mount)
+                && agree_on(&self.points, from)
+                && agree_on(&self.points, to))
     }
 
     /// One `poll` that does not wait.
@@ -330,7 +392,7 @@ impl MountViews {
                 (is(&self.own), is(&self.host))
             }
         };
-        own || (host && agree_on(&self.same, path))
+        own || (host && agree_on(&self.points, path))
     }
 }
 
@@ -462,11 +524,13 @@ mod tests {
         let mut views = MountViews {
             own: side("/proc/self", own.0),
             host: side("/proc/1", host.0),
-            same: HashMap::new(),
+            points: HashMap::new(),
+            ids: HashSet::new(),
+            covered: HashSet::new(),
         };
         // The first poll of a file reports nothing; it is not read again.
         views.refresh();
-        views.same = compare(&table(own.0, own.1), &table(host.0, host.1));
+        views.take(Some(&table(own.0, own.1)), Some(&table(host.0, host.1)));
         views.own.as_mut().unwrap().root = Some(own.0);
         views.host.as_mut().unwrap().root = Some(host.0);
         views
@@ -492,6 +556,32 @@ mod tests {
         assert!(!same(RootMount::Top(77), "/etc/crontab"));
         assert!(!same(RootMount::Inside, "/etc/crontab"));
         assert!(!same(RootMount::Unknown, "/etc/crontab"));
+    }
+
+    #[test]
+    fn a_relative_path_counts_through_a_mount_of_the_agent_or_the_host() {
+        let mut views = views((400, SERVICE), (30, HOST));
+        for mount in [30, 70, 400, 405] {
+            assert!(views.shows_entry(mount, "x"), "{mount}");
+        }
+        assert!(!views.shows_entry(77, "x"), "a container");
+        // Something is mounted on a `home` and on a `my disk`: not decided.
+        assert!(!views.shows_entry(30, "home"));
+        assert!(!views.shows_entry(30, "my disk"));
+    }
+
+    #[test]
+    fn the_way_down_must_be_the_one_the_agent_sees() {
+        let mut views = views((400, SERVICE), (30, HOST));
+        assert!(views.leads_on(30, "/etc", "/etc/cron.d"));
+        assert!(views.leads_on(400, "/etc", "/etc/cron.d"));
+        assert!(views.leads_on(70, "/home", "/home/a/b"));
+        // Crosses into a mount both have, and into one that differs.
+        assert!(views.leads_on(28, "/run", "/run/user/1000/x"));
+        assert!(!views.leads_on(28, "/run", "/run/systemd/incoming/x"));
+        // Reached through another mount: what lies on that one is not known.
+        assert!(!views.leads_on(80, "/etc", "/etc/cron.d"));
+        assert!(!views.leads_on(77, "/etc", "/etc/cron.d"));
     }
 
     #[test]

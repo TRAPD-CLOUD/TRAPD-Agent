@@ -40,6 +40,8 @@ pub struct FileOpenEvent {
     /// Root directory of the caller (`task::current_root_mount_into`),
     /// native-endian. Appended after `at_ns`.
     pub root_mount: [u8; 8],
+    /// Where a relative path starts (`task::start_of_path`). Appended.
+    pub start: crate::task::StartDir,
 }
 
 // ── Honeytoken access kinds ─────────────────────────────────────────────────
@@ -585,6 +587,8 @@ pub(crate) fn open_enter(
     ev.at_ns = unsafe { bpf_ktime_get_ns() }.to_ne_bytes();
     // SAFETY: root_mount is 8 bytes of the record.
     unsafe { crate::task::current_root_mount_into(ev.root_mount.as_mut_ptr()) };
+    // SAFETY: start is part of the record.
+    unsafe { crate::task::start_of_path(&mut ev.start, &ev.filename, dirfd) };
 
     entry.submit(0);
     Ok(())
