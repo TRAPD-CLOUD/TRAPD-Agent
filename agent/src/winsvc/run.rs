@@ -823,6 +823,7 @@ pub(super) async fn run_agent(
     let consumer_finished = tokio::select! {
         request = stop.recv() => {
             info!(?request, "Stop requested, shutting down");
+            crate::collectors::windows::etw::deliver_pending().await;
             for handle in &handles {
                 handle.abort();
             }

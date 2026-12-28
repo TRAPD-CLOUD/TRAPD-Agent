@@ -138,6 +138,26 @@ impl NativeControl {
         }
     }
 }
+
+/// The running main session, for [`deliver_pending`].
+static MAIN_SESSION: std::sync::Mutex<std::sync::Weak<NativeControl>> =
+    std::sync::Mutex::new(std::sync::Weak::new());
+/// How long a stop waits until flushed records have gone through the decoder.
+const PENDING_DELIVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Call before the collectors are stopped. The session hands its records over
+/// once a second, so without this the starts of the last second are lost here
+/// and known from the event log alone, without a start time.
+pub(crate) async fn deliver_pending() {
+    let session = MAIN_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade();
+    if session.is_some_and(|session| session.flush() == ERROR_SUCCESS) {
+        tokio::time::sleep(PENDING_DELIVERY).await;
+    }
+}
+
 struct RunGuard(Arc<NativeControl>);
 impl Drop for RunGuard {
     fn drop(&mut self) {
@@ -190,6 +210,9 @@ impl Collector for EtwCollector {
         let session = Session::start(sink).context("start ETW session")?;
         let _guard = RunGuard(Arc::clone(&session.control));
         let control = Arc::clone(&session.control);
+        *MAIN_SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&control);
         // The session is shared with process/network telemetry; named pipes
         // are the optional, noisiest stream and are shed first.
         let mut pipe_guard =
