@@ -194,7 +194,7 @@ impl Collector for ProcessCollector {
                     .keys()
                     .filter_map(|pid| self.baseline_data(*pid, &current))
                     .collect();
-                let baseline = build_baseline(candidates, MAX_BASELINE_PROCESSES);
+                let baseline = build_baseline(candidates, MAX_BASELINE_PROCESSES, None);
                 // Lineage for honeytoken accessor attribution, as for live
                 // creations; deception activity is deliberately not fed.
                 for data in &baseline.processes {
