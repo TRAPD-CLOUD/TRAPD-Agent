@@ -8,6 +8,8 @@ pub mod ebpf_exec;
 pub mod ebpf_syscalls;
 pub mod exehash;
 pub mod file_encryption;
+#[cfg(test)]
+mod file_writer_lab;
 pub mod filesystem;
 pub mod fim;
 pub mod inet_diag;
@@ -27,6 +29,7 @@ pub mod sensitive_files;
 mod honeytoken_layout;
 mod host_limits;
 mod kernel_btf;
+mod mount_view;
 mod task_layout;
 mod tls_flow;
 pub mod tracepoint_layout;

@@ -87,6 +87,7 @@ use tracing::{info, warn};
 
 use crate::collectors::linux::ebpf_drops::DropMonitor;
 use crate::collectors::linux::file_encryption;
+use crate::collectors::linux::mount_view::{MountViews, RootMount};
 use crate::collectors::linux::privilege_change;
 use crate::collectors::linux::writer_image;
 use crate::collectors::Collector;
@@ -759,53 +760,120 @@ fn protected_hardlinks() -> bool {
     fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "1")
 }
 
-/// Remember the process the kernel saw writing, creating, deleting or renaming
-/// `path`, so the inotify collector can name it on the change notification
-/// that follows (inotify itself carries no writer). Only absolute paths are
-/// kept: a relative one is resolved against a directory the event does not
-/// carry, and guessing it could name the wrong file. Process identity beyond
-/// what the kernel reported is added at lookup, for emitted changes only.
-/// Stamp `path` with the process that entered `op` on it. Only absolute
-/// paths: a relative one would have to be resolved against the caller's cwd
-/// or dirfd read from `/proc` after the fact, which the process may already
-/// have changed, so it could name a file the process never touched.
-#[allow(clippy::too_many_arguments)]
-fn stamp_writer(
-    op: crate::detection::file_actor::WriteOp,
-    path: &str,
+/// The process behind a write open, unlink or rename, as the kernel recorded it.
+struct Writer<'a> {
     pid: u32,
     uid: u32,
     gid: u32,
-    username: &str,
-    comm: &str,
+    username: &'a str,
+    comm: &'a str,
     process_start_time: Option<u64>,
+    root: RootMount,
+}
+
+/// Remember the process that entered `op` on `path`, so the inotify collector
+/// can name it on the change notification that follows (inotify itself carries
+/// no writer). Only for a path that names the same file here (see
+/// [`super::mount_view`]). A relative path starts from a directory the event
+/// does not carry; reading it from `/proc` afterwards could name a file the
+/// process never touched. What cannot be placed is remembered by its file name,
+/// so that nobody else is named in its stead.
+fn stamp_writer(
+    views: &mut MountViews,
+    op: crate::detection::file_actor::WriteOp,
+    path: &str,
+    writer: &Writer,
 ) {
+    use crate::detection::file_actor;
     // A path filling the eBPF buffer may be a truncated prefix of a longer
     // one, naming a different file.
     if path.len() >= PATH_LEN - 1 {
         return;
     }
-    if !path.starts_with('/') || path.split('/').any(|seg| seg == "." || seg == "..") {
+    let placed = plain_absolute(path).filter(|path| {
+        views.leads_to_same_file(writer.root, writer.pid, writer.process_start_time, path)
+    });
+    let Some(path) = placed else {
+        if let Some(name) = file_name(path) {
+            file_actor::record_unplaced(name, op);
+        }
         return;
-    }
-    if !shares_agent_mount_view(pid) {
-        return;
-    }
-    crate::detection::file_actor::record_op(
-        path,
+    };
+    file_actor::record_op(
+        &path,
         op,
         std::sync::Arc::new(crate::schema::ProcessLineage {
-            pid: pid as i32,
-            process_start_time,
-            uid,
-            gid,
-            username: username.to_string(),
-            comm: comm.to_string(),
+            pid: writer.pid as i32,
+            process_start_time: writer.process_start_time,
+            uid: writer.uid,
+            gid: writer.gid,
+            username: writer.username.to_string(),
+            comm: writer.comm.to_string(),
             exe: None,
             cmdline: None,
             ancestors: Vec::new(),
         }),
     );
+}
+
+/// Last component of `path` that names something.
+fn file_name(path: &str) -> Option<&str> {
+    path.rsplit('/').find(|part| !matches!(*part, "" | "."))
+}
+
+/// Write opens are stamped at their entry. One the kernel then refused changed
+/// nothing, but may stand next to a change by a writer nobody saw open the
+/// file. Its file name is left undecided for that moment. An older eBPF object
+/// does not report them.
+fn watch_refused_opens(bpf: &mut Ebpf, owner: &mut HoneytokenCoverageGuard) {
+    let ring = bpf
+        .take_map("REFUSED_OPENS")
+        .and_then(|map| RingBuf::try_from(map).ok())
+        .and_then(|ring| AsyncFd::new(ring).ok());
+    let Some(mut ring) = ring else {
+        warn!("refused file opens are not reported: one may be named as the writer of a file");
+        return;
+    };
+    let task = tokio::spawn(async move {
+        while let Ok(mut guard) = ring.readable_mut().await {
+            let mut drained = false;
+            for _ in 0..64 {
+                let Some(item) = guard.get_inner_mut().next() else {
+                    drained = true;
+                    break;
+                };
+                if let Some(name) = file_name(cstr(&item)) {
+                    crate::detection::file_actor::record_unplaced(
+                        name,
+                        crate::detection::file_actor::WriteOp::Open,
+                    );
+                }
+            }
+            if drained {
+                guard.clear_ready();
+            }
+        }
+    });
+    owner.tasks.push(task.abort_handle());
+}
+
+/// `path` without empty and `.` components, which change nothing about the
+/// file it names (dpkg writes `/./etc/x`). `None` for a relative path and for
+/// one with `..`, which leads elsewhere when it follows a symbolic link.
+fn plain_absolute(path: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let parts = path.strip_prefix('/')?.split('/');
+    if parts.clone().any(|part| part == "..") {
+        return None;
+    }
+    if parts.clone().all(|part| !matches!(part, "" | ".")) {
+        return Some(path.into());
+    }
+    let mut plain = String::with_capacity(path.len());
+    for part in parts.filter(|part| !matches!(*part, "" | ".")) {
+        plain.push('/');
+        plain.push_str(part);
+    }
+    (!plain.is_empty()).then(|| plain.into())
 }
 
 /// Remember who unlinked a rotated agent log generation, with the image read
@@ -838,26 +906,6 @@ fn record_rotated_log_unlink(ev: &RawFileUnlinkEvent, item: &[u8]) {
             exe,
         },
     );
-}
-
-/// Whether `pid` resolves absolute paths like the agent does: same mount
-/// namespace and same root. A container or chrooted process names files of
-/// another tree, so its stamp would point at an unrelated host path. Read
-/// after the fact; a vanished process (or a reused pid in another view)
-/// simply is not stamped.
-fn shares_agent_mount_view(pid: u32) -> bool {
-    use std::sync::OnceLock;
-    static OWN: OnceLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = OnceLock::new();
-    let view = |p: &str| {
-        Some((
-            std::fs::read_link(format!("/proc/{p}/ns/mnt")).ok()?,
-            std::fs::read_link(format!("/proc/{p}/root")).ok()?,
-        ))
-    };
-    match (OWN.get_or_init(|| view("self")), view(&pid.to_string())) {
-        (Some(own), Some(other)) => *own == other,
-        _ => false,
-    }
 }
 
 /// Target pid of a writable `/proc/<pid>/mem` open, if `path` is one.
@@ -1485,6 +1533,11 @@ fn call_details<const N: usize>(bytes: &[u8], fixed: usize) -> Option<([i32; N],
     Some((dirfds, file_encryption::wall_time(ns)?))
 }
 
+/// The caller's root directory, which follows what [`call_details`] reads.
+fn root_after<const N: usize>(bytes: &[u8], fixed: usize) -> RootMount {
+    super::mount_view::root_at(bytes, fixed + 8 + 16 + 4 * N + 8)
+}
+
 /// A path that fills the buffer may be cut off and name another file.
 fn whole_path(path: &str) -> Option<String> {
     (!path.is_empty() && path.len() < PATH_LEN - 1).then(|| path.to_string())
@@ -1901,6 +1954,7 @@ impl EbpfSyscallCollector {
             hostname.clone(),
             &mut coverage_guard,
         );
+        watch_refused_opens(&mut bpf, &mut coverage_guard);
 
         // Sensitive credential-file reads reuse the vfs_open inode gate; they
         // are only meaningful when that probe is active with verified BTF.
@@ -1974,6 +2028,7 @@ impl EbpfSyscallCollector {
         };
         // Paths of the programs behind file events (issue #306).
         let image_names = writer_image::ImageNames::spawn();
+        let mut mount_views = MountViews::new();
         let mut drop_ticker = interval(DROP_POLL_INTERVAL);
         // Don't burst-catch-up missed ticks (e.g. after the loop was busy); a
         // single delayed poll is enough since the counters are cumulative.
@@ -2094,7 +2149,7 @@ impl EbpfSyscallCollector {
                                                at,
                                            })
                                        });
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(ev.pid, &item, FILE_OPEN_FIXED));
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Open, cstr(&ev.filename), &Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start_time_after(ev.pid, &item, FILE_OPEN_FIXED), root: root_after::<1>(&item, FILE_OPEN_FIXED) });
                                        let path = cstr(&ev.filename).to_string();
                                        let exe = match writer_image::image_at(&item, FILE_OPEN_FIXED + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
                                        if let Some(change) = trapd_detection::fs_rules::change_from_open_flags(ev.flags) {
@@ -2189,7 +2244,7 @@ impl EbpfSyscallCollector {
                                                dirfd,
                                            })
                                        });
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()));
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Unlink, cstr(&ev.path), &Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start_time_after(ev.pid, &item, std::mem::size_of::<RawFileUnlinkEvent>()), root: root_after::<1>(&item, std::mem::size_of::<RawFileUnlinkEvent>()) });
                                        record_rotated_log_unlink(&ev, &item);
                                        let path = cstr(&ev.path).to_string();
                                        let exe = match writer_image::image_at(&item, std::mem::size_of::<RawFileUnlinkEvent>() + 8) { Some(image) => image_names.name(ev.pid, image), None => None };
@@ -2224,8 +2279,9 @@ impl EbpfSyscallCollector {
                                                new_dirfd,
                                            })
                                        });
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
-                                       stamp_writer(crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), ev.pid, ev.uid, ev.gid, &username, cstr(&ev.comm), start);
+                                       let writer = Writer { pid: ev.pid, uid: ev.uid, gid: ev.gid, username: &username, comm: cstr(&ev.comm), process_start_time: start, root: root_after::<2>(&item, std::mem::size_of::<RawFileRenameEvent>()) };
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Rename, cstr(&ev.old_path), &writer);
+                                       stamp_writer(&mut mount_views, crate::detection::file_actor::WriteOp::Rename, cstr(&ev.new_path), &writer);
                                        emit!(EventClass::Filesystem, EventAction::Rename, Severity::Info, EventData::FileRename(FileRenameData {
                                                pid:      ev.pid as i32,
                                                uid:      ev.uid,
@@ -2766,6 +2822,32 @@ mod fork_tests {
             );
             let json = serde_json::to_value(&d).unwrap();
             assert_eq!(json.as_object().unwrap().len(), 4, "old wire form: {json}");
+        }
+    }
+
+    #[test]
+    fn the_root_follows_the_call_details_of_a_record() {
+        use super::{root_after, RootMount};
+        const FIXED: usize = 36;
+        let mut record = vec![0u8; FIXED + 8 + 16 + 4 + 8];
+        assert_eq!(root_after::<1>(&record, FIXED), RootMount::Unknown);
+        record.extend(30u64.to_ne_bytes());
+        assert_eq!(root_after::<1>(&record, FIXED), RootMount::Top(30));
+        // A rename has two directory descriptors.
+        let mut record = vec![0u8; FIXED + 8 + 16 + 8 + 8];
+        record.extend(u64::MAX.to_ne_bytes());
+        assert_eq!(root_after::<2>(&record, FIXED), RootMount::Inside);
+    }
+
+    #[test]
+    fn only_components_that_change_nothing_are_taken_out_of_a_path() {
+        use super::plain_absolute;
+        let plain = |path| plain_absolute(path).map(|p| p.into_owned());
+        assert_eq!(plain("/etc/x").as_deref(), Some("/etc/x"));
+        assert_eq!(plain("/./etc//x").as_deref(), Some("/etc/x"));
+        assert_eq!(plain("//etc/./x/").as_deref(), Some("/etc/x"));
+        for path in ["", "x", "./x", "/", "/.", "/etc/../x", "/link/.."] {
+            assert_eq!(plain(path), None, "{path}");
         }
     }
 
