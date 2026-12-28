@@ -502,11 +502,23 @@ mod tests {
         // A shell that waits for input. Not `sleep`: where that is one program
         // with the other tools, it does nothing under another name.
         std::fs::copy("/bin/sh", &fake).unwrap();
-        let mut child = std::process::Command::new(&fake)
-            .args(["-c", "read line"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Another test that forks while the copy is open for writing holds that
+        // descriptor until its exec; the kernel refuses to run the file so long.
+        let mut attempts = 0;
+        let mut child = loop {
+            attempts += 1;
+            match std::process::Command::new(&fake)
+                .args(["-c", "read line"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         std::thread::sleep(std::time::Duration::from_millis(100));
         let critical = is_critical(child.id() as i32);
         let ended = child.try_wait().unwrap();
