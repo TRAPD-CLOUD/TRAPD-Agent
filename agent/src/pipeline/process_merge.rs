@@ -52,10 +52,20 @@
 //! is, without start time. A held audit create never suppresses a live report
 //! that arrives after its release.
 //!
+//! A restart of the agent falls between the two reports as well: the sensor's
+//! went out when the agent stopped, and the event log is read on afterwards. So
+//! the forwarded creates of the last minute outlive the agent
+//! ([`ProcessCreateMerger::reported`], [`ProcessCreateMerger::restore`]). An
+//! audit record that adds the command line then goes out with the start time of
+//! its process, any other second report is dropped as before.
+//!
 //! The stage is pure and clock-injected so it can be tested without a runtime.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::schema::{AgentEvent, EventData, ProcessCreateData};
 use crate::telemetry::enrichment::EnrichmentStatus;
@@ -100,7 +110,7 @@ struct Held {
 }
 
 /// What identifies one report of a process start.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Ident {
     pid: i32,
     ppid: i32,
@@ -113,9 +123,20 @@ struct Ident {
     tolerance_ms: i64,
 }
 
-struct Seen {
+/// A forwarded create, as far as a later report of the process needs it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Reported {
     ident: Ident,
+    parent_start: Option<u64>,
+    /// It went out without a command line.
+    bare: bool,
+}
+
+struct Seen {
+    report: Reported,
     at: Instant,
+    /// Forwarded before the agent was restarted, and nothing completed it since.
+    completable: bool,
 }
 
 #[derive(Default)]
@@ -264,6 +285,34 @@ fn count_merged() {
     metrics().event_withheld(Withheld::MergedReport);
 }
 
+/// File of the forwarded creates in the state directory, from the stop of one
+/// agent to the start of the next.
+const REPORTED_FILE: &str = "reported_process_starts.json";
+const MAX_REPORTED_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Without the file a process start can go out twice, so a failure is no error.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn store_reported(dir: &Path, reported: &[Reported]) {
+    let stored = serde_json::to_vec(reported)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| crate::paths::write_atomic(&dir.join(REPORTED_FILE), &bytes, 0o600));
+    if let Err(error) = stored {
+        tracing::warn!(error = %format!("{error:#}"), "cannot keep the reported process starts");
+    }
+}
+
+/// Takes the file away: after an unclean stop there is none, not an old one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn take_reported(dir: &Path) -> Vec<Reported> {
+    let path = dir.join(REPORTED_FILE);
+    let bytes = crate::paths::bounded_regular_bytes(&path, MAX_REPORTED_BYTES);
+    let _ = std::fs::remove_file(&path);
+    bytes
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 impl ProcessCreateMerger {
     pub fn new() -> Self {
         Self::default()
@@ -341,19 +390,55 @@ impl ProcessCreateMerger {
     }
 
     fn release(&mut self, held: Held, now: Instant, out: &mut Vec<AgentEvent>) {
-        if let Some(ident) = ident_of(&held.event) {
-            self.remember(ident, now);
-        }
+        self.remember(&held.event, now);
         out.push(held.event);
         out.extend(held.trailing);
     }
 
-    fn remember(&mut self, ident: Ident, now: Instant) {
+    /// The forwarded creates a second report can still arrive for.
+    pub fn reported(&self) -> Vec<Reported> {
+        self.seen.iter().map(|s| s.report.clone()).collect()
+    }
+
+    /// Take over what the agent before this one had forwarded.
+    pub fn restore(&mut self, reported: Vec<Reported>, now: Instant) {
+        let skip = reported.len().saturating_sub(SEEN_CAP);
+        self.seen
+            .extend(reported.into_iter().skip(skip).map(|report| Seen {
+                completable: report.bare && report.ident.start.is_some(),
+                report,
+                at: now,
+            }));
+    }
+
+    /// Start time of the process and of its parent, if the process went out
+    /// without a command line before a restart. Answers once per process.
+    fn complete_restored(&mut self, ident: &Ident) -> Option<(u64, Option<u64>)> {
+        let seen = self
+            .seen
+            .iter_mut()
+            .find(|s| s.completable && same_process(&s.report.ident, ident))?;
+        seen.completable = false;
+        Some((seen.report.ident.start?, seen.report.parent_start))
+    }
+
+    fn remember(&mut self, event: &AgentEvent, now: Instant) {
+        let (Some(create), Some(ident)) = (create_of(event), ident_of(event)) else {
+            return;
+        };
         if self.seen.len() >= SEEN_CAP {
             crate::telemetry::metrics::metrics().state_capacity_dropped(1);
             self.seen.pop_front();
         }
-        self.seen.push_back(Seen { ident, at: now });
+        self.seen.push_back(Seen {
+            report: Reported {
+                ident,
+                parent_start: create.parent_start_time,
+                bare: create.cmdline.is_empty(),
+            },
+            at: now,
+            completable: false,
+        });
     }
 
     fn forget_old(&mut self, now: Instant) {
@@ -366,7 +451,7 @@ impl ProcessCreateMerger {
         }
     }
 
-    fn on_create(&mut self, event: AgentEvent, now: Instant, out: &mut Vec<AgentEvent>) {
+    fn on_create(&mut self, mut event: AgentEvent, now: Instant, out: &mut Vec<AgentEvent>) {
         let (Some(d), Some(ident)) = (create_of(&event), ident_of(&event)) else {
             out.push(event);
             return;
@@ -437,17 +522,33 @@ impl ProcessCreateMerger {
             // A live sensor report is never replaced by an audit record that
             // went out first: only it carries the creation time and image
             // digest. Audit records and repeated sensor reports are dropped.
-            let matching = || self.seen.iter().filter(|s| same_process(&s.ident, &ident));
+            let matching = || {
+                self.seen
+                    .iter()
+                    .filter(|s| same_process(&s.report.ident, &ident))
+            };
             // Distinct generations among the matches: sensor reports differ by
             // creation time; audit-only entries name no generation of their own.
-            let generations = matching().filter(|s| s.ident.start.is_some()).count();
-            let audit_only = matching().any(|s| s.ident.start.is_none());
+            let generations = matching()
+                .filter(|s| s.report.ident.start.is_some())
+                .count();
+            let audit_only = matching().any(|s| s.report.ident.start.is_none());
             let duplicate = if precise {
                 generations == 1
             } else {
                 generations == 1 || (generations == 0 && audit_only)
             };
             if duplicate {
+                if !precise && !extra.cmdline.is_empty() {
+                    if let Some((start, parent_start)) = self.complete_restored(&ident) {
+                        if let Some(create) = create_mut(&mut event) {
+                            create.process_start_time = Some(start);
+                            create.parent_start_time = parent_start;
+                        }
+                        out.push(event);
+                        return;
+                    }
+                }
                 count_merged();
                 return;
             }
@@ -471,7 +572,7 @@ impl ProcessCreateMerger {
             });
             return;
         }
-        self.remember(ident, now);
+        self.remember(&event, now);
         out.push(event);
     }
 }
@@ -581,6 +682,48 @@ mod tests {
         assert!(c[0].enrichment.enrichment_errors.is_empty());
         assert!(c[0].enrichment.enrichment_status.is_none());
         assert!(m.next_deadline().is_none());
+    }
+
+    #[test]
+    fn a_second_report_after_a_restart_names_the_same_process() {
+        let t0 = Instant::now();
+        let mut before = ProcessCreateMerger::new();
+        assert!(before.process(vec![precise(7, "")], t0).is_empty());
+        let mut out = before.process(vec![precise(8, "certutil -dump")], t0);
+        out.extend(before.flush_all(t0));
+        assert_eq!(creates(&out).len(), 2);
+        // Over the disk, and long after the start of the two processes.
+        let dir = std::env::temp_dir().join(format!("trapd-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        store_reported(&dir, &before.reported());
+        let stored = take_reported(&dir);
+        assert_eq!(stored.len(), 2);
+        assert!(take_reported(&dir).is_empty(), "read once");
+        std::fs::write(dir.join(REPORTED_FILE), b"{").unwrap();
+        assert!(take_reported(&dir).is_empty(), "unusable");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut m = ProcessCreateMerger::new();
+        m.hold_audit_for(ETW_GRACE);
+        let t1 = t0 + Duration::from_secs(300);
+        m.restore(stored, t1);
+
+        // Nothing new about 8. 7 gets its command line, once.
+        let out = m.process(vec![audit(8, "certutil -dump"), audit(7, "")], t1);
+        assert!(creates(&out).is_empty());
+        let out = m.process(vec![audit(7, "certutil -f a")], t1);
+        let c = creates(&out);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].cmdline, "certutil -f a");
+        assert_eq!(c[0].process_start_time, Some(START + 7));
+        assert!(creates(&m.process(vec![audit(7, "certutil -f a")], t1)).is_empty());
+        assert!(m.next_deadline().is_none());
+
+        // Another process with the PID is one of its own.
+        let mut other = audit(7, "certutil -other");
+        other.timestamp += chrono::Duration::milliseconds(CREATION_TOLERANCE_MS + 1);
+        assert!(m.process(vec![other], t1).is_empty());
+        let out = m.flush_due(t1 + ETW_GRACE);
+        assert_eq!(creates(&out)[0].process_start_time, None);
     }
 
     #[test]

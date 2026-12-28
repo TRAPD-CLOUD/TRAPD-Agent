@@ -629,6 +629,13 @@ pub(super) async fn run_agent(
         // ETW/poller and the event log both report a process start; merge
         // them into one `process.create` before anything else sees them.
         let mut merger = crate::pipeline::process_merge::ProcessCreateMerger::new();
+        // A console run beside the service must not take the service's file.
+        if !offline {
+            merger.restore(
+                crate::pipeline::process_merge::take_reported(crate::paths::state_dir()),
+                std::time::Instant::now(),
+            );
+        }
         // Service and task starts get the registration that caused them.
         let mut logical = crate::pipeline::logical_parent::LogicalParents::new();
         loop {
@@ -673,7 +680,7 @@ pub(super) async fn run_agent(
                             )
                             .await;
                         }
-                        break;
+                        break merger.reported();
                     }
                     // Prevention gets every live create now; the merger
                     // only shapes the telemetry sent upstream.
@@ -812,17 +819,20 @@ pub(super) async fn run_agent(
     }
 
     let mut stop_request = None;
+    let mut reported = Vec::new();
     let consumer_finished = tokio::select! {
         request = stop.recv() => {
             info!(?request, "Stop requested, shutting down");
+            crate::collectors::windows::etw::deliver_pending().await;
             for handle in &handles {
                 handle.abort();
             }
             stop_request = request;
             false
         }
-        _ = &mut consumer => {
+        done = &mut consumer => {
             info!("Consumer task exited");
+            reported = done.unwrap_or_default();
             true
         }
     };
@@ -863,15 +873,16 @@ pub(super) async fn run_agent(
     // Close the receiver, reject further sends and drain already received
     // events before checkpointing, even if native monitor threads hold senders.
     let _ = shutdown_tx.send(());
-    if !consumer_finished
-        && tokio::time::timeout(std::time::Duration::from_secs(10), &mut consumer)
-            .await
-            .is_err()
-    {
-        consumer.abort();
-        crate::telemetry::metrics::metrics()
-            .event_dropped(crate::telemetry::DropReason::InternalError);
-        warn!("event consumer did not drain before shutdown deadline");
+    if !consumer_finished {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), &mut consumer).await {
+            Ok(done) => reported = done.unwrap_or_default(),
+            Err(_) => {
+                consumer.abort();
+                crate::telemetry::metrics::metrics()
+                    .event_dropped(crate::telemetry::DropReason::InternalError);
+                warn!("event consumer did not drain before shutdown deadline");
+            }
+        }
     }
     mirror.drain().await;
     // Under load events can still wait; they were accepted, so keep them.
@@ -886,6 +897,10 @@ pub(super) async fn run_agent(
             let _ = spool.push(event);
         }
         spool.checkpoint();
+    }
+    // Only now: a second report is dropped for these, so they must be kept.
+    if !offline {
+        crate::pipeline::process_merge::store_reported(crate::paths::state_dir(), &reported);
     }
     crate::heartbeat::lifecycle::mark_clean_shutdown();
     info!("Shutdown complete");
