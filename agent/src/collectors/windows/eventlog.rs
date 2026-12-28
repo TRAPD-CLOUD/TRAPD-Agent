@@ -319,11 +319,7 @@ fn auth_event(
 /// Authentication and audit findings retain native time and source so replay
 /// cannot authorize a live response. Undated records remain raw evidence only.
 fn native_provenance(mut event: AgentEvent, data: &LogEventData) -> Option<AgentEvent> {
-    windows_native::date_to_record(
-        &mut event,
-        data.log_timestamp?,
-        windows_native::boot_start(),
-    );
+    windows_native::date_to_record(&mut event, data.log_timestamp?, windows_native::boots());
     let event_id = data.fields.get("EventID")?.as_u64()?;
     Some(event.with_source(&format!("windows_eventlog:{}:{event_id}", data.source_path)))
 }
@@ -872,7 +868,7 @@ impl Collector for EventLogCollector {
                                         windows_native::date_to_record(
                                             &mut ev,
                                             time,
-                                            windows_native::boot_start(),
+                                            windows_native::boots(),
                                         );
                                     }
                                     if tx.send(ev).await.is_err() {
