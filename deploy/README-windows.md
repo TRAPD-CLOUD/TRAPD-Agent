@@ -73,7 +73,8 @@ against the hash baseline it records itself. The MSI stores the signature as
 `config\binary.sig` only if it verifies for the installed executable; otherwise the
 install continues and `agent.log` has the reason. install.ps1 passes it by
 itself. An MSI install, upgrade or repair without the property removes an
-existing `binary.sig`.
+existing `binary.sig`. `msiexec /f` ignores properties; repair with
+`msiexec /i <msi> REINSTALL=ALL REINSTALLMODE=amus RELEASESTATEMENTSFILE=<path>`.
 
 TLS pinning fails closed unless `TRAPD_TLS_ALLOW_SYSTEM_ROOTS=1` is explicitly
 configured. First enrollment needs a reachable backend and a valid token.

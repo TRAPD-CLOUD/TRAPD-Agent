@@ -436,7 +436,8 @@ def statements(signer):
         @{ File = 'statements.ndjson'; Stored = $true },
         @{ File = 'foreign-statements.ndjson'; Stored = $false }
     )) {
-        Invoke-Msi @('/fa', "`"$upgrade`"", '/qn', '/norestart', "RELEASESTATEMENTSFILE=`"$(Join-Path $fixture $case.File)`"", '/L*v', "`"$(Join-Path $root "signature-$($case.Stored).log")`"")
+        # Not /fa: msiexec drops properties given with /f.
+        Invoke-Msi @('/i', "`"$upgrade`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', '/qn', '/norestart', "RELEASESTATEMENTSFILE=`"$(Join-Path $fixture $case.File)`"", '/L*v', "`"$(Join-Path $root "signature-$($case.Stored).log")`"")
         Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } "Service did not start after the repair with $($case.File)."
         $storedSignature = Join-Path $config 'binary.sig'
         if ((Test-Path $storedSignature) -ne $case.Stored) { throw "Unexpected binary signature state after the repair with $($case.File)." }
