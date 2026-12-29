@@ -200,14 +200,17 @@ impl Host {
     }
     /// Retries briefly: another test may be between fork and exec and still
     /// hold the lock of a service this one has just dropped.
-    fn open(&self) -> Service {
+    fn reopen_as(&self, agent: &str) -> Service {
         for _ in 0..200 {
-            if let Ok(s) = self.open_as(AGENT) {
+            if let Ok(s) = self.open_as(agent) {
                 return s;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        self.open_as(AGENT).unwrap()
+        self.open_as(agent).unwrap()
+    }
+    fn open(&self) -> Service {
+        self.reopen_as(AGENT)
     }
     fn stored(&self) -> TrustRecord {
         store::read(&self.trust(), AGENT).unwrap().unwrap()
@@ -873,7 +876,7 @@ fn another_identity_gets_its_own_record_and_cannot_reset_the_first() {
     assert!(runs(command(&mut s, cmd.request())));
     drop(s);
     write_legacy(&host, Uuid::new_v4(), Uuid::new_v4());
-    let mut other = host.open_as("agent_other").unwrap();
+    let mut other = host.reopen_as("agent_other");
     assert!(other
         .handle(Request::Status {})
         .status
@@ -2149,7 +2152,7 @@ mod rotation {
         assert!(commands(&mut s, 2));
         drop(s);
         // Another identity on this host starts from its own enrolment.
-        let mut other = host.open_as("agent_other").unwrap();
+        let mut other = host.reopen_as("agent_other");
         assert_eq!(report(&mut other).source, KeySource::Pinned);
         assert_eq!(store::identities(&host.trust()).unwrap(), 2);
     }
