@@ -238,6 +238,10 @@ fn payload() -> HeartbeatPayload {
             key_ids: vec![format!("k1-{}", "c".repeat(32))],
             root_key_ids: vec![format!("k1-{}", "d".repeat(32))],
         }),
+        agent_binary: Some(crate::selfprotect::binary_report::BinaryReport {
+            sha256: "e".repeat(64),
+            signature: crate::selfprotect::binary_report::Signature::Valid,
+        }),
         local_prevention: local_prevention(),
         time_nonce: Some("0123456789abcdef".repeat(2)),
     }
@@ -268,5 +272,5 @@ fn heartbeat_golden_has_every_optional_field() {
     // value that the serializer leaves out as empty.
     let fields = |v: &serde_json::Value| v.as_object().unwrap().len();
     assert_eq!(fields(&beat["coverage"]), 42);
-    assert_eq!(fields(&beat), 23);
+    assert_eq!(fields(&beat), 24);
 }

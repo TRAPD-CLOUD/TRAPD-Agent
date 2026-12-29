@@ -242,5 +242,9 @@
     "root_key_ids": [
       "k1-dddddddddddddddddddddddddddddddd"
     ]
+  },
+  "agent_binary": {
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "signature": "valid"
   }
 }

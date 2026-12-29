@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::control;
 use super::ipc::{self, Listener};
 use super::supervise::{Handled, Supervisor, SystemActions};
+use super::witness::{self, Verdict, Witness};
 use super::{
-    classify, pending_count, NoticeKind, Peer, PeerMonitor, Pong, StopNotice, EXCHANGE_TIMEOUT,
-    PROTOCOL_VERSION,
+    classify, pending_count, write_record, NoticeKind, Peer, PeerMonitor, Pong, Record, StopNotice,
+    EXCHANGE_TIMEOUT, PROTOCOL_VERSION,
 };
 
 /// How often the monitor is evaluated.
@@ -71,6 +72,52 @@ fn client_is_the_agent(pid: Option<u32>) -> bool {
     }
 }
 
+/// Compare the installed agent program with the remembered release signature
+/// until the guard ends. Never returns.
+async fn watch_signature(state_dir: std::path::PathBuf, witness: Arc<Mutex<Witness>>) {
+    loop {
+        let (dir, shared) = (state_dir.clone(), Arc::clone(&witness));
+        let recheck = tokio::task::spawn_blocking(move || check_signature(&dir, &shared))
+            .await
+            .unwrap_or(false);
+        tokio::time::sleep(if recheck {
+            witness::CONFIRM_DELAY
+        } else {
+            witness::CHECK_INTERVAL
+        })
+        .await;
+    }
+}
+
+/// One look; `true` when the result has to be confirmed soon.
+fn check_signature(state_dir: &std::path::Path, witness: &Mutex<Witness>) -> bool {
+    let pinned = witness.lock().ok().and_then(|w| w.pinned);
+    let now = match crate::selfprotect::binary_integrity::observe_installed(pinned) {
+        Ok(now) => now,
+        Err(e) => {
+            // Being replaced right now, or gone: the next look decides.
+            warn!(error = %e, "the agent program could not be checked");
+            return true;
+        }
+    };
+    let Ok(mut witness) = witness.lock() else {
+        return false;
+    };
+    let verdict = witness.observe(&now);
+    if let Verdict::Report(finding) = &verdict {
+        error!(problem = ?finding.problem, "the agent program lost its release signature");
+        let record = Record::signature_lost(Peer::Agent, finding, chrono::Utc::now());
+        match write_record(state_dir, &record) {
+            Ok(()) => witness.reported(finding),
+            Err(e) => error!(error = %e, "could not write the guard record"),
+        }
+    }
+    if let Err(e) = witness.persist(state_dir) {
+        warn!(error = %e, "could not save the release signature");
+    }
+    verdict == Verdict::Recheck
+}
+
 /// Linux entry: run until SIGTERM / SIGINT. A SIGTERM during a host shutdown is
 /// reported to the agent as such.
 #[cfg(target_os = "linux")]
@@ -108,6 +155,15 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
     let mut listener = Listener::bind().context("create the guard channel")?;
     info!("guard started; watching the agent");
 
+    let mut witness = Witness::load(
+        &state_dir,
+        &crate::selfprotect::binary_integrity::trusted_key_set(),
+    );
+    witness.pinned = crate::selfprotect::binary_integrity::pinned_key();
+    let witness = Arc::new(Mutex::new(witness));
+    let signature_watch = watch_signature(state_dir.clone(), Arc::clone(&witness));
+    tokio::pin!(signature_watch);
+
     let stopping = Arc::new(Mutex::new(None::<StopNotice>));
     let delivered = Arc::new(AtomicBool::new(false));
     let exchanges = Arc::new(tokio::sync::Semaphore::new(MAX_EXCHANGES));
@@ -121,7 +177,9 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
         Peer::Agent,
         state_dir.clone(),
         Arc::clone(&shutting_down),
-        SystemActions,
+        SystemActions {
+            witness: Some(Arc::clone(&witness)),
+        },
     ));
     let mut handling: Option<tokio::task::JoinHandle<(Supervisor<SystemActions>, Handled)>> = None;
     let mut monitor = PeerMonitor::new(Instant::now());
@@ -158,6 +216,7 @@ pub async fn run(shutdown: impl std::future::Future<Output = NoticeKind>) -> Res
                     Handled::Continue => {}
                 }
             }
+            () = &mut signature_watch => {}
             _ = &mut publisher => anyhow::bail!("guard report publisher exited"),
             accepted = async {
                 tokio::time::sleep_until(accept_after).await;

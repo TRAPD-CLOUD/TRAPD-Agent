@@ -299,6 +299,8 @@ install_binary_signature() {
         install -m 0600 -o root -g root "$RELEASE_STAGE/binary.sig" "$1/.binary.sig.new"
         mv -f "$1/.binary.sig.new" "$1/binary.sig"
     else
-        rm -f "$1/binary.sig"
+        # Also what the guard remembers of the previous signature: it would
+        # refuse to start the agent from this release.
+        rm -f "$1/binary.sig" /var/lib/trapd/binary_signature.json
     fi
 }

@@ -423,7 +423,10 @@ def statements(signer):
     $installedMsi = $upgrade
     Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } 'Service did not survive major upgrade.'
     Wait-Until { ((Get-Content -Raw (Join-Path $config 'binary.sha256')).Trim()) -eq ('sha256:' + $beforeBinary.ToLowerInvariant()) } 'MSI did not establish the installed binary integrity baseline.' 30
-    if (Test-Path (Join-Path $config 'binary.sig')) { throw 'Upgrade retained an obsolete binary signature.' }
+    # This upgrade carries the same executable, so the signature the guard
+    # remembered may be restored; the obsolete one may not stay.
+    $storedSignature = Join-Path $config 'binary.sig'
+    if ((Test-Path $storedSignature) -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($storedSignature)) -ne $beforeSignature) { throw 'Upgrade retained an obsolete binary signature.' }
     if ((Get-FileHash (Join-Path $config 'release_signing.pub')).Hash -ne $beforeReleaseKey) { throw 'Upgrade changed the release trust anchor.' }
     if ((Get-Content -Raw (Join-Path $state 'device_id')) -ne $device) { throw 'Upgrade changed identity.' }
     if ((Get-FileHash (Join-Path $config 'agent.env')).Hash -ne $configHash) { throw 'Upgrade overwrote agent.env.' }
@@ -432,18 +435,16 @@ def statements(signer):
     }
     # RELEASESTATEMENTSFILE: a repair stores the signature that verifies for the
     # installed executable and never one that does not, which would stop the agent.
-    foreach ($case in @(
-        @{ File = 'statements.ndjson'; Stored = $true },
-        @{ File = 'foreign-statements.ndjson'; Stored = $false }
-    )) {
+    # A repair without a usable file keeps the signature the guard remembered.
+    foreach ($name in @('statements.ndjson', 'foreign-statements.ndjson')) {
         # Not /fa: msiexec drops properties given with /f.
-        Invoke-Msi @('/i', "`"$upgrade`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', '/qn', '/norestart', "RELEASESTATEMENTSFILE=`"$(Join-Path $fixture $case.File)`"", '/L*v', "`"$(Join-Path $root "signature-$($case.Stored).log")`"")
-        Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } "Service did not start after the repair with $($case.File)."
-        $storedSignature = Join-Path $config 'binary.sig'
-        if ((Test-Path $storedSignature) -ne $case.Stored) { throw "Unexpected binary signature state after the repair with $($case.File)." }
-        if ($case.Stored -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($storedSignature)) -ne $beforeSignature) { throw 'The stored binary signature differs from the released one.' }
+        Invoke-Msi @('/i', "`"$upgrade`"", 'REINSTALL=ALL', 'REINSTALLMODE=amus', '/qn', '/norestart', "RELEASESTATEMENTSFILE=`"$(Join-Path $fixture $name)`"", '/L*v', "`"$(Join-Path $root "signature-$name.log")`"")
+        Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } "Service did not start after the repair with $name."
+        if (-not (Test-Path $storedSignature)) { throw "No binary signature after the repair with $name." }
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($storedSignature)) -ne $beforeSignature) { throw 'The stored binary signature differs from the released one.' }
         # The baseline is written only after the signature check passed.
-        Wait-Until { (Test-Path (Join-Path $config 'binary.sha256')) -and ((Get-Content -Raw (Join-Path $config 'binary.sha256')).Trim()) -eq ('sha256:' + $beforeBinary.ToLowerInvariant()) } "The agent did not accept its binary after the repair with $($case.File)." 30
+        Wait-Until { (Test-Path (Join-Path $config 'binary.sha256')) -and ((Get-Content -Raw (Join-Path $config 'binary.sha256')).Trim()) -eq ('sha256:' + $beforeBinary.ToLowerInvariant()) } "The agent did not accept its binary after the repair with $name." 30
+        Wait-Until { Test-Path (Join-Path $state 'binary_signature.json') } 'The guard did not remember the release signature.' 60
     }
     $downgrade = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart') -Wait -PassThru
     if ($downgrade.ExitCode -in @(0, 3010)) { throw 'MSI downgrade was accepted.' }

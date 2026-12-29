@@ -101,6 +101,9 @@ struct HeartbeatPayload {
     /// the agent reads `control_delegation` in the response.
     #[serde(skip_serializing_if = "Option::is_none")]
     control_keys: Option<trapd_command::trust::control_keys::ControlKeysReport>,
+    /// Running program and its release signature; absent until first checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_binary: Option<crate::selfprotect::binary_report::BinaryReport>,
 }
 
 fn local_prevention() -> serde_json::Value {
@@ -422,9 +425,12 @@ impl Heartbeat {
             cache.lock().map(|m| m.clone()).unwrap_or_default()
         } else {
             let sys = Arc::clone(&self.sys);
-            let sample = tokio::task::spawn_blocking(move || Self::sample_metrics(&sys))
-                .await
-                .unwrap_or_default();
+            let sample = tokio::task::spawn_blocking(move || {
+                crate::selfprotect::binary_report::refresh();
+                Self::sample_metrics(&sys)
+            })
+            .await
+            .unwrap_or_default();
             if let Ok(mut last) = cache.lock() {
                 *last = sample.clone();
             }
@@ -468,6 +474,7 @@ impl Heartbeat {
             local_prevention: local_prevention(),
             time_nonce: trust.time_nonce,
             control_keys: trust.control_keys,
+            agent_binary: crate::selfprotect::binary_report::current(),
         };
         let bearer = self.tokens.current().await;
         match self
@@ -788,6 +795,7 @@ mod tests {
                 local_prevention: local_prevention(),
                 time_nonce: None,
                 control_keys: None,
+                agent_binary: None,
             })
             .unwrap()
         }

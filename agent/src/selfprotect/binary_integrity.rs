@@ -45,6 +45,7 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use super::guard::witness;
 use crate::paths;
 use crate::paths::binary_baseline_line as baseline_line;
 
@@ -173,6 +174,8 @@ pub fn check() -> Result<()> {
     let (hash_hex, hash_bytes) = sha256_of_file(&exe)?;
     let hash_str = baseline_line(&hash_hex);
 
+    super::binary_report::note_running(&hash_hex);
+
     info!(binary = %exe.display(), hash = %hash_str, "Binary integrity check started");
 
     let (key, delegated) = trusted_keys();
@@ -267,17 +270,104 @@ pub fn recheck() -> Result<Drift> {
     compare_to_baseline(&hash_store_path(), &baseline_line(&hash_hex))
 }
 
+/// The keys of [`trusted_keys`], loaded. An unreadable pinned key is left out;
+/// the startup check is the place that refuses to run with one.
+pub(crate) fn trusted_key_set() -> Vec<ed25519_dalek::VerifyingKey> {
+    let (pinned, mut keys) = trusted_keys();
+    keys.extend(load_pinned(pinned));
+    keys
+}
+
+/// The release key pinned on this host.
+pub(crate) fn pinned_key() -> Option<ed25519_dalek::VerifyingKey> {
+    load_pinned(trusted_keys().0)
+}
+
+fn load_pinned(path: Option<PathBuf>) -> Option<ed25519_dalek::VerifyingKey> {
+    match path.map(|path| load_signing_key(&path)).transpose() {
+        Ok(key) => key,
+        Err(e) => {
+            warn!(error = %e, "pinned release key ignored");
+            None
+        }
+    }
+}
+
+/// Signature state of the installed program for the heartbeat.
+pub fn signature_now() -> Result<super::binary_report::Signature> {
+    let now = observe_installed(None)?;
+    Ok(super::binary_report::classify(
+        &now,
+        !trusted_key_set().is_empty(),
+    ))
+}
+
+/// Where the Debian package keeps the signature its postinst installs.
+const PACKAGED_SIGNATURE: &str = "/usr/share/trapd-agent/binary.sig";
+
+/// The installed program and the state of its signature, for the guard.
+/// Read-only and independent of the hash baseline. `pinned` is the release key
+/// the guard started with: a key file replaced since then vouches for nothing.
+pub fn observe_installed(
+    pinned: Option<ed25519_dalek::VerifyingKey>,
+) -> Result<witness::Observation> {
+    let (hash_hex, digest) = sha256_of_file(&installed_path()?)?;
+    let keys = match pinned {
+        Some(key) => {
+            let mut keys = trusted_keys().1;
+            keys.push(key);
+            keys
+        }
+        None => trusted_key_set(),
+    };
+    Ok(observe(
+        baseline_line(&hash_hex),
+        &digest,
+        &keys,
+        &sig_path(),
+        Path::new(PACKAGED_SIGNATURE),
+    ))
+}
+
+fn observe(
+    hash: String,
+    digest: &[u8],
+    keys: &[ed25519_dalek::VerifyingKey],
+    sig: &Path,
+    packaged: &Path,
+) -> witness::Observation {
+    let valid = |path: &Path| -> std::io::Result<Option<[u8; 64]>> {
+        Ok(paths::bounded_regular_bytes(path, 64)?
+            .try_into()
+            .ok()
+            .filter(|signature| witness::verifies(digest, signature, keys)))
+    };
+    let signature = match valid(sig) {
+        Ok(Some(signature)) => witness::SignatureState::Valid(signature),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => witness::SignatureState::Missing,
+        _ => witness::SignatureState::Invalid,
+    };
+    witness::Observation {
+        hash,
+        signature,
+        packaged: cfg!(target_os = "linux") && matches!(valid(packaged), Ok(Some(_))),
+    }
+}
+
 /// Like [`recheck`], for a process that may outlive a binary replacement (the
 /// guard). On Linux `/proc/self/exe` then reads `<path> (deleted)`; the path
 /// without that suffix is the installed file, which is what a restart would run.
 pub fn recheck_installed() -> Result<Drift> {
+    let (hash_hex, _) = sha256_of_file(&installed_path()?)?;
+    compare_to_baseline(&hash_store_path(), &baseline_line(&hash_hex))
+}
+
+fn installed_path() -> Result<PathBuf> {
     let exe = exe_path()?;
     let text = exe.to_string_lossy();
-    let installed = text
+    Ok(text
         .strip_suffix(" (deleted)")
-        .map_or(exe.clone(), PathBuf::from);
-    let (hash_hex, _) = sha256_of_file(&installed)?;
-    compare_to_baseline(&hash_store_path(), &baseline_line(&hash_hex))
+        .map_or(exe.clone(), PathBuf::from))
 }
 
 fn compare_to_baseline(hash_file: &Path, current: &str) -> Result<Drift> {
@@ -370,7 +460,31 @@ fn check_baseline(exe: &Path, hash_file: &Path, hash_str: &str, signed: bool) ->
 /// an administrator did not already have.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn reset_baseline() -> Result<()> {
-    reset_baseline_in(paths::config_dir())
+    reset_baseline_in(paths::config_dir())?;
+    // A repair keeps the program, so its signature stays valid. Without this an
+    // administrator could strip it with `msiexec /f`.
+    let (_, digest) = sha256_of_file(&exe_path()?)?;
+    if let Err(e) = restore_signature(paths::state_dir(), &digest, &trusted_key_set(), &sig_path())
+    {
+        warn!(error = %e, "could not restore the release signature");
+    }
+    Ok(())
+}
+
+/// Put back the signature the guard remembered if it is the one of this
+/// program; otherwise drop the memory, because the installer replaced the
+/// program on purpose.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn restore_signature(
+    state_dir: &Path,
+    digest: &[u8],
+    keys: &[ed25519_dalek::VerifyingKey],
+    sig: &Path,
+) -> Result<()> {
+    match witness::saved_signature(state_dir, digest, keys) {
+        Some(signature) => paths::write_atomic(sig, &signature, 0o600),
+        None => witness::forget(state_dir).context("drop the remembered signature"),
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -398,12 +512,7 @@ pub fn import_signature(statements: &Path) -> Result<()> {
     let bytes = paths::bounded_regular_bytes(statements, MAX_STATEMENTS_BYTES)
         .with_context(|| format!("cannot read release statements {}", statements.display()))?;
     let (_, digest) = sha256_of_file(&exe_path()?)?;
-    let (key, delegated) = trusted_keys();
-    let mut keys = delegated;
-    if let Some(path) = key {
-        keys.insert(0, load_signing_key(&path)?);
-    }
-    import_signature_to(&bytes, &digest, &keys, &sig_path())
+    import_signature_to(&bytes, &digest, &trusted_key_set(), &sig_path())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -416,11 +525,7 @@ fn import_signature_to(
     anyhow::ensure!(!keys.is_empty(), "no release verification key on this host");
     let signature = crate::update::manifest::binary_signatures(statements)
         .into_iter()
-        .find(|candidate| {
-            let candidate = ed25519_dalek::Signature::from_bytes(candidate);
-            keys.iter()
-                .any(|k| k.verify_strict(digest, &candidate).is_ok())
-        })
+        .find(|candidate| witness::verifies(digest, candidate, keys))
         .context("no release statement carries a valid signature for this executable")?;
     paths::write_atomic(sig, &signature, 0o600)
         .with_context(|| format!("write binary signature to {}", sig.display()))?;
@@ -842,6 +947,53 @@ mod tests {
         assert!(wxs.contains(
             "<Custom Action=\"ImportBinarySignature\" After=\"RollbackBinarySignature\""
         ));
+    }
+
+    #[test]
+    fn observation_ignores_the_baseline_and_checks_the_signature() {
+        use witness::SignatureState;
+        let fx = Fx::new();
+        let signer = SigningKey::from_bytes(&[9; 32]);
+        let keys = [signer.verifying_key()];
+        let digest = Sha256::digest(b"agent");
+        let look = |packaged: &Path| observe(line(b"agent"), &digest, &keys, &fx.sig(), packaged);
+        let none = fx.root.join("none");
+        assert_eq!(look(&none).signature, SignatureState::Missing);
+        let signature = signer.sign(&digest).to_bytes();
+        std::fs::write(fx.sig(), signature).unwrap();
+        assert_eq!(look(&none).signature, SignatureState::Valid(signature));
+        assert_eq!(look(&fx.sig()).packaged, cfg!(target_os = "linux"));
+        assert!(!look(&none).packaged);
+        for bad in [&[0u8; 64][..], b"short", &[0u8; 65]] {
+            std::fs::write(fx.sig(), bad).unwrap();
+            assert_eq!(look(&none).signature, SignatureState::Invalid);
+        }
+    }
+
+    #[test]
+    fn a_repair_keeps_the_signature_and_an_upgrade_drops_the_old_memory() {
+        use witness::{SignatureState, Witness};
+        let fx = Fx::new();
+        let signer = SigningKey::from_bytes(&[9; 32]);
+        let keys = [signer.verifying_key()];
+        let digest = Sha256::digest(b"agent");
+        let signature = signer.sign(&digest).to_bytes();
+        let mut memory = Witness::default();
+        memory.observe(&witness::Observation {
+            hash: line(b"agent"),
+            signature: SignatureState::Valid(signature),
+            packaged: false,
+        });
+        memory.persist(&fx.root).unwrap();
+        restore_signature(&fx.root, &digest, &keys, &fx.sig()).unwrap();
+        assert_eq!(std::fs::read(fx.sig()).unwrap(), signature);
+
+        std::fs::remove_file(fx.sig()).unwrap();
+        let other = Sha256::digest(b"another version");
+        restore_signature(&fx.root, &other, &keys, &fx.sig()).unwrap();
+        assert!(!fx.sig().exists());
+        restore_signature(&fx.root, &digest, &keys, &fx.sig()).unwrap();
+        assert!(!fx.sig().exists(), "the memory is gone");
     }
 
     #[test]

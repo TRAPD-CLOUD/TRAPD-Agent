@@ -128,7 +128,7 @@ async fn link_loop() {
         Peer::Guard,
         state_dir.clone(),
         shutting_down_flag(),
-        supervise::SystemActions,
+        supervise::SystemActions::default(),
     ));
     let mut handling: Option<
         tokio::task::JoinHandle<(

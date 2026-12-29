@@ -438,6 +438,35 @@ fn an_authorized_loss_is_medium_and_a_tampered_binary_is_critical() {
 }
 
 #[test]
+fn a_lost_signature_is_critical_and_folds_into_the_tampered_program_rule() {
+    let h = |c: &str| format!("sha256:{}", c.repeat(64));
+    let finding = witness::Finding {
+        problem: witness::Problem::UnsignedReplacement,
+        expected: h("a"),
+        current: h("b"),
+    };
+    let r = Record::signature_lost(Peer::Agent, &finding, Utc::now());
+    let read: Record = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+    assert!(read.validate());
+    let event = record_event(&read, "a", "h");
+    assert_eq!(event.severity, Severity::Critical);
+    let EventData::Detection(d) = event.data else {
+        panic!()
+    };
+    assert_eq!(d.rule_id, "selfprotect.peer_binary_tampered");
+    assert_eq!(d.evidence["problem"], "unsigned_replacement");
+    assert_eq!(d.evidence["expected_hash"], h("a"));
+    assert!(d.evidence.get("reason").is_none(), "nothing was lost");
+
+    let mut without_problem = r.clone();
+    without_problem.problem = None;
+    assert!(!without_problem.validate());
+    let mut with_reason = r;
+    with_reason.reason = Some(LossReason::Died);
+    assert!(!with_reason.validate());
+}
+
+#[test]
 fn records_with_hostile_content_do_not_validate() {
     let mut r = Record::peer_lost(
         Peer::Agent,

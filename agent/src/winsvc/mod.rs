@@ -103,7 +103,12 @@ pub fn entry() -> Result<()> {
         }
         // Run by the MSI after the new files are in place and before the service
         // starts: the replaced binary must record a fresh baseline.
-        Some("reset-baseline") => crate::selfprotect::binary_integrity::reset_baseline(),
+        Some("reset-baseline") => {
+            run::init_tracing_file();
+            run::load_config_env();
+            crate::paths::init_state_dir();
+            crate::selfprotect::binary_integrity::reset_baseline()
+        }
         // Invoked by the MSI (deferred, SYSTEM) after `reset-baseline` for
         // `RELEASESTATEMENTSFILE=<path>`: store the release's signature for this
         // executable, so the first start does not rely on the hash baseline alone.
