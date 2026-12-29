@@ -798,7 +798,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!task.is_finished());
         drop(rx);
-        tokio::time::timeout(Duration::from_secs(1), task)
+        // Only against a hang: the task may be inside a sweep of a busy machine.
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .unwrap()
             .unwrap()

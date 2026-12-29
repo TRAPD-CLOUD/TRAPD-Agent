@@ -72,8 +72,8 @@ so the first start verifies the executable against the release key, not only
 against the hash baseline it records itself. The MSI stores the signature as
 `config\binary.sig` only if it verifies for the installed executable; otherwise the
 install continues and `agent.log` has the reason. install.ps1 passes it by
-itself. An MSI install, upgrade or repair without the property removes an
-existing `binary.sig`. `msiexec /f` ignores properties; repair with
+itself. An MSI install or upgrade without the property removes an
+existing `binary.sig`; a repair puts back the one the guard remembered. `msiexec /f` ignores properties; repair with
 `msiexec /i <msi> REINSTALL=ALL REINSTALLMODE=amus RELEASESTATEMENTSFILE=<path>`.
 
 TLS pinning fails closed unless `TRAPD_TLS_ALLOW_SYSTEM_ROOTS=1` is explicitly
@@ -440,7 +440,10 @@ Record the results with the change that sets the constant to `true`.
   terminates a hung peer, restarts the service (at most 3 times per 10 minutes) and reports
   `selfprotect.peer_lost` (`peer`, `reason` died|hung, `announced_stop`,
   `maintenance_authorized`); a binary that fails its integrity check is not restarted
-  (`selfprotect.peer_binary_tampered`). The guard has no backend credentials: it leaves
+  (`selfprotect.peer_binary_tampered`). Every 2 minutes the guard also compares the program
+  with the last valid release signature it saw (`state\binary_signature.json`): a signature
+  that was removed or no longer verifies, or an unsigned replacement, raises the same rule
+  with `evidence.problem`, even if `binary.sha256` was rewritten. The guard has no backend credentials: it leaves
   records in `state\guard-events\` and the agent ships them. A stop with a maintenance token,
   uninstall or upgrade marker is announced to the guard and is neither restarted nor reported;
   token and uninstall stops end both services. `TRAPD_GUARD=0` in `agent.env` switches the

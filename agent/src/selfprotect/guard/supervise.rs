@@ -40,12 +40,28 @@ pub trait Actions: Send + Sync + 'static {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub struct SystemActions;
+#[derive(Default)]
+pub struct SystemActions {
+    /// The guard's memory of the release signature; the agent has none.
+    pub witness: Option<Arc<std::sync::Mutex<super::witness::Witness>>>,
+}
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Actions for SystemActions {
     fn integrity(&self) -> Integrity {
-        use crate::selfprotect::binary_integrity::{recheck_installed, Drift};
+        use crate::selfprotect::binary_integrity::{observe_installed, recheck_installed, Drift};
+        if let Some(witness) = &self.witness {
+            let pinned = witness.lock().ok().and_then(|w| w.pinned);
+            match observe_installed(pinned) {
+                Ok(now) => {
+                    let refused = witness.lock().ok().and_then(|w| w.refuses(&now));
+                    if let Some((expected, current)) = refused {
+                        return Integrity::Tampered { expected, current };
+                    }
+                }
+                Err(e) => warn!(error = %e, "release signature could not be checked"),
+            }
+        }
         match recheck_installed() {
             Ok(Drift::Modified { expected, current }) => Integrity::Tampered { expected, current },
             Ok(_) => Integrity::Ok,
@@ -312,7 +328,7 @@ mod tests {
             fake.restarts.lock().unwrap().clone(),
             vec![(Peer::Agent, Some(id(77)))]
         );
-        assert_eq!(read_records(&d)[0].1.reason, LossReason::Stopped);
+        assert_eq!(read_records(&d)[0].1.reason, Some(LossReason::Stopped));
         let _ = std::fs::remove_dir_all(&d);
     }
 

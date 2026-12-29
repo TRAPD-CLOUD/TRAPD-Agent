@@ -54,6 +54,7 @@ pub mod ipc;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod run;
 pub mod supervise;
+pub mod witness;
 
 pub const PEER_LOST_RULE_ID: &str = "selfprotect.peer_lost";
 pub const PEER_BINARY_TAMPERED_RULE_ID: &str = "selfprotect.peer_binary_tampered";
@@ -515,9 +516,12 @@ impl Default for RestartLimiter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)] // wire names
 pub enum RecordKind {
     PeerLost,
     PeerBinaryTampered,
+    /// Found by the guard's own look at the program, without a loss.
+    PeerSignatureLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +543,9 @@ pub struct Record {
     pub event_id: Uuid,
     pub at: DateTime<Utc>,
     pub peer: Peer,
-    pub reason: LossReason,
+    /// Absent for `peer_signature_lost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<LossReason>,
     pub announced_stop: bool,
     pub maintenance_authorized: bool,
     pub restart: RestartOutcome,
@@ -548,7 +554,10 @@ pub struct Record {
     /// The guard ends it so the service manager can restart the peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracer: Option<Tracer>,
-    /// `sha256:<64 hex>`; only for `peer_binary_tampered`.
+    /// Only for `peer_signature_lost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<witness::Problem>,
+    /// `sha256:<64 hex>`; not for `peer_lost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,11 +614,12 @@ impl Record {
             event_id: Uuid::new_v4(),
             at: now,
             peer,
-            reason: loss.reason,
+            reason: Some(loss.reason),
             announced_stop: loss.class.is_some(),
             maintenance_authorized: loss.class.is_some_and(StopClass::authorized),
             restart,
             tracer: None,
+            problem: None,
             expected_hash: None,
             current_hash: None,
         }
@@ -637,20 +647,39 @@ impl Record {
         }
     }
 
+    pub fn signature_lost(peer: Peer, finding: &witness::Finding, now: DateTime<Utc>) -> Self {
+        Self {
+            v: 1,
+            kind: RecordKind::PeerSignatureLost,
+            event_id: Uuid::new_v4(),
+            at: now,
+            peer,
+            reason: None,
+            announced_stop: false,
+            maintenance_authorized: false,
+            restart: RestartOutcome::Refused,
+            tracer: None,
+            problem: Some(finding.problem),
+            expected_hash: Some(finding.expected.clone()),
+            current_hash: Some(finding.current.clone()),
+        }
+    }
+
     /// Structural validation of a record read from disk.
     pub fn validate(&self) -> bool {
+        let hashes = self.expected_hash.as_deref().is_some_and(valid_hash)
+            && self.current_hash.as_deref().is_some_and(valid_hash);
         self.v == 1
             && !self.event_id.is_nil()
+            && self.reason.is_some() == (self.kind != RecordKind::PeerSignatureLost)
+            && self.problem.is_some() == (self.kind == RecordKind::PeerSignatureLost)
             && match self.kind {
                 RecordKind::PeerLost => {
                     self.expected_hash.is_none()
                         && self.current_hash.is_none()
                         && self.tracer.as_ref().is_none_or(Tracer::valid)
                 }
-                RecordKind::PeerBinaryTampered => {
-                    self.expected_hash.as_deref().is_some_and(valid_hash)
-                        && self.current_hash.as_deref().is_some_and(valid_hash)
-                }
+                RecordKind::PeerBinaryTampered | RecordKind::PeerSignatureLost => hashes,
             }
     }
 }
@@ -680,19 +709,35 @@ pub fn record_event(record: &Record, agent_id: &str, hostname: &str) -> AgentEve
             "The binary on disk no longer matches its recorded digest, so the lost process was \
              not restarted from it.",
         ),
+        // The same rule: the program of the peer can no longer be trusted. The
+        // evidence says in which way.
+        RecordKind::PeerSignatureLost => (
+            PEER_BINARY_TAMPERED_RULE_ID,
+            format!(
+                "TRAPD {} program lost its release signature",
+                record.peer.as_str()
+            ),
+            Severity::Critical,
+            record.problem.map_or("", witness::Problem::detail),
+        ),
     };
     let mut evidence = serde_json::json!({
         "peer": record.peer.as_str(),
-        "reason": record.reason.as_str(),
-        "announced_stop": record.announced_stop,
-        "maintenance_authorized": record.maintenance_authorized,
-        "restart": record.restart,
     });
+    if let Some(reason) = record.reason {
+        evidence["reason"] = reason.as_str().into();
+        evidence["announced_stop"] = record.announced_stop.into();
+        evidence["maintenance_authorized"] = record.maintenance_authorized.into();
+        evidence["restart"] = serde_json::json!(record.restart);
+    }
+    if let Some(problem) = record.problem {
+        evidence["problem"] = serde_json::json!(problem);
+    }
     if let Some(t) = &record.tracer {
         evidence["tracer_pid"] = t.pid.into();
         evidence["tracer_exe"] = t.exe.clone().into();
     }
-    if record.kind == RecordKind::PeerBinaryTampered {
+    if record.kind != RecordKind::PeerLost {
         evidence["expected_hash"] = record.expected_hash.clone().into();
         evidence["current_hash"] = record.current_hash.clone().into();
     }

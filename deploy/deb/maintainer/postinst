@@ -67,6 +67,11 @@ configure)
     if [ -f /usr/share/trapd-agent/binary.sig ]; then
         install -m 0600 -o root -g root /usr/share/trapd-agent/binary.sig "$ENV_DIR/binary.sig.new.$$"
         mv -f "$ENV_DIR/binary.sig.new.$$" "$ENV_DIR/binary.sig"
+    else
+        # A package without one (local build) replaces a signed program on
+        # purpose; the new guard would otherwise refuse to start the agent. The
+        # guard still running reports the change.
+        rm -f /var/lib/trapd/binary_signature.json
     fi
 
     # Ubuntu's kernel.perf_event_paranoid=4 lets only CAP_SYS_ADMIN attach

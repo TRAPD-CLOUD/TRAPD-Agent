@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")] // ptrace is a Linux concept; spawned from the Linux startup path only
 pub mod anti_ptrace;
 pub mod binary_integrity;
+// Program digest and signature state for the heartbeat.
+pub mod binary_report;
 // Binary rewritten while no agent ran (swap-and-restore); Unix file identity.
 #[cfg(unix)]
 pub mod binary_identity;

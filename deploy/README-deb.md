@@ -142,6 +142,9 @@ in `/proc/<pid>/stat`) is killed and restarted after 5 s (finding reason `stoppe
 that is running but silent after 30 s (reason `hung`), a dead one at once (reason `died`),
 with at most 3 restarts per 10 minutes. The guard unit has no network, one
 capability (`CAP_KILL`) and `Restart=on-failure`, so an authorized stop stays stopped.
+Every 2 minutes the guard also compares the program with the last valid release signature
+it saw (`/var/lib/trapd/binary_signature.json`): a signature that was removed or no longer
+verifies, or an unsigned replacement, is reported even if `binary.sha256` was rewritten.
 Findings are `selfprotect.peer_lost` / `selfprotect.peer_binary_tampered`; the guard leaves
 them in `/var/lib/trapd/guard-events/` for the agent to ship. `TRAPD_GUARD=0` in
 `agent.env` switches the pair off.
