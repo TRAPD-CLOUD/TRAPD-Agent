@@ -455,8 +455,16 @@ fn a_lost_signature_is_critical_and_folds_into_the_tampered_program_rule() {
     };
     assert_eq!(d.rule_id, "selfprotect.peer_binary_tampered");
     assert_eq!(d.evidence["problem"], "unsigned_replacement");
+    assert_eq!(d.title, "TRAPD agent program was replaced");
     assert_eq!(d.evidence["expected_hash"], h("a"));
     assert!(d.evidence.get("reason").is_none(), "nothing was lost");
+
+    let mut unchanged = r.clone();
+    unchanged.problem = Some(witness::Problem::SignatureMissing);
+    let EventData::Detection(d) = record_event(&unchanged, "a", "h").data else {
+        panic!()
+    };
+    assert_eq!(d.title, "TRAPD agent program lost its release signature");
 
     let mut without_problem = r.clone();
     without_problem.problem = None;
