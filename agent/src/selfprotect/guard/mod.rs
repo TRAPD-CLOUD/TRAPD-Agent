@@ -714,8 +714,12 @@ pub fn record_event(record: &Record, agent_id: &str, hostname: &str) -> AgentEve
         RecordKind::PeerSignatureLost => (
             PEER_BINARY_TAMPERED_RULE_ID,
             format!(
-                "TRAPD {} program lost its release signature",
-                record.peer.as_str()
+                "TRAPD {} program {}",
+                record.peer.as_str(),
+                match record.problem {
+                    Some(witness::Problem::UnsignedReplacement) => "was replaced",
+                    _ => "lost its release signature",
+                }
             ),
             Severity::Critical,
             record.problem.map_or("", witness::Problem::detail),
