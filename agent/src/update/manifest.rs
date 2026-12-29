@@ -259,6 +259,26 @@ fn verify_blob(
         .map_err(|_| Reject::BadSignature(which))
 }
 
+/// The `binary_signature` values in a `release-statements.ndjson`, unverified.
+/// Lines that are not a release statement are skipped. The caller must check
+/// each signature against a trusted key and the digest of the actual file; that
+/// is what makes the surrounding statement irrelevant for trust.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn binary_signatures(statements: &[u8]) -> Vec<[u8; 64]> {
+    statements
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let blob: SignedBlob = serde_json::from_slice(line).ok()?;
+            let release: ReleaseStatement = serde_json::from_str(&blob.payload).ok()?;
+            base64::engine::general_purpose::STANDARD
+                .decode(release.binary_signature?)
+                .ok()?
+                .try_into()
+                .ok()
+        })
+        .collect()
+}
+
 /// Strict `MAJOR.MINOR.PATCH`. Pre-release / build suffixes are rejected so a
 /// pre-release can never compare as "newer" by accident.
 pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {

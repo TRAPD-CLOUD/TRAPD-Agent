@@ -104,6 +104,24 @@ pub fn entry() -> Result<()> {
         // Run by the MSI after the new files are in place and before the service
         // starts: the replaced binary must record a fresh baseline.
         Some("reset-baseline") => crate::selfprotect::binary_integrity::reset_baseline(),
+        // Invoked by the MSI (deferred, SYSTEM) after `reset-baseline` for
+        // `RELEASESTATEMENTSFILE=<path>`: store the release's signature for this
+        // executable, so the first start does not rely on the hash baseline alone.
+        Some("import-signature") => {
+            run::init_tracing_file();
+            run::load_config_env();
+            crate::paths::init_state_dir();
+            let path = std::env::args()
+                .nth(2)
+                .context("usage: trapd-agent.exe import-signature <file>")?;
+            crate::selfprotect::binary_integrity::import_signature(std::path::Path::new(&path))
+                .inspect_err(|e| tracing::warn!("release signature not stored: {e:#}"))
+        }
+        // MSI rollback counterpart.
+        Some("clear-signature") => {
+            run::init_tracing_file();
+            crate::selfprotect::binary_integrity::clear_signature()
+        }
         // MSI custom actions: installer-owned, reversible audit settings so that
         // 4688 carries command lines (field test F3).
         Some("audit-baseline") => {
