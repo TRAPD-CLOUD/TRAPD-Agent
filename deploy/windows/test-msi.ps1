@@ -366,13 +366,21 @@ try {
     $fixture = Join-Path $root 'sigfixture'
     New-Item -ItemType Directory -Force $fixture | Out-Null
     @'
-import hashlib, pathlib, sys
+import base64, hashlib, json, pathlib, sys
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 key = Ed25519PrivateKey.generate()
 out = pathlib.Path(sys.argv[1])
 (out / 'release_signing.pub').write_bytes(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
-(out / 'binary.sig').write_bytes(key.sign(hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).digest()))
+digest = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).digest()
+(out / 'binary.sig').write_bytes(key.sign(digest))
+# release-statements.ndjson as a release publishes it, and one by a foreign key.
+def statements(signer):
+    payload = json.dumps({'version': '0.0.0', 'os': 'windows', 'arch': 'x86_64', 'url': 'https://example.invalid/a',
+                          'sha256': digest.hex(), 'size': 1, 'binary_signature': base64.b64encode(signer.sign(digest)).decode()})
+    return json.dumps({'payload': payload, 'signature': base64.b64encode(signer.sign(payload.encode())).decode()}) + '\n'
+(out / 'statements.ndjson').write_text(statements(key))
+(out / 'foreign-statements.ndjson').write_text(statements(Ed25519PrivateKey.generate()))
 '@ | python - $fixture $installedExe
     if ($LASTEXITCODE -ne 0) { throw 'Could not provision self-update signature fixture.' }
     Copy-AsSystem (Join-Path $fixture 'release_signing.pub') (Join-Path $config 'release_signing.pub')
@@ -421,6 +429,20 @@ out = pathlib.Path(sys.argv[1])
     if ((Get-FileHash (Join-Path $config 'agent.env')).Hash -ne $configHash) { throw 'Upgrade overwrote agent.env.' }
     foreach ($name in $containmentNames) {
         if (@($firewall.Rules | Where-Object { $_.Name -eq $name -and $_.Enabled }).Count -ne 1) { throw "Upgrade did not preserve containment rule $name." }
+    }
+    # RELEASESTATEMENTSFILE: a repair stores the signature that verifies for the
+    # installed executable and never one that does not, which would stop the agent.
+    foreach ($case in @(
+        @{ File = 'statements.ndjson'; Stored = $true },
+        @{ File = 'foreign-statements.ndjson'; Stored = $false }
+    )) {
+        Invoke-Msi @('/fa', "`"$upgrade`"", '/qn', '/norestart', "RELEASESTATEMENTSFILE=`"$(Join-Path $fixture $case.File)`"", '/L*v', "`"$(Join-Path $root "signature-$($case.Stored).log")`"")
+        Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } "Service did not start after the repair with $($case.File)."
+        $storedSignature = Join-Path $config 'binary.sig'
+        if ((Test-Path $storedSignature) -ne $case.Stored) { throw "Unexpected binary signature state after the repair with $($case.File)." }
+        if ($case.Stored -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($storedSignature)) -ne $beforeSignature) { throw 'The stored binary signature differs from the released one.' }
+        # The baseline is written only after the signature check passed.
+        Wait-Until { (Test-Path (Join-Path $config 'binary.sha256')) -and ((Get-Content -Raw (Join-Path $config 'binary.sha256')).Trim()) -eq ('sha256:' + $beforeBinary.ToLowerInvariant()) } "The agent did not accept its binary after the repair with $($case.File)." 30
     }
     $downgrade = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart') -Wait -PassThru
     if ($downgrade.ExitCode -in @(0, 3010)) { throw 'MSI downgrade was accepted.' }

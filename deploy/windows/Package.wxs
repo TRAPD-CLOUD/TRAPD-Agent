@@ -51,6 +51,13 @@
          in no MSI log and does not need write access to the hardened key for an
          elevated administrator. -->
     <Property Id="ENROLLTOKENFILE" Secure="yes" />
+    <!-- Path of the release's release-statements.ndjson. The MSI is built before
+         the release is signed, so it cannot contain the signature of its own
+         executable; the installer scripts download that file and pass it here.
+         The deferred SYSTEM action ImportBinarySignature stores the signature as
+         config\binary.sig only if it verifies for the installed executable.
+         Without it the agent starts on the hash baseline alone. -->
+    <Property Id="RELEASESTATEMENTSFILE" Secure="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="TRAPD Agent">
@@ -241,6 +248,14 @@
          agent then refused its own replacement. Runs on install and upgrade
          (not on removal), after the new files exist and before StartServices. -->
     <CustomAction Id="ResetBinaryBaselineAction" FileRef="AgentExe" ExeCommand="reset-baseline" Execute="deferred" Impersonate="no" Return="check" />
+    <!-- Return="ignore": the signature is an additional check. A missing or
+         unusable statement file must not keep the sensor off the machine; the
+         reason is in agent.log. The rollback action removes a signature stored by
+         a transaction that later failed. It runs before the RemoveFile rollback
+         puts the previous one back; next to the restored executable the new
+         signature would stop the agent from starting. -->
+    <CustomAction Id="ImportBinarySignature" FileRef="AgentExe" ExeCommand="import-signature &quot;[RELEASESTATEMENTSFILE]&quot;" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RollbackBinarySignature" FileRef="AgentExe" ExeCommand="clear-signature" Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="ApplyAuditBaseline" FileRef="AgentExe" ExeCommand="audit-baseline apply" Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- A failed install transaction must not leave audit policy changed: the
          rollback action undoes only what ApplyAuditBaseline added in this run. -->
@@ -319,7 +334,9 @@
       <Custom Action="ApplyAcls" After="InstallServices" Condition="NOT REMOVE AND NOT TRAPD_LEGACY_ACLS=&quot;1&quot;" />
       <Custom Action="ApplyLegacyAcls" After="InstallServices" Condition="NOT REMOVE AND TRAPD_LEGACY_ACLS=&quot;1&quot;" />
       <Custom Action="ResetBinaryBaselineAction" After="InstallFiles" Condition="NOT REMOVE" />
-      <Custom Action="RollbackAuditBaseline" After="ResetBinaryBaselineAction" Condition="AUDITBASELINE&lt;&gt;&quot;0&quot; AND NOT REMOVE" />
+      <Custom Action="RollbackBinarySignature" After="ResetBinaryBaselineAction" Condition="RELEASESTATEMENTSFILE AND NOT REMOVE" />
+      <Custom Action="ImportBinarySignature" After="RollbackBinarySignature" Condition="RELEASESTATEMENTSFILE AND NOT REMOVE" />
+      <Custom Action="RollbackAuditBaseline" After="ImportBinarySignature" Condition="AUDITBASELINE&lt;&gt;&quot;0&quot; AND NOT REMOVE" />
       <Custom Action="ApplyAuditBaseline" After="RollbackAuditBaseline" Condition="AUDITBASELINE&lt;&gt;&quot;0&quot; AND NOT REMOVE" />
       <Custom Action="RestoreAuditBaseline" Before="DeleteServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupDecoys" Before="DeleteServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

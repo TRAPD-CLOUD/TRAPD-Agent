@@ -71,6 +71,15 @@ try {
     if ($ExpectedPublisher -and $cert.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne $ExpectedPublisher) { throw 'MSI publisher does not match -ExpectedPublisher.' }
     $arguments = @('/i', "`"$msi`"", '/qn', '/norestart')
     if ($BackendUrl) { $arguments += "BACKENDURL=`"$BackendUrl`"" }
+    # The release's signature of the agent executable. The MSI checks it before it
+    # stores it, so the file needs no check here, and the install works without it.
+    $statements = Join-Path $temp 'release-statements.ndjson'
+    try {
+        Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$cdn/releases/$tag/release-statements.ndjson" -OutFile $statements
+        $arguments += "RELEASESTATEMENTSFILE=`"$statements`""
+    } catch {
+        Write-Warning "The release signature could not be downloaded; the agent starts without it. $($_.Exception.Message)"
+    }
     if ($EnrollToken) {
         # Private directory first (inheritance off; SYSTEM + current user), then the file.
         $tokenDir = Join-Path $temp 'enroll'

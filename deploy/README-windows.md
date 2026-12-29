@@ -66,6 +66,15 @@ The SYSTEM custom action reads the protected file and stages its token in the
 64-bit registry. The agent reads that registry value directly and clears it
 after enrollment. Only the file path belongs on the installer command line.
 Remove the source file after installation.
+
+Pass `RELEASESTATEMENTSFILE=<path>` with the release's `release-statements.ndjson`
+so the first start verifies the executable against the release key, not only
+against the hash baseline it records itself. The MSI stores the signature as
+`config\binary.sig` only if it verifies for the installed executable; otherwise the
+install continues and `agent.log` has the reason. install.ps1 passes it by
+itself. An MSI install, upgrade or repair without the property removes an
+existing `binary.sig`.
+
 TLS pinning fails closed unless `TRAPD_TLS_ALLOW_SYSTEM_ROOTS=1` is explicitly
 configured. First enrollment needs a reachable backend and a valid token.
 

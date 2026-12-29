@@ -5,7 +5,8 @@
 //! re-computed and compared against it.  A mismatch aborts startup.
 //!
 //! Trust model (what may refresh a stale baseline):
-//!   * the MSI / deb installer (removes the baseline inside its transaction),
+//!   * the MSI / deb installer (removes the baseline inside its transaction; the
+//!     MSI then stores the release's signature if it was given the statements),
 //!   * signed self-update (`update::apply` rewrites binary + `binary.sig` +
 //!     baseline together after verifying the release signature),
 //!   * a binary whose digest carries a valid Ed25519 signature (`binary.sig`)
@@ -174,6 +175,23 @@ pub fn check() -> Result<()> {
 
     info!(binary = %exe.display(), hash = %hash_str, "Binary integrity check started");
 
+    let (key, delegated) = trusted_keys();
+    run_check(
+        &exe,
+        &hash_str,
+        &hash_bytes,
+        key.as_deref(),
+        &delegated,
+        &sig_path(),
+        &hash_store_path(),
+        &guard_path(),
+    )
+}
+
+/// The keys `binary.sig` may be made with: the pinned one and those delegated by
+/// the offline root. The startup check and the installer import must agree on
+/// them, or the import could store a signature the next start refuses.
+fn trusted_keys() -> (Option<PathBuf>, Vec<ed25519_dalek::VerifyingKey>) {
     let key = resolve_signing_key(&crate::update::release_key_dir(), paths::config_dir());
     // Release keys delegated by the offline root (v2 releases sign binary.sig
     // with the Ed25519 half of a delegated release key).
@@ -188,16 +206,7 @@ pub fn check() -> Result<()> {
             Vec::new()
         }
     };
-    run_check(
-        &exe,
-        &hash_str,
-        &hash_bytes,
-        key.as_deref(),
-        &delegated,
-        &sig_path(),
-        &hash_store_path(),
-        &guard_path(),
-    )
+    (key, delegated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,12 +376,71 @@ pub fn reset_baseline() -> Result<()> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn reset_baseline_in(config_dir: &Path) -> Result<()> {
     for name in ["binary.sha256", "binary.sig"] {
-        let path = config_dir.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => info!(path = %path.display(), "removed integrity record"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
-        }
+        remove_if_present(&config_dir.join(name))?;
+    }
+    Ok(())
+}
+
+/// A release publishes a handful of statements of about 1 KiB each.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_STATEMENTS_BYTES: u64 = 64 * 1024;
+
+/// Installer step (`trapd-agent import-signature <file>`): store the release's
+/// signature for the running executable as `binary.sig`.
+///
+/// The MSI is built before the release is signed, so it cannot carry the
+/// signature itself. The installer passes the release's
+/// `release-statements.ndjson` instead. The file is untrusted: a signature is
+/// stored only if it verifies for this executable under a key this host already
+/// trusts, because the startup check treats any other `binary.sig` as fatal.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn import_signature(statements: &Path) -> Result<()> {
+    let bytes = paths::bounded_regular_bytes(statements, MAX_STATEMENTS_BYTES)
+        .with_context(|| format!("cannot read release statements {}", statements.display()))?;
+    let (_, digest) = sha256_of_file(&exe_path()?)?;
+    let (key, delegated) = trusted_keys();
+    let mut keys = delegated;
+    if let Some(path) = key {
+        keys.insert(0, load_signing_key(&path)?);
+    }
+    import_signature_to(&bytes, &digest, &keys, &sig_path())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn import_signature_to(
+    statements: &[u8],
+    digest: &[u8],
+    keys: &[ed25519_dalek::VerifyingKey],
+    sig: &Path,
+) -> Result<()> {
+    anyhow::ensure!(!keys.is_empty(), "no release verification key on this host");
+    let signature = crate::update::manifest::binary_signatures(statements)
+        .into_iter()
+        .find(|candidate| {
+            let candidate = ed25519_dalek::Signature::from_bytes(candidate);
+            keys.iter()
+                .any(|k| k.verify_strict(digest, &candidate).is_ok())
+        })
+        .context("no release statement carries a valid signature for this executable")?;
+    paths::write_atomic(sig, &signature, 0o600)
+        .with_context(|| format!("write binary signature to {}", sig.display()))?;
+    info!(path = %sig.display(), "stored the release signature of this executable");
+    Ok(())
+}
+
+/// Rollback counterpart of [`import_signature`]: the new signature must not stay
+/// behind next to the restored executable, which would then refuse to start.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn clear_signature() -> Result<()> {
+    remove_if_present(&sig_path())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => info!(path = %path.display(), "removed integrity record"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
     }
     Ok(())
 }
@@ -697,6 +765,83 @@ mod tests {
         fx.run(b"bytes", Some(&fx.key_file())).unwrap();
         // no key at all
         fx.run(b"bytes", None).unwrap();
+    }
+
+    /// One line of `release-statements.ndjson`.
+    fn statement(os: &str, signer: &SigningKey, bytes: &[u8]) -> String {
+        use base64::Engine;
+        let digest = Sha256::digest(bytes);
+        let signature =
+            base64::engine::general_purpose::STANDARD.encode(signer.sign(&digest).to_bytes());
+        let payload = serde_json::json!({
+            "version": "1.2.3", "os": os, "arch": "x86_64", "url": "https://example.invalid/a",
+            "sha256": hex::encode(digest), "size": bytes.len(), "binary_signature": signature,
+        });
+        serde_json::json!({ "payload": payload.to_string(), "signature": "unused" }).to_string()
+    }
+
+    #[test]
+    fn import_stores_the_signature_that_the_startup_check_accepts() {
+        let fx = Fx::new();
+        let signer = SigningKey::from_bytes(&[9; 32]);
+        std::fs::write(fx.key_file(), signer.verifying_key().to_bytes()).unwrap();
+        let statements = format!(
+            "{}\n{}\n",
+            statement("linux", &signer, b"linux agent"),
+            statement("windows", &signer, b"windows agent")
+        );
+        import_signature_to(
+            statements.as_bytes(),
+            &Sha256::digest(b"windows agent"),
+            &[signer.verifying_key()],
+            &fx.sig(),
+        )
+        .unwrap();
+        fx.run(b"windows agent", Some(&fx.key_file())).unwrap();
+        // Replacing the program together with its baseline is now refused.
+        std::fs::write(fx.baseline(), line(b"evil")).unwrap();
+        assert!(fx.run(b"evil", Some(&fx.key_file())).is_err());
+    }
+
+    #[test]
+    fn import_never_stores_a_signature_that_would_stop_the_agent() {
+        let fx = Fx::new();
+        let pinned = SigningKey::from_bytes(&[9; 32]);
+        let other = SigningKey::from_bytes(&[4; 32]);
+        let digest = Sha256::digest(b"agent");
+        let keys = [pinned.verifying_key()];
+        for statements in [
+            statement("windows", &other, b"agent"),
+            statement("windows", &pinned, b"another build"),
+            String::new(),
+            "not json\n{}\n".to_string(),
+        ] {
+            assert!(
+                import_signature_to(statements.as_bytes(), &digest, &keys, &fx.sig()).is_err(),
+                "{statements}"
+            );
+            assert!(!fx.sig().exists());
+        }
+        let valid = statement("windows", &pinned, b"agent");
+        assert!(import_signature_to(valid.as_bytes(), &digest, &[], &fx.sig()).is_err());
+        assert!(!fx.sig().exists());
+    }
+
+    /// The import must run after the reset (which deletes `binary.sig`), and its
+    /// rollback must be scheduled before it.
+    #[test]
+    fn msi_imports_the_signature_after_the_reset() {
+        let wxs = include_str!("../../../deploy/windows/Package.wxs");
+        assert!(wxs.contains(
+            "ExeCommand=\"import-signature &quot;[RELEASESTATEMENTSFILE]&quot;\" Execute=\"deferred\""
+        ));
+        assert!(wxs.contains("ExeCommand=\"clear-signature\" Execute=\"rollback\""));
+        assert!(wxs.contains(
+            "<Custom Action=\"RollbackBinarySignature\" After=\"ResetBinaryBaselineAction\""
+        ));
+        assert!(wxs.contains(
+            "<Custom Action=\"ImportBinarySignature\" After=\"RollbackBinarySignature\""
+        ));
     }
 
     #[test]
