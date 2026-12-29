@@ -352,7 +352,7 @@ impl EbpfExecCollector {
         self.ebpf_path.is_some()
     }
 
-    fn locate_binary() -> Option<String> {
+    pub(super) fn locate_binary() -> Option<String> {
         // Sibling of the running agent binary (installed layout)
         let sibling = std::env::current_exe().ok().and_then(|p| {
             p.parent()

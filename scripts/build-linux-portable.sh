@@ -10,6 +10,8 @@
 #
 # Usage: scripts/build-linux-portable.sh [extra cargo args]
 # Output: target/portable/release/trapd-agent. Needs docker.
+# TRAPD_EBPF_SHA256: digest of the eBPF object released with it (releases only);
+# the agent then refuses any other.
 set -euo pipefail
 
 # Pinned by digest; bump deliberately (and rerun scripts/check-glibc-floor.sh).
@@ -24,6 +26,7 @@ mkdir -p "$out"
 # in the container (rustup needs a writable home) and hands the output back.
 docker run --rm \
     -e HOME=/out/.home -e CARGO_HOME=/out/.home/cargo -e RUSTUP_HOME=/out/.home/rustup \
+    -e TRAPD_EBPF_SHA256="${TRAPD_EBPF_SHA256:-}" \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -v "$root:/src:ro" -v "$out:/out" -w /src \
     "$IMAGE" bash -euo pipefail -c '

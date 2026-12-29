@@ -5,6 +5,7 @@ pub mod containerwatch;
 pub mod device;
 pub mod ebpf_drops;
 pub mod ebpf_exec;
+pub mod ebpf_identity;
 pub mod ebpf_syscalls;
 pub mod exehash;
 pub mod file_encryption;

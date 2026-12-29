@@ -445,6 +445,17 @@ async fn main() -> Result<()> {
         pipeline::emit_startup_finding(&tx, &agent_id, &hostname, schema::Severity::Low, finding);
     }
 
+    // A foreign eBPF object in place of the released one.
+    if let Some(finding) = collectors::linux::ebpf_identity::startup_finding() {
+        pipeline::emit_startup_finding(
+            &tx,
+            &agent_id,
+            &hostname,
+            schema::Severity::Critical,
+            finding,
+        );
+    }
+
     // The executable rewritten while no agent ran (swapped and restored).
     if let Ok(exe) = selfprotect::binary_integrity::exe_path() {
         selfprotect::binary_identity::run(

@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use aya::{Btf, Ebpf, EbpfError, EbpfLoader};
+use aya::{Btf, Ebpf, EbpfLoader};
 use tracing::{debug, info, warn};
 
 /// Where tracefs is mounted, newest location first.
@@ -309,16 +309,17 @@ fn fork_usable(sources: &BTreeMap<&'static str, Source>) -> bool {
 ///
 /// The maps that prove who wrote a file take tens of megabytes. Here they are
 /// as small as the kernel allows; only [`load_with_proof`] makes them usable.
-pub fn load(bytes: &[u8]) -> Result<Ebpf, EbpfError> {
+pub fn load(bytes: &[u8]) -> anyhow::Result<Ebpf> {
     load_sized(bytes, false)
 }
 
 /// As [`load`], with room for `file_encryption::Source`.
-pub fn load_with_proof(bytes: &[u8]) -> Result<Ebpf, EbpfError> {
+pub fn load_with_proof(bytes: &[u8]) -> anyhow::Result<Ebpf> {
     load_sized(bytes, true)
 }
 
-fn load_sized(bytes: &[u8], proof: bool) -> Result<Ebpf, EbpfError> {
+fn load_sized(bytes: &[u8], proof: bool) -> anyhow::Result<Ebpf> {
+    super::ebpf_identity::verify(bytes)?;
     let layout = running();
     let btf = Btf::from_sys_fs().ok();
     let mut loader = EbpfLoader::new();
@@ -332,7 +333,7 @@ fn load_sized(bytes: &[u8], proof: bool) -> Result<Ebpf, EbpfError> {
             loader.set_max_entries(map, 1);
         }
     }
-    loader.load(bytes)
+    Ok(loader.load(bytes)?)
 }
 
 #[cfg(test)]
