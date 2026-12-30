@@ -439,8 +439,19 @@ fn decoy_access(
     let mut data = windows_decoy::to_access_data(&decoy, &accessor, &verdict);
     // A reused PID's creation time follows the historic audit record. Unknown
     // or unordered timestamps remain unattributed for destructive responses.
-    data.accessor.process_start_time = crate::telemetry::identity::process_start_time(accessor.pid)
-        .filter(|start| *start > 0 && observed_filetime.is_some_and(|observed| observed >= *start));
+    // The log is read every few seconds, so a short-lived reader has often
+    // exited: its own start record then names it.
+    data.accessor.process_start_time = observed_filetime.and_then(|observed| {
+        crate::telemetry::identity::process_start_time(accessor.pid)
+            .filter(|start| *start > 0 && observed >= *start)
+            .or_else(|| {
+                crate::detection::accessor_correlation::recent_start_at(
+                    accessor.pid,
+                    &accessor.process_name,
+                    observed,
+                )
+            })
+    });
     Some(data)
 }
 
