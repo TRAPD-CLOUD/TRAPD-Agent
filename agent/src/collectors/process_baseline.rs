@@ -478,6 +478,33 @@ mod tests {
         assert_eq!(serde_json::to_value(&again.data).unwrap(), expected);
     }
 
+    /// The stage behind the channel drops second reports of a process. The hash
+    /// has to get past it, however soon it follows.
+    #[tokio::test]
+    async fn a_late_hash_passes_the_merge_stage() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let table = vec![ProcessCreateData {
+            cmdline: "a.exe -k".into(),
+            ..with_image(1, "a.exe")
+        }];
+        let unhashed = sent_without_hash(&tx, table).await;
+        let hash = |_, _| HashOutcome::Hashed(HASH.into());
+        emit_late_hashes(&tx, unhashed, hash, HASH_TIME).await;
+        drop(tx);
+
+        let mut merger = crate::pipeline::process_merge::ProcessCreateMerger::new();
+        let mut hashes = Vec::new();
+        while let Some(event) = rx.recv().await {
+            for event in merger.process(vec![event], std::time::Instant::now()) {
+                let EventData::ProcessCreate(data) = event.data else {
+                    unreachable!()
+                };
+                hashes.push(data.exe_sha256);
+            }
+        }
+        assert_eq!(hashes, [None, Some(HASH.into())]);
+    }
+
     #[tokio::test]
     async fn an_image_without_a_hash_is_not_repeated() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);

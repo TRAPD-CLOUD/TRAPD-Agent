@@ -18,7 +18,9 @@
 //!   complete it; after the grace it is forwarded as it is (still marked
 //!   partial — the command line really could not be obtained);
 //! * a second report of an already-forwarded or held process is dropped (the
-//!   raw event-log record stays available as its own `Log` event).
+//!   raw event-log record stays available as its own `Log` event);
+//! * except a snapshot that adds the image hash the first report lacked
+//!   (`collectors::process_baseline::emit_late_hashes`): that one is news.
 //!
 //! While one is held, later starts overtake it, and the backend evaluates in
 //! order of arrival: `curl` held for its command line arrived after the program
@@ -67,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{AgentEvent, EventData, ProcessCreateData};
+use crate::schema::{AgentEvent, EventAction, EventData, ProcessCreateData};
 use crate::telemetry::enrichment::EnrichmentStatus;
 
 /// How long a create without a command line waits for the audit record. Must
@@ -130,6 +132,9 @@ pub struct Reported {
     parent_start: Option<u64>,
     /// It went out without a command line.
     bare: bool,
+    /// It went out without the hash of its image, and none followed yet.
+    #[serde(default)]
+    unhashed: bool,
 }
 
 struct Seen {
@@ -269,6 +274,10 @@ fn complete_from(held: &mut ProcessCreateData, extra: &ProcessCreateData) {
     }
     if held.parent_exe.is_none() {
         held.parent_exe = extra.parent_exe.clone();
+    }
+    if held.exe_sha256.is_none() && extra.exe_sha256.is_some() {
+        held.exe_sha256 = extra.exe_sha256.clone();
+        held.enrichment.enrichment_errors.remove("exe_sha256");
     }
     if held.enrichment.enrichment_errors.is_empty() {
         if held.enrichment.enrichment_status != Some(EnrichmentStatus::Failed) {
@@ -422,6 +431,23 @@ impl ProcessCreateMerger {
         Some((seen.report.ident.start?, seen.report.parent_start))
     }
 
+    /// Does this repeated snapshot carry the hash its first report lacked?
+    /// Answers yes once per process.
+    fn adds_hash(&mut self, event: &AgentEvent, ident: &Ident) -> bool {
+        if !matches!(event.action, EventAction::Snapshot)
+            || create_of(event).is_none_or(|c| c.exe_sha256.is_none())
+        {
+            return false;
+        }
+        let seen = self.seen.iter_mut().find(|s| {
+            s.report.unhashed
+                && ident.start.is_some()
+                && s.report.ident.start == ident.start
+                && s.report.ident.pid == ident.pid
+        });
+        seen.map(|s| s.report.unhashed = false).is_some()
+    }
+
     fn remember(&mut self, event: &AgentEvent, now: Instant) {
         let (Some(create), Some(ident)) = (create_of(event), ident_of(event)) else {
             return;
@@ -435,6 +461,7 @@ impl ProcessCreateMerger {
                 ident,
                 parent_start: create.parent_start_time,
                 bare: create.cmdline.is_empty(),
+                unhashed: create.exe_sha256.is_none(),
             },
             at: now,
             completable: false,
@@ -539,6 +566,10 @@ impl ProcessCreateMerger {
                 generations == 1 || (generations == 0 && audit_only)
             };
             if duplicate {
+                if self.adds_hash(&event, &ident) {
+                    out.push(event);
+                    return;
+                }
                 if !precise && !extra.cmdline.is_empty() {
                     if let Some((start, parent_start)) = self.complete_restored(&ident) {
                         if let Some(create) = create_mut(&mut event) {
@@ -580,7 +611,7 @@ impl ProcessCreateMerger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{EventAction, EventClass, ProcessTerminateData, Severity};
+    use crate::schema::{EventClass, ProcessTerminateData, Severity};
     use crate::telemetry::{Enrichment, EnrichmentError};
 
     const START: u64 = 133_000_000_000_000_000;
@@ -782,6 +813,48 @@ mod tests {
         let out = m.process(vec![precise(77_002, ""), precise(77_002, "b.exe")], t);
         assert_eq!(out.len(), 1);
         assert!(merged() > before);
+    }
+
+    fn snapshot(pid: i32, cmdline: &str, hash: Option<&str>) -> AgentEvent {
+        let mut event = precise(pid, cmdline);
+        event.action = EventAction::Snapshot;
+        create_mut(&mut event).unwrap().exe_sha256 = hash.map(Into::into);
+        event
+    }
+
+    #[test]
+    fn a_snapshot_that_adds_the_hash_is_forwarded_once() {
+        let t0 = Instant::now();
+        let mut m = ProcessCreateMerger::new();
+        assert_eq!(m.process(vec![snapshot(7, "svc", None)], t0).len(), 1);
+        // A repeat without news is dropped and does not use up the exception.
+        assert!(m.process(vec![snapshot(7, "svc", None)], t0).is_empty());
+        let out = m.process(vec![snapshot(7, "svc", Some("ab"))], t0);
+        assert_eq!(creates(&out)[0].exe_sha256.as_deref(), Some("ab"));
+        assert!(m
+            .process(vec![snapshot(7, "svc", Some("ab"))], t0)
+            .is_empty());
+
+        // The first report had the hash, or the repeat is a start.
+        assert_eq!(m.process(vec![snapshot(8, "svc", Some("cd"))], t0).len(), 1);
+        assert!(m
+            .process(vec![snapshot(8, "svc", Some("cd"))], t0)
+            .is_empty());
+        assert_eq!(m.process(vec![snapshot(9, "svc", None)], t0).len(), 1);
+        let mut start = snapshot(9, "svc", Some("ef"));
+        start.action = EventAction::Create;
+        assert!(m.process(vec![start], t0).is_empty());
+    }
+
+    #[test]
+    fn a_held_snapshot_takes_the_hash_of_its_repeat() {
+        let t0 = Instant::now();
+        let mut m = ProcessCreateMerger::new();
+        assert!(m.process(vec![snapshot(7, "", None)], t0).is_empty());
+        let mut out = m.process(vec![snapshot(7, "", Some("ab"))], t0);
+        out.extend(m.flush_all(t0));
+        assert_eq!(creates(&out).len(), 1);
+        assert_eq!(creates(&out)[0].exe_sha256.as_deref(), Some("ab"));
     }
 
     #[test]
