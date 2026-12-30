@@ -77,7 +77,19 @@ try {
         Get-Content (Join-Path $dir 'run.log') | Write-Host
         throw "The validation runner failed ($($run.ExitCode))."
     }
-    Start-Sleep -Seconds 7 # last events and output flush
+    # On a cold machine the agent is many seconds behind. Records are handled in
+    # order, so once it has reported the start of a later process from ETW (the
+    # Security log reports it too, on its own schedule), the scenarios are out.
+    $marker = Start-Process (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList '/c', 'exit' -PassThru -NoNewWindow
+    $pattern = '"pid":\s*' + $marker.Id + '\b'
+    $deadline = [DateTime]::UtcNow.AddSeconds(180)
+    do {
+        if ($agent.HasExited) { throw 'The agent exited during the run.' }
+        if ([DateTime]::UtcNow -gt $deadline) { throw 'The agent did not catch up with the scenarios within 180 s.' }
+        Start-Sleep -Seconds 1
+        $caughtUp = [bool](Select-String -Path $events -Pattern '"windows_etw"' -SimpleMatch | Where-Object { $_.Line -match $pattern } | Select-Object -First 1)
+    } until ($caughtUp)
+    Start-Sleep -Seconds 7 # events of other sensors and output flush
     if ($agent.HasExited) { throw 'The agent exited during the run.' }
     Stop-Process -InputObject $agent
     $agent.WaitForExit()
