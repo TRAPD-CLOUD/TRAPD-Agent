@@ -204,24 +204,11 @@ pub fn render(report: &TelemetryReport, now_unix_ms: u64) -> String {
 
     // ── Transport ───────────────────────────────────────────────────────────
     let _ = writeln!(out, "\nTransport:");
-    let _ = writeln!(
-        out,
-        "  Backend: {}",
-        if report.offline_mode {
-            "not configured (offline)"
-        } else if m.backend_connected {
-            "connected"
-        } else {
-            "unreachable"
-        }
-    );
+    let _ = writeln!(out, "  Backend: {}", backend_state(report));
     let _ = writeln!(
         out,
         "  Last acknowledgement: {}",
-        match m.last_ack_unix_ms {
-            Some(ts) => format!("{} ago", humanize_ms(now_unix_ms.saturating_sub(ts))),
-            None => "never".to_string(),
-        }
+        last_acknowledgement(report, now_unix_ms)
     );
     let _ = writeln!(
         out,
@@ -283,6 +270,53 @@ pub fn render(report: &TelemetryReport, now_unix_ms: u64) -> String {
         );
     }
 
+    out
+}
+
+fn backend_state(report: &TelemetryReport) -> &'static str {
+    if report.offline_mode {
+        "not configured (offline)"
+    } else if report.metrics.backend_connected {
+        "connected"
+    } else {
+        "unreachable"
+    }
+}
+
+fn last_acknowledgement(report: &TelemetryReport, now_unix_ms: u64) -> String {
+    match report.metrics.last_ack_unix_ms {
+        Some(ts) => format!("{} ago", humanize_ms(now_unix_ms.saturating_sub(ts))),
+        None => "never".to_string(),
+    }
+}
+
+/// The few lines `trapdctl status` shows of a current report. ASCII only: a
+/// Windows console may use any code page.
+pub fn summary(report: &TelemetryReport, now_unix_ms: u64) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "Backend:   {}", backend_state(report));
+    if !report.offline_mode {
+        let _ = write!(
+            out,
+            ", last acknowledgement: {}",
+            last_acknowledgement(report, now_unix_ms)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\nWaiting:   {} events",
+        thousands(report.metrics.spool_events)
+    );
+    let _ = writeln!(
+        out,
+        "Health:    {}{}",
+        report.health.as_str().replace('_', " "),
+        if report.health.needs_attention() {
+            " (needs attention, see `trapd-agent diagnostics telemetry`)"
+        } else {
+            ""
+        }
+    );
     out
 }
 

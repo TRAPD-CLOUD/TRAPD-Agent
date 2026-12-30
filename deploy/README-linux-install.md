@@ -29,8 +29,8 @@ through `/etc/sysctl.d/60-trapd-perf.conf` so the agent can attach its eBPF
 tracepoints with CAP_PERFMON; see `README-deb.md` (perf policy). Undo it with
 `sudo /usr/local/bin/trapd-agent perf-sysctl revert`.
 
-`/usr/local/bin/trapdctl` is a link to the agent binary for offline recovery; see
-`OFFLINE-RECOVERY.md`.
+`/usr/local/bin/trapdctl` is a link to the agent binary: `sudo trapdctl status`,
+`trapdctl version`, and offline recovery, see `OFFLINE-RECOVERY.md`.
 
 Device pairing is the default. For unattended enrollment, provision a root-owned mode-0600 file at `/etc/trapd/enrollment.token` and remove it after enrollment.
 
