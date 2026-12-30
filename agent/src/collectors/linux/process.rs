@@ -442,9 +442,10 @@ impl Collector for ProcessCollector {
                     MAX_BASELINE_PROCESSES,
                     process_start_time(std::process::id() as i32),
                 );
-                let report =
-                    emit_baseline(&tx, &agent_id, &hostname, baseline, EMIT_BATCH, EMIT_PAUSE)
-                        .await;
+                let report = emit_baseline(
+                    &tx, &agent_id, &hostname, baseline, EMIT_BATCH, EMIT_PAUSE, None,
+                )
+                .await;
                 if report.channel_closed {
                     return Ok(());
                 }

@@ -1739,8 +1739,10 @@ impl DecodeState {
         if image.as_bytes().get(1..3) != Some(br":\") {
             return;
         }
-        let hash =
-            crate::telemetry::image_hash::hash_image_of_exited(std::path::Path::new(&image), start);
+        let hash = crate::telemetry::image_hash::hash_image_unchanged_since(
+            std::path::Path::new(&image),
+            start,
+        );
         enrich.exe_sha256 = hash.digest().map(str::to_owned);
         enrich.exe_sha256_error = hash.failure();
     }

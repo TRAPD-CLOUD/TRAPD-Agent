@@ -27,7 +27,8 @@ use tracing::info;
 
 use super::image_signature::hash_and_signature;
 use crate::collectors::process_baseline::{
-    build_baseline, emit_baseline, EMIT_BATCH, EMIT_PAUSE, MAX_BASELINE_PROCESSES,
+    build_baseline, emit_baseline, emit_late_hashes, EMIT_BATCH, EMIT_PAUSE, HASH_TIME,
+    MAX_BASELINE_PROCESSES,
 };
 use crate::collectors::windows_process_diff::{precise_start, replaced, terminated, Snapshot};
 use crate::collectors::Collector;
@@ -73,6 +74,12 @@ async fn hash_image_off_worker(exe: PathBuf) -> (HashOutcome, Option<&'static st
         .unwrap_or((HashOutcome::Unreadable(EnrichmentError::IoError), None))
 }
 
+/// For a process that has been running for a while. No signature verdict: that
+/// costs far more, and it is given for live starts.
+fn late_hash(exe: PathBuf, start: u64) -> HashOutcome {
+    crate::telemetry::image_hash::hash_image_unchanged_since(&exe, start)
+}
+
 pub struct ProcessCollector {
     sys: System,
     initialized: bool,
@@ -98,7 +105,8 @@ impl ProcessCollector {
 
     /// Process data for the start-up baseline. Unlike the live path it does
     /// not hash images: the baseline is lineage for the backend, and hashing
-    /// thousands of images at start would be a startup I/O spike.
+    /// the image of every running process would hold it back. The hashes follow
+    /// from [`emit_late_hashes`].
     fn baseline_data(&self, pid: i32, current: &Snapshot) -> Option<ProcessCreateData> {
         let spid = Pid::from_u32(pid as u32);
         let proc_ = self.sys.process(spid)?;
@@ -164,6 +172,9 @@ impl Collector for ProcessCollector {
         crate::telemetry::metrics::metrics()
             .set_collector_mode(crate::telemetry::metrics::CollectorMode::WindowsPolling);
 
+        // Dropped with this run, which ends the task and its hold on the channel.
+        let mut late_hashes = tokio::task::JoinSet::new();
+
         loop {
             ticker.tick().await;
             self.sys.refresh_processes_specifics(refresh_kind());
@@ -200,12 +211,24 @@ impl Collector for ProcessCollector {
                 for data in &baseline.processes {
                     crate::detection::accessor_correlation::record_process(data);
                 }
-                let report =
-                    emit_baseline(&tx, &agent_id, &hostname, baseline, EMIT_BATCH, EMIT_PAUSE)
-                        .await;
+                let mut unhashed = Vec::new();
+                let report = emit_baseline(
+                    &tx,
+                    &agent_id,
+                    &hostname,
+                    baseline,
+                    EMIT_BATCH,
+                    EMIT_PAUSE,
+                    Some(&mut unhashed),
+                )
+                .await;
                 if report.channel_closed {
                     return Ok(());
                 }
+                let tx = tx.clone();
+                late_hashes.spawn(async move {
+                    emit_late_hashes(&tx, unhashed, late_hash, HASH_TIME).await;
+                });
             }
 
             // Maintain cross-view state even while ETW owns process emissions.
