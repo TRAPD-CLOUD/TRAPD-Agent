@@ -234,13 +234,29 @@ mod imp {
     }
 
     /// The pid the SCM reports for the peer's service: the OS-side answer to
-    /// "is this pipe client really that service".
+    /// "is this pipe client really that service". Read directly, because
+    /// `query_status` names a pid only while the service is running, and a
+    /// service announces its planned stop while it is stopping.
     pub fn service_pid(peer: Peer) -> Option<u32> {
-        open(peer, ServiceAccess::QUERY_STATUS)
-            .ok()?
-            .query_status()
-            .ok()?
-            .process_id
+        use windows_sys::Win32::System::Services::{
+            QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
+        };
+        let service = open(peer, ServiceAccess::QUERY_STATUS).ok()?;
+        let mut needed = 0u32;
+        // SAFETY: plain integers, all zero is valid.
+        let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        // SAFETY: `service` keeps the handle open; the buffer is `status` with its size.
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                service.raw_handle() as _,
+                SC_STATUS_PROCESS_INFO,
+                std::ptr::from_mut(&mut status).cast(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        // 0 once the service has stopped.
+        (ok != 0 && status.dwProcessId != 0).then_some(status.dwProcessId)
     }
 
     pub fn wait_exit_blocking(pid: u32, cancel: &AtomicBool) -> bool {

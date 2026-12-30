@@ -493,6 +493,17 @@ def token(purpose):
         if (-not (Test-Path $installedExePath)) { throw "Refused uninstall ($($refusal.Name)) removed the executable." }
         Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } "Refused uninstall ($($refusal.Name)) left the service stopped."
     }
+    # A stop with a token ends the guard too. The guard must take the agent's
+    # notice while the service is stopping, or it starts the agent again.
+    & $installedExePath maintenance --purpose stop --token-file (Join-Path $maint 'stop.token')
+    if ($LASTEXITCODE -ne 0) { throw "The stop with a maintenance token failed ($LASTEXITCODE)." }
+    Wait-Until { (Get-Service trapd-guard).Status -eq 'Stopped' } 'The guard went on after a stop with a maintenance token.' 30
+    Start-Sleep -Seconds 15
+    foreach ($name in 'trapd-agent', 'trapd-guard') {
+        if ((Get-Service $name).Status -ne 'Stopped') { throw "$name was started again after a stop with a maintenance token." }
+    }
+    Start-Service trapd-agent
+    Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } 'The agent did not start after the planned stop.' 60
     Invoke-Msi @('/x', "`"$installedMsi`"", '/qn', '/norestart', "MAINTENANCE_TOKEN_FILE=`"$(Join-Path $maint 'uninstall.token')`"", '/L*v', "`"$(Join-Path $root 'uninstall.log')`"")
     Wait-Until { $null -eq (Get-Service trapd-agent -ErrorAction SilentlyContinue) } 'Uninstall left the service registered.'
     if ($null -ne (Get-Service trapd-guard -ErrorAction SilentlyContinue)) { throw 'Uninstall left the guard service registered.' }
