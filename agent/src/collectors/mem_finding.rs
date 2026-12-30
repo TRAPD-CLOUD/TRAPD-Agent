@@ -56,6 +56,19 @@ impl MemFindingKey {
             region,
         }
     }
+
+    /// The standing condition this is about; `None` for a finding on one
+    /// region (injected image, running thread).
+    pub fn condition(&self) -> Option<super::mem_reported::Condition> {
+        match self.region {
+            MemFindingRegionKey::Context { writable } => Some(super::mem_reported::Condition {
+                pid: self.pid,
+                process_start_time: self.process_start_time,
+                writable,
+            }),
+            MemFindingRegionKey::Region(_) => None,
+        }
+    }
 }
 
 /// Stable fold key for anonymous executable memory: one per (image identity,
@@ -182,6 +195,19 @@ mod tests {
             MemFindingKey::new(7, 200, &pe, 0x1000, true),
             MemFindingKey::new(7, 200, &pe, 0x9000, true)
         );
+        // Only the standing condition outlives a restart of the agent.
+        assert!(current.condition().is_some());
+        assert!(MemFindingKey::new(7, 200, &pe, 0x1000, true)
+            .condition()
+            .is_none());
+        let thread = MemFinding {
+            rule_id: "memory.anon_exec",
+            confidence: 94,
+            ..pe.clone()
+        };
+        assert!(MemFindingKey::new(7, 200, &thread, 0x1000, true)
+            .condition()
+            .is_none());
         let live = std::collections::HashSet::from([(7, 200)]);
         let mut seen = std::collections::HashSet::from([old, current.clone()]);
         seen.retain(|key| live.contains(&(key.pid, key.process_start_time)));

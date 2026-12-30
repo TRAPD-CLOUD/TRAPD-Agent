@@ -31,6 +31,7 @@ use crate::collectors::etw_map::{device_to_dos, DeviceMap};
 use crate::collectors::mem_finding::{
     finding_to_detection, windows_context_dedup_key, MemFindingKey,
 };
+use crate::collectors::mem_reported::{self, Report, Reported};
 use crate::collectors::win_api_check::{self as check, Checker, Limits, Mapped, Subject};
 use crate::collectors::win_api_integrity::{self as api, HookTrust, TrustRoots};
 use crate::collectors::win_mem_rules::{classify, is_jit_module, is_jit_process, RegionContext};
@@ -58,6 +59,10 @@ struct ScanState {
     /// Already-reported generation/rule/region findings, so a standing condition is
     /// reported once rather than every interval.
     seen: HashSet<MemFindingKey>,
+    /// The part of it that outlives a restart. `None` until the first run.
+    reported: Option<Reported>,
+    /// Digest of the settings on findings, for `reported`.
+    policy: String,
     /// AMSI/ETW entry points: expected bytes, reported patches, counters.
     api: Checker,
     roots: TrustRoots,
@@ -76,6 +81,8 @@ impl ScanState {
     fn new(roots: TrustRoots) -> Self {
         Self {
             seen: HashSet::new(),
+            reported: None,
+            policy: String::new(),
             api: Checker::default(),
             roots,
         }
@@ -574,8 +581,32 @@ fn scan_process(
     // This identifies the file at that path, not the in-memory image of a
     // hollowed process; it is the same trust level as the path itself.
     let mut image_hash: Option<Option<String>> = None;
+    let mut hash = || {
+        let path = std::path::Path::new(image.as_deref()?);
+        image_hash
+            .get_or_insert_with(|| {
+                crate::paths::bounded_regular_sha256_label(path, MAX_IMAGE_HASH_BYTES).ok()
+            })
+            .clone()
+    };
     for (key, f, writable, mut det) in process_findings {
         if state.seen.contains(&key) {
+            continue;
+        }
+        let condition = key.condition();
+        let mut report = || Report {
+            image: image.clone(),
+            sha256: hash(),
+            severity: f.severity,
+            confidence: f.confidence,
+            policy: state.policy.clone(),
+        };
+        // Reported by this agent before it restarted.
+        let known = condition
+            .zip(state.reported.as_ref())
+            .is_some_and(|(c, r)| r.has(&c) && r.is_known(&c, &report()));
+        if known {
+            remember_finding(&mut state.seen, key, MAX_TRACKED_FINDINGS);
             continue;
         }
         if findings.len() >= MAX_SWEEP_FINDINGS {
@@ -583,23 +614,25 @@ fn scan_process(
                 .event_dropped(crate::telemetry::DropReason::RateLimitApplied);
             continue;
         }
+        let report = report();
         // An eviction can at worst cause a repeated finding. Never suppress a
         // new finding forever because a long-running process filled the cache.
         remember_finding(&mut state.seen, key, MAX_TRACKED_FINDINGS);
-        if let (Some(path), Some(corr)) = (&image, det.correlation.as_mut()) {
-            let hash = image_hash.get_or_insert_with(|| {
-                crate::paths::bounded_regular_sha256_label(
-                    std::path::Path::new(path),
-                    MAX_IMAGE_HASH_BYTES,
-                )
-                .ok()
-            });
-            corr.exe_sha256 = hash.clone();
+        let sha = report.sha256.clone();
+        if let Some(corr) = det.correlation.as_mut() {
+            corr.exe_sha256 = sha.clone();
+        }
+        if let Some((condition, reported)) = condition.zip(state.reported.as_mut()) {
+            reported.note(
+                condition,
+                report,
+                chrono::Utc::now().timestamp(),
+                std::time::Instant::now(),
+            );
         }
         // Without a fold key the backend opens one signal per process
         // (subject and detail carry the pid), as the Linux scanner did
         // before it got the same key.
-        let sha = det.correlation.as_ref().and_then(|c| c.exe_sha256.clone());
         det.dedup_key = windows_context_dedup_key(
             &f,
             writable,
@@ -643,6 +676,11 @@ impl Collector for MemScanCollector {
         {
             info!("Windows memscan: disabled by config");
         }
+        if self.state.reported.is_none() {
+            let path = crate::paths::state_dir().join(mem_reported::FILE);
+            let now = chrono::Utc::now().timestamp();
+            self.state.reported = Some(Reported::load(&path, &agent_id, now));
+        }
         let own_pid = std::process::id() as i32;
         let started = tokio::time::Instant::now();
         let mut ticker = interval(Duration::from_secs(1));
@@ -663,6 +701,11 @@ impl Collector for MemScanCollector {
                 trigger::clear(); // nothing is scanned while disabled
                 continue;
             }
+            self.state.policy = self
+                .cfg
+                .read()
+                .map(|c| mem_reported::policy_digest(&(&c.rule_modes, &c.detection_suppressions)))
+                .unwrap_or_default();
             // Triggered single-process scans run on every tick, independent of
             // the sweep interval.
             let due = trigger::take_due(started.elapsed().as_millis() as u64);
@@ -693,6 +736,9 @@ impl Collector for MemScanCollector {
             let mut state = self.state.clone();
             let (sender, agent, host) = (tx.clone(), agent_id.clone(), hostname.clone());
             let swept = tokio::task::spawn_blocking(move || {
+                if let Some(reported) = state.reported.as_mut() {
+                    reported.settle(std::time::Instant::now());
+                }
                 let mut between = |state: &mut ScanState| {
                     let due = trigger::take_due(started.elapsed().as_millis() as u64);
                     if due.is_empty() {
@@ -715,6 +761,9 @@ impl Collector for MemScanCollector {
             state
                 .seen
                 .retain(|key| live.contains(&(key.pid, key.process_start_time)));
+            if let Some(reported) = state.reported.as_mut() {
+                reported.retain(&live);
+            }
             state.api.end_sweep(&live);
             self.state = state;
             publish(&self.state.api);

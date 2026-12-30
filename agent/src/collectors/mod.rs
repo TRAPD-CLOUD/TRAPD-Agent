@@ -98,6 +98,8 @@ pub mod fs_plan;
 
 // Memory-scan finding shared by the Linux and Windows scanners.
 pub mod mem_finding;
+#[cfg(any(windows, test))]
+pub mod mem_reported;
 
 // Bounded baseline of processes already running at agent start (Linux and
 // Windows process collectors).
