@@ -69,6 +69,17 @@ function Invoke-Msi([string[]]$Arguments) {
     $p = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $Arguments -Wait -PassThru
     if ($p.ExitCode -notin @(0, 3010)) { throw "msiexec failed with $($p.ExitCode)." }
 }
+# What a new PowerShell makes of `trapdctl`: PATH as Windows would hand it out now.
+function Invoke-Trapdctl([string]$Arguments) {
+    $old = $env:PATH
+    try {
+        $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine')
+        $text = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "trapdctl $Arguments; exit `$LASTEXITCODE" 2>&1 | Out-String
+        [pscustomobject]@{ Text = $text; Code = $LASTEXITCODE }
+    } finally { $env:PATH = $old }
+}
+function Get-TrapdPathEntries { @([Environment]::GetEnvironmentVariable('PATH', 'Machine') -split ';' | Where-Object { $_ -like '*TRAPD Agent*' }) }
+
 function Read-Events {
     if (-not (Test-Path $eventsPath)) { return @() }
     @(Get-Content $eventsPath | ForEach-Object {
@@ -211,6 +222,14 @@ try {
     Assert-AccessDenied 'sc stop trapd-guard' ($LASTEXITCODE -eq 5)
     Wait-Until { Test-Path (Join-Path $state 'config_issued_at.json') } 'Signed configuration was not applied.'
     Wait-Until { @(Read-Events | Where-Object { $_.class -eq 'system' }).Count -gt 0 } 'No system telemetry.'
+    if ((Get-TrapdPathEntries).Count -ne 1) { throw "trapdctl is not on PATH exactly once: $(Get-TrapdPathEntries)" }
+    Wait-Until { (Invoke-Trapdctl 'status').Code -eq 0 } 'trapdctl status did not report a running agent.' 60
+    $ctl = Invoke-Trapdctl 'status'
+    if ($ctl.Text -notmatch 'Service:\s+running' -or $ctl.Text -notmatch 'Enrolled:\s+yes' -or $ctl.Text -notmatch 'Backend:\s+\S') { throw "trapdctl status: $($ctl.Text)" }
+    if ($ctl.Text -match 'windows-smoke') { throw 'trapdctl status shows the agent id.' }
+    $ctl = Invoke-Trapdctl 'version'
+    if ($ctl.Code -ne 0 -or $ctl.Text -notmatch 'trapd-agent v\d') { throw "trapdctl version: $($ctl.Text)" }
+    if ((Invoke-Trapdctl 'stop').Code -ne 2) { throw 'trapdctl accepted an unknown command.' }
     $device = Get-Content -Raw (Join-Path $state 'device_id')
     if ($device -ne $offlineDevice) { throw 'Reinstall changed retained identity.' }
     foreach ($dir in @($data, $config, $state, (Join-Path $data 'logs'))) {
@@ -422,6 +441,8 @@ def statements(signer):
     Invoke-Msi @('/i', "`"$upgrade`"", '/qn', '/norestart', '/L*v', "`"$(Join-Path $root 'upgrade.log')`"")
     $installedMsi = $upgrade
     Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } 'Service did not survive major upgrade.'
+    if ((Get-TrapdPathEntries).Count -ne 1) { throw "PATH after the upgrade: $(Get-TrapdPathEntries)" }
+    if ((Invoke-Trapdctl 'version').Code -ne 0) { throw 'trapdctl did not survive the major upgrade.' }
     Wait-Until { ((Get-Content -Raw (Join-Path $config 'binary.sha256')).Trim()) -eq ('sha256:' + $beforeBinary.ToLowerInvariant()) } 'MSI did not establish the installed binary integrity baseline.' 30
     # This upgrade carries the same executable, so the signature the guard
     # remembered may be restored; the obsolete one may not stay.
@@ -497,6 +518,8 @@ def token(purpose):
     Wait-Until { $null -eq (Get-Service trapd-agent -ErrorAction SilentlyContinue) } 'Uninstall left the service registered.'
     if ($null -ne (Get-Service trapd-guard -ErrorAction SilentlyContinue)) { throw 'Uninstall left the guard service registered.' }
     if (Test-Path (Join-Path $env:ProgramFiles 'TRAPD Agent\trapd-agent.exe')) { throw 'Uninstall left the executable.' }
+    if ((Get-TrapdPathEntries).Count -ne 0) { throw 'Uninstall left trapdctl on PATH.' }
+    if (Test-Path (Join-Path $env:ProgramFiles 'TRAPD Agent\bin')) { throw 'Uninstall left the trapdctl folder.' }
     if (-not (Test-Path (Join-Path $state 'device_id'))) { throw 'Uninstall removed retained identity.' }
     $remaining = @($firewall.Rules | Where-Object { $_.Grouping -eq 'TRAPD-Containment' })
     if ($remaining.Count -ne 0) { throw 'Uninstall left persistent TRAPD containment rules.' }

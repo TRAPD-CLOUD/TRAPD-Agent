@@ -648,6 +648,35 @@ fn run_guard_service() -> Result<()> {
     result.map(|_| ())
 }
 
+/// What the service manager says about the agent, for `trapdctl status`.
+pub(crate) fn agent_service() -> crate::trapdctl::Service {
+    use crate::trapdctl::Service;
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return Service::Unknown;
+    };
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {
+            // ERROR_SERVICE_DOES_NOT_EXIST
+            return Service::NotRunning("not installed".into());
+        }
+        Err(_) => return Service::Unknown,
+    };
+    let state = match service.query_status() {
+        Ok(status) => status.current_state,
+        Err(_) => return Service::Unknown,
+    };
+    let word = match state {
+        ServiceState::Running => return Service::Running,
+        ServiceState::Stopped => "stopped",
+        ServiceState::StartPending => "starting",
+        ServiceState::StopPending => "stopping",
+        _ => "paused",
+    };
+    Service::NotRunning(word.into())
+}
+
 /// Send the service the user-defined "look at the maintenance request" control
 /// and wait (bounded) for it to report Stopped. Administrators hold
 /// `SERVICE_USER_DEFINED_CONTROL` but not `SERVICE_STOP`; the service stops

@@ -135,6 +135,18 @@
         <Component Id="PairScript" Guid="D33A716E-0180-4E99-BB29-0F79C3AD16B2" Bitness="always64">
           <File Id="PairScriptFile" Source="$(var.SourceDir)\pair.ps1" Name="pair.ps1" KeyPath="yes" />
         </Component>
+        <!-- `trapdctl` in every shell. A launcher in its own folder, so that only
+             it is on PATH, and a launcher rather than a copy of the executable:
+             the signed self-update replaces trapd-agent.exe alone, and a copy
+             would keep the old version. The folder inherits the ACL above (only
+             SYSTEM writes), and it goes last on PATH so it shadows nothing. -->
+        <Directory Id="BINDIR" Name="bin">
+          <Component Id="CtlLauncher" Guid="6E0B7C52-9A41-4D0E-8F7B-3C5D21A9E684" Bitness="always64">
+            <File Id="CtlLauncherFile" Source="$(var.SourceDir)\trapdctl.cmd" Name="trapdctl.cmd" KeyPath="yes" />
+            <Environment Id="CtlPath" Name="PATH" Value="[BINDIR]" Action="set" Part="last" System="yes" Permanent="no" />
+            <RemoveFolder Id="RemoveBinDir" On="uninstall" />
+          </Component>
+        </Directory>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
@@ -347,6 +359,7 @@
       <ComponentRef Id="RegistryConfig" /><ComponentRef Id="BackendConfig" />
       <ComponentRef Id="LegacyAclMarker" />
       <ComponentRef Id="PairScript" /><ComponentRef Id="PairShortcut" />
+      <ComponentRef Id="CtlLauncher" />
       <?ifdef TrustDir?>
       <ComponentRef Id="TrustCa" /><ComponentRef Id="TrustCommandKey" />
       <?ifdef HasReleaseKey?><ComponentRef Id="TrustReleaseKey" /><?endif?>

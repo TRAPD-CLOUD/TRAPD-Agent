@@ -1,22 +1,35 @@
-//! `trapdctl`: the administrator's local tool, today with one group of
-//! commands, the offline recovery of B-0041 D8.
+//! `trapdctl`: the administrator's local tool: the state of this agent, and on
+//! Linux the offline recovery of B-0041 D8.
 //!
-//! It is this same binary, reached through a `trapdctl` link next to it or as
-//! `trapd-agent ctl …`, so it always speaks the protocol of the installed
-//! helper and is covered by the same signed update.
+//! It is this same binary, reached through a `trapdctl` link next to it
+//! (Windows: `bin\trapdctl.cmd`) or as `trapd-agent ctl …`, so it always speaks
+//! the protocol of the installed helper and is covered by the same signed update.
+//!
+//! `status` only reads. It creates no directory and repairs no permissions.
 //!
 //! It never judges a recovery file. The trust helper does, from its own pins
 //! and record. It reads no `agent.env`: the agent can write that file, and this
 //! process runs as root outside the agent's sandbox.
 
 const USAGE: &str = "\
-usage: trapdctl recovery challenge --action <deisolate|raise_trust_generation> [--out <file>]
-       trapdctl recovery apply <file>
+usage: trapdctl status     show whether the agent on this computer runs and reports
+       trapdctl version    show the version of the agent
+       trapdctl help       show this text
 
-Recovers this endpoint without a network connection. Run as root.
+`status` needs administrator rights (Linux: root).
+exit codes: 0 the agent runs, 1 it does not or its state is unknown, 2 usage";
+
+#[cfg(target_os = "linux")]
+const RECOVERY_USAGE: &str = "
+
+Recovery without a network connection, as root:
+       trapdctl recovery challenge --action <deisolate|raise_trust_generation> [--out <file>]
+       trapdctl recovery apply <file>
 
 exit codes: 0 done, 1 error (nothing was used up unless stated), 2 usage,
             3 refused, 4 authorisation used but the action failed or its result is unknown";
+#[cfg(not(target_os = "linux"))]
+const RECOVERY_USAGE: &str = "";
 
 const ERROR: i32 = 1;
 const USAGE_ERROR: i32 = 2;
@@ -39,6 +52,8 @@ pub fn requested(args: impl IntoIterator<Item = String>) -> Option<Vec<String>> 
 #[derive(Debug, PartialEq)]
 enum Command {
     Help,
+    Version,
+    Status,
     Challenge { action: String, out: Option<String> },
     Apply { file: String },
 }
@@ -53,6 +68,8 @@ fn parse(args: &[String]) -> Option<Command> {
     };
     match args[..] {
         ["--help" | "-h" | "help"] | ["recovery", "--help" | "-h"] => Some(Command::Help),
+        ["version" | "--version"] => Some(Command::Version),
+        ["status"] => Some(Command::Status),
         ["recovery", "challenge", "--action", a] => Some(Command::Challenge {
             action: action(a)?,
             out: None,
@@ -72,14 +89,19 @@ fn parse(args: &[String]) -> Option<Command> {
 /// Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some(command) = parse(args) else {
-        eprintln!("{USAGE}");
+        eprintln!("{USAGE}{RECOVERY_USAGE}");
         return USAGE_ERROR;
     };
     let result = match command {
         Command::Help => {
-            println!("{USAGE}");
+            println!("{USAGE}{RECOVERY_USAGE}");
             Ok(0)
         }
+        Command::Version => {
+            println!("trapd-agent v{}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        Command::Status => status::run(),
         command => perform(command),
     };
     result.unwrap_or_else(|e| {
@@ -87,6 +109,135 @@ pub fn run(args: &[String]) -> i32 {
         ERROR
     })
 }
+
+mod status {
+    use anyhow::{ensure, Result};
+
+    use super::ERROR;
+    use crate::telemetry::{
+        diagnostics,
+        metrics::now_unix_ms,
+        snapshot::{TelemetryReport, STALE_AFTER_MS},
+    };
+
+    /// What the service manager says about the agent.
+    pub enum Service {
+        Running,
+        /// In its own words, such as `stopped` or `failed`.
+        NotRunning(String),
+        Unknown,
+    }
+
+    pub fn run() -> Result<i32> {
+        // First: without these rights even resolving the state directory could
+        // fall back to, and create, one in the user's profile.
+        ensure!(is_privileged(), NEEDS_RIGHTS);
+        let (text, code) = render(
+            &service(),
+            crate::enrollment::load_persisted_strict_blocking().map(|c| c.is_some()),
+            TelemetryReport::read(&TelemetryReport::default_path()),
+            now_unix_ms(),
+        );
+        print!("{text}");
+        Ok(code)
+    }
+
+    /// The text and the exit code.
+    pub fn render(
+        service: &Service,
+        enrolled: Result<bool>,
+        report: Result<TelemetryReport>,
+        now: u64,
+    ) -> (String, i32) {
+        let current = report.as_ref().ok().filter(|r| !r.is_stale(now));
+        let version = current.map_or(env!("CARGO_PKG_VERSION"), |r| &r.agent_version);
+        let running = match service {
+            Service::Running => "running",
+            Service::NotRunning(state) => state,
+            Service::Unknown => "unknown",
+        };
+        let known = match &enrolled {
+            Ok(true) => "yes",
+            Ok(false) => "no",
+            Err(_) => "unknown, its credentials cannot be read",
+        };
+        let head = format!("TRAPD Agent v{version}\nService:   {running}\nEnrolled:  {known}\n");
+
+        if matches!(service, Service::NotRunning(_)) {
+            return (
+                format!("{head}\nThe agent is not running. This computer is not protected.\n"),
+                ERROR,
+            );
+        }
+        if let Some(report) = current {
+            return (head + &diagnostics::summary(report, now), 0);
+        }
+        // It reports only once somebody approved it.
+        if matches!(service, Service::Running) && matches!(enrolled, Ok(false)) {
+            return (
+                format!("{head}\nThe agent runs and waits to be paired with TRAPD.\n"),
+                0,
+            );
+        }
+        let why = match report {
+            Ok(old) => format!(
+                "Its last status report is {} seconds old; a running agent writes one every few seconds.",
+                old.age_ms(now) / 1000
+            ),
+            Err(e) => format!("There is no readable status report: {e}"),
+        };
+        (
+            format!(
+                "{head}\nThe state of the agent is unknown. {why}\n\
+                 Right after a start, try again in {} seconds.\n",
+                STALE_AFTER_MS / 1000
+            ),
+            ERROR,
+        )
+    }
+
+    #[cfg(windows)]
+    const NEEDS_RIGHTS: &str =
+        "administrator rights are needed: open PowerShell with \"Run as administrator\" and try again";
+    #[cfg(not(windows))]
+    const NEEDS_RIGHTS: &str = "root rights are needed: run `sudo trapdctl status`";
+
+    #[cfg(windows)]
+    fn is_privileged() -> bool {
+        crate::winacl::is_elevated()
+    }
+    #[cfg(unix)]
+    fn is_privileged() -> bool {
+        nix::unistd::geteuid().is_root()
+    }
+
+    #[cfg(windows)]
+    use crate::winsvc::agent_service as service;
+
+    #[cfg(not(windows))]
+    fn service() -> Service {
+        let Ok(out) = std::process::Command::new("systemctl")
+            .args(["is-active", "trapd-agent.service"])
+            .output()
+        else {
+            return Service::Unknown;
+        };
+        from_systemctl(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    #[cfg(not(windows))]
+    pub fn from_systemctl(state: &str) -> Service {
+        match state.trim() {
+            "active" | "reloading" => Service::Running,
+            // Nothing at all: no systemd is running here.
+            "" | "unknown" => Service::Unknown,
+            other => Service::NotRunning(other.to_string()),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use status::Service;
 
 #[cfg(not(target_os = "linux"))]
 fn perform(_: Command) -> anyhow::Result<i32> {
@@ -140,7 +291,7 @@ mod linux {
         match command {
             Command::Challenge { action, out } => challenge(&action, out.as_deref()),
             Command::Apply { file } => apply(Path::new(&file)),
-            Command::Help => Ok(0),
+            Command::Help | Command::Version | Command::Status => Ok(0),
         }
     }
 
@@ -357,6 +508,133 @@ mod tests {
             assert_eq!(requested(args(line)), want.map(args), "{line}");
         }
         assert_eq!(requested([]), None);
+    }
+
+    #[test]
+    fn status_version_and_help_take_no_arguments() {
+        for (line, want) in [
+            ("status", Command::Status),
+            ("version", Command::Version),
+            ("--version", Command::Version),
+            ("help", Command::Help),
+            ("--help", Command::Help),
+            ("-h", Command::Help),
+        ] {
+            assert_eq!(parse(&args(line)), Some(want), "{line}");
+            assert_eq!(parse(&args(&format!("{line} extra"))), None, "{line}");
+        }
+        assert_eq!(run(&args("help")), 0);
+        assert_eq!(run(&args("version")), 0);
+        assert_eq!(run(&args("stop")), USAGE_ERROR);
+        assert_eq!(run(&[]), USAGE_ERROR);
+    }
+
+    mod status {
+        use super::super::status::{render, Service};
+        use crate::telemetry::snapshot::{TelemetryReport, STALE_AFTER_MS};
+
+        const NOW: u64 = 1_800_000_000_000;
+
+        fn report(age_ms: u64) -> TelemetryReport {
+            let mut r = TelemetryReport::capture(false, 60);
+            r.agent_version = "9.8.7".into();
+            r.boot_id = "secret-boot".into();
+            r.captured_at_unix_ms = NOW - age_ms;
+            r.health = crate::telemetry::health::HealthState::Healthy;
+            r.metrics.backend_connected = true;
+            r.metrics.last_ack_unix_ms = Some(NOW - 22_000);
+            r.metrics.spool_events = 1234;
+            r
+        }
+
+        fn missing() -> anyhow::Result<TelemetryReport> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+        }
+
+        #[test]
+        fn a_running_agent_is_shown_in_a_few_plain_lines() {
+            let (text, code) = render(&Service::Running, Ok(true), Ok(report(5_000)), NOW);
+            assert_eq!(
+                text,
+                "TRAPD Agent v9.8.7\n\
+                 Service:   running\n\
+                 Enrolled:  yes\n\
+                 Backend:   connected, last acknowledgement: 22s ago\n\
+                 Waiting:   1,234 events\n\
+                 Health:    healthy\n"
+            );
+            assert_eq!(code, 0);
+        }
+
+        #[test]
+        fn a_problem_of_a_running_agent_is_named() {
+            let mut r = report(0);
+            r.metrics.backend_connected = false;
+            r.metrics.last_ack_unix_ms = None;
+            r.health = crate::telemetry::health::HealthState::QueueFull;
+            let (text, code) = render(&Service::Running, Ok(true), Ok(r), NOW);
+            assert!(
+                text.contains("unreachable, last acknowledgement: never"),
+                "{text}"
+            );
+            assert!(text.contains("queue full (needs attention"), "{text}");
+            assert_eq!(code, 0);
+        }
+
+        #[test]
+        fn a_stopped_agent_is_never_shown_as_connected() {
+            // It stopped a moment ago, so its last report still looks current.
+            let stopped = Service::NotRunning("stopped".into());
+            let (text, code) = render(&stopped, Ok(true), Ok(report(5_000)), NOW);
+            assert!(text.contains("Service:   stopped"), "{text}");
+            assert!(text.contains("not running"), "{text}");
+            assert!(!text.contains("connected"), "{text}");
+            assert_eq!(code, 1);
+        }
+
+        #[test]
+        fn an_old_or_missing_report_leaves_the_state_unknown() {
+            for service in [Service::Running, Service::Unknown] {
+                let old = render(&service, Ok(true), Ok(report(STALE_AFTER_MS + 60_000)), NOW);
+                assert!(old.0.contains("90 seconds old"), "{}", old.0);
+                let none = render(&service, Ok(true), missing(), NOW);
+                assert!(none.0.contains("no readable status report"), "{}", none.0);
+                for (text, code) in [old, none] {
+                    assert!(text.contains("is unknown"), "{text}");
+                    assert!(!text.contains("connected"), "{text}");
+                    assert_eq!(code, 1);
+                }
+            }
+        }
+
+        #[test]
+        fn an_agent_without_an_enrollment_waits_for_pairing() {
+            let (text, code) = render(&Service::Running, Ok(false), missing(), NOW);
+            assert!(text.contains("Enrolled:  no"), "{text}");
+            assert!(text.contains("waits to be paired"), "{text}");
+            assert_eq!(code, 0);
+            let unreadable = render(&Service::Running, Err(anyhow::anyhow!("x")), missing(), NOW);
+            assert!(
+                unreadable.0.contains("Enrolled:  unknown"),
+                "{}",
+                unreadable.0
+            );
+            assert_eq!(unreadable.1, 1);
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn systemd_states_are_read_as_running_or_not() {
+            use super::super::status::from_systemctl;
+            assert!(matches!(from_systemctl("active\n"), Service::Running));
+            assert!(matches!(from_systemctl(""), Service::Unknown));
+            for state in ["inactive", "failed", "activating", "deactivating"] {
+                assert!(
+                    matches!(from_systemctl(state), Service::NotRunning(s) if s == state),
+                    "{state}"
+                );
+            }
+        }
     }
 
     #[test]

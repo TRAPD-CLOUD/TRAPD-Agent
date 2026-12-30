@@ -214,6 +214,13 @@ attempts. Some failures are unavoidable — short-lived processes exit before
 permanently and make the signal worthless; a majority failing instead means
 `hidepid` or missing capabilities.
 
+### `trapdctl status | version | help`
+
+The administrator's short view (`agent/src/trapdctl.rs`, `trapd-agent ctl …`):
+service, enrollment, backend, waiting events, health, from the same report as
+`diagnostics telemetry`. Read-only; exit code 1 unless the agent runs. On Windows
+the MSI puts `bin\trapdctl.cmd`, a launcher for `trapd-agent.exe ctl`, on `PATH`.
+
 ### `trapd-agent diagnostics telemetry`
 
 Reports collector mode, events received, kernel and userspace drops (broken down
