@@ -203,11 +203,13 @@ pub fn hash_image(path: &Path) -> HashOutcome {
     hash_image_with(path, MAX_IMAGE_HASH_BYTES, None, cache())
 }
 
-/// Hash the image of a process that is gone. Nothing ties the path to that
-/// process any more, so the file counts only when it has not changed since
-/// `start`, the creation FILETIME; a file moved to the path changes as well.
+/// Hash the image of a process that started earlier, also if it is gone by now.
+/// Nothing ties the path to that process any more (an updater renames the
+/// running file and puts another in its place), so the file counts only when it
+/// has not changed since `start`, the creation FILETIME; a file moved to the
+/// path changes as well.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn hash_image_of_exited(path: &Path, start: u64) -> HashOutcome {
+pub fn hash_image_unchanged_since(path: &Path, start: u64) -> HashOutcome {
     let start = i64::try_from(start).unwrap_or(0);
     hash_image_with(path, MAX_IMAGE_HASH_BYTES, Some(start), cache())
 }

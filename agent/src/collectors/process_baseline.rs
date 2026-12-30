@@ -21,10 +21,18 @@
 //! 10 ms, and a session starts several programs within one. There an equal start
 //! is proof too, see [`parent_of_same_tick`].
 //!
+//! On Windows the baseline leaves without image hashes, because reading every
+//! running image first would delay the lineage. [`emit_late_hashes`] computes
+//! them afterwards, slowly, and repeats the snapshot of a process with its hash.
+//! The repetition carries the time of the first snapshot: it says more about the
+//! same moment, not that something happened later.
+//!
 //! Pure selection ([`build_baseline`]) is separated from I/O ([`emit_baseline`])
 //! so both bounds (count cap, emission rate) are testable with fakes.
 
 use std::collections::HashMap;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::sync::mpsc::error::TrySendError;
@@ -33,6 +41,8 @@ use tracing::{info, warn};
 
 use crate::schema::{AgentEvent, EventAction, EventClass, EventData, ProcessCreateData, Severity};
 use crate::telemetry::identity::parent_generation_before_child;
+#[cfg(any(windows, test))]
+use crate::telemetry::image_hash::HashOutcome;
 use crate::telemetry::metrics::metrics;
 use crate::telemetry::DropReason;
 
@@ -130,6 +140,9 @@ pub struct EmitReport {
 /// Uses `try_send`: a full channel means live telemetry is competing, and the
 /// baseline is the lower-priority stream, so it is shed and counted
 /// ([`DropReason::UserspaceChannelFull`]) instead of blocking.
+///
+/// `unhashed` collects the snapshots that were sent without an image hash, for
+/// [`emit_late_hashes`].
 pub async fn emit_baseline(
     tx: &Sender<AgentEvent>,
     agent_id: &str,
@@ -137,6 +150,7 @@ pub async fn emit_baseline(
     baseline: Baseline,
     batch: usize,
     pause: Duration,
+    mut unhashed: Option<&mut Vec<AgentEvent>>,
 ) -> EmitReport {
     let mut report = EmitReport::default();
     metrics().events_dropped(
@@ -164,8 +178,17 @@ pub async fn emit_baseline(
             Severity::Info,
             EventData::ProcessCreate(data),
         );
+        let copy = unhashed
+            .as_ref()
+            .filter(|_| lacks_hash(&event))
+            .map(|_| event.clone());
         match tx.try_send(event) {
-            Ok(()) => report.sent += 1,
+            Ok(()) => {
+                report.sent += 1;
+                if let (Some(list), Some(copy)) = (unhashed.as_deref_mut(), copy) {
+                    list.push(copy);
+                }
+            }
             Err(TrySendError::Full(_)) => {
                 metrics().event_dropped(DropReason::UserspaceChannelFull);
                 report.dropped_channel_full += 1;
@@ -181,6 +204,94 @@ pub async fn emit_baseline(
         total,
         skipped_unknown_start = baseline.skipped_unknown_start,
         "process baseline emitted"
+    );
+    report
+}
+
+fn lacks_hash(event: &AgentEvent) -> bool {
+    matches!(&event.data, EventData::ProcessCreate(p)
+        if p.exe_sha256.is_none() && !p.exe.is_empty() && p.process_start_time.is_some())
+}
+
+/// Hashing rests three times as long as it worked, so it takes at most a
+/// quarter of one core and of the disk.
+#[cfg(any(windows, test))]
+const HASH_REST: u32 = 3;
+/// Time after which the remaining images are left without a hash.
+#[cfg(any(windows, test))]
+pub const HASH_TIME: Duration = Duration::from_secs(15 * 60);
+
+/// What [`emit_late_hashes`] did.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LateHashes {
+    pub sent: usize,
+    /// Too large, unreadable, or the file changed since the process started.
+    pub without_hash: usize,
+    /// Not looked at within the time allowed.
+    pub out_of_time: usize,
+}
+
+/// Repeat each snapshot of `unhashed` with the hash of its image, one image at a
+/// time. `hash` gets the path and the start time of the process; it runs on the
+/// blocking pool and is expected to cache per file.
+#[cfg(any(windows, test))]
+pub async fn emit_late_hashes(
+    tx: &Sender<AgentEvent>,
+    unhashed: Vec<AgentEvent>,
+    hash: fn(PathBuf, u64) -> HashOutcome,
+    limit: Duration,
+) -> LateHashes {
+    let begun = std::time::Instant::now();
+    let mut report = LateHashes::default();
+    for first in unhashed {
+        if begun.elapsed() >= limit {
+            report.out_of_time += 1;
+            continue;
+        }
+        let EventData::ProcessCreate(mut data) = first.data else {
+            continue;
+        };
+        let (exe, start) = (
+            PathBuf::from(&data.exe),
+            data.process_start_time.unwrap_or(0),
+        );
+        let work = std::time::Instant::now();
+        let outcome = tokio::task::spawn_blocking(move || hash(exe, start)).await;
+        let rest = work.elapsed() * HASH_REST;
+        match outcome.ok().as_ref().and_then(HashOutcome::digest) {
+            Some(digest) => {
+                data.exe_sha256 = Some(digest.to_owned());
+                let mut event = AgentEvent::new(
+                    first.agent_id,
+                    first.hostname,
+                    first.class,
+                    first.action,
+                    first.severity,
+                    EventData::ProcessCreate(data),
+                );
+                event.timestamp = first.timestamp;
+                if let (Some(now), Some(then)) = (event.origin.as_mut(), first.origin) {
+                    now.monotonic_timestamp_ns = then.monotonic_timestamp_ns;
+                }
+                if tx.send(event).await.is_err() {
+                    return report;
+                }
+                report.sent += 1;
+            }
+            None => report.without_hash += 1,
+        }
+        tokio::select! {
+            _ = tx.closed() => return report,
+            _ = tokio::time::sleep(rest) => {}
+        }
+    }
+    info!(
+        sent = report.sent,
+        without_hash = report.without_hash,
+        out_of_time = report.out_of_time,
+        secs = begun.elapsed().as_secs(),
+        "process baseline hashed"
     );
     report
 }
@@ -273,7 +384,7 @@ mod tests {
     async fn emits_snapshot_action_with_process_create_payload() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let b = build_baseline(vec![p(1, 0, Some(1))], 10, None);
-        let r = emit_baseline(&tx, "a", "h", b, EMIT_BATCH, Duration::ZERO).await;
+        let r = emit_baseline(&tx, "a", "h", b, EMIT_BATCH, Duration::ZERO, None).await;
         assert_eq!(r.sent, 1);
         let ev = rx.recv().await.unwrap();
         assert!(matches!(ev.action, EventAction::Snapshot));
@@ -286,7 +397,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(2);
         let table: Vec<_> = (1..=5).map(|i| p(i, 0, Some(i as u64))).collect();
         let b = build_baseline(table, 10, None);
-        let r = emit_baseline(&tx, "a", "h", b, 2, Duration::ZERO).await;
+        let r = emit_baseline(&tx, "a", "h", b, 2, Duration::ZERO, None).await;
         assert_eq!(r.sent, 2);
         assert_eq!(r.dropped_channel_full, 3);
     }
@@ -296,7 +407,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         drop(rx);
         let b = build_baseline(vec![p(1, 0, Some(1)), p(2, 0, Some(2))], 10, None);
-        let r = emit_baseline(&tx, "a", "h", b, 1, Duration::ZERO).await;
+        let r = emit_baseline(&tx, "a", "h", b, 1, Duration::ZERO, None).await;
         assert!(r.channel_closed);
         assert_eq!(r.sent, 0);
     }
@@ -307,8 +418,107 @@ mod tests {
         let table: Vec<_> = (1..=10).map(|i| p(i, 0, Some(i as u64))).collect();
         let b = build_baseline(table, 10, None);
         let t0 = std::time::Instant::now();
-        emit_baseline(&tx, "a", "h", b, 4, Duration::from_millis(30)).await;
+        emit_baseline(&tx, "a", "h", b, 4, Duration::from_millis(30), None).await;
         // 10 events / batch 4 => pauses before events 4 and 8.
         assert!(t0.elapsed() >= Duration::from_millis(60));
+    }
+
+    const HASH: &str = "sha256:ab";
+
+    fn with_image(pid: i32, exe: &str) -> ProcessCreateData {
+        ProcessCreateData {
+            exe: exe.into(),
+            ..p(pid, 0, Some(100 + pid as u64))
+        }
+    }
+
+    async fn sent_without_hash(
+        tx: &Sender<AgentEvent>,
+        table: Vec<ProcessCreateData>,
+    ) -> Vec<AgentEvent> {
+        let mut unhashed = Vec::new();
+        let b = build_baseline(table, 10, None);
+        emit_baseline(tx, "a", "h", b, 0, Duration::ZERO, Some(&mut unhashed)).await;
+        unhashed
+    }
+
+    #[tokio::test]
+    async fn a_late_hash_repeats_the_same_snapshot_and_nothing_else() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let hashed = ProcessCreateData {
+            exe_sha256: Some("sha256:cd".into()),
+            ..with_image(3, "c.exe")
+        };
+        let table = vec![with_image(1, "a.exe"), with_image(2, ""), hashed];
+        let unhashed = sent_without_hash(&tx, table).await;
+        assert_eq!(unhashed.len(), 1, "no path and a known hash need no repeat");
+        let first = rx.recv().await.unwrap();
+        for _ in 0..2 {
+            rx.recv().await.unwrap();
+        }
+
+        let hash = |exe: PathBuf, start| {
+            assert_eq!((exe, start), (PathBuf::from("a.exe"), 101));
+            HashOutcome::Hashed(HASH.into())
+        };
+        let r = emit_late_hashes(&tx, unhashed, hash, HASH_TIME).await;
+        assert_eq!((r.sent, r.without_hash, r.out_of_time), (1, 0, 0));
+        let again = rx.recv().await.unwrap();
+        assert!(rx.try_recv().is_err());
+
+        assert!(matches!(again.action, EventAction::Snapshot));
+        assert_eq!(again.timestamp, first.timestamp);
+        let clock = |e: &AgentEvent| e.origin.as_ref().unwrap().monotonic_timestamp_ns;
+        assert_eq!(clock(&again), clock(&first));
+        // An event of its own for the transport.
+        assert_ne!(again.event_id, first.event_id);
+        assert!(again.sequence_number() > first.sequence_number());
+        let mut expected = serde_json::to_value(&first.data).unwrap();
+        expected["exe_sha256"] = HASH.into();
+        assert_eq!(serde_json::to_value(&again.data).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn an_image_without_a_hash_is_not_repeated() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let table = vec![with_image(1, "changed.exe"), with_image(2, "big.exe")];
+        let unhashed = sent_without_hash(&tx, table).await;
+        for _ in 0..2 {
+            rx.recv().await.unwrap();
+        }
+        let hash = |exe: PathBuf, _| {
+            if exe.starts_with("big.exe") {
+                HashOutcome::TooLarge
+            } else {
+                HashOutcome::Unreadable(crate::telemetry::EnrichmentError::ProcessExited)
+            }
+        };
+        let r = emit_late_hashes(&tx, unhashed, hash, HASH_TIME).await;
+        assert_eq!((r.sent, r.without_hash), (0, 2));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn late_hashing_rests_stops_in_time_and_ends_with_the_agent() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let table = || vec![with_image(1, "a.exe"), with_image(2, "b.exe")];
+        let slow = |_: PathBuf, _| {
+            std::thread::sleep(Duration::from_millis(20));
+            HashOutcome::Hashed(HASH.into())
+        };
+        let unhashed = sent_without_hash(&tx, table()).await;
+        let begun = std::time::Instant::now();
+        emit_late_hashes(&tx, unhashed, slow, HASH_TIME).await;
+        assert!(begun.elapsed() >= Duration::from_millis(2 * 20 * 4));
+
+        let unhashed = sent_without_hash(&tx, table()).await;
+        let r = emit_late_hashes(&tx, unhashed, slow, Duration::from_millis(1)).await;
+        assert_eq!((r.sent, r.out_of_time), (1, 1));
+
+        let unhashed = sent_without_hash(&tx, table()).await;
+        rx.close();
+        while rx.try_recv().is_ok() {}
+        let r = emit_late_hashes(&tx, unhashed, slow, HASH_TIME).await;
+        assert_eq!(r, LateHashes::default());
     }
 }
