@@ -179,6 +179,20 @@ impl RecentProcesses {
             .map(|e| (e.data.username.clone(), e.data.exe.clone()))
     }
 
+    /// Start time of the process that held `pid` at `at` (FILETIME), if it
+    /// started within [`WINDOW`]. `None` when the newest start before `at` ran
+    /// another image than `exe`: the reader is then a process not seen here.
+    pub fn start_at(&self, pid: i32, exe: &str, at: u64, now: Instant) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|e| now.saturating_duration_since(e.seen) <= WINDOW && e.data.pid == pid)
+            .filter_map(|e| Some((e.data.process_start_time?, e)))
+            .filter(|(start, _)| *start > 0 && *start <= at)
+            .max_by_key(|(start, _)| *start)
+            .filter(|(_, e)| !exe.is_empty() && normalise(&e.data.exe) == normalise(exe))
+            .map(|(start, _)| start)
+    }
+
     fn expire(&mut self, now: Instant) {
         while self
             .entries
@@ -282,6 +296,11 @@ pub fn record_process(p: &ProcessCreateData) {
 /// [`RecentProcesses::identity`] of the process-wide cache: account and image.
 pub fn recent_identity(pid: i32, start: u64) -> Option<(String, String)> {
     global().lock().ok()?.identity(pid, start, Instant::now())
+}
+
+/// [`RecentProcesses::start_at`] of the process-wide cache.
+pub fn recent_start_at(pid: i32, exe: &str, at: u64) -> Option<u64> {
+    global().lock().ok()?.start_at(pid, exe, at, Instant::now())
 }
 
 /// Look up who most likely touched `path`.
@@ -457,6 +476,38 @@ mod tests {
     }
 
     const DECOY: &str = "C:\\Users\\bob\\Documents\\bitlocker-recovery-key.txt";
+
+    /// Notepad from the Store hands the file to another process and exits
+    /// before the audit record of its read is looked at.
+    #[test]
+    fn an_exited_reader_is_named_by_its_own_start_record() {
+        let started = |start, name: &str| ProcessCreateData {
+            process_start_time: start,
+            ..proc(40, 1, name, name)
+        };
+        let now = Instant::now();
+        let mut recent = RecentProcesses::default();
+        recent.record(&started(Some(100), "notepad.exe"), now);
+        let exe = "c:\\windows\\NOTEPAD.EXE";
+        assert_eq!(recent.start_at(40, exe, 150, now), Some(100));
+        assert_eq!(recent.start_at(40, exe, 100, now), Some(100));
+        // Another PID, another program, no program, a read before the start.
+        assert_eq!(recent.start_at(41, exe, 150, now), None);
+        assert_eq!(recent.start_at(40, "C:\\Windows\\cmd.exe", 150, now), None);
+        assert_eq!(recent.start_at(40, "", 150, now), None);
+        assert_eq!(recent.start_at(40, exe, 99, now), None);
+
+        // The PID is reused: each read belongs to the process of its time.
+        recent.record(&started(Some(200), "cmd.exe"), now);
+        assert_eq!(recent.start_at(40, exe, 150, now), Some(100));
+        assert_eq!(recent.start_at(40, exe, 250, now), None);
+        recent.record(&started(Some(300), "notepad.exe"), now);
+        recent.record(&started(None, "notepad.exe"), now);
+        assert_eq!(recent.start_at(40, exe, 350, now), Some(300));
+
+        let late = now + WINDOW + Duration::from_secs(1);
+        assert_eq!(recent.start_at(40, exe, 350, late), None);
+    }
 
     #[test]
     fn identity_names_only_the_exact_generation_within_the_window() {
