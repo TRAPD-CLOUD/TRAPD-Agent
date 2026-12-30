@@ -198,9 +198,18 @@ tail on first start and resume persisted record IDs on subsequent starts.
 ```powershell
 Get-Service trapd-agent
 Restart-Service trapd-agent
+trapdctl status     # runs? enrolled? connected? (PowerShell as administrator)
+trapdctl version
+trapdctl help
 & 'C:\Program Files\TRAPD Agent\trapd-agent.exe' diagnostics telemetry
 msiexec.exe /x .\trapd-agent-windows-x86_64.msi /qn /norestart
 ```
+
+`trapdctl` works in every PowerShell opened after the installation: the MSI adds
+`C:\Program Files\TRAPD Agent\bin` to the machine `PATH`. It only shows, it changes
+nothing. `trapdctl status` exits with 0 when the agent runs, 1 when it does not or
+its state is unknown, and 2 for a wrong command. Hosts that got this version by
+self-update have no `trapdctl` until the next MSI; use `trapd-agent.exe ctl status`.
 
 The data tree is restricted to SYSTEM and Administrators. State, configuration,
 logs and enrollment registry settings are retained after uninstall for a later
