@@ -53,9 +53,14 @@ if (($fields -join ',') -cne 'channel,tag,version' -or $release.channel -cne $Ch
 }
 $tag = $release.tag
 $name = 'trapd-agent-windows-x86_64.msi'
-$temp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+# Not the user's TEMP: processes without elevation could swap a file there
+# between its check and its use, and a download started from a folder that users
+# can write to looks like malware to the detection rules.
+$temp = Join-Path $env:ProgramFiles ('trapd-' + [guid]::NewGuid().ToString())
 New-Item -ItemType Directory $temp | Out-Null
 try {
+    & "$env:SystemRoot\System32\icacls.exe" $temp /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not restrict permissions on $temp." }
     $msi = Join-Path $temp $name
     $checksum = Join-Path $temp "$name.sha256"
     Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "$cdn/releases/$tag/$name" -OutFile $msi
