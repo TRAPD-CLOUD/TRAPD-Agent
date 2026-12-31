@@ -9,7 +9,7 @@ read -ra IMAGES <<< "${SMOKE_IMAGES:-ubuntu:22.04 ubuntu:24.04 debian:12 debian:
 # A registry that resets a connection must not fail a release build.
 pull() {
     local delay
-    for delay in 5 10 20 40 0; do
+    for delay in 5 5 10 10 20 20 30 30 40 0; do
         docker pull -q "$1" >/dev/null && return
         sleep "$delay"
     done
