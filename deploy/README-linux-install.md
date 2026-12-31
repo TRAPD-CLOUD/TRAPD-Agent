@@ -32,6 +32,24 @@ tracepoints with CAP_PERFMON; see `README-deb.md` (perf policy). Undo it with
 `/usr/local/bin/trapdctl` is a link to the agent binary: `sudo trapdctl status`,
 `trapdctl version`, and offline recovery, see `OFFLINE-RECOVERY.md`.
 
+## Uninstall
+
+An enrolled agent is removed only with a maintenance token of the purpose
+*Uninstall*. The console issues it (Assets, endpoint, *Maintenance token*) and
+shows the command that asks for it. By hand, with the token in a file only root
+can read:
+
+```sh
+sudo /usr/local/bin/trapd-agent uninstall --token-file /root/uninstall.token
+```
+
+The token is checked before anything is stopped, works once and only for this
+agent. Without `/etc/trapd-release/maintenance_signing.pub` every removal is
+refused; run the install command of the console again, it brings the key. Settings,
+keys and identity stay for a later installation. An agent that never enrolled needs
+no token. The check covers this command, not root itself: root can still delete the
+files by hand, which the running agent and the guard report as tampering.
+
 Device pairing is the default. For unattended enrollment, provision a root-owned mode-0600 file at `/etc/trapd/enrollment.token` and remove it after enrollment.
 
 Releases come only from the release CDN: the version from

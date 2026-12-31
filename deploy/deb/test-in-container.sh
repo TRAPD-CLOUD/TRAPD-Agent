@@ -250,8 +250,9 @@ check "rejected script install leaves the old signature" test -f /etc/trapd/bina
     && ok "rejected script install leaves baseline unchanged" || fail "rejected install changed baseline"
 
 echo "== migration from install.sh to the package"
-# Follow the preinst hint exactly (systemctl is stubbed), then install with no
-# terminal: an unmodified install.sh logrotate file must not cause a prompt.
+# `trapd-agent uninstall` (deploy/test-uninstall-systemd.sh) needs a real agent, so
+# this removes the files by hand and leaves the logrotate file, as older hints did.
+# The install without a terminal must not cause a prompt for that file.
 check "install.sh left its logrotate file" test -f /etc/logrotate.d/trapd
 cp /etc/logrotate.d/trapd /tmp/script-logrotate
 rm -f /usr/local/bin/trapd-agent /usr/local/bin/trapdctl /usr/local/bin/trapd-update \
