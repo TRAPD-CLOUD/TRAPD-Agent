@@ -34,3 +34,6 @@ trapd-test/
 
 # Claude Code agent worktrees (contain their own target/ dirs)
 .claude/worktrees/
+
+# Python bytecode
+__pycache__/
