@@ -193,11 +193,11 @@ a backend checkout (`backend/compat/README.md` there).
    ```
 3. Optional: `vars.COMPAT_BACKEND_REF`, the backend ref to test against
    (default `dev`). Set it to the ref that is deployed if that differs.
-4. Windows (**not yet proven**, #420): the recording runs on `windows-latest`.
-   Its sensors are user-mode ETW, so it needs no driver, no reboot and no lab.
-   But neither the script nor the Windows scenario runner has run on a Windows
-   host yet: start with **Compatibility recording** (below), not with a tag. If
-   a hosted runner turns out to be unsuitable, run the script in an elevated
+4. Windows: the recording runs on `windows-latest`. Its sensors are user-mode
+   ETW and the Security log, so it needs no driver, no reboot and no lab. The
+   script sets the audit baseline that the MSI sets; without it the short-lived
+   carriers of the scenarios have no command line and their rules cannot fire.
+   If a hosted runner turns out to be unsuitable, run the script in an elevated
    shell on a disposable VM and set `vars.COMPAT_WINDOWS_RUNNER` to the label of
    such a runner. It must be online when a release is tagged: `release` waits
    for a queued recording.
@@ -264,7 +264,7 @@ never downgrade) and works only for a release with a proof that is still valid.
 | Signed MSI statement (`release-windows-msi.bundle.json`), after 0.7.16 | `release-cdn.sh`, console installer | `release.yml`, only with `vars.TRAPD_PUBLISH_V2_BUNDLES=true`. In no release up to 0.8.7 |
 | Valid Authenticode signature of the MSI | `promote-release.yml` | `windows-package.yml` once SignPath is configured (#205). Not produced today |
 | Recorded events of the candidate, Linux and Windows | gate | `release.yml` |
-| Recordings and inventories of every supported release, per platform | gate | `compat-record.yml`, then a reviewed commit in the backend repository. Windows: none accepted yet |
+| Recordings and inventories of every supported release, per platform | gate | `compat-record.yml`, then a reviewed commit in the backend repository. |
 | Expected rules for every recorded scenario | gate | backend repository, `backend/compat/expectations.json` |
 | At least one rolled-out stable release per platform (support window) | gate | operator: rollout in the backend |
 | Passing gate and signed `compat-attestation.json`, at most 30 days old | `promote-release.yml`, backend | `release.yml` once the environment `compat-gate` is configured. Not produced today |

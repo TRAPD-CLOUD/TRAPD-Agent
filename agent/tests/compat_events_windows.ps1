@@ -5,11 +5,9 @@
 #   compat_events_windows.ps1 -AgentExe trapd-agent.exe -Output out.json [-RunnerExe newer.exe]
 #
 # Runs in release.yml and compat-record.yml on a GitHub-hosted runner.
-# NOT YET RUN on a Windows host (TRAPD-Agent#420): only parsed. The
-# scenario runner itself has not run on one either (docs/adr/0002). Points the
-# first run has to confirm: ETW process events carry the start time the runner
-# reports (otherwise no event is attributed and the recording fails), and the
-# expected rules in the backend's compat/expectations.json fire.
+# The scenarios depend on two things: ETW process events carry the start time the
+# runner reports (otherwise no event is attributed and the recording fails), and
+# Security 4688 supplies the command lines of processes that exit at once.
 #
 # Needs an elevated shell, python and a disposable machine without an
 # installed agent. The agent's state lives in the work directory and goes with
@@ -47,6 +45,7 @@ $saved = @{}
 $settings = @{ TRAPD_OFFLINE = '1'; TRAPD_OUTPUT = 'stdout'; RUST_LOG = 'info' }
 foreach ($name in 'STATE', 'CONFIG', 'LOG') { $settings["TRAPD_${name}_DIR"] = Join-Path $dir $name.ToLowerInvariant() }
 $agent = $null
+$baseline = $false
 try {
     $agentCopy = Join-Path $dir 'agent.exe'
     $runnerCopy = Join-Path $dir 'runner.exe'
@@ -56,6 +55,12 @@ try {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $settings[$name])
     }
+    # The MSI does this at every install (Package.wxs, ApplyAuditBaseline). ETW
+    # reads a command line from the live process, so without the audit setting the
+    # carriers of the scenarios, which exit at once, are recorded without one.
+    $baseline = $true
+    & $agentCopy audit-baseline apply
+    if ($LASTEXITCODE -ne 0) { throw 'The audit baseline of the installer could not be applied.' }
     $log = Join-Path $dir 'agent.log'
     $events = Join-Path $dir 'events.ndjson'
     $agent = Start-Process $agentCopy -ArgumentList 'run' -PassThru -NoNewWindow -RedirectStandardOutput $events -RedirectStandardError $log
@@ -111,6 +116,11 @@ try {
     Write-Host "recorded agent ${version}: $Output"
 } finally {
     if ($agent -and -not $agent.HasExited) { Stop-Process -InputObject $agent -Force }
+    # Before the settings below: the receipt of what was changed is in the state directory.
+    if ($baseline) {
+        & $agentCopy audit-baseline restore
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'The audit settings of this machine were not restored.' }
+    }
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }
