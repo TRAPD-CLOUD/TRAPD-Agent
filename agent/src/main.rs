@@ -35,6 +35,8 @@ mod telemetry;
 mod transport;
 mod trapdctl;
 mod trust;
+#[cfg(target_os = "linux")]
+mod uninstall;
 mod update;
 mod validation;
 #[cfg(windows)]
@@ -152,12 +154,14 @@ async fn main() -> Result<()> {
         return update::units::run_repair_cli();
     }
 
-    // `trapd-agent uninstall` — remove every host artifact the agent planted.
-    // Honeytokens are deployed/revoked over the signed command channel, so
-    // there is nothing to clean up locally. (Windows: `winsvc::entry`.)
+    // `trapd-agent uninstall [--token-file <path>]`: remove an agent that
+    // `install.sh` installed, after the maintenance token check.
+    // (Windows: `winsvc::entry`.)
+    #[cfg(target_os = "linux")]
     if subcommand == Some("uninstall") {
-        info!("Uninstall: no local honeytoken artifacts on this platform — nothing to do");
-        return Ok(());
+        paths::load_agent_env_file();
+        paths::init_state_dir()?;
+        return uninstall::run(&subcommand_args());
     }
 
     // `trapd-agent validation list|run --offline`: the validation catalog and

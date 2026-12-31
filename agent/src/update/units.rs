@@ -441,7 +441,7 @@ fn systemctl(args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("units: run systemctl {}", args.join(" ")))
 }
 
-fn systemctl_ok(args: &[&str]) -> Result<()> {
+pub(crate) fn systemctl_ok(args: &[&str]) -> Result<()> {
     let out = systemctl(args)?;
     if !out.status.success() {
         bail!(

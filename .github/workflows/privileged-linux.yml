@@ -87,6 +87,9 @@ jobs:
       - name: Unit repair during an update (systemd container)
         if: ${{ !cancelled() }}
         run: bash deploy/test-unit-repair-systemd.sh target/release/trapd-agent
+      - name: Removal of a script installation (systemd container)
+        if: ${{ !cancelled() }}
+        run: bash deploy/test-uninstall-systemd.sh target/release/trapd-agent
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

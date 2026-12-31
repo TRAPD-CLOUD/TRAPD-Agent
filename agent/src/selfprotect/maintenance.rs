@@ -646,11 +646,13 @@ pub(crate) fn uninstall_gate_decision(
         bail!(
             "uninstall refused: the maintenance signing key ({KEY_FILE}) is missing on an \
              enrolled agent, so no token can be verified; restore it (Windows: MSI repair; Debian: \
-             apt-get install --reinstall trapd-agent) and retry"
+             apt-get install --reinstall trapd-agent; install script: run the install command of \
+             the console again) and retry"
         );
     };
     let token = token.context(
-        "uninstall requires a maintenance token: pass MAINTENANCE_TOKEN_FILE=<path to token file>",
+        "uninstall requires a maintenance token: pass the path of a file that holds it \
+         (Windows: MAINTENANCE_TOKEN_FILE=<path>, Linux: --token-file <path>)",
     )?;
     authorize(token, key, agent_id, Purpose::Uninstall, store, now).map(GateOutcome::Authorized)
 }
@@ -686,6 +688,12 @@ pub fn run_uninstall_gate(args: &[String]) -> Result<()> {
              treating this as a plain uninstall"
         );
     }
+    authorize_uninstall(token_file)
+}
+
+/// The token check every uninstall goes through (MSI, `.deb`, script install).
+/// `Ok` means it may proceed; a token given for it is used up and reported.
+pub fn authorize_uninstall(token_file: Option<PathBuf>) -> Result<()> {
     // Fail closed: only a missing credentials file means "not enrolled".
     let agent_id = crate::enrollment::load_persisted_strict_blocking()
         .context(
@@ -920,7 +928,7 @@ fn report_consumption_now() {
 
 /// Run the verb (Linux: the stop is a `systemctl stop` the caller may perform,
 /// so the caller authorizes with a marker). Only `stop` is wired up here;
-/// `uninstall` is consumed by the MSI gate. On Windows the verb is delegated to
+/// `uninstall` is consumed by the uninstall check. On Windows the verb is delegated to
 /// the service instead (see below); the service itself reports the authorized
 /// stop from the claimed token, with no marker.
 #[cfg(not(windows))]
