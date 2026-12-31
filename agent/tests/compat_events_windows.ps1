@@ -5,9 +5,9 @@
 #   compat_events_windows.ps1 -AgentExe trapd-agent.exe -Output out.json [-RunnerExe newer.exe]
 #
 # Runs in release.yml and compat-record.yml on a GitHub-hosted runner.
-# The scenarios depend on two things: ETW process events carry the start time the runner reports
-# (otherwise no event is attributed and the recording fails), and Security 4688
-# supplies the command lines of processes that exit at once.
+# The scenarios depend on two things: ETW process events carry the start time the
+# runner reports (otherwise no event is attributed and the recording fails), and
+# Security 4688 supplies the command lines of processes that exit at once.
 #
 # Needs an elevated shell, python and a disposable machine without an
 # installed agent. The agent's state lives in the work directory and goes with
