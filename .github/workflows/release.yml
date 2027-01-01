@@ -309,8 +309,9 @@ jobs:
 
   # Runs the backend's code and rules, so it holds no signing key, and its
   # GitHub token is read-only. Its secrets live in their own environment `compat-gate`
-  # (RELEASE-RUNBOOK.md): a read-only deploy key of the backend repository, the
-  # backend URL and a token that can only read the support window.
+  # (RELEASE-RUNBOOK.md): only a read-only deploy key of the backend repository.
+  # The support window is a file in that repository, so the job needs no
+  # network access to a backend.
   compat-gate:
     needs: [compat-events-linux, compat-events-windows]
     if: ${{ !cancelled() && needs.compat-events-linux.result == 'success' }}
@@ -326,15 +327,11 @@ jobs:
         id: cfg
         env:
           DEPLOY_KEY: ${{ secrets.TRAPD_BACKEND_DEPLOY_KEY }}
-          TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
-          TRAPD_RELEASE_WINDOW_TOKEN: ${{ secrets.TRAPD_RELEASE_WINDOW_TOKEN }}
         run: |
-          for v in DEPLOY_KEY TRAPD_BACKEND_URL TRAPD_RELEASE_WINDOW_TOKEN; do
-            if [ -z "${!v}" ]; then
-              echo "::warning::compatibility gate not configured (environment compat-gate): ${GITHUB_REF_NAME} gets no proof and cannot be promoted to stable"
-              exit 0
-            fi
-          done
+          if [ -z "${DEPLOY_KEY}" ]; then
+            echo "::warning::compatibility gate not configured (environment compat-gate): ${GITHUB_REF_NAME} gets no proof and cannot be promoted to stable"
+            exit 0
+          fi
           echo "enabled=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.cfg.outputs.enabled == 'true'
@@ -347,21 +344,15 @@ jobs:
           ssh-key: ${{ secrets.TRAPD_BACKEND_DEPLOY_KEY }}
           path: trapd-backend
           persist-credentials: false
-      # Before any backend code runs, so that code never shares a step or a
-      # later environment with the token.
-      - name: Fetch the support window
+      # New installs run this version, so the window of the backend repository
+      # must support it. That catches a window nobody exported after a promotion.
+      - name: Read the public stable channel
+        id: stable
         if: steps.cfg.outputs.enabled == 'true'
-        env:
-          TRAPD_BACKEND_URL: ${{ secrets.TRAPD_BACKEND_URL }}
-          TRAPD_RELEASE_WINDOW_TOKEN: ${{ secrets.TRAPD_RELEASE_WINDOW_TOKEN }}
         run: |
-          code="$(curl -sS --proto '=https' --max-time 30 -o compat-window.json -w '%{http_code}' \
-            -H "Authorization: Bearer ${TRAPD_RELEASE_WINDOW_TOKEN}" \
-            "${TRAPD_BACKEND_URL%/}/api/v1/agent-releases/window")"
-          if [ "${code}" != "200" ]; then
-            echo "::error::cannot read the support window (HTTP ${code})"
-            exit 1
-          fi
+          curl -fsS --proto '=https' --max-time 30 --retry 3 -o stable.json https://updates.trapd.de/agent/channels/stable.json
+          version="$(jq -er 'select(.channel == "stable") | .version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' stable.json)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.cfg.outputs.enabled == 'true'
         with:
@@ -387,9 +378,10 @@ jobs:
         if: steps.cfg.outputs.enabled == 'true'
         env:
           DETECTION_CLI: trapd-backend/backend/target/release/detection-cli
+          PUBLIC_STABLE: ${{ steps.stable.outputs.version }}
         run: |
           BACKEND_REVISION="$(git -C trapd-backend rev-parse HEAD)" \
-            scripts/compat-gate.sh "${GITHUB_REF_NAME#v}" trapd-backend compat-window.json compat-events compat-proof.json
+            scripts/compat-gate.sh "${GITHUB_REF_NAME#v}" trapd-backend "${PUBLIC_STABLE}" compat-events compat-proof.json
           echo "proof=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.gate.outputs.proof == 'true'

@@ -2,11 +2,13 @@
 # Run the backend's compatibility gate (TRAPD ADR B-0027) for a release and
 # write compat-proof.json, the input of `cargo xtask sign-compat`.
 #
-#   compat-gate.sh CANDIDATE BACKEND_DIR WINDOW.json EVENTS_DIR OUT.json
+#   compat-gate.sh CANDIDATE BACKEND_DIR PUBLIC_STABLE EVENTS_DIR OUT.json
 #
 #   CANDIDATE    version being released (X.Y.Z)
-#   BACKEND_DIR  checkout of the backend repository
-#   WINDOW.json  GET /api/v1/agent-releases/window of the backend
+#   BACKEND_DIR  checkout of the backend repository; backend/compat/window.json
+#                in it lists the supported releases
+#   PUBLIC_STABLE  version the public stable channel serves (X.Y.Z). New installs
+#                run it, so a window without it is out of date
 #   EVENTS_DIR   compat-events-<os>.json of the candidate, one per platform
 #
 # Env: DETECTION_CLI (path of the built detection-cli), BACKEND_REVISION
@@ -17,12 +19,23 @@
 # and the backend's rules are not, so a failure prints the status per level
 # but no finding; reproduce it in a backend checkout (backend/compat/README.md).
 set -euo pipefail
-[[ $# -eq 5 ]] || { echo "usage: $0 CANDIDATE BACKEND_DIR WINDOW.json EVENTS_DIR OUT.json" >&2; exit 2; }
-candidate=$1 backend=$2 window=$3 events=$4 out=$5
+[[ $# -eq 5 ]] || { echo "usage: $0 CANDIDATE BACKEND_DIR PUBLIC_STABLE EVENTS_DIR OUT.json" >&2; exit 2; }
+candidate=$1 backend=$2 stable=$3 events=$4 out=$5
+window=$backend/backend/compat/window.json
 # Platforms every release ships (release-statements.ndjson).
 platforms='["linux","windows"]'
 
 rm -f "$out"
+[[ $stable =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the public stable version is not X.Y.Z"; exit 1; }
+# Supported are the two newest stable releases and the paused ones, as in the
+# backend (`Window::supported_on`).
+jq -e --arg v "$stable" --argjson platforms "$platforms" '
+  . as $w
+  | all($platforms[]; . as $os
+      | (($w.stable_releases[$os] | unique | sort_by(split(".") | map(tonumber)) | reverse | .[:2])
+         + ($w.paused_releases[$os] // []))
+      | index($v) != null)' "$window" >/dev/null 2>&1 \
+  || { echo "::error::backend/compat/window.json is missing, invalid or does not support the public stable agent $stable on every platform; export it again (scripts/export-compat-window.sh in the backend repository)"; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/artifacts"
