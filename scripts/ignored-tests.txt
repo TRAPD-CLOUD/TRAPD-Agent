@@ -67,6 +67,7 @@ manual agent/src/pipeline/spool.rs::ap011_durable measurement, asserts nothing a
 manual agent/src/pipeline/spool.rs::enqueue_select_ack_100k measurement, asserts nothing about behaviour
 manual agent/src/prevention/engine/ransomware_lab_tests.rs::native_simulator started by ransomware_lab_attacks_are_stopped, not a test of its own
 manual agent/src/selfprotect/process_integrity/linux.rs::measure_self_check_cost measurement, asserts nothing about behaviour
+manual agent/src/transport/ap011_upload.rs::ap011_upload measurement, asserts only order and completeness
 manual agent/src/transport/mod.rs::negotiates_gzip_with_a_real_gateway needs a running gateway
 manual agent/src/trust/windows.rs::native_system_trust_directory_and_boot_id needs LocalSystem, see deploy/README-windows.md
 manual agent/tests/telemetry_load.rs::handles_a_5000_per_second_burst throughput on a reference machine

@@ -7,14 +7,15 @@
 //!
 //! ## Reconciliation
 //!
-//! A batch has three possible outcomes, and each maps to a different queue
-//! action — collapsing them would either lose events or replay them forever:
+//! Each outcome of a batch maps to its own queue action — collapsing them would
+//! either lose events or replay them forever:
 //!
 //! | Backend response | Meaning | Queue action |
 //! |---|---|---|
 //! | 2xx | durable server-side | `ack` — remove |
 //! | 5xx / timeout / connection error | transient | `nack` — retry with backoff |
-//! | 4xx (except 408/425/429) | the backend will never accept it | `ack` + count as `backend_rejected` |
+//! | 413 for more than one event | the request is too large, not the events | `nack` — retry with half as many |
+//! | other 4xx (except 408/425/429) | the backend will never accept it | `ack` + count as `backend_rejected` |
 //!
 //! The 4xx case is the subtle one. Retrying a permanently-rejected batch forever
 //! would block every event behind it, so the events are removed — but they are
@@ -31,7 +32,7 @@
 
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -39,7 +40,7 @@ use tokio::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::pipeline::{backoff, Spool};
-use crate::telemetry::limits::MAX_BATCH_EVENTS;
+use crate::telemetry::limits::{BASE_BATCH_EVENTS, MAX_BATCH_EVENTS};
 use crate::telemetry::{metrics::metrics, DropReason};
 
 /// Low latency when the queue is small; successful backlog batches are drained
@@ -54,6 +55,9 @@ const PRIORITY_MIN_GAP: Duration = Duration::from_millis(50);
 const COMPRESS_MIN_BYTES: usize = 1024;
 // At most MAX_BATCH_EVENTS UUIDs plus JSON framing for accepted/rejected.
 const MAX_RECEIPT_BYTES: usize = 64 * 1024;
+// A receipt names an event in 39 bytes (quoted UUID and comma). One that does
+// not fit would keep its batch queued for ever.
+const _: () = assert!(MAX_BATCH_EVENTS * 39 + 1024 <= MAX_RECEIPT_BYTES);
 /// Upper bound honoured for a server-sent `Retry-After`, so a bad value cannot
 /// park the transport for hours.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
@@ -86,6 +90,9 @@ pub struct Transport {
     ocsf_ok: AtomicBool,
     /// Seconds from the last `Retry-After`, consumed by the flush loop.
     retry_after_secs: AtomicU64,
+    /// Most events per request. Halved by every 413, back to
+    /// [`MAX_BATCH_EVENTS`] once the queue is empty.
+    batch_events: AtomicUsize,
     /// Fired by the spool when a detection/prevention event is queued; cuts the
     /// idle wait short (never the failure backoff).
     priority_wake: Arc<tokio::sync::Notify>,
@@ -115,6 +122,7 @@ impl Transport {
             gzip_ok: AtomicBool::new(false),
             ocsf_ok: AtomicBool::new(false),
             retry_after_secs: AtomicU64::new(0),
+            batch_events: AtomicUsize::new(MAX_BATCH_EVENTS),
         })
     }
 
@@ -213,9 +221,29 @@ impl Transport {
         self.flush_for(catching_up, None).await
     }
 
+    /// Most events for the next request.
+    ///
+    /// Every gateway that advertises gzip takes bodies of 8 MiB. Before that,
+    /// the body goes out uncompressed to a backend that may take less. At
+    /// shutdown a slow uplink must carry the request within a few seconds.
+    fn batch_limit(&self, at_shutdown: bool) -> usize {
+        let limit = self.batch_events.load(Ordering::Relaxed);
+        if at_shutdown || !self.gzip_ok.load(Ordering::Relaxed) {
+            limit.min(BASE_BATCH_EVENTS)
+        } else {
+            limit
+        }
+    }
+
     async fn flush_for(&self, catching_up: bool, target: Option<u64>) -> FlushOutcome {
+        let limit = self.batch_limit(target.is_some());
         let batch = match self.lock_spool().await {
-            Ok(buf) => buf.peek_batch(MAX_BATCH_EVENTS),
+            Ok(buf) => {
+                if buf.len() == 0 {
+                    self.batch_events.store(MAX_BATCH_EVENTS, Ordering::Relaxed);
+                }
+                buf.peek_batch(limit)
+            }
             Err(e) => {
                 warn!("Transport: spool mutex poisoned: {e}");
                 metrics().event_dropped(DropReason::InternalError);
@@ -403,6 +431,19 @@ impl Transport {
                         events = n,
                         "Transport: session rejected (401) — will retry after renewal"
                     );
+                    if let Ok(mut buf) = self.lock_spool().await {
+                        buf.nack(&seqs);
+                    }
+                    FlushOutcome::Failed
+                } else if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE && n > 1 {
+                    // The size was refused, not the events: a proxy in front of
+                    // the gateway may take less than the gateway does. A single
+                    // event that is still too large is dropped below.
+                    warn!(
+                        events = n,
+                        "Transport: request too large (413) — retrying with fewer events"
+                    );
+                    self.batch_events.store(n / 2, Ordering::Relaxed);
                     if let Ok(mut buf) = self.lock_spool().await {
                         buf.nack(&seqs);
                     }
@@ -694,6 +735,9 @@ enum FlushOutcome {
     /// The batch was not delivered.
     Failed,
 }
+
+#[cfg(test)]
+mod ap011_upload;
 
 #[cfg(test)]
 mod tests {
@@ -1224,7 +1268,7 @@ mod tests {
         format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}")
     }
 
-    fn transport_for(url: String, events: usize) -> Transport {
+    pub(super) fn transport_for(url: String, events: usize) -> Transport {
         let mut spool = Spool::in_memory(1000);
         for _ in 0..events {
             spool.push(event()).unwrap();
@@ -1239,6 +1283,7 @@ mod tests {
             gzip_ok: AtomicBool::new(false),
             ocsf_ok: AtomicBool::new(false),
             retry_after_secs: AtomicU64::new(0),
+            batch_events: AtomicUsize::new(MAX_BATCH_EVENTS),
         }
     }
 
@@ -1658,6 +1703,136 @@ mod tests {
         assert_eq!(seen[0].content_encoding.as_deref(), Some("gzip"));
     }
 
+    fn event_ids(seen: &Seen) -> Vec<String> {
+        let raw = match seen.content_encoding {
+            Some(_) => gunzip(&seen.body),
+            None => seen.body.clone(),
+        };
+        let events: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+        events
+            .iter()
+            .map(|e| e["event_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn queued(t: &Transport) -> Vec<(u64, String)> {
+        let spool = t.buffer.lock().unwrap();
+        spool
+            .peek_batch(usize::MAX / 2)
+            .iter()
+            .map(|e| (e.seq, e.event.event_id.to_string()))
+            .collect()
+    }
+
+    /// A backend that has not advertised gzip may take smaller bodies only.
+    #[tokio::test]
+    async fn batches_grow_once_gzip_is_negotiated_and_keep_their_order() {
+        let _guard = RESPONSE_TEST_LOCK.lock().await;
+        let gzip = "Accept-Encoding: gzip\r\n";
+        let (url, backend) = mock_backend(vec![http("202 Accepted", gzip); 3]).await;
+        let t = transport_for(url, BASE_BATCH_EVENTS + MAX_BATCH_EVENTS + 7);
+        let ids: Vec<String> = queued(&t).into_iter().map(|(_, id)| id).collect();
+
+        for _ in 0..3 {
+            assert_eq!(t.flush(true).await, FlushOutcome::Delivered);
+        }
+
+        let sent: Vec<Vec<String>> = backend.await.unwrap().iter().map(event_ids).collect();
+        let sizes: Vec<usize> = sent.iter().map(Vec::len).collect();
+        // The last batch does not wait for more events.
+        assert_eq!(sizes, [BASE_BATCH_EVENTS, MAX_BATCH_EVENTS, 7]);
+        assert_eq!(sent.concat(), ids, "every event once, in queue order");
+        assert_eq!(t.buffer.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_for_a_full_batch_is_read_and_applied_per_event() {
+        let _guard = RESPONSE_TEST_LOCK.lock().await;
+        let mut t = transport_for(String::new(), MAX_BATCH_EVENTS);
+        t.gzip_ok.store(true, Ordering::Relaxed);
+        let mut ids: Vec<String> = queued(&t).into_iter().map(|(_, id)| id).collect();
+        let unconfirmed = ids.remove(MAX_BATCH_EVENTS / 2);
+        let body = serde_json::json!({ "accepted": ids }).to_string();
+        let (url, backend) = mock_backend(vec![format!(
+            "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )])
+        .await;
+        t.ingest_url = url;
+
+        assert_eq!(t.flush(true).await, FlushOutcome::Delivered);
+
+        assert_eq!(
+            event_ids(&backend.await.unwrap()[0]).len(),
+            MAX_BATCH_EVENTS
+        );
+        let spool = t.buffer.lock().unwrap();
+        let left = spool.peek_batch_at(10, (Instant::now() + MAX_RETRY_AFTER * 2).into_std());
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].event.event_id.to_string(), unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn a_413_halves_the_batch_and_drops_only_a_single_event() {
+        let _guard = RESPONSE_TEST_LOCK.lock().await;
+        let too_large = || http("413 Payload Too Large", "");
+        let (url, backend) = mock_backend(vec![
+            too_large(),
+            too_large(),
+            too_large(),
+            http("202 Accepted", ""),
+        ])
+        .await;
+        let t = transport_for(url, 4);
+        let before = metrics().snapshot().backend_rejected_events_total;
+        let entries = queued(&t);
+        // Skip the backoff of the events that were sent.
+        let retry_now = || {
+            let mut spool = t.buffer.lock().unwrap();
+            for (seq, _) in &entries {
+                spool.set_not_before(*seq, None);
+            }
+        };
+
+        for left in [4, 4, 3] {
+            assert_eq!(t.flush(true).await, FlushOutcome::Failed);
+            assert_eq!(t.buffer.lock().unwrap().len(), left);
+            retry_now();
+        }
+        let after = metrics().snapshot().backend_rejected_events_total;
+        assert_eq!(after - before, 1, "only the event that is too large alone");
+        assert_eq!(t.flush(true).await, FlushOutcome::Delivered);
+
+        let sizes: Vec<usize> = backend
+            .await
+            .unwrap()
+            .iter()
+            .map(|seen| event_ids(seen).len())
+            .collect();
+        assert_eq!(sizes, [4, 2, 1, 1]);
+
+        // Waiting for a retry is not an empty queue.
+        let seqs: Vec<u64> = entries.iter().map(|(seq, _)| *seq).collect();
+        t.buffer.lock().unwrap().nack(&seqs);
+        assert_eq!(t.flush(true).await, FlushOutcome::Idle);
+        assert_eq!(t.batch_events.load(Ordering::Relaxed), 1);
+        t.buffer.lock().unwrap().ack(&seqs);
+        assert_eq!(t.flush(true).await, FlushOutcome::Idle);
+        assert_eq!(t.batch_events.load(Ordering::Relaxed), MAX_BATCH_EVENTS);
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_request_stays_small() {
+        let _guard = RESPONSE_TEST_LOCK.lock().await;
+        let (url, backend) = mock_backend(vec![http("202 Accepted", "")]).await;
+        let t = transport_for(url, 0);
+        t.gzip_ok.store(true, Ordering::Relaxed);
+        let seq = queue_with_detection(&t, 300);
+        assert!(t.deliver(seq).await);
+        let seen = backend.await.unwrap();
+        assert_eq!(event_ids(&seen[0]).len(), BASE_BATCH_EVENTS);
+    }
+
     #[tokio::test]
     async fn retry_after_from_a_throttled_response_is_recorded_and_events_are_kept() {
         let _guard = RESPONSE_TEST_LOCK.lock().await;
@@ -1704,6 +1879,7 @@ mod tests {
                 gzip_ok: AtomicBool::new(false),
                 ocsf_ok: AtomicBool::new(false),
                 retry_after_secs: AtomicU64::new(0),
+                batch_events: AtomicUsize::new(MAX_BATCH_EVENTS),
             }
         };
 
