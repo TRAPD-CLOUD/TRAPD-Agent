@@ -23,7 +23,6 @@ GitHub repository or CI cannot order hosts to install anything.
 | Maintenance public key | Repo variable `TRAPD_HOSTED_MAINTENANCE_PUBKEY` (uninstall/stop protection) | Public |
 | Backend URL and CA | Repo variables `TRAPD_HOSTED_BACKEND_URL`, `TRAPD_HOSTED_CA_PEM` | Public |
 | Publish token | Environment secret `TRAPD_RELEASE_PUBLISH_TOKEN` of `release` (CI) and backend env of the same name | CI and backend |
-| Window token (read-only) | Environment secret `TRAPD_RELEASE_WINDOW_TOKEN` of `compat-gate`, derived from the publish token | `compat-gate` job only |
 | Backend deploy key | Environment secret `TRAPD_BACKEND_DEPLOY_KEY` of `compat-gate`: a **read-only** deploy key of the backend repository | `compat-gate` job only |
 
 `/etc/trapd-release` is read-only for the agent service. The agent can write
@@ -172,6 +171,12 @@ anything; re-run it.
 Do not re-run a failed job after the release exists: GitHub re-runs the
 dependent `release` job too (see above).
 
+The supported releases come from `backend/compat/window.json` of the backend
+repository, a generated file (`scripts/export-compat-window.sh` there). The gate
+refuses a window that does not support the version in the public
+`channels/stable.json`. Then export the window again, merge it, and re-run
+`compat-gate` while no release exists yet; otherwise cut a new patch version.
+
 The run log of `compat-gate` is public and names only the status per release and
 level. To see the findings, download `compat-events-*.json` and run the gate in
 a backend checkout (`backend/compat/README.md` there).
@@ -182,15 +187,8 @@ a backend checkout (`backend/compat/README.md` there).
    secrets read the private backend repository, so restrict who may push `v*`
    tags. Required reviewers are possible, but `release` then waits for that
    review too; rejecting it ships the beta without a proof.
-2. Add its secrets `TRAPD_BACKEND_DEPLOY_KEY`, `TRAPD_BACKEND_URL` and
-   `TRAPD_RELEASE_WINDOW_TOKEN`. The backend must already serve
-   `GET /api/v1/agent-releases/window`. The window token can only read that
-   endpoint and changes with the publish token. Derive it with:
-
-   ```sh
-   read -rs TOKEN   # paste the publish token
-   printf 'trapd/release-window/v1' | openssl dgst -sha256 -hmac "$TOKEN" | awk '{print $NF}'
-   ```
+2. Add its secret `TRAPD_BACKEND_DEPLOY_KEY`, a read-only deploy key of the
+   backend repository. Nothing else: the job does not contact a backend.
 3. Optional: `vars.COMPAT_BACKEND_REF`, the backend ref to test against
    (default `dev`). Set it to the ref that is deployed if that differs.
 4. Windows: the recording runs on `windows-latest`. Its sensors are user-mode
@@ -223,14 +221,19 @@ in the backend repository (`backend/compat/README.md` there). Never edit a
 recording and never use one release's recording for another.
 
 After a promotion, accept the release as a reference in the backend repository
-(`backend/compat/README.md`) before tagging the next one; a supported release
-without reference data is `untested` and blocks the next proof.
+(`backend/compat/README.md`) before tagging the next one, and export the support
+window again in the same change; a supported release without reference data is
+`untested` and blocks the next proof.
 
 ## Promoting a release to stable
 
 Run the **Promote release** workflow (`promote-release.yml`, Actions tab or
 `gh workflow run promote-release.yml -R TRAPD-CLOUD/TRAPD-Agent -f tag=vX.Y.Z`).
-It promotes the same artifacts, nothing is rebuilt:
+It promotes the same artifacts, nothing is rebuilt.
+
+**Promote in the backend first** when step 4 is not configured. The backend
+compares the proof with the releases it really supports; the public channel
+cannot. If the backend refuses, do not promote publicly.
 
 0. checks on a Windows runner that the published MSI matches its `.sha256`
    and carries a **valid Authenticode signature** (optionally from
@@ -268,7 +271,7 @@ never downgrade) and works only for a release with a proof that is still valid.
 | Expected rules for every recorded scenario | gate | backend repository, `backend/compat/expectations.json` |
 | At least one rolled-out stable release per platform (support window) | gate | operator: rollout in the backend |
 | Passing gate and signed `compat-attestation.json`, at most 30 days old | `promote-release.yml`, backend | `release.yml` once the environment `compat-gate` is configured. Not produced today |
-| Proof covers all releases still supported when promoting | backend | the window read when the tag was built |
+| Proof covers all releases still supported when promoting | backend | `backend/compat/window.json` of the backend repository when the tag was built |
 
 Everything but the last four rows is fixed when the tag is built: a release that
 lacks a file never gets it later. Prepare first, tag last.
@@ -298,7 +301,7 @@ costs another version number.
 
 1. **Trust anchors.** Check "Before the first production release": a stable
    build must not carry the values of a development stack.
-2. **Backend.** It serves `GET /api/v1/agent-releases/window`, and 0.7.16 is
+2. **Backend.** `backend/compat/window.json` is current, and 0.7.16 is
    registered as stable with a rollout above 0 % for Linux **and** Windows. If a
    platform has no such release, the gate refuses to run at all; a first stable
    without a reference is then an owner decision, not a workaround here.
@@ -328,8 +331,8 @@ costs another version number.
    decides, but promote within 30 days of the tag: then the proof expires.
 10. **Promote** `vX`, then raise the rollout in the backend in steps. A promotion
     leaves it paused at 0 %.
-11. **Afterwards** accept the recordings of `vX` in the backend repository before
-    the next tag.
+11. **Afterwards** accept the recordings of `vX` and export the support window in
+    the backend repository before the next tag.
 
 **Upgrade path from 0.7.16.** No intermediate version is needed; the release
 policy epoch is still 0, so 0.7.16 accepts the statements of `vX`. The

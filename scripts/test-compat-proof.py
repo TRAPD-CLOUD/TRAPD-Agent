@@ -171,6 +171,8 @@ class Gate(unittest.TestCase):
         compat = self.dir / "backend/backend/compat"
         (compat / "artifacts").mkdir(parents=True)
         (compat / "artifacts/1.0.0-linux.json").write_text("{}")
+        self.window = compat / "window.json"
+        self.write_window(["1.2.2", "1.1.0"])
         (self.dir / "events").mkdir()
         self.events("linux")
         self.out = self.dir / "proof.json"
@@ -183,12 +185,19 @@ class Gate(unittest.TestCase):
         (self.dir / f"events/compat-events-{name or os_name}.json").write_text(
             json.dumps({"agent_version": version, "os": os_name}))
 
-    def gate(self, code=0, output=None):
+    def write_window(self, linux, windows=None, paused=()):
+        windows = linux if windows is None else windows
+        self.window.write_text(json.dumps({
+            "format": "trapd/compat-window/v1", "platforms": ["linux", "windows"],
+            "stable_releases": {"linux": linux, "windows": windows},
+            "paused_releases": {"linux": list(paused), "windows": list(paused)}}))
+
+    def gate(self, code=0, output=None, stable="1.2.2"):
         output = json.dumps(proof()) if output is None else output
         env = {**os.environ, "DETECTION_CLI": str(self.dir / "cli"), "BACKEND_REVISION": "a" * 40,
                "FAKE_ARGS": str(self.dir / "args"), "FAKE_PROOF": output, "FAKE_EXIT": str(code)}
         run = subprocess.run(
-            [SCRIPTS / "compat-gate.sh", "1.2.3", self.dir / "backend", self.dir / "window.json",
+            [SCRIPTS / "compat-gate.sh", "1.2.3", self.dir / "backend", stable,
              self.dir / "events", self.out], env=env, capture_output=True, text=True)
         self.assertNotIn("rule-secret-name", run.stdout + run.stderr, "findings stay out of the public log")
         return run
@@ -204,6 +213,39 @@ class Gate(unittest.TestCase):
         args = json.loads((self.dir / "args").read_text())
         self.assertEqual(args[args.index("--candidate") + 1], "1.2.3")
         self.assertEqual(args[args.index("--backend-revision") + 1], "a" * 40)
+        self.assertEqual(args[args.index("--window") + 1], str(self.window))
+
+    def assert_outdated(self, **kwargs):
+        (self.dir / "args").unlink(missing_ok=True)
+        run = self.gate(**kwargs)
+        self.assert_blocked(run)
+        self.assertFalse((self.dir / "args").exists(), "the gate does not run with such a window")
+
+    def test_the_window_must_support_the_public_stable_release(self):
+        for window in ((["1.1.0"],), (["1.2.2"], ["1.1.0"]), (["1.1.0"], ["1.2.2"]), ([],),
+                       (["1.10.0", "1.9.0", "1.2.2"],)):  # third newest: no longer supported
+            with self.subTest(window):
+                self.write_window(*window)
+                self.assert_outdated()
+        for window in ((["1.2.2"],), (["1.10.0", "1.2.2"],)):
+            with self.subTest(window):
+                self.write_window(*window)
+                self.assertEqual(self.gate().returncode, 0)
+        self.write_window(["1.10.0", "1.9.0"], paused=["1.2.2"])
+        self.assertEqual(self.gate().returncode, 0)
+
+    def test_a_missing_or_broken_window_blocks(self):
+        for text in ("", "not json", "{}", "[]", '{"stable_releases": {"linux": "1.2.2", "windows": "1.2.2"}}'):
+            with self.subTest(text):
+                self.window.write_text(text)
+                self.assert_outdated()
+        self.window.unlink()
+        self.assert_outdated()
+
+    def test_a_public_stable_that_is_no_version_blocks(self):
+        for stable in ("", "1.2", "v1.2.2", "1.2.2\n", "null"):
+            with self.subTest(stable):
+                self.assert_outdated(stable=stable)
 
     def test_failing_levels_and_untested_block(self):
         for status in ("incompatible", "untested"):
