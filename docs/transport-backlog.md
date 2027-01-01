@@ -13,12 +13,16 @@ therefore could not remove the lag.
 
 The transport now flushes once per second in normal mode.  At 200 queued events
 it enters catch-up mode and sends another batch 25 ms after each successful
-response: at most 40 requests/s and 4,000 events/s with the existing 100-event /
-4 MiB backend contract.  Only one request is in flight, bounding cloned request
+response: at most 40 requests/s. A request holds at most 500 events and 4 MiB; until
+the backend has advertised gzip, and at shutdown, at most 100 events.  Every gateway
+that advertises gzip takes bodies of 8 MiB, so no backend needs an update.  A batch
+never waits to fill.  Only one request is in flight, bounding cloned request
 memory to one batch. Backend response latency therefore provides natural
 backpressure. Transient responses and timeouts retain every event and use the
-existing jittered exponential backoff (1 second through 5 minutes); permanent
-4xx and partial acknowledgements keep their existing explicit accounting.
+existing jittered exponential backoff (1 second through 5 minutes). A 413 for
+several events halves the batch until the queue is empty, because a proxy may take
+less than the gateway. Other permanent 4xx and partial acknowledgements keep their
+existing explicit accounting.
 
 The queue remains durable and acknowledgement is still idempotent by spool
 sequence, so delivery order never carried meaning for correctness (retry
@@ -62,10 +66,12 @@ trapd-agent diagnostics telemetry
 /usr/bin/time -v trapd-agent
 ```
 
-Expected upper bound against a near-zero-latency backend is 4,000 events/s;
-actual catch-up throughput is `100 / (backend_latency_seconds + 0.025)` and must
-remain above the measured producer rate. Record queue depth over time, process
-CPU and maximum RSS from `time -v`, and request/end-to-end average and P95 from
+Catch-up throughput is at most `500 / (backend_latency_seconds + 0.025)` and must
+remain above the measured producer rate. The gateway accepts 60,000 events per agent
+and minute by default and answers 429 above that, so a longer backlog drains at that
+rate. `transport::ap011_upload` measures the agent side against a loopback backend
+with a given latency (see its module comment for the command). Record queue depth
+over time, process CPU and maximum RSS from `time -v`, and request/end-to-end average and P95 from
 backend and agent telemetry. These host/backend-dependent figures must be
 measured in staging rather than claimed from a developer machine.
 

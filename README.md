@@ -416,7 +416,7 @@ deduplicates on `event_id`. Mapping: [docs/ocsf-validation.md](docs/ocsf-validat
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/v1/agents/enroll`, `/pair/start`, `/pair/poll` | enrollment, pairing |
-| `POST /api/v1/ingest/events` | event batches (≤ 100 events / 4 MiB) |
+| `POST /api/v1/ingest/events` | event batches (≤ 500 events / 4 MiB) |
 | `POST /api/v1/agents/{id}/heartbeat` | every 30 s |
 | `GET /api/v1/agents/{id}/config` | signed config, every 60 s, `ETag` |
 | `GET /api/v1/agents/{id}/commands?wait=25` | signed commands, long poll |

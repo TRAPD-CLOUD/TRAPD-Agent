@@ -3602,7 +3602,7 @@ mod perf_tests {
 /// Reports throughput (wall time, not CPU utilisation) and bytes written to disk
 /// (`/proc/self/io`, Linux only) for an outage (no acks) and a steady state.
 #[cfg(test)]
-mod ap011_bench {
+pub(crate) mod ap011_bench {
     use super::*;
     use crate::schema::{EventAction, EventData, ProcessCreateData, Severity};
 
@@ -3617,8 +3617,8 @@ mod ap011_bench {
             .unwrap_or(0)
     }
 
-    /// A process record of about 1 kB in the spool.
-    fn event(i: usize) -> AgentEvent {
+    /// A process record of about 1 kB in the spool. Its pid is `i`.
+    pub(crate) fn event(i: usize) -> AgentEvent {
         let data = ProcessCreateData {
             pid: i32::try_from(i).unwrap_or(i32::MAX),
             ppid: 1,
@@ -3643,7 +3643,7 @@ mod ap011_bench {
     }
 
     /// An empty spool in `dir`, which this benchmark owns (journal and segments).
-    fn fresh(dir: &Path) -> Spool {
+    pub(crate) fn fresh(dir: &Path) -> Spool {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).unwrap();
         Spool::open_at(

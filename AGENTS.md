@@ -258,7 +258,10 @@ possible output.
 
 - Auth: bearer `agent_secret`.
 - Request body: JSON array of `AgentEvent`.
-- Batch size: up to 100 events, or 4 MiB, whichever comes first.
+- Batch size: up to 500 events, or 4 MiB, whichever comes first. Up to 100 until
+  the backend has advertised gzip, and for the delivery at shutdown. A batch never
+  waits to fill. A 413 halves the next batches until the queue is empty; an event
+  refused alone with 413 is dropped (`backend_rejected`).
 - Flush interval: every 1 second (catch-up mode sends the next batch 25 ms after
   a success while 200+ events are queued), plus jittered exponential backoff
   (1 s → 5 min) after a failed batch.
@@ -781,7 +784,7 @@ consumer can tell a complete value from a prefix:
 }
 ```
 
-Ceilings: command line 16 KiB, single event 256 KiB, ingest batch 4 MiB / 100
+Ceilings: command line 16 KiB, single event 256 KiB, ingest batch 4 MiB / 500
 events. An event still over the event limit after field truncation is dropped
 as `event_too_large` rather than being allowed to wedge the batch.
 

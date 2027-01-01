@@ -33,8 +33,13 @@ pub const MAX_EVENT_BYTES: usize = 256 * 1024;
 /// Maximum serialized size of one ingest batch.
 pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum events per ingest batch.
-pub const MAX_BATCH_EVENTS: usize = 100;
+/// Maximum events per ingest batch.  [`MAX_BATCH_BYTES`] bounds its memory; this
+/// bounds the receipt and what one refused request can cost.
+pub const MAX_BATCH_EVENTS: usize = 500;
+
+/// Maximum events per ingest batch before the backend has advertised gzip, and
+/// for the one delivery at shutdown.
+pub const BASE_BATCH_EVENTS: usize = 100;
 
 /// Maximum size of a single persisted queue record, validated **before** any
 /// allocation while replaying the journal.  A corrupt length prefix must not be
