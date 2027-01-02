@@ -7,7 +7,7 @@
 //! knock the backend straight back over as it comes up.
 //!
 //! Delay grows as `base * 2^(attempts-1)`, capped, then has **full jitter**
-//! applied: the actual wait is uniform in `[0, delay]`. Full jitter spreads
+//! applied: the actual wait is uniform in `(0, delay]`. Full jitter spreads
 //! retries far better than a narrow ± band, and its lower expected wait
 //! compensates for the wider spread.
 
@@ -40,14 +40,15 @@ pub fn delay_for(attempts: u32) -> Duration {
 
 /// [`delay_for`] with full jitter applied — the value to actually wait.
 ///
-/// Returns a duration uniform in `[0, delay_for(attempts)]`.
+/// Returns whole milliseconds, uniform in `(0, delay_for(attempts)]`. Never zero
+/// after a failure: the entry would be sent again in the same pass.
 pub fn jittered_delay(attempts: u32) -> Duration {
     let ceiling = delay_for(attempts);
     if ceiling.is_zero() {
         return Duration::ZERO;
     }
     let span = ceiling.as_millis() as u64;
-    Duration::from_millis(random_below(span.saturating_add(1)))
+    Duration::from_millis(random_below(span) + 1)
 }
 
 /// Uniform random `u64` in `[0, bound)`, or `0` when `bound <= 1`.
@@ -115,6 +116,12 @@ mod tests {
                 assert!(d <= ceiling, "jittered {d:?} exceeded ceiling {ceiling:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_failure_always_waits() {
+        // One second has 1000 possible values, so a zero would show up here.
+        assert!((0..20_000).all(|_| !jittered_delay(1).is_zero()));
     }
 
     #[test]
