@@ -175,8 +175,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.endswith('/enroll'):
             self.reply(status, {'agent_id': 'windows-smoke', 'agent_secret': 'test-agent-secret', 'project_id': 'msi-test'})
         elif status == 200 and self.path.endswith('/ingest/events'):
-            # The agent only acknowledges a batch on a JSON object receipt.
-            self.reply(status, {'errors': 0, 'request_id': 'mock'})
+            # The agent only acknowledges a batch on a receipt with the count.
+            self.reply(status, {'received': len(body), 'errors': 0, 'request_id': 'mock'})
         else:
             self.reply(status)
 
