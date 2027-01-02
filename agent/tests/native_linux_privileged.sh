@@ -32,7 +32,9 @@ binary=$(realpath "$binary")
 pass=("TRAPD_EBPF_PATH=$ebpf" "TRAPD_TEST_USER=${TRAPD_TEST_USER:-$(id -un)}" "PATH=$PATH")
 case "$lane" in
   ebpf)
-    run=(sudo env "${pass[@]}") ;;
+    # In a scope of its own: a CI runner is a system service, and the agent
+    # never stops a process of one by itself, so no attack would be stopped.
+    run=(sudo env "${pass[@]}" systemd-run --quiet --scope --slice=user.slice) ;;
   mount-namespace)
     # As the installed service: a mount namespace apart from PID 1's.
     run=(sudo systemd-run --quiet --pipe --wait -p ProtectSystem=strict
