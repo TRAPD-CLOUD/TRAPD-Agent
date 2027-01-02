@@ -436,7 +436,7 @@ impl ActivityStore {
     /// Remove the persisted state (learning disabled or agent uninstalled).
     pub fn purge(path: &Path) {
         match std::fs::remove_file(path) {
-            Ok(()) => tracing::info!("activity learning disabled: local activity profile deleted"),
+            Ok(()) => tracing::info!("local activity profile deleted"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(error = %e, "could not delete local activity profile"),
         }
@@ -472,6 +472,13 @@ pub fn set_enabled(on: bool) {
             ActivityStore::purge(&state_path()); // also on first startup with opt-in off
         }
     }
+}
+
+/// Delete the profile of a removed agent. The service must be stopped: it
+/// writes the file once more when it ends. An upgrade keeps the profile.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn delete_profile() {
+    ActivityStore::purge(&state_path());
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

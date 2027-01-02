@@ -525,6 +525,11 @@ def token(purpose):
     }
     Start-Service trapd-agent
     Wait-Until { (Get-Service trapd-agent).Status -eq 'Running' } 'The agent did not start after the planned stop.' 60
+    # The learned activity profile is personal data. The running agent deletes it
+    # itself only when learning is off, so it is put there just before the removal.
+    $profilePath = Join-Path $state 'deception_activity.json'
+    Invoke-AsSystem "Set-Content -LiteralPath '$profilePath' -Value '{}'"
+    if (-not (Test-Path $profilePath)) { throw 'The activity profile for the uninstall test was not written.' }
     Invoke-Msi @('/x', "`"$installedMsi`"", '/qn', '/norestart', "MAINTENANCE_TOKEN_FILE=`"$(Join-Path $maint 'uninstall.token')`"", '/L*v', "`"$(Join-Path $root 'uninstall.log')`"")
     Wait-Until { $null -eq (Get-Service trapd-agent -ErrorAction SilentlyContinue) } 'Uninstall left the service registered.'
     if ($null -ne (Get-Service trapd-guard -ErrorAction SilentlyContinue)) { throw 'Uninstall left the guard service registered.' }
@@ -532,6 +537,7 @@ def token(purpose):
     if ((Get-TrapdPathEntries).Count -ne 0) { throw 'Uninstall left trapdctl on PATH.' }
     if (Test-Path (Join-Path $env:ProgramFiles 'TRAPD Agent\bin')) { throw 'Uninstall left the trapdctl folder.' }
     if (-not (Test-Path (Join-Path $state 'device_id'))) { throw 'Uninstall removed retained identity.' }
+    if (Test-Path $profilePath) { throw 'Uninstall left the learned activity profile.' }
     $remaining = @($firewall.Rules | Where-Object { $_.Grouping -eq 'TRAPD-Containment' })
     if ($remaining.Count -ne 0) { throw 'Uninstall left persistent TRAPD containment rules.' }
     if (@($firewall.Rules | Where-Object { $_.Name -eq $externalName }).Count -ne 1) { throw 'Uninstall removed another application firewall rule.' }
