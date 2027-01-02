@@ -166,6 +166,8 @@ jobs:
         with:
           tool: cargo-audit@0.22.2
       - run: cargo audit --file Cargo.lock
+      - run: python3 scripts/test-check-licences.py
+      - run: python3 scripts/check_licences.py
 
   build:
     needs: changes
