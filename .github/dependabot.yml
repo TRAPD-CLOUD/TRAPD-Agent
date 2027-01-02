@@ -6,6 +6,11 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # The branch of this action is the toolchain. Dependabot moves every pin to
+      # the newest commit of any branch, which turned "stable" into nightly (#510).
+      # Update by hand: the head of branch stable, and of nightly in ci.yml.
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:
         patterns: ["*"]

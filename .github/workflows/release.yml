@@ -215,7 +215,7 @@ jobs:
       # Prebuilt, checksum-verified binaries at pinned versions (compiling both
       # with `cargo install` took ~4 minutes per release).
       - name: Install SBOM + audit tooling (prebuilt)
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-cyclonedx@0.5.10,cargo-audit@0.22.2
 
