@@ -26,9 +26,9 @@
 //! ## Partial acknowledgement
 //!
 //! When the backend reports per-event results, only the accepted `event_id`s are
-//! acknowledged and the rest stay queued for redelivery. A backend that returns a
-//! bare 2xx is treated as having accepted the whole batch, which is the existing
-//! contract.
+//! acknowledged and the rest stay queued for redelivery. A receipt without the
+//! lists confirms the whole batch, but only with the count of received events
+//! that every backend sends. Any other 2xx confirms nothing.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -65,8 +65,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 /// Per-event result envelope of a 2xx ingest response.
 ///
 /// A backend that partially accepts a batch reports which events it took. A
-/// JSON object without the lists confirms the whole batch. Anything that is
-/// not a JSON object confirms nothing (see [`parse_ack`]).
+/// receipt without the lists confirms the whole batch. Anything that is not a
+/// receipt confirms nothing (see [`parse_ack`]).
 #[derive(Debug, Default, Deserialize)]
 struct IngestResponse {
     /// `event_id`s the backend durably accepted.
@@ -622,21 +622,23 @@ fn advertises_ocsf(headers: &reqwest::header::HeaderMap) -> bool {
 
 /// Read the receipt of a 2xx ingest response.
 ///
-/// The backend always answers with a JSON object. Everything else (an HTML
-/// page from a misrouted proxy, a truncated or empty body, a bare array) is
+/// The backend always answers with a JSON object that names events or counts
+/// them (`received`). Everything else (an HTML page or a bare `{}` or
+/// `{"status":"ok"}` from a misrouted proxy, a truncated or empty body) is
 /// `None`: nothing was confirmed, so nothing may leave the queue.
 fn parse_ack(body: &[u8]) -> Option<IngestResponse> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if !value.is_object() {
-        return None;
-    }
-    serde_json::from_value(value).ok()
+    let counted = value
+        .get("received")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|n| n > 0);
+    let report: IngestResponse = serde_json::from_value(value).ok()?;
+    (counted || !report.accepted.is_empty() || !report.rejected.is_empty()).then_some(report)
 }
 
 /// Split a batch into accepted / retry / rejected sets without counting losses.
 ///
-/// An empty report means the backend does not do per-event accounting, so a 2xx
-/// covers the whole batch.
+/// A receipt without the lists (see [`parse_ack`]) covers the whole batch.
 fn partition_by_report(
     batch: &[crate::pipeline::SpoolEntry],
     report: &IngestResponse,
@@ -1074,6 +1076,12 @@ mod tests {
             b"null",
             b"\"ok\"",
             br#"{"accepted":"all"}"#,
+            b"{}",
+            br#"{"status":"ok"}"#,
+            br#"{"errors":0,"request_id":"r"}"#,
+            br#"{"received":0,"errors":0}"#,
+            br#"{"received":"2"}"#,
+            br#"{"received":2,"accepted":null}"#,
         ] {
             assert!(
                 parse_ack(body).is_none(),
@@ -1084,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn a_json_object_is_a_receipt() {
+    fn a_count_or_a_list_makes_a_receipt() {
         let bare = parse_ack(br#"{"received":2,"errors":0,"request_id":"r"}"#).unwrap();
         assert!(bare.accepted.is_empty() && bare.rejected.is_empty());
         let partial = parse_ack(br#"{"received":1,"accepted":["a"],"quarantined":1}"#).unwrap();
@@ -1097,13 +1105,20 @@ mod tests {
         assert!(ack.is_empty() && requeue.is_empty() && rejected.is_empty());
     }
 
-    #[test]
-    fn ingest_response_tolerates_a_body_without_the_fields() {
-        // Existing backends return `{}` or a bare status object.
-        let r: IngestResponse = serde_json::from_str("{}").unwrap();
-        assert!(r.accepted.is_empty() && r.rejected.is_empty());
-        let r: IngestResponse = serde_json::from_str(r#"{"status":"ok"}"#).unwrap();
-        assert!(r.accepted.is_empty());
+    #[tokio::test]
+    async fn a_2xx_without_a_receipt_keeps_the_batch() {
+        let _guard = RESPONSE_TEST_LOCK.lock().await;
+        for (body, left) in [("{}", 2), (r#"{"received":2}"#, 0)] {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, server) = mock_backend(vec![response]).await;
+            let transport = transport_for(url, 2);
+            transport.flush(false).await;
+            server.await.unwrap();
+            assert_eq!(transport.buffer.lock().unwrap().len(), left, "{body}");
+        }
     }
 
     // ── Compression, Retry-After ────────────────────────────────────────────
@@ -1265,7 +1280,11 @@ mod tests {
     }
 
     fn http(status: &str, extra: &str) -> String {
-        format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}")
+        let body = r#"{"received":1}"#;
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     pub(super) fn transport_for(url: String, events: usize) -> Transport {

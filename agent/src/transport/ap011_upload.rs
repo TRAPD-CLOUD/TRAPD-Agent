@@ -51,7 +51,7 @@ async fn backend(
                 let mut body = vec![0; length];
                 sock.read_exact(&mut body).await.unwrap();
                 tokio::time::sleep(latency).await;
-                let answer = "HTTP/1.1 202 Accepted\r\nAccept-Encoding: gzip\r\nX-TRAPD-Event-Formats: ocsf-1.9.0\r\nContent-Length: 2\r\n\r\n{}";
+                let answer = "HTTP/1.1 202 Accepted\r\nAccept-Encoding: gzip\r\nX-TRAPD-Event-Formats: ocsf-1.9.0\r\nContent-Length: 14\r\n\r\n{\"received\":1}";
                 sock.write_all(answer.as_bytes()).await.unwrap();
                 let answered = Instant::now();
                 let _ = seen.send(Request {
