@@ -10,6 +10,7 @@
 # manual <reason>
 #     run by nobody automatically
 ebpf agent/src/collectors/linux/ebpf_exec.rs::short_programs_name_their_parent
+ebpf agent/src/collectors/linux/ebpf_syscalls.rs::reads_of_credential_files_are_reported
 ebpf agent/src/collectors/linux/ebpf_syscalls.rs::setuid_programs_are_told_apart
 ebpf agent/src/collectors/linux/file_encryption/proof.rs::ransomware_lab_a_proof_that_fails_halfway_leaves_nothing
 ebpf agent/src/prevention/engine/ransomware_lab_tests.rs::ransomware_lab_another_user_cannot_have_root_stopped

@@ -2958,4 +2958,64 @@ mod tests {
         assert!(seen >= CALLS, "{seen} privilege changes seen");
         assert!(wrong.is_empty(), "sudo is a setuid program: {wrong:?}");
     }
+
+    /// A program that only reads a credential file is reported with its name
+    /// and PID; a read of an ordinary file is not:
+    ///   sudo TRAPD_EBPF_PATH=... \
+    ///     <test binary> --ignored --nocapture reads_of_credential_files_are_reported
+    // The commands below block a thread; the collector needs another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs root and eBPF"]
+    async fn reads_of_credential_files_are_reported() {
+        use crate::collectors::Collector;
+        use crate::schema::EventData;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(65_536);
+        // As in the service: the exec sensor knows the program of a reader that
+        // is gone before /proc is read.
+        let execs = tx.clone();
+        tokio::spawn(async move {
+            crate::collectors::linux::ebpf_exec::EbpfExecCollector::new()
+                .run(execs, "agent".into(), "host".into())
+                .await
+                .unwrap()
+        });
+        tokio::spawn(async move {
+            super::EbpfSyscallCollector::new()
+                .run(tx, "agent".into(), "host".into())
+                .await
+                .unwrap()
+        });
+        // The files are looked up after the programs are attached.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        let read = |path: &str| {
+            let mut child = std::process::Command::new("cat")
+                .arg(path)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            assert!(child.wait().unwrap().success(), "{path}");
+            pid
+        };
+        let credentials = ["/etc/shadow", "/etc/gshadow"].map(|path| (path, read(path)));
+        let ordinary = read("/etc/passwd");
+
+        let mut opens = Vec::new();
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while let Ok(Some(event)) = tokio::time::timeout_at(end, rx.recv()).await {
+            if let EventData::FileOpen(open) = event.data {
+                opens.push(open);
+            }
+        }
+        for (path, pid) in credentials {
+            let found: Vec<_> = opens.iter().filter(|o| o.pid == pid).collect();
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            assert_eq!(found[0].path, path);
+            assert!(
+                found[0].exe.as_deref().is_some_and(|e| e.ends_with("/cat")),
+                "{found:?}"
+            );
+        }
+        assert!(opens.iter().all(|o| o.pid != ordinary), "{opens:?}");
+    }
 }
