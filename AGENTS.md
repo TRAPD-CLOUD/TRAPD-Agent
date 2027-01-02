@@ -1488,6 +1488,13 @@ did not (e.g. `{"netlink": true, "procfs": false}`), which is the substance of
 the finding — the backend should surface it rather than only the `detail`
 string, because *which* view lied narrows down what was hooked.
 
+`rootkit.listener_hidden_from_host_views` also carries
+`evidence.network_namespace`: `host` (the agent's own namespace),
+`not_listed` (another namespace whose tables do not list the socket either),
+`listed_outside_container` (listed in a separate namespace, but the process
+belongs to no container) or `unreadable`. A container's port that its own
+namespace lists is not a finding.
+
 Two things matter when triaging these on the backend:
 
 - **`confidence` is calibrated, not decorative.** A digest that disagrees with

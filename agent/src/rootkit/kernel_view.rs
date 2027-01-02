@@ -112,7 +112,9 @@ pub struct PathSighting {
 #[derive(Debug)]
 pub struct KernelView {
     processes: Mutex<Recent<i32, ProcessSighting>>,
-    binds: Mutex<Recent<u16, BindSighting>>,
+    /// By port and process: the same port is free in every network namespace,
+    /// so a bind in one must not replace the sighting of a bind in another.
+    binds: Mutex<Recent<(u16, i32), BindSighting>>,
     modules: Mutex<Recent<String, ()>>,
     paths: Mutex<Recent<String, PathSighting>>,
 }
@@ -148,7 +150,7 @@ impl KernelView {
         }
         if let Ok(mut g) = self.binds.lock() {
             g.insert(
-                port,
+                (port, pid),
                 BindSighting {
                     pid,
                     comm: comm.to_string(),
@@ -200,7 +202,12 @@ impl KernelView {
         let now = Instant::now();
         self.binds
             .lock()
-            .map(|g| g.snapshot(now))
+            .map(|g| {
+                g.snapshot(now)
+                    .into_iter()
+                    .map(|((port, _), sighting)| (port, sighting))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -319,6 +326,17 @@ mod tests {
         assert!(view.processes().is_empty());
         assert!(view.binds().is_empty());
         assert!(view.modules().is_empty());
+    }
+
+    #[test]
+    fn a_bind_on_the_same_port_does_not_replace_another_process() {
+        let view = KernelView::new();
+        view.record_bind(10, 4444, "first");
+        view.record_bind(20, 4444, "second");
+        view.record_bind(20, 4444, "second");
+        let mut pids: Vec<i32> = view.binds().into_iter().map(|(_, b)| b.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [10, 20]);
     }
 
     #[test]
