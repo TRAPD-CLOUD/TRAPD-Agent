@@ -103,6 +103,15 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
             return refuse(result, ExecStatus::PrerequisiteMissing, format!("file:{f}"));
         }
     }
+    for f in trapd_validation::catalog::required_absent(scenario) {
+        if (env.exists)(f) {
+            return refuse(
+                result,
+                ExecStatus::PrerequisiteMissing,
+                format!("absent:{f}"),
+            );
+        }
+    }
     let alternatives = trapd_validation::catalog::required_programs(scenario);
     let chosen_program = alternatives.iter().find(|p| (env.exists)(p)).copied();
     if !alternatives.is_empty() && chosen_program.is_none() {
@@ -124,7 +133,7 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
         };
         p.program = imp::expand_program(&p.program);
         match &p.kind {
-            Kind::Exec | Kind::StartupFile { .. } => {}
+            Kind::Exec | Kind::EmptyFile { .. } => {}
             Kind::Decoy { .. } => {
                 if let Err(reason) = imp::decoy_ready() {
                     return refuse(result, ExecStatus::PrerequisiteMissing, reason);
@@ -180,11 +189,11 @@ pub fn run_scenario(run_id: Uuid, scenario: &Scenario, env: &Env<'_>) -> Scenari
             break;
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        // A decoy or start-up file exists only around its own step: removed
+        // A decoy or empty file exists only around its own step: removed
         // right after the child was reaped.
         let staged = match &step.kind {
             Kind::Decoy { name } => imp::stage_decoy(name).map(Some),
-            Kind::StartupFile { name } => imp::stage_dir(name).map(Some),
+            Kind::EmptyFile { path } => imp::stage_empty_file(path).map(Some),
             _ => Ok(None),
         };
         let decoy = match staged {
@@ -280,9 +289,9 @@ pub enum Kind {
     /// The runner copies `program` into a sealed memfd; the child runs it with
     /// `fexecve` and `argv[0]` set to the program's file name.
     Memfd { hold_secs: u32 },
-    /// The child creates the empty file `DECOY_DIR/<name>`; the runner makes
-    /// the directory before the step and removes both after it.
-    StartupFile { name: String },
+    /// The child creates the empty file `DECOY_DIR/<path>`; the runner makes
+    /// the directories before the step and removes everything after it.
+    EmptyFile { path: String },
 }
 
 /// A step reduced to one `execve`.
@@ -340,15 +349,15 @@ fn resolve(step: &Step, chosen: Option<&str>) -> Option<Planned> {
             },
         }),
         // The path is a positional argument, never part of the script.
-        Step::StartupFile { name } => Some(Planned {
+        Step::StartupFile { name: path } | Step::MarkerFile { path } => Some(Planned {
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
                 ": > \"$1\"".into(),
                 "sh".into(),
-                format!("{}/{name}", trapd_validation::catalog::DECOY_DIR),
+                format!("{}/{path}", trapd_validation::catalog::DECOY_DIR),
             ],
-            kind: Kind::StartupFile { name: name.clone() },
+            kind: Kind::EmptyFile { path: path.clone() },
         }),
     }
 }
@@ -463,10 +472,15 @@ mod imp {
         Ok(())
     }
 
-    /// A decoy written for one step.
+    /// A file below `DECOY_DIR` that exists for one step.
     pub struct Decoy {
+        /// Directories between `DECOY_DIR` and `dir`, outermost first: the
+        /// directory each one lies in and its name there.
+        below: Vec<(OwnedFd, CString)>,
         dir: OwnedFd,
         name: CString,
+        /// The step leaves an empty file; anything else there is not ours.
+        empty: bool,
     }
 
     /// Open `DECOY_DIR` without following a symlink and check it is ours:
@@ -487,6 +501,12 @@ mod imp {
         }
         // SAFETY: fresh descriptor we own.
         let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        check_ours(&dir)?;
+        Ok(dir)
+    }
+
+    /// A directory of the agent's user that nobody else can enter or write.
+    fn check_ours(dir: &OwnedFd) -> Result<(), String> {
         // SAFETY: zeroed stat is a valid out-parameter.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(dir.as_raw_fd(), &mut st) } != 0 {
@@ -500,12 +520,11 @@ mod imp {
         {
             return Err("decoy_dir_untrusted".into());
         }
-        Ok(dir)
+        Ok(())
     }
 
-    /// Make sure `DECOY_DIR` is ours and holds no `name`. The result removes
-    /// `name` and the directory again.
-    pub fn stage_dir(name: &str) -> Result<Decoy, String> {
+    /// Create `DECOY_DIR` if needed and make sure it is ours.
+    fn ready_decoy_dir() -> Result<OwnedFd, String> {
         {
             use std::os::unix::fs::DirBuilderExt;
             match std::fs::DirBuilder::new().mode(0o700).create(DECOY_DIR) {
@@ -514,12 +533,109 @@ mod imp {
                 Err(e) => return Err(format!("decoy_dir: {e}")),
             }
         }
-        let dir = open_decoy_dir()?;
+        open_decoy_dir()
+    }
+
+    /// Create the directory `name` in `parent` if needed and make sure it is
+    /// ours; a symlink in its place is refused.
+    fn ready_subdir(parent: &OwnedFd, name: &CString) -> Result<OwnedFd, String> {
+        let error = || format!("decoy_dir: {}", std::io::Error::last_os_error());
+        // SAFETY: valid dir fd and NUL-terminated name.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0
+            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
+        {
+            return Err(error());
+        }
+        // SAFETY: as above.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(error());
+        }
+        // SAFETY: fresh descriptor we own.
+        let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        check_ours(&dir)?;
+        Ok(dir)
+    }
+
+    /// Remove `name` from `dir` if it is what a step leaves there: an empty
+    /// regular file. Whether the name is free now.
+    fn remove_empty_file(dir: &OwnedFd, name: &CString) -> bool {
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid dir fd, NUL-terminated name and out-parameter.
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && st.st_size == 0
+            // SAFETY: valid dir fd and NUL-terminated name.
+            && unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0
+    }
+
+    /// Make sure `DECOY_DIR` and the directories of `path` below it are ours
+    /// and the file is not there yet. An empty one is the leftover of an
+    /// earlier step; a file with content is somebody else's, so the step is
+    /// refused and the file stays. The result removes the file and the
+    /// directories again.
+    pub fn stage_empty_file(path: &str) -> Result<Decoy, String> {
+        let cstring = |s: &str| CString::new(s).map_err(|_| "decoy_name".to_string());
+        let mut names = path
+            .split('/')
+            .map(cstring)
+            .collect::<Result<Vec<_>, _>>()?;
+        let name = names.pop().ok_or_else(|| "decoy_name".to_string())?;
+        let mut staged = Decoy {
+            below: Vec::new(),
+            dir: ready_decoy_dir()?,
+            name,
+            empty: true,
+        };
+        for sub in names {
+            match ready_subdir(&staged.dir, &sub) {
+                Ok(child) => {
+                    let parent = std::mem::replace(&mut staged.dir, child);
+                    staged.below.push((parent, sub));
+                }
+                Err(reason) => {
+                    staged.remove_dirs();
+                    return Err(reason);
+                }
+            }
+        }
+        if !remove_empty_file(&staged.dir, &staged.name) {
+            staged.remove_dirs();
+            return Err("decoy_file_foreign".into());
+        }
+        Ok(staged)
+    }
+
+    /// Make sure `DECOY_DIR` is ours and holds no `name`.
+    fn stage_dir(name: &str) -> Result<Decoy, String> {
+        let dir = ready_decoy_dir()?;
         let cname = CString::new(name).map_err(|_| "decoy_name".to_string())?;
         // A leftover of an earlier step; ENOENT is the normal case.
         // SAFETY: valid dir fd and NUL-terminated name.
         unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) };
-        Ok(Decoy { dir, name: cname })
+        Ok(Decoy {
+            below: Vec::new(),
+            dir,
+            name: cname,
+            empty: false,
+        })
     }
 
     pub fn stage_decoy(name: &str) -> Result<Decoy, String> {
@@ -548,13 +664,30 @@ mod imp {
     }
 
     impl Decoy {
-        /// Remove the decoy and, when empty, its directory. Whether the
-        /// decoy is gone.
+        /// Remove the file and, when empty, its directories. Whether the file
+        /// and the directories below `DECOY_DIR` are gone.
         pub fn remove(self) -> bool {
+            if self.empty {
+                let gone = remove_empty_file(&self.dir, &self.name);
+                return self.remove_dirs() && gone;
+            }
             // SAFETY: valid dir fd and NUL-terminated name.
             let rc = unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) };
             let gone =
                 rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            self.remove_dirs();
+            gone
+        }
+
+        /// Remove the directories, innermost first; each only when empty.
+        fn remove_dirs(&self) -> bool {
+            let mut gone = true;
+            for (parent, name) in self.below.iter().rev() {
+                // SAFETY: valid dir fd and NUL-terminated name.
+                gone &= unsafe {
+                    libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR)
+                } == 0;
+            }
             // Fails harmlessly while another file is in it.
             let _ = std::fs::remove_dir(DECOY_DIR);
             gone
@@ -1504,7 +1637,7 @@ mod tests {
         assert!(!std::path::Path::new(dir).exists());
 
         // What the child leaves behind before the runner removes it.
-        let staged = imp::stage_dir(".profile").unwrap();
+        let staged = imp::stage_empty_file(".profile").unwrap();
         let step = resolve(&s.variants[0].steps[0], None).unwrap();
         assert!(registry::arm(Uuid::new_v4(), &s.id, 0));
         let outcome = imp::run_step(&step, Duration::from_secs(5));
@@ -1516,6 +1649,135 @@ mod tests {
 
         let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
         assert_eq!(r.exec_status, ExecStatus::RiskNotAllowed);
+    }
+
+    #[test]
+    fn marker_file_steps_leave_nothing_behind() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        let dir = std::path::Path::new(trapd_validation::catalog::DECOY_DIR);
+        for path in trapd_validation::catalog::MARKER_FILES {
+            let s = r1(scenario(
+                "lnx.test.marker",
+                vec![Step::MarkerFile {
+                    path: (*path).into(),
+                }],
+                10,
+            ));
+            let r = run_scenario(Uuid::new_v4(), &s, &env_r1(&no_drops, &path_exists));
+            assert_eq!(r.exec_status, ExecStatus::Executed, "{path}: {r:?}");
+            // The shell reports a file it could not create with another status.
+            assert_eq!(r.exit_code, Some(0), "{path}: {r:?}");
+            assert_eq!(r.cleanup, "ok", "{path}");
+            assert!(!dir.exists(), "{path}");
+
+            let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
+            assert_eq!(r.exec_status, ExecStatus::RiskNotAllowed);
+            assert!(!dir.exists(), "{path}");
+        }
+    }
+
+    #[test]
+    fn marker_file_of_an_interrupted_run_is_cleaned_up() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        let dir = std::path::Path::new(trapd_validation::catalog::DECOY_DIR);
+        let path = ".ssh/authorized_keys";
+        // The agent was killed between the step and the removal.
+        let interrupt = || {
+            std::mem::forget(imp::stage_empty_file(path).unwrap());
+            std::fs::write(dir.join(path), "").unwrap();
+        };
+        interrupt();
+        // The next start of the agent removes it ...
+        remove_stale_decoys();
+        assert!(!dir.exists());
+        // ... and so does the next run.
+        interrupt();
+        let staged = imp::stage_empty_file(path).unwrap();
+        assert!(!dir.join(path).exists());
+        assert!(staged.remove());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn marker_file_with_foreign_content_is_refused_and_kept() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        let dir = std::path::Path::new(trapd_validation::catalog::DECOY_DIR);
+        let _ = std::fs::remove_dir_all(dir);
+        let s = r1(scenario(
+            "lnx.test.marker",
+            vec![Step::MarkerFile {
+                path: "etc/crontab".into(),
+            }],
+            10,
+        ));
+        let refused = |reason: &str| {
+            let r = run_scenario(Uuid::new_v4(), &s, &env_r1(&no_drops, &path_exists));
+            assert_eq!(r.exec_status, ExecStatus::SpawnFailed, "{r:?}");
+            assert!(r.reason.as_deref().unwrap().starts_with(reason), "{r:?}");
+            assert!(r.steps.is_empty());
+        };
+        let mkdir = |p: &std::path::Path| {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(p)
+                .unwrap()
+        };
+        mkdir(&dir.join("etc"));
+        let file = dir.join("etc/crontab");
+        std::fs::write(&file, "foreign").unwrap();
+        refused("decoy_file_foreign");
+        assert_eq!(std::fs::read(&file).unwrap(), b"foreign");
+        // A link to an empty file is not the file a step leaves.
+        std::fs::remove_file(&file).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, "").unwrap();
+        symlink(&target, &file).unwrap();
+        refused("decoy_file_foreign");
+        assert!(target.exists() && file.is_symlink());
+        // Content that appears during the step is kept and reported.
+        std::fs::remove_file(&file).unwrap();
+        let staged = imp::stage_empty_file("etc/crontab").unwrap();
+        std::fs::write(&file, "foreign").unwrap();
+        assert!(!staged.remove());
+        assert_eq!(std::fs::read(&file).unwrap(), b"foreign");
+        // A link in place of a directory leads out of the decoy directory.
+        std::fs::remove_dir_all(dir.join("etc")).unwrap();
+        let outside = std::env::temp_dir().join(format!("trapd-val-{}", Uuid::new_v4()));
+        mkdir(&outside);
+        symlink(&outside, dir.join("etc")).unwrap();
+        refused("decoy_dir");
+        assert!(!outside.join("crontab").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir(&outside).unwrap();
+    }
+
+    #[test]
+    fn a_scenario_waits_until_its_absent_path_is_gone() {
+        let _g = registry::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        registry::reset();
+        let mut s = scenario(
+            "lnx.test.absent",
+            vec![Step::Exec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exit 0".into()],
+            }],
+            10,
+        );
+        s.requires = vec!["absent:/var/log/trapd-validation.absent".into()];
+        let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &|_: &str| true));
+        assert_eq!(r.exec_status, ExecStatus::PrerequisiteMissing);
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("absent:/var/log/trapd-validation.absent")
+        );
+        assert!(r.steps.is_empty());
+        let r = run_scenario(Uuid::new_v4(), &s, &env(&no_drops, &path_exists));
+        assert_eq!(r.exec_status, ExecStatus::Executed, "{r:?}");
     }
 
     #[test]

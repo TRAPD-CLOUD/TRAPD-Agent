@@ -1,5 +1,5 @@
 {
-  "catalog_version": 6,
+  "catalog_version": 7,
   "scenarios": [
     {
       "id": "lnx.exec.revshell_dev_tcp",
@@ -578,6 +578,156 @@
             {
               "startup_file": {
                 "name": ".bashrc"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.persistence.cron_file",
+      "version": 1,
+      "platform": "linux",
+      "title": "Cron table written",
+      "description": "The scenario process creates an empty file etc/crontab in the agent's own directory below /dev/shm. cron does not look for it there and /etc/crontab is not touched. Nothing is written into it and the agent removes it right away. Risk class R1 because a file exists for a moment. Needs the eBPF file sensor.",
+      "technique": "T1053.003",
+      "tactic": "TA0003 Persistence",
+      "risk": 1,
+      "method": "behavior",
+      "min_agent_version": "0.8.18",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "variants": [
+        {
+          "steps": [
+            {
+              "marker_file": {
+                "path": "etc/crontab"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.persistence.systemd_unit",
+      "version": 1,
+      "platform": "linux",
+      "title": "systemd unit file written",
+      "description": "The scenario process creates an empty unit file trapd-validation in a .config/systemd/user folder in the agent's own directory below /dev/shm. No systemd instance looks for units there, so nothing is loaded or started. Nothing is written into it and the agent removes it right away. Risk class R1 because a file exists for a moment. Needs the eBPF file sensor.",
+      "technique": "T1543.002",
+      "tactic": "TA0003 Persistence",
+      "risk": 1,
+      "method": "behavior",
+      "min_agent_version": "0.8.18",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "variants": [
+        {
+          "steps": [
+            {
+              "marker_file": {
+                "path": ".config/systemd/user/trapd-validation.service"
+              }
+            }
+          ]
+        },
+        {
+          "steps": [
+            {
+              "marker_file": {
+                "path": ".config/systemd/user/trapd-validation.timer"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.persistence.ssh_authorized_keys",
+      "version": 1,
+      "platform": "linux",
+      "title": "SSH authorized_keys written",
+      "description": "The scenario process creates an empty file .ssh/authorized_keys in the agent's own directory below /dev/shm. It belongs to no account, holds no key and grants no access; no existing authorized_keys file is touched. Nothing is written into it and the agent removes it right away. Risk class R1 because a file exists for a moment. Needs the eBPF file sensor.",
+      "technique": "T1098.004",
+      "tactic": "TA0003 Persistence",
+      "risk": 1,
+      "method": "behavior",
+      "min_agent_version": "0.8.18",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "variants": [
+        {
+          "steps": [
+            {
+              "marker_file": {
+                "path": ".ssh/authorized_keys"
+              }
+            }
+          ]
+        },
+        {
+          "steps": [
+            {
+              "marker_file": {
+                "path": ".ssh/authorized_keys2"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lnx.evasion.log_tamper",
+      "version": 1,
+      "platform": "linux",
+      "title": "System log truncated (command line)",
+      "description": "The real truncate is started with a path below /var/log that does not exist. --version makes it stop before it opens anything, -c keeps it from creating a file and a size of +0 would change none; no log is touched. Does not run while the path exists. Needs the eBPF exec sensor: the program ends before the 3-second poller can see it.",
+      "technique": "T1070.002",
+      "tactic": "TA0005 Defense Evasion",
+      "risk": 0,
+      "method": "behavior",
+      "min_agent_version": "0.8.18",
+      "timeout_secs": 10,
+      "event_budget": 32,
+      "hit_budget": 8,
+      "requires": [
+        "any_program:/usr/bin/truncate,/bin/truncate",
+        "absent:/var/log/trapd-validation.absent",
+        "absent:/var/log/audit/trapd-validation.absent"
+      ],
+      "variants": [
+        {
+          "steps": [
+            {
+              "exec": {
+                "program": "$require",
+                "args": [
+                  "--version",
+                  "-c",
+                  "-s",
+                  "+0",
+                  "/var/log/trapd-validation.absent"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "steps": [
+            {
+              "exec": {
+                "program": "$require",
+                "args": [
+                  "--version",
+                  "-c",
+                  "-s",
+                  "+0",
+                  "/var/log/audit/trapd-validation.absent"
+                ]
               }
             }
           ]

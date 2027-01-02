@@ -121,9 +121,11 @@ if mode == "docker":
     def kind(r, step):
         return next(iter(catalog[r["scenario"]]["variants"][r["variant"]]["steps"][step["step"]]))
     # The same holds for `cat` and `chmod` with --version and for the shell
-    # that creates a start-up file: they exit long before the next poll.
+    # that creates an empty file: they exit long before the next poll.
     instant = {"lnx.creds.file_in_command", "lnx.privesc.setuid_in_command",
-               "lnx.persistence.startup_file"}
+               "lnx.evasion.log_tamper", "lnx.persistence.startup_file",
+               "lnx.persistence.cron_file", "lnx.persistence.systemd_unit",
+               "lnx.persistence.ssh_authorized_keys"}
     def ebpf_only(r, step):
         return kind(r, step) == "connect_loopback" or r["scenario"] in instant
     checked = [(r, s) for r in executed for s in r["steps"] if not ebpf_only(r, s)]
