@@ -151,6 +151,14 @@ impl TestHost {
         let root = std::env::temp_dir().join(format!("trapd-trust-host-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("trust")).unwrap();
         std::fs::create_dir_all(root.join("state")).unwrap();
+        // As the package makes it. With a umask of 0002 the group could write
+        // to it, and the agent refuses an installation root in such a place.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(root.join("trust"), mode).unwrap();
+        }
         write_pubkey(&root);
         DIR.with(|d| *d.borrow_mut() = Some(root.join("trust")));
         Self {
