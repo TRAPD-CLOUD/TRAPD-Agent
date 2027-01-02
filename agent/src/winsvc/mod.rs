@@ -140,7 +140,11 @@ pub fn entry() -> Result<()> {
         // blocks the uninstall, with the cause in agent.log.
         Some("cleanup") => {
             run::init_tracing_file();
+            // Config first: agent.env may set TRAPD_STATE_DIR.
+            run::load_config_env();
+            crate::paths::init_state_dir();
             crate::collectors::windows::honeytokens::uninstall();
+            crate::deception::activity::delete_profile();
             crate::prevention::winfirewall::cleanup()
                 .inspect_err(|e| tracing::error!("firewall cleanup failed: {e:#}"))
                 .context("remove containment firewall rules")
@@ -819,6 +823,7 @@ fn uninstall() -> Result<()> {
     crate::paths::init_state_dir();
     crate::collectors::windows::honeytokens::uninstall();
     println!("Honeytoken decoy files + registry decoys removed");
+    crate::deception::activity::delete_profile();
 
     // 3b. Revert the audit settings the installer turned on for command lines
     //     (only those; see `audit_baseline`). The service is already gone, so a

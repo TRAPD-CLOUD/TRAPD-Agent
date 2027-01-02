@@ -213,8 +213,9 @@ self-update have no `trapdctl` until the next MSI; use `trapd-agent.exe ctl stat
 
 The data tree is restricted to SYSTEM and Administrators. State, configuration,
 logs and enrollment registry settings are retained after uninstall for a later
-reinstall. MSI removal stops/removes the service, removes the executable and
-revokes planted decoys. Use MSI removal for an MSI-managed installation.
+reinstall. MSI removal stops/removes the service, removes the executable,
+revokes planted decoys and deletes the learned activity profile
+(`state\deception_activity.json`). An upgrade keeps the profile. Use MSI removal for an MSI-managed installation.
 
 If MSI removal fails in the `CleanupDecoys` step, the cause is in
 `C:\ProgramData\TRAPD\logs\agent.log`. Decoy removal there is best effort; the
