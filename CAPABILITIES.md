@@ -137,7 +137,7 @@ the hard part, and that is what is measured.
 | Detector | Views compared | Rule ids |
 |---|---|---|
 | Hidden processes | `/proc` listing · direct `/proc/<pid>` · `kill(pid,0)` liveness · eBPF exec/fork PIDs | `rootkit.process_hidden_from_listing`, `rootkit.process_hidden_from_procfs` |
-| Hidden sockets | `/proc/net/{tcp,tcp6,udp,udp6}` · `sock_diag` netlink · eBPF bind sightings | `rootkit.socket_hidden_from_procfs`, `rootkit.listener_hidden_from_host_views` |
+| Hidden sockets | `/proc/net/{tcp,tcp6,udp,udp6}` · `sock_diag` netlink · eBPF bind sightings, checked in the network namespace of the process | `rootkit.socket_hidden_from_procfs`, `rootkit.listener_hidden_from_host_views` |
 | Kernel modules | `/proc/modules` · `/sys/module` · eBPF `module_load` · `/lib/modules/<release>` | `rootkit.module_hidden_from_proc_modules`, `rootkit.module_hidden_after_load`, `rootkit.module_not_in_module_tree`, `rootkit.module_unsigned`, `rootkit.module_unloaded`, `rootkit.known_rootkit_module`, `rootkit.module_file_changed`, `rootkit.module_tree_bulk_change` |
 | Hidden files & directories | libc `readdir` · raw `getdents64` · directory `st_nlink` · names from eBPF writes/unlinks/renames, `/proc/<pid>/fd` and `/proc/<pid>/maps` | `rootkit.file_hidden_from_listing`, `rootkit.dir_entry_hidden_from_libc`, `rootkit.subdirectory_hidden_from_listing`, `rootkit.file_listing_inconsistent` |
 | Hidden mounts | `/proc/mounts` · `/proc/self/mountinfo` · `/proc/self/mountstats` | `rootkit.mount_hidden_from_interface`, `rootkit.file_shadowed_by_mount` |
