@@ -37,6 +37,21 @@ pub const STARTUP_FILES: &[&str] = &[
     ".zprofile",
 ];
 
+/// Files a [`Step::MarkerFile`] may create, relative to [`DECOY_DIR`]. Each has
+/// the path of a file that grants access or starts a program elsewhere; below
+/// [`DECOY_DIR`] no service looks for it.
+pub const MARKER_FILES: &[&str] = &[
+    ".ssh/authorized_keys",
+    ".ssh/authorized_keys2",
+    ".config/systemd/user/trapd-validation.service",
+    ".config/systemd/user/trapd-validation.timer",
+    "etc/crontab",
+];
+
+/// Real log directory. A command may name a path below it only when the
+/// scenario requires that path to be absent (`absent:`).
+const LOG_DIR: &str = "/var/log/";
+
 /// Name of the memfd an [`Step::MemfdExec`] runs from (`/memfd:<name>`).
 pub const MEMFD_NAME: &str = "trapd-validation";
 
@@ -171,6 +186,11 @@ pub enum Step {
     /// afterwards. `name` is one of [`STARTUP_FILES`]. The file stays empty
     /// and no shell reads it: only its name looks like a start-up file.
     StartupFile { name: String },
+    /// R1 only. Like [`Step::StartupFile`] for a path with directories: the
+    /// runner creates the directories, the child the empty file
+    /// `DECOY_DIR/<path>`, and the runner removes all of it afterwards. `path`
+    /// is one of [`MARKER_FILES`].
+    MarkerFile { path: String },
 }
 
 fn localhost() -> Ipv4Addr {
@@ -215,18 +235,21 @@ impl Step {
             Self::MemfdExec { program, hold_secs } => format!(
                 "memfd_create(\"{MEMFD_NAME}\"); copy {program}; fexecve(sh -c 'sleep <memory-scan interval + {hold_secs}>; :')"
             ),
-            Self::StartupFile { name } => format!(
-                "open(\"{DECOY_DIR}/{name}\", O_WRONLY|O_CREAT|O_TRUNC); close() (stays empty; removed afterwards)"
+            Self::StartupFile { name: file } | Self::MarkerFile { path: file } => format!(
+                "open(\"{DECOY_DIR}/{file}\", O_WRONLY|O_CREAT|O_TRUNC); close() (stays empty; removed afterwards)"
             ),
         }
     }
 
     /// Whether the step leaves a TRAPD-owned artefact behind for its run
-    /// (decoy file, memfd image, empty start-up file): allowed only in risk class R1.
+    /// (decoy file, memfd image, empty start-up or marker file): allowed only in risk class R1.
     pub fn needs_r1(&self) -> bool {
         matches!(
             self,
-            Self::ExecDecoy { .. } | Self::MemfdExec { .. } | Self::StartupFile { .. }
+            Self::ExecDecoy { .. }
+                | Self::MemfdExec { .. }
+                | Self::StartupFile { .. }
+                | Self::MarkerFile { .. }
         )
     }
 }
@@ -326,13 +349,13 @@ pub fn check(catalog: &Catalog) -> Result<(), String> {
 fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
     if step.needs_r1() && s.risk < 1 {
         return Err(format!(
-            "{}: decoy, memfd and start-up file steps need risk class R1",
+            "{}: decoy, memfd, start-up and marker file steps need risk class R1",
             s.id
         ));
     }
     if step.needs_r1() && s.platform != Platform::Linux {
         return Err(format!(
-            "{}: decoy, memfd and start-up file steps are Linux-only",
+            "{}: decoy, memfd, start-up and marker file steps are Linux-only",
             s.id
         ));
     }
@@ -358,6 +381,7 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
             for a in args {
                 check_text(s, a)?;
             }
+            check_log_paths(s, args)?;
         }
         Step::OpenClose { path } => {
             if !path.starts_with('/') || path.contains("..") {
@@ -403,6 +427,11 @@ fn check_step(s: &Scenario, step: &Step) -> Result<(), String> {
         Step::StartupFile { name } => {
             if !STARTUP_FILES.contains(&name.as_str()) {
                 return Err(format!("{}: {name:?} is not a start-up file name", s.id));
+            }
+        }
+        Step::MarkerFile { path } => {
+            if !MARKER_FILES.contains(&path.as_str()) {
+                return Err(format!("{}: {path:?} is not a marker file", s.id));
             }
         }
     }
@@ -477,6 +506,25 @@ fn check_text(s: &Scenario, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A command that names a path below [`LOG_DIR`] never reaches a log: it starts
+/// with `--version`, which ends it before it opens anything, and the path is
+/// one the scenario requires to be absent. (The text of a carrier is one
+/// argument that starts with `: '`, not with the path.)
+fn check_log_paths(s: &Scenario, args: &[String]) -> Result<(), String> {
+    for path in args.iter().filter(|a| a.starts_with(LOG_DIR)) {
+        let inert = args.first().is_some_and(|a| a == "--version")
+            && !path.contains("..")
+            && required_absent(s).contains(&path.as_str());
+        if !inert {
+            return Err(format!(
+                "{}: {path} needs --version first and an absent: requirement",
+                s.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Programs listed in an `any_program:` requirement.
 pub fn required_programs(s: &Scenario) -> Vec<&str> {
     s.requires
@@ -484,6 +532,15 @@ pub fn required_programs(s: &Scenario) -> Vec<&str> {
         .filter_map(|r| r.strip_prefix("any_program:"))
         .flat_map(|list| list.split(','))
         .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Paths listed in `absent:` requirements: the scenario does not run while one
+/// of them exists.
+pub fn required_absent(s: &Scenario) -> Vec<&str> {
+    s.requires
+        .iter()
+        .filter_map(|r| r.strip_prefix("absent:"))
         .collect()
 }
 
@@ -634,6 +691,27 @@ mod tests {
             assert!(check(&c).is_err(), "{bad:?}");
         }
 
+        let marker = |path: &str| Step::MarkerFile { path: path.into() };
+        let (mut c, i) = first_r0();
+        c.scenarios[i].variants[0].steps = vec![marker("etc/crontab")];
+        assert!(check(&c).unwrap_err().contains("R1"));
+        c.scenarios[i].risk = 1;
+        for path in MARKER_FILES {
+            c.scenarios[i].variants[0].steps = vec![marker(path)];
+            check(&c).unwrap();
+        }
+        for bad in [
+            "",
+            "/etc/crontab",
+            "../etc/crontab",
+            "etc/../etc/crontab",
+            "etc/cron.d/x",
+            "/root/.ssh/authorized_keys",
+        ] {
+            c.scenarios[i].variants[0].steps = vec![marker(bad)];
+            assert!(check(&c).is_err(), "{bad:?}");
+        }
+
         let memfd = |program: &str, hold_secs| Step::MemfdExec {
             program: program.into(),
             hold_secs,
@@ -656,6 +734,49 @@ mod tests {
         // Without a memfd step the long timeout is refused.
         c.scenarios[i].variants[0].steps = vec![decoy("x")];
         assert!(check(&c).is_err());
+    }
+
+    #[test]
+    fn marker_files_stay_below_the_decoy_directory() {
+        for path in MARKER_FILES {
+            assert!(
+                path.split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != ".."),
+                "{path}"
+            );
+            assert!(Step::MarkerFile {
+                path: (*path).into()
+            }
+            .describe()
+            .starts_with(&format!("open(\"{DECOY_DIR}/{path}\"")));
+        }
+    }
+
+    #[test]
+    fn commands_reach_no_existing_log() {
+        let (mut c, i) = first_r0();
+        let absent = "/var/log/trapd-validation.absent";
+        let run = |args: &[&str]| {
+            vec![Step::Exec {
+                program: "/usr/bin/truncate".into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+            }]
+        };
+        c.scenarios[i].requires = vec![format!("absent:{absent}")];
+        c.scenarios[i].variants[0].steps = run(&["--version", "-c", absent]);
+        check(&c).unwrap();
+        for bad in [
+            &["-c", absent][..],
+            &["-c", absent, "--version"],
+            &["--version", "/var/log/syslog"],
+            &["--version", absent, "/var/log/auth.log"],
+        ] {
+            c.scenarios[i].variants[0].steps = run(bad);
+            assert!(check(&c).is_err(), "{bad:?}");
+        }
+        c.scenarios[i].requires.clear();
+        c.scenarios[i].variants[0].steps = run(&["--version", "-c", absent]);
+        assert!(check(&c).is_err(), "without the requirement");
     }
 
     #[test]

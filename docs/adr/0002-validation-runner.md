@@ -438,6 +438,21 @@ Agent meldet denselben Zugriff auch als Fund `persistence.shell_init_modified`;
 der Fund nennt dafür jetzt PID und Startzeit des Schreibers und wird darüber
 dem Lauf zugeordnet, sonst entstünde bei jedem Lauf ein echter Alarm.
 
+**Markerdateien und `absent:` (2027-01-02).** `Step::MarkerFile` ist derselbe
+Schritt für einen Pfad mit Verzeichnissen. Erlaubt sind nur die Pfade aus
+`MARKER_FILES`, immer unter `/dev/shm/trapd-validation`; dort sucht kein Dienst
+danach. Der Agent legt die Verzeichnisse an (`0700`, Symlinks werden
+abgelehnt), das Kind die leere Datei, der Agent entfernt danach alles. Liegt an
+dem Platz schon etwas anderes als eine leere Datei, läuft der Schritt nicht
+(`decoy_file_foreign`), und die Datei bleibt. Ein Szenario, dessen Regel einen
+echten Systempfad wie `/etc/…` verlangt, gibt es nicht: Der Agent schreibt
+nichts außerhalb seiner eigenen Verzeichnisse, auch nicht für einen Moment.
+
+`absent:<Pfad>` in `requires` heißt: Das Szenario läuft nicht, solange der Pfad
+existiert (`prerequisite_missing`). Ein Kommando darf einen Pfad unter
+`/var/log/` nur nennen, wenn es mit `--version` beginnt und der Pfad so
+eingetragen ist.
+
 **memfd (Plan 6.3).** `Step::MemfdExec` ist so gebaut, dass das Kind nichts
 schreibt:
 
