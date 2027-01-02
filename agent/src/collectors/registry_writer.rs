@@ -1075,6 +1075,42 @@ impl Reported {
     }
 }
 
+/// The states a committed poll reported from a held-back plan although its
+/// snapshot no longer showed them. Their writes may still arrive: a write
+/// stamped up to that snapshot that leads to such a state is not reported
+/// again. Later writes are a new occurrence.
+#[derive(Debug, Default)]
+pub struct Reverted {
+    states: HashMap<ValueKey, Vec<Option<String>>>,
+    until: i64,
+}
+
+impl Reverted {
+    /// `until`: when the snapshot of the committed poll finished reading.
+    pub fn of(planned: &[Planned], until: i64) -> Self {
+        let mut states: HashMap<ValueKey, Vec<Option<String>>> = HashMap::new();
+        for p in planned.iter().filter(|p| p.reverted_at.is_some()) {
+            let (key, state) = observed_state(&p.data);
+            states.entry(key).or_default().push(state);
+        }
+        Self { states, until }
+    }
+
+    /// The state `op` leads to, when it is one of `open`, which then loses
+    /// it: each was reported once and stands for one write.
+    fn take(&self, open: &mut Vec<Option<String>>, op: &WriteOp) -> Option<Option<String>> {
+        if op.at > self.until {
+            return None;
+        }
+        let index = open.iter().position(|state| match &op.kind {
+            OpKind::Set(Some(value)) => state.as_ref() == Some(value),
+            OpKind::Set(None) => state.is_some(),
+            OpKind::Delete => state.is_none(),
+        })?;
+        Some(open.remove(index))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum State {
     Known(Option<String>),
@@ -1229,11 +1265,12 @@ pub fn drop_represented(
 /// * Writes the diff does not show (set then deleted, changed and changed
 ///   back, an intermediate value) become events of their own.
 /// * A write is never reported twice: one that only repeats the known state
-///   is dropped, and a snapshot change that an earlier write event already
-///   reported is dropped.
+///   is dropped, a snapshot change that an earlier write event already
+///   reported is dropped, and so is the late write of a [`Reverted`] state.
 ///
 /// Snapshot changes are admitted to the storm budget first, in diff order, so
 /// writer evidence never changes which of them are emitted.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_with_writers(
     old: &Snapshot,
     new: &Snapshot,
@@ -1241,6 +1278,7 @@ pub fn plan_with_writers(
     now: Instant,
     ops: Vec<WriteOp>,
     shadow: &Shadow,
+    reverted: &Reverted,
     counters: &Counters,
 ) -> (Vec<Planned>, Shadow) {
     let mut out: Vec<Planned> = gate
@@ -1341,7 +1379,22 @@ pub fn plan_with_writers(
             // The candidate a create with uncaptured data opened, while no
             // later write has followed it.
             let mut uncaptured_create: Option<usize> = None;
+            let mut open = reverted
+                .states
+                .get(&folded(&key))
+                .cloned()
+                .unwrap_or_default();
+            // The last write led to a reverted state: it says nothing about
+            // what the snapshot shows now.
+            let mut ends_reverted = false;
+            let mut before_snapshot = !open.is_empty();
             for op in &ops {
+                if before_snapshot && op.at > reverted.until {
+                    // The committed snapshot read the value after all earlier
+                    // writes, also those whose record is missing.
+                    before_snapshot = false;
+                    state = State::Known(old.entries.get(&key).cloned());
+                }
                 tracing::debug!(
                     target: LOG,
                     key = %key.key_path,
@@ -1369,6 +1422,14 @@ pub fn plan_with_writers(
                 let after_uncaptured = uncaptured_create.take().is_some_and(|at| {
                     at + 1 == candidates.len() && candidates[at].writer == writer
                 });
+                let late = reverted.take(&mut open, op);
+                ends_reverted = late.is_some();
+                if let Some(value) = late {
+                    counters.already_reported.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(target: LOG, key = %key.key_path, value = %key.value_name, "late write of a state reported as gone again");
+                    state = State::Known(value);
+                    continue;
+                }
                 match &op.kind {
                     OpKind::Set(Some(value)) if state == State::Known(Some(value.clone())) => {
                         counters.unchanged_writes.fetch_add(1, Ordering::Relaxed);
@@ -1432,7 +1493,10 @@ pub fn plan_with_writers(
             }
             if let Some(index) = change {
                 let change: &Change = &changes[index];
-                if state == State::Known(change.new.clone()) {
+                if ends_reverted {
+                    // That state was gone before this change: the change is
+                    // new and its own write has not arrived.
+                } else if state == State::Known(change.new.clone()) {
                     // The writes end where the snapshot does. The write that
                     // got there is this change: it carries the writer, and
                     // the snapshot event stands for both.
@@ -1474,7 +1538,7 @@ pub fn plan_with_writers(
             }
             // What the event stream now says about this value. A snapshot
             // change, when there is one, has the last word.
-            let reported = if change.is_some() {
+            let reported = if change.is_some() || ends_reverted {
                 State::Known(snapshot_now.clone())
             } else {
                 state
@@ -2581,6 +2645,7 @@ mod tests {
                 Instant::now(),
                 ops,
                 &self.shadow,
+                &Reverted::default(),
                 &self.counters,
             );
             self.old = new;
@@ -2881,6 +2946,7 @@ mod tests {
             later,
             Vec::new(),
             &Shadow::new(),
+            &Reverted::default(),
             &world.counters,
         );
         assert_eq!(planned.len(), 1);
@@ -3031,6 +3097,7 @@ mod tests {
         world: World,
         hub: WriterHub,
         reported: HashSet<ValueKey>,
+        reverted: Reverted,
         represented_until: i64,
         retry: AttributionRetry,
         active: bool,
@@ -3043,6 +3110,7 @@ mod tests {
                 world: World::new(),
                 hub: WriterHub::default(),
                 reported: HashSet::new(),
+                reverted: Reverted::default(),
                 represented_until: T0 - SECOND,
                 retry: AttributionRetry::default(),
                 active: true,
@@ -3070,6 +3138,7 @@ mod tests {
                 Instant::now(),
                 seen,
                 &self.world.shadow,
+                &self.reverted,
                 &scratch,
             );
             if self.retry.decide(
@@ -3089,6 +3158,7 @@ mod tests {
             }
             self.hub.counters.add(&scratch);
             self.reported = changed_values(&self.world.old, &new);
+            self.reverted = Reverted::of(&planned, snapshot_done);
             self.represented_until = snapshot_done;
             self.world.old = new;
             self.world.shadow = shadow;
@@ -3317,6 +3387,116 @@ mod tests {
         }
         assert_ne!(ids[0], ids[1], "a second occurrence is no duplicate");
         assert_eq!(collector.count("retry_reverted"), 2);
+    }
+
+    /// A value seen once at T0 and gone at the retry, reported at T0 + 1 s.
+    fn reverted_create() -> Collector {
+        let mut collector = Collector::new();
+        collector.world.write("x", "calc.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        collector.world.remove("x");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:-"]);
+        collector
+    }
+
+    #[test]
+    fn late_writes_of_a_reverted_create_do_not_create_it_again() {
+        // Agent#383: both records arrive after the commit. The create was
+        // reported; the delete was not, and it names the process.
+        for kind in [OpKind::Set(Some("calc.exe".into())), OpKind::Set(None)] {
+            let mut collector = reverted_create();
+            collector.hub.record(op("x", kind, 100, T0 - 10));
+            collector.hub.record(op("x", OpKind::Delete, 100, T0 + 500));
+            let planned = collector
+                .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+                .unwrap();
+            assert_eq!(describe(&planned), ["etw:delete:x:calc.exe->-:100"]);
+            assert_eq!(collector.count("already_reported"), 1);
+            assert!(collector.world.shadow.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_create_after_a_reverted_one_is_reported() {
+        // Written again after the commit, with or without the late record
+        // of the first write.
+        for late in [false, true] {
+            let mut collector = reverted_create();
+            if late {
+                collector.hub.record(set("x", "calc.exe", 100, T0 - 10));
+            }
+            let again = T0 + 2 * SECOND;
+            collector.hub.record(set("x", "calc.exe", 200, again - 10));
+            collector
+                .hub
+                .record(op("x", OpKind::Delete, 200, again - 5));
+            let planned = collector.poll(again, again + 20).unwrap();
+            let all = describe(&planned);
+            assert!(
+                all.contains(&"etw:delete:x:calc.exe->-:200".to_string()),
+                "{all:?}"
+            );
+            assert!(
+                all.contains(&"etw:create:x:-->calc.exe:200".to_string()),
+                "late {late}: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_write_does_not_hide_that_the_value_is_back() {
+        // The value is there again, its own write has not arrived, and the
+        // record of the first write has the same data.
+        let mut collector = reverted_create();
+        collector.hub.record(set("x", "calc.exe", 100, T0 - 10));
+        collector.world.write("x", "calc.exe");
+        let mut planned = None;
+        for round in 2..5 {
+            let at = T0 + round * SECOND;
+            planned = collector.poll(at, at + 20);
+            if planned.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            describe(&planned.unwrap()),
+            ["snapshot:create:x:-->calc.exe:-"]
+        );
+    }
+
+    #[test]
+    fn a_new_create_counts_also_when_the_delete_record_is_missing() {
+        let mut collector = reverted_create();
+        let again = T0 + 2 * SECOND;
+        collector.hub.record(set("x", "calc.exe", 100, T0 - 10));
+        collector.hub.record(set("x", "calc.exe", 200, again - 10));
+        collector.world.write("x", "calc.exe");
+        let planned = collector.poll(again, again + 20).unwrap();
+        assert_eq!(describe(&planned), ["snapshot:create:x:-->calc.exe:200"]);
+    }
+
+    #[test]
+    fn late_writes_of_a_reverted_change_report_only_the_way_back() {
+        let mut collector = Collector::new();
+        collector.world.write("x", "good.exe");
+        collector.active = false;
+        collector.poll(T0 - 5 * SECOND, T0 - 5 * SECOND + 20);
+        collector.active = true;
+        collector.world.write("x", "bad.exe");
+        assert!(collector.poll(T0, T0 + 20).is_none());
+        collector.world.write("x", "good.exe");
+        let planned = collector.poll(T0 + SECOND, T0 + SECOND + 20).unwrap();
+        assert_eq!(
+            describe(&planned),
+            ["snapshot:modify:x:good.exe->bad.exe:-"]
+        );
+        collector.hub.record(set("x", "bad.exe", 100, T0 - 10));
+        collector.hub.record(set("x", "good.exe", 100, T0 + 500));
+        let planned = collector
+            .poll(T0 + 2 * SECOND, T0 + 2 * SECOND + 20)
+            .unwrap();
+        assert_eq!(describe(&planned), ["etw:modify:x:bad.exe->good.exe:100"]);
     }
 
     #[test]

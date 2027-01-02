@@ -28,7 +28,7 @@ use crate::collectors::registry_watch::{
 };
 use crate::collectors::registry_writer::{
     self, plan_with_writers, reverted_event_id, writer_event_id, Attempt, AttributionRetry, Commit,
-    Counters, Shadow, ATTRIBUTION_RETRY_AFTER,
+    Counters, Reverted, Shadow, ATTRIBUTION_RETRY_AFTER,
 };
 use crate::collectors::Collector;
 use crate::schema::{AgentEvent, EventClass, EventData, Severity};
@@ -134,6 +134,9 @@ impl Collector for RegistryWatchCollector {
         // The values the committed poll reported as snapshot changes.
         let mut reported = std::collections::HashSet::new();
         let mut pending_reported = std::collections::HashSet::new();
+        // The states it reported although they were gone again.
+        let mut reverted = Reverted::default();
+        let mut pending_reverted = Reverted::default();
         // Change notifications wake the loop early; the interval stays as the
         // safety net (hives loaded later, keys over the handle cap, failures).
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -267,6 +270,7 @@ impl Collector for RegistryWatchCollector {
                         std::time::Instant::now(),
                         seen,
                         &shadow,
+                        &reverted,
                         &scratch,
                     ),
                     // The first snapshot is the silent baseline.
@@ -291,6 +295,7 @@ impl Collector for RegistryWatchCollector {
                     continue;
                 }
                 writers.counters.add(&scratch);
+                pending_reverted = Reverted::of(&planned, snapshot_done);
                 let baseline = committed.as_deref().unwrap_or_default();
                 let events = planned
                     .into_iter()
@@ -367,6 +372,7 @@ impl Collector for RegistryWatchCollector {
             shadow = std::mem::take(&mut pending_shadow);
             represented_until = pending_represented_until;
             reported = std::mem::take(&mut pending_reported);
+            reverted = std::mem::take(&mut pending_reverted);
             if next.evicted_users > 0 {
                 warn!(evicted_users = next.evicted_users, "registry baseline capacity discarded inactive user hives; reloaded evicted hives establish a new silent baseline");
             }
